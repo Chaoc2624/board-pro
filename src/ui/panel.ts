@@ -8,6 +8,7 @@ import type {
   ReviewCard,
   TodoItem,
   TodoSnapshot,
+  TurnLocateFallback,
   WorklogEntry,
   WorklogSnapshot
 } from '../protocol'
@@ -47,6 +48,12 @@ import {
   todoStatusLabel,
   updateOdometerEl
 } from './shared'
+import {
+  createCardPointerGestureTracker,
+  renderNeedsYouCardFooter,
+  renderReviewCardActionRow,
+  resolveCardOpenIdOnKeydown
+} from './cardOpenInteraction'
 import {
   isCurrentCardOpenBlocked,
   renderCardOpenButton,
@@ -703,10 +710,11 @@ function renderNeedsYouCard(card: ReviewCard, currentId: string | null): string 
   const showReply = openReplyCardId === card.id
   const questionSig = buildQuestionSignature(questions, card.itemVersion)
 
-  const classes = ['card', 'is-danger']
+  const classes = isCurrent ? ['card', 'is-danger'] : ['card', 'is-danger', 'is-clickable']
   if (compact) classes.push('compact')
   if (isCurrent) classes.push('is-current')
   else if (isNew) classes.push('is-new')
+  if (busy) classes.push('is-busy')
 
   const rawContext = (card.itemContext || '').trim()
   const needsCtxToggle =
@@ -810,7 +818,7 @@ function renderNeedsYouCard(card: ReviewCard, currentId: string | null): string 
   }
 
   return `
-    <article class="${classes.join(' ')}" data-card-id="${esc(card.id)}" data-question-sig="${esc(questionSig)}">
+    <article class="${classes.join(' ')}" data-card-id="${esc(card.id)}" data-question-sig="${esc(questionSig)}"${renderWorkingCardOpenAttrs(card.id, isCurrent)}>
       <div class="card-head">
         <div class="card-title wrap" aria-label="${esc(card.title)}">${esc(card.title)}</div>
         <div class="card-tags">
@@ -830,12 +838,7 @@ function renderNeedsYouCard(card: ReviewCard, currentId: string | null): string 
       ${
         showReply
           ? renderReplyComposer(card.id, '输入你的拍板决定或补充要求…', 'submit-item-answer', '提交拍板')
-          : `<div class="btn-row">
-              <div class="btn-grid cols-2">
-                <button class="btn" type="button" data-action="open-reply" data-id="${esc(card.id)}" ${busy ? 'disabled' : ''}>自定义回复</button>
-                ${renderCardOpenButton(card.id, '查看对话', { isCurrent, busy })}
-              </div>
-            </div>`
+          : renderNeedsYouCardFooter(card.id, { busy })
       }
     </article>`
 }
@@ -1053,7 +1056,8 @@ function withResumeSwitcher(card: ReviewCard, rowHtml: string): string {
 function renderReviewCard(card: ReviewCard, currentId: string | null): string {
   if (card.kind === 'item') return renderNeedsYouCard(card, currentId)
 
-  const isCurrent = currentId === card.id
+  const isTurnSnap = Boolean(card.isTurnSnapshot)
+  const isCurrent = !isTurnSnap && currentId === card.id
   const isNew = isRecentNew(card.id, 'review')
   const compact = getDensity() === 'compact'
   const busy = busyIds.has(card.id)
@@ -1062,7 +1066,7 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
   const hasPendingQuestions = Boolean(card.needsDecision && card.pendingQuestions && card.pendingQuestions.length > 0)
   const hasInterruption = Boolean(card.interruption && !card.needsDecision)
 
-  const classes = ['card']
+  const classes = isCurrent ? ['card'] : ['card', 'is-clickable']
   if (compact) classes.push('compact')
   if (isCurrent) classes.push('is-current')
   else if (card.needsDecision) classes.push('is-danger')
@@ -1071,50 +1075,25 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
       card.interruption!.kind === 'quota' || card.interruption!.kind === 'failed' ? 'is-danger' : 'is-interrupted'
     )
   } else if (isNew) classes.push('is-new')
+  if (busy) classes.push('is-busy')
 
   const pendingQuestionsBlock = hasPendingQuestions ? renderPendingQuestionsBlock(card, compact, isCurrent) : ''
   const previewBlock = hasPendingQuestions ? '' : renderReplyPreviewBlock(card, compact)
 
-  const actionsHtml = hasPendingQuestions
-    ? `<div class="btn-row">
-         <div class="btn-grid cols-1">
-           ${renderCardOpenButton(card.id, '去对话选择回答 →', { isCurrent, busy, extraClass: 'btn-solid-danger' })}
-         </div>
-       </div>`
-    : card.needsDecision
-      ? `<div class="btn-row">
-           <div class="btn-grid cols-2">
-             ${renderCardOpenButton(card.id, '去处理', { isCurrent, busy, extraClass: 'btn-solid-danger' })}
-             <button class="btn" type="button" data-action="open-reply" data-id="${esc(card.id)}" ${busy ? 'disabled' : ''}>快速回复</button>
-           </div>
-         </div>`
-      : hasInterruption
-        ? `<div class="btn-row">
-             <div class="btn-grid cols-3">
-               ${renderResumeButton(card, busy)}
-               ${renderCardOpenButton(card.id, '查看', { isCurrent, busy, extraClass: 'btn-soft-accent' })}
-               <button class="btn" type="button" data-action="complete" data-id="${esc(card.id)}" ${busy ? 'disabled' : ''}>✓ 完成</button>
-             </div>
-             <button class="icon-btn" type="button" data-action="open-reply" data-id="${esc(card.id)}" title="回复" aria-label="回复" ${busy ? 'disabled' : ''}>
-               <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3.5h10a1 1 0 0 1 1 1v6.2a1 1 0 0 1-1 1H6.8L3.5 14v-2.3H3a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1Z" /></svg>
-             </button>
-           </div>`
-        : `<div class="btn-row">
-             <div class="btn-grid cols-3">
-               <button class="btn btn-solid-success" type="button" data-action="complete" data-id="${esc(card.id)}" ${busy ? 'disabled' : ''}>✓ 完成</button>
-               ${renderCardOpenButton(card.id, '查看', { isCurrent, busy, extraClass: 'btn-soft-accent' })}
-               <button class="btn" type="button" data-action="open-reply" data-id="${esc(card.id)}" ${busy ? 'disabled' : ''}>回复</button>
-             </div>
-             <button class="icon-btn" type="button" data-action="snooze" data-id="${esc(card.id)}" title="暂缓" aria-label="暂缓" ${busy ? 'disabled' : ''}>
-               <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4v8M10 4v8" /></svg>
-             </button>
-           </div>`
+  const actionsHtml = renderReviewCardActionRow(card, {
+    isCurrent,
+    busy,
+    hasPendingQuestions,
+    hasInterruption,
+    resumeButtonHtml: hasInterruption ? renderResumeButton(card, busy) : ''
+  })
 
   return `
-    <article class="${classes.join(' ')}" data-card-id="${esc(card.id)}" data-question-sig="${esc(buildQuestionSignature(card.pendingQuestions, 0))}">
+    <article class="${classes.join(' ')}" data-card-id="${esc(card.id)}" data-question-sig="${esc(buildQuestionSignature(card.pendingQuestions, 0))}"${renderWorkingCardOpenAttrs(card.id, isCurrent)}>
       <div class="card-head">
         ${renderCardTitleEl(card, card.reviewSinceAt || card.updatedAt)}
         <div class="card-tags">
+          ${isTurnSnap ? `<span class="badge badge-neutral">旧回合</span>` : ''}
           ${card.needsDecision ? `<span class="badge badge-danger"><i class="dot"></i>待你拍板</span>` : renderInterruptionBadge(card)}
           ${isCurrent ? `<span class="badge badge-success"><i class="dot"></i>当前</span>` : ''}
           ${isNew ? `<span class="badge badge-warning">新</span>` : ''}
@@ -1188,13 +1167,17 @@ function renderWorkingCard(
 
   const livePhaseTag = isWaitingOnly
     ? `<span class="badge badge-warning"><i class="dot"></i>等 ${Math.max(1, card.activeChildCount)} 子任务</span>`
-    : `<span class="badge badge-running"><i class="dot"></i>运行中</span>`
+    : sinceMs > 0
+      ? `<span class="badge badge-running" title="正在运行"><i class="dot"></i><span class="live-duration" data-live-since="${sinceMs}"></span></span>`
+      : `<span class="badge badge-running"><i class="dot"></i>运行中</span>`
 
   const statusTag = isSubtask
     ? `<span class="badge badge-neutral">子任务</span>${livePhaseTag}`
     : card.delegatedReviewerName && !isActuallyRunning
       ? `<span class="badge badge-neutral">交上游审</span>`
       : livePhaseTag
+
+  const showMetaDuration = !isActuallyRunning && sinceMs > 0
 
   let navBtnHtml = ''
   let navInlineBtnHtml = ''
@@ -1238,7 +1221,7 @@ function renderWorkingCard(
       </div>
       <div class="card-meta">
         <span class="card-meta-left">${esc(cardSourceLabel(card))} · ${esc(agentLabel(card.agent))}</span>
-        <span class="card-time" data-live-since="${sinceMs}"></span>
+        ${showMetaDuration ? `<span class="card-time" data-live-since="${sinceMs}"></span>` : ''}
       </div>
       ${renderTaskStepsBlock(card)}
       ${promptAndNavHtml}
@@ -1393,9 +1376,23 @@ function refreshLiveWorkingDurations(): void {
   reviewListEl.querySelectorAll<HTMLElement>('[data-live-since]').forEach((el) => {
     const since = Number(el.dataset.liveSince)
     if (Number.isFinite(since) && since > 0) {
-      const nextText = `已运行 ${formatDuration(since, now)}`
+      const dur = formatDuration(since, now)
+      const isRunningBadge = el.classList.contains('live-duration')
+      const nextText = dur || (isRunningBadge ? '运行中' : '')
       if (el.textContent !== nextText) {
         el.textContent = nextText
+      }
+      if (isRunningBadge) {
+        const badge = el.closest<HTMLElement>('.badge-running')
+        const nextTitle = dur ? `正在运行 · 已耗时 ${dur}` : '正在运行'
+        if (badge && badge.title !== nextTitle) {
+          badge.title = nextTitle
+        }
+      } else if (dur) {
+        const nextTitle = `已持续 ${dur}`
+        if (el.title !== nextTitle) {
+          el.title = nextTitle
+        }
       }
       const beamCard = el.closest<HTMLElement>('.card.is-running-beam')
       if (beamCard) {
@@ -1851,9 +1848,21 @@ async function openHub(preferredView: 'worklog' | 'summary' | 'todos', summaryRa
   }
 }
 
+function rememberLocalFocusedCard(openId: string): void {
+  if (openId.startsWith('turn:')) {
+    const snapCard =
+      board?.cards.find((c) => c.id === openId) ?? board?.archivedCards?.find((c) => c.id === openId)
+    if (snapCard?.sourceSessionId) {
+      localFocusedCardId = snapCard.sourceSessionId
+    }
+    return
+  }
+  localFocusedCardId = openId
+}
+
 async function runCardAction(
   cardId: string,
-  fn: () => Promise<{ ok: boolean; message?: string; snapshot?: BoardSnapshot }>,
+  fn: () => Promise<{ ok: boolean; message?: string; snapshot?: BoardSnapshot; locateFallback?: TurnLocateFallback }>,
   successToast?: string,
   options?: { consumeReviewAction?: boolean }
 ): Promise<void> {
@@ -1869,6 +1878,28 @@ async function runCardAction(
     }
     if (!res.ok) {
       pushToast(res.message || '操作失败', { tone: 'danger' })
+    } else if (res.locateFallback) {
+      const fb = res.locateFallback
+      const copyText = fb.copyText?.trim() || ''
+      pushToast(fb.message, {
+        tone: 'warning',
+        ttlMs: 12000,
+        replaceId: 'turn-locate-fallback',
+        ...(copyText
+          ? {
+              actionLabel: '复制关键词',
+              onAction: () => {
+                void copyTextToClipboard(copyText).then((copied) => {
+                  pushToast(copied ? '已复制定位关键词' : '复制失败，请手动复制', {
+                    tone: copied ? 'success' : 'warning',
+                    ttlMs: 2200,
+                    replaceId: 'turn-locate-copy'
+                  })
+                })
+              }
+            }
+          : {})
+      })
     } else if (successToast || res.message) {
       pushToast(successToast || res.message || '已完成', { tone: 'success' })
     }
@@ -2256,6 +2287,8 @@ toastDockEl.addEventListener('click', (ev) => {
 })
 
 // Delegated interactions for Review list
+const cardPointerTracker = createCardPointerGestureTracker()
+
 reviewListEl.addEventListener('compositionstart', () => {
   isImeComposing = true
 })
@@ -2336,17 +2369,14 @@ reviewListEl.addEventListener('keydown', (ev) => {
     closeSwitcher()
     return
   }
-  if (ev.key === 'Enter' || ev.key === ' ') {
-    const cardEl = ev.target as HTMLElement
-    const openId = cardEl?.dataset?.cardOpen
-    if (openId) {
-      if (isCurrentCardOpenBlocked(openId, board, localFocusedCardId)) return
-      ev.preventDefault()
-      localFocusedCardId = openId
-      renderReviewView()
-      void runCardAction(openId, () => orca.plugin.request('card.open', { id: openId }), '')
-      return
-    }
+  const keyOpenId = resolveCardOpenIdOnKeydown(ev)
+  if (keyOpenId) {
+    if (isCurrentCardOpenBlocked(keyOpenId, board, localFocusedCardId)) return
+    ev.preventDefault()
+    rememberLocalFocusedCard(keyOpenId)
+    renderReviewView()
+    void runCardAction(keyOpenId, () => orca.plugin.request('card.open', { id: keyOpenId }), '')
+    return
   }
   if (!(ev.metaKey || ev.ctrlKey) || ev.key !== 'Enter') return
 
@@ -2397,6 +2427,7 @@ reviewListEl.addEventListener('keydown', (ev) => {
 })
 
 reviewListEl.addEventListener('pointerdown', (ev) => {
+  cardPointerTracker.onPointerDown(ev)
   const sliderEl = (ev.target as HTMLElement).closest<HTMLElement>('[data-rs-slider]')
   if (!sliderEl || ev.button !== 0) return
   ev.preventDefault()
@@ -2411,6 +2442,7 @@ reviewListEl.addEventListener('pointerdown', (ev) => {
 })
 
 reviewListEl.addEventListener('pointermove', (ev) => {
+  cardPointerTracker.onPointerMove(ev)
   const sliderEl = (ev.target as HTMLElement).closest<HTMLElement>('[data-rs-slider]')
   if (sliderEl?.hasPointerCapture?.(ev.pointerId)) applySwitcherSliderPointer(sliderEl, ev.clientX)
 })
@@ -2426,11 +2458,15 @@ const endSwitcherSliderDrag = (ev: PointerEvent): void => {
   }
 }
 reviewListEl.addEventListener('pointerup', endSwitcherSliderDrag)
-reviewListEl.addEventListener('pointercancel', endSwitcherSliderDrag)
+reviewListEl.addEventListener('pointercancel', (ev) => {
+  cardPointerTracker.onPointerCancel()
+  endSwitcherSliderDrag(ev)
+})
 
 reviewListEl.addEventListener('click', (ev) => {
   const copyLink = (ev.target as HTMLElement).closest<HTMLElement>('[data-copy-path]')
   if (copyLink?.dataset.copyPath) {
+    cardPointerTracker.onPointerCancel()
     ev.stopPropagation()
     const targetPath = copyLink.dataset.copyPath
     const baseName = targetPath.split(/[\\/]/).filter(Boolean).pop() || targetPath
@@ -2446,32 +2482,43 @@ reviewListEl.addEventListener('click', (ev) => {
 
   const extLink = (ev.target as HTMLElement).closest<HTMLAnchorElement>('a.md-link')
   if (extLink) {
+    cardPointerTracker.onPointerCancel()
     ev.stopPropagation()
     return
   }
 
   const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('[data-action]')
   if (!btn) {
-    if ((ev.target as HTMLElement).closest('.task-steps-box')) {
-      return
-    }
     // Clicking the padding/blank area of the in-place "其他" input row focuses its textarea.
     const otherRow = (ev.target as HTMLElement).closest<HTMLElement>('[data-other-row]')
     if (otherRow) {
+      cardPointerTracker.onPointerCancel()
       const ta = otherRow.querySelector<HTMLTextAreaElement>('textarea[data-other-input]')
       if (ta && !ta.disabled && ev.target !== ta) ta.focus()
       return
     }
+    const allowCardOpen = cardPointerTracker.shouldOpenOnClick({
+      clientX: ev.clientX,
+      clientY: ev.clientY,
+      target: ev.target,
+      selection: window.getSelection(),
+      metaKey: ev.metaKey,
+      ctrlKey: ev.ctrlKey,
+      altKey: ev.altKey,
+      shiftKey: ev.shiftKey
+    })
+    if (!allowCardOpen) return
     const cardEl = (ev.target as HTMLElement).closest<HTMLElement>('[data-card-open]')
     const openId = cardEl?.dataset.cardOpen
-    if (openId && !window.getSelection()?.toString()) {
+    if (openId) {
       if (isCurrentCardOpenBlocked(openId, board, localFocusedCardId)) return
-      localFocusedCardId = openId
+      rememberLocalFocusedCard(openId)
       renderReviewView()
       void runCardAction(openId, () => orca.plugin.request('card.open', { id: openId }), '')
     }
     return
   }
+  cardPointerTracker.onPointerCancel()
   const action = btn.dataset.action
   const id = btn.dataset.id || ''
 
@@ -2546,7 +2593,7 @@ reviewListEl.addEventListener('click', (ev) => {
     if (btn.disabled || btn.getAttribute('aria-disabled') === 'true' || isCurrentCardOpenBlocked(id, board, localFocusedCardId)) {
       return
     }
-    localFocusedCardId = id
+    rememberLocalFocusedCard(id)
     renderReviewView()
     void runCardAction(id, () => orca.plugin.request('card.open', { id }), '')
   } else if (action === 'toggle-detail') {

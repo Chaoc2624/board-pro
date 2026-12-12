@@ -274,10 +274,20 @@ export interface BoardSnapshot {
   error: string | null
 }
 
+export interface TurnLocateFallback {
+  /** Human guidance shown in panel toast, e.g. `这是 22:20 的旧任务，⌘F 搜「…」`. */
+  message: string
+  /** Single-line keyword offered for one-click copy in the fallback toast. */
+  copyText?: string
+  /** Machine-readable reason why automatic Find-in-chat degraded. */
+  reason?: string
+}
+
 export interface ActionResult {
   ok: boolean
   message?: string
   snapshot?: BoardSnapshot
+  locateFallback?: TurnLocateFallback
 }
 
 export interface ClearNonBlockingResult extends ActionResult {

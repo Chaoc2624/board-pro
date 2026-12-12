@@ -11,6 +11,7 @@ afterEach(() => {
   workerModule.__setCliAdapterForTests(null)
   workerModule.__setLegacyDataDirForTests(undefined)
   workerModule.__setTitleGeneratorForTests(null)
+  workerModule.__setStartupBootInTestsForTests(false)
 })
 
 function makeMockCli(
@@ -1985,4 +1986,470 @@ test('first-run read-only migration from local.triage-inbox v2 imports triage, w
     workerModule.__setLegacyDataDirForTests(undefined)
     rmSync(tmpLegacyDir, { recursive: true, force: true })
   }
+})
+
+test('startup boot runs legacy v2 migration before syncHistoryIntoWorklog and merges 382 legacy + 197 history entries without loss', async () => {
+  const now = Date.now()
+  const tmpLegacyDir = mkdtempSync(path.join(tmpdir(), 'board-pro-v2-boot-'))
+  try {
+    const todayDate = new Date(now)
+    const yyyy = todayDate.getFullYear()
+    const mm = String(todayDate.getMonth() + 1).padStart(2, '0')
+    const dd = String(todayDate.getDate()).padStart(2, '0')
+    const dateStr = `${yyyy}-${mm}-${dd}`
+
+    // Build 382 legacy worklog entries:
+    // - 179 overlapping with history sessions (first 90 legacy newer, next 89 history newer)
+    // - 203 legacy-only entries (33 completed + 59 live + 111 older history)
+    const legacyEntries: Record<string, Record<string, unknown>> = {}
+    const historySessions: Array<Record<string, unknown>> = []
+
+    for (let i = 0; i < 179; i += 1) {
+      const sid = `sess-overlap-${i}`
+      const id = `wl:${dateStr}:s:${sid}`
+      const legacyAt = i < 90 ? now - 10_000 - i * 10 : now - 500_000 - i * 10
+      const historyAt = i < 90 ? now - 200_000 - i * 10 : now - 5_000 - i * 10
+      legacyEntries[id] = {
+        id,
+        date: dateStr,
+        at: legacyAt,
+        project: 'proj',
+        workspace: 'ws',
+        agent: 'claude',
+        sessionId: sid,
+        title: `legacy-${i}`,
+        summary: 'from-legacy',
+        kind: 'session',
+        source: i % 2 === 0 ? 'completed' : 'live'
+      }
+      historySessions.push({
+        sessionId: sid,
+        agent: 'claude',
+        title: `history-${i}`,
+        workspaceId: 'wt-1',
+        hostId: 'local',
+        branch: 'main',
+        createdAt: historyAt - 60_000,
+        updatedAt: historyAt,
+        messageCount: 4,
+        totalTokens: 1200,
+        running: false
+      })
+    }
+
+    for (let i = 0; i < 203; i += 1) {
+      const sid = `sess-legacy-only-${i}`
+      const id = `wl:${dateStr}:s:${sid}`
+      const source = i < 33 ? 'completed' : i < 92 ? 'live' : 'history'
+      legacyEntries[id] = {
+        id,
+        date: dateStr,
+        at: now - 1_000_000 - i * 100,
+        project: 'proj',
+        workspace: 'ws',
+        agent: 'claude',
+        sessionId: sid,
+        title: `old-${i}`,
+        summary: source === 'history' ? '' : 'ok',
+        kind: 'session',
+        source
+      }
+    }
+
+    // Add 18 brand-new history sessions (179 + 18 = 197 history sessions total).
+    for (let i = 0; i < 18; i += 1) {
+      const sid = `sess-history-new-${i}`
+      historySessions.push({
+        sessionId: sid,
+        agent: 'codex',
+        title: `new-history-${i}`,
+        workspaceId: 'wt-1',
+        hostId: 'local',
+        branch: 'main',
+        createdAt: now - 30_000 - i * 10,
+        updatedAt: now - 1_000 - i * 10,
+        messageCount: 3,
+        totalTokens: 900,
+        running: false
+      })
+    }
+
+    assert.equal(Object.keys(legacyEntries).length, 382)
+    assert.equal(historySessions.length, 197)
+
+    const legacyStorage = {
+      'triage-store-v2': {
+        version: 2,
+        bootstrapped: true,
+        migratedFromLegacyV1: true,
+        records: {
+          'sess-boot-1': {
+            id: 'sess-boot-1',
+            bucket: 'done',
+            lastRawState: 'done',
+            lastUpdatedAt: now - 10_000,
+            lastReplyHash: 'h1',
+            ackCursor: { turnAt: now - 10_000, replyHash: 'h1' },
+            completedAt: now - 10_000,
+            lastSeenAt: now - 10_000
+          }
+        }
+      },
+      'worklog-store-v1': { version: 1, entries: legacyEntries }
+    }
+    const storagePath = path.join(tmpLegacyDir, 'storage.json')
+    const storageJson = JSON.stringify(legacyStorage)
+    writeFileSync(storagePath, storageJson, 'utf8')
+
+    // Case A: real activate() startup sequence with syncHistoryIntoWorklog enabled.
+    const sessionsRef: { list: LiveSession[] } = { list: [] }
+    workerModule.__setCliAdapterForTests(makeMockCli(sessionsRef))
+    workerModule.__setLegacyDataDirForTests(tmpLegacyDir)
+    workerModule.__setStartupBootInTestsForTests(true)
+
+    const hostA = mockHost({
+      results: {
+        'workspace.list': {
+          workspaces: [{ id: 'wt-1', kind: 'worktree', name: 'ws', project: 'proj', path: '/tmp/proj', branch: 'main', hostId: 'local' }],
+          truncated: false
+        },
+        'agent.listSessions': { sessions: historySessions, truncated: false }
+      }
+    })
+    const workerA = await mountWorker(workerModule, { host: hostA })
+    // Let activate()'s real startup boot (migration -> refresh + syncHistoryIntoWorklog) finish on its own.
+    const deadline = Date.now() + 2000
+    while (Date.now() < deadline) {
+      const cur = hostA.data().storage['worklog-store-v1'] as { entries?: Record<string, unknown> } | undefined
+      if (cur?.entries && Object.keys(cur.entries).length >= 400) break
+      await new Promise((r) => setTimeout(r, 15))
+    }
+    await workerA.request('worklog.get', { days: 14, refresh: true })
+    const storedA = hostA.data().storage['worklog-store-v1'] as { entries: Record<string, { at: number; title: string }> }
+    const countA = Object.keys(storedA.entries).length
+    assert.equal(countA, 400, `expected 382 legacy + 18 new history = 400 entries, got ${countA}`)
+    assert.ok(Buffer.byteLength(JSON.stringify(storedA), 'utf8') <= 200 * 1024)
+    assert.equal((hostA.data().storage['triage-store-v2'] as { migratedFromLegacyV1?: boolean }).migratedFromLegacyV1, true)
+    await workerA.deactivate()
+
+    // Case B: out-of-order defense — 197 history entries already written into worklog-store-v1 BEFORE migration runs.
+    const prePopulatedEntries: Record<string, Record<string, unknown>> = {}
+    for (const h of historySessions) {
+      const sid = String(h.sessionId)
+      const id = `wl:${dateStr}:s:${sid}`
+      prePopulatedEntries[id] = {
+        id,
+        date: dateStr,
+        at: Number(h.updatedAt),
+        project: 'proj',
+        workspace: 'ws',
+        agent: String(h.agent),
+        sessionId: sid,
+        title: String(h.title),
+        summary: '',
+        kind: 'session',
+        source: 'history'
+      }
+    }
+    assert.equal(Object.keys(prePopulatedEntries).length, 197)
+
+    workerModule.__setStartupBootInTestsForTests(false)
+    const hostB = mockHost({
+      storage: {
+        'worklog-store-v1': { version: 1, entries: prePopulatedEntries } as never
+      }
+    })
+    const workerB = await mountWorker(workerModule, { host: hostB })
+    await workerB.request('board.get', { refresh: true })
+    const storedB = hostB.data().storage['worklog-store-v1'] as { entries: Record<string, { at: number; title: string }> }
+    const countB = Object.keys(storedB.entries).length
+    assert.equal(countB, 400, `expected key-based merge of 197 pre-existing + 382 legacy = 400 entries, got ${countB}`)
+    // Overlapping key where legacy is newer MUST keep legacy entry.
+    assert.equal(storedB.entries[`wl:${dateStr}:s:sess-overlap-0`].title, 'legacy-0')
+    // Overlapping key where pre-existing history is newer MUST keep newer history entry.
+    assert.equal(storedB.entries[`wl:${dateStr}:s:sess-overlap-100`].title, 'history-100')
+    // Legacy-only entries MUST all be preserved.
+    assert.ok(storedB.entries[`wl:${dateStr}:s:sess-legacy-only-0`])
+    assert.ok(storedB.entries[`wl:${dateStr}:s:sess-legacy-only-202`])
+    // Source file stays untouched.
+    assert.equal(readFileSync(storagePath, 'utf8'), storageJson)
+    await workerB.deactivate()
+  } finally {
+    workerModule.__setStartupBootInTestsForTests(false)
+    workerModule.__setLegacyDataDirForTests(undefined)
+    rmSync(tmpLegacyDir, { recursive: true, force: true })
+  }
+})
+
+test('legacy v2 migration keeps migratedFromLegacyV1=false when worklog persist fails mid-way, and succeeds on retry', async () => {
+  const now = Date.now()
+  const tmpLegacyDir = mkdtempSync(path.join(tmpdir(), 'board-pro-v2-fail-'))
+  try {
+    const legacyStorage = {
+      'triage-store-v2': {
+        version: 2,
+        bootstrapped: true,
+        migratedFromLegacyV1: true,
+        records: {
+          'sess-retry-1': {
+            id: 'sess-retry-1',
+            bucket: 'done',
+            lastRawState: 'done',
+            lastUpdatedAt: now - 5_000,
+            lastReplyHash: 'h-r1',
+            ackCursor: { turnAt: now - 5_000, replyHash: 'h-r1' },
+            completedAt: now - 5_000,
+            lastSeenAt: now - 5_000
+          }
+        }
+      },
+      'worklog-store-v1': {
+        version: 1,
+        entries: {
+          'wl-retry-1': {
+            id: 'wl-retry-1',
+            sessionId: 'sess-retry-1',
+            kind: 'session',
+            source: 'completed',
+            date: '2026-12-12',
+            at: now - 5_000,
+            title: '重试恢复验证',
+            workspace: 'demo',
+            project: 'acme',
+            agent: 'claude',
+            summary: 'ok'
+          }
+        }
+      }
+    }
+    writeFileSync(path.join(tmpLegacyDir, 'storage.json'), JSON.stringify(legacyStorage), 'utf8')
+
+    const sessionsRef: { list: LiveSession[] } = { list: [] }
+    workerModule.__setCliAdapterForTests(makeMockCli(sessionsRef))
+    workerModule.__setLegacyDataDirForTests(tmpLegacyDir)
+
+    let failWorklogWrites = true
+    const writtenStore: Record<string, unknown> = {}
+    const host = mockHost({
+      results: {
+        'storage.set': (params: unknown) => {
+          const p = params as { key: string; value: unknown }
+          if (failWorklogWrites && p.key === 'worklog-store-v1') {
+            throw hostError('internal', 'simulated worklog write failure')
+          }
+          writtenStore[p.key] = p.value
+          return { ok: true }
+        }
+      }
+    })
+
+    const worker = await mountWorker(workerModule, { host })
+    await worker.request('board.get', { refresh: true })
+
+    // Mid-way worklog write failed -> migratedFromLegacyV1 MUST NOT be set to true!
+    const readWritten = (k: string): unknown => writtenStore[k]
+    const afterFailTriage = readWritten('triage-store-v2') as { migratedFromLegacyV1?: boolean } | undefined
+    assert.notEqual(afterFailTriage?.migratedFromLegacyV1, true)
+    assert.equal(readWritten('worklog-store-v1'), undefined)
+
+    // Restore storage.set and retry refresh -> migration MUST complete and then set migratedFromLegacyV1=true.
+    failWorklogWrites = false
+    await worker.request('board.get', { refresh: true })
+    const afterRetryTriage = readWritten('triage-store-v2') as {
+      migratedFromLegacyV1?: boolean
+      records?: Record<string, unknown>
+    }
+    const afterRetryWorklog = readWritten('worklog-store-v1') as { entries?: Record<string, unknown> }
+    assert.equal(afterRetryTriage?.migratedFromLegacyV1, true)
+    assert.ok(afterRetryTriage?.records?.['sess-retry-1'])
+    assert.ok(afterRetryWorklog?.entries?.['wl-retry-1'])
+    await worker.deactivate()
+  } finally {
+    workerModule.__setLegacyDataDirForTests(undefined)
+    rmSync(tmpLegacyDir, { recursive: true, force: true })
+  }
+})
+
+test('card.open triggers Find-in-chat locate ONLY for historical turn snapshot cards and degrades gracefully with copy fallback', async () => {
+  const completedAt2220 = new Date(2026, 11, 12, 22, 20, 0).getTime()
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'bot-echo-home',
+        kind: 'chat',
+        agent: 'antigravity',
+        rawState: 'done',
+        worktreeId: 'folder:bot-3',
+        workspace: 'Echo',
+        repo: 'Bots',
+        paneKey: 'tab-home:pane-1',
+        title: 'Home',
+        prompt: '如果不关闭代理客户端，它不是直连吗？客户端还会有这个问题吗',
+        lastAssistantMessage: '会的——即使切到 direct 模式，虚拟网卡和 Fake-IP 依然生效。',
+        updatedAt: completedAt2220 + 18 * 60_000,
+        isBotChat: true,
+        isHomeChat: true,
+        botName: 'Echo'
+      }
+    ]
+  }
+
+  const locateCalls: { query: string; chatHint?: string }[] = []
+  let transcriptCalls = 0
+  let nextLocateResult: {
+    ok: boolean
+    matched: boolean
+    reason?: 'permission_denied' | 'find_bar_not_opened' | 'no_results'
+    matchText?: string
+  } = { ok: true, matched: true, matchText: '1/1' }
+
+  const cli = makeMockCli(sessionsRef)
+  cli.readSessionTranscript = async () => {
+    transcriptCalls += 1
+    return [
+      {
+        role: 'user',
+        text: '帮我查一下\n为什么同一服务被分流到不同地区导致谷歌授权一直转圈登录不上？'
+      },
+      {
+        role: 'assistant',
+        text: '先给结论：不是节点分流异常，而是客户端与边缘网关双层虚拟地址冲突。'
+      },
+      {
+        role: 'user',
+        text: '如果不关闭代理客户端，它不是直连吗？客户端还会有这个问题吗'
+      },
+      {
+        role: 'assistant',
+        text: '会的——即使切到 direct 模式，虚拟网卡和 Fake-IP 依然生效。'
+      }
+    ]
+  }
+  cli.locateTurnInActiveChat = async (opts) => {
+    locateCalls.push({ query: opts.query, chatHint: opts.chatHint })
+    return nextLocateResult
+  }
+
+  workerModule.__setCliAdapterForTests(cli)
+  const snapId = 'turn:bot-echo-home:fp-2220'
+  const host = mockHost({
+    storage: {
+      'triage-store-v2': {
+        version: 2,
+        bootstrapped: true,
+        records: {
+          'bot-echo-home': {
+            id: 'bot-echo-home',
+            bucket: 'done',
+            lastRawState: 'done',
+            lastUpdatedAt: completedAt2220 + 18 * 60_000,
+            lastReplyHash: 'hash-latest',
+            reviewSinceAt: null,
+            completedAt: completedAt2220 + 18 * 60_000,
+            ackCursor: { lastSeenUpdatedAt: completedAt2220 + 18 * 60_000, lastSeenReplyHash: 'hash-latest' },
+            lastSeenAt: completedAt2220 + 18 * 60_000
+          }
+        },
+        turnSnapshots: {
+          [snapId]: {
+            id: snapId,
+            sessionId: 'bot-echo-home',
+            turnFingerprint: 'fp-2220',
+            title: '排查同一服务被分流到不同地区',
+            promptPreview: '帮我查一下 为什么同一服务被分流到不同地区…',
+            replyPreview: '先给结论：不是节点分流异常，而是客户端与边缘网关双层虚拟地址冲突。',
+            replyHash: 'hash-2220',
+            completedAt: completedAt2220,
+            workspace: 'Echo',
+            repo: 'Bots',
+            worktreeId: 'folder:bot-3',
+            agent: 'antigravity',
+            isBotChat: true,
+            botName: 'Echo'
+          }
+        }
+      }
+    }
+  })
+
+  const worker = await mountWorker(workerModule, { host })
+  await worker.request('board.get', { refresh: true })
+
+  // 1. Opening the LIVE current-turn card MUST NOT trigger Find-in-chat locate or transcript lookup.
+  const openLive = await worker.request('card.open', { id: 'bot-echo-home' })
+  assert.equal(openLive.ok, true)
+  assert.equal(openLive.locateFallback, undefined)
+  assert.equal(locateCalls.length, 0)
+  assert.equal(transcriptCalls, 0)
+
+  // 2. Opening the historical turn snapshot card triggers Find-in-chat with a unique 15–30 char snippet.
+  const openOld = await worker.request('card.open', { id: snapId })
+  assert.equal(openOld.ok, true)
+  assert.equal(openOld.locateFallback, undefined)
+  assert.equal(locateCalls.length, 1)
+  assert.equal(transcriptCalls, 1)
+  const pickedLen = Array.from(locateCalls[0].query).length
+  assert.ok(pickedLen >= 15 && pickedLen <= 30, `expected 15..30 char query, got "${locateCalls[0].query}"`)
+  assert.equal(locateCalls[0].query.includes('\n'), false)
+
+  // 3. Degradation paths: permission_denied / find_bar_not_opened / no_results all keep ok=true and return copyable fallback toast.
+  for (const reason of ['permission_denied', 'find_bar_not_opened', 'no_results'] as const) {
+    nextLocateResult = { ok: false, matched: false, reason }
+    const degraded = await worker.request('card.open', { id: snapId })
+    assert.equal(degraded.ok, true)
+    assert.ok(degraded.locateFallback, `expected locateFallback for reason=${reason}`)
+    assert.equal(degraded.locateFallback.reason, reason)
+    assert.ok(degraded.locateFallback.message.startsWith('这是 22:20 的旧任务，⌘F 搜「'))
+    assert.equal(degraded.locateFallback.copyText, locateCalls[locateCalls.length - 1].query)
+  }
+
+  // 4. Non-bot worktree snapshot when chat tab wasn't focused MUST NOT call locateTurnInActiveChat (never type in wrong tab).
+  const wtSnapId = 'turn:wt-chat-1:fp-old'
+  const storeAfter = JSON.parse(JSON.stringify(host.data().storage['triage-store-v2']))
+  storeAfter.turnSnapshots = {
+    ...(storeAfter.turnSnapshots || {}),
+    [wtSnapId]: {
+      id: wtSnapId,
+      sessionId: 'wt-chat-1',
+      turnFingerprint: 'fp-old',
+      title: '旧工作区回合',
+      promptPreview: '请帮我把订单导出接口的分页游标逻辑重构一下并补齐单测',
+      replyPreview: '已完成分页游标重构。',
+      replyHash: 'hash-wt-old',
+      completedAt: completedAt2220,
+      workspace: 'backend',
+      repo: 'shop',
+      worktreeId: 'wt-backend',
+      agent: 'claude'
+    }
+  }
+  await worker.deactivate()
+
+  const cli2 = makeMockCli({ list: [] })
+  const locateCalls2: string[] = []
+  cli2.focusNativeChatTab = async () => ({ ok: false, error: '未找到标签' })
+  cli2.locateTurnInActiveChat = async (opts) => {
+    locateCalls2.push(opts.query)
+    return { ok: true, matched: true }
+  }
+  workerModule.__setCliAdapterForTests(cli2)
+  const host2 = mockHost({
+    storage: { 'triage-store-v2': storeAfter },
+    results: {
+      'workspace.list': {
+        workspaces: [{ id: 'wt-backend', kind: 'worktree', name: 'backend', project: 'shop', path: '/tmp/b', branch: 'main', hostId: 'local' }],
+        truncated: false
+      },
+      'workspace.open': { opened: true }
+    }
+  })
+  const worker2 = await mountWorker(workerModule, { host: host2 })
+  const unfocusedRes = await worker2.request('card.open', { id: wtSnapId })
+  assert.equal(unfocusedRes.ok, true)
+  assert.equal(locateCalls2.length, 0, 'must NOT trigger hotkey/typing when target chat tab was not focused')
+  assert.equal(unfocusedRes.locateFallback?.reason, 'chat_not_focused')
+  assert.ok(unfocusedRes.locateFallback?.message.startsWith('这是 22:20 的旧任务，⌘F 搜「'))
+  assert.ok((unfocusedRes.locateFallback?.copyText || '').length >= 15)
+  assert.deepEqual(worker2.refusals, [])
+  await worker2.deactivate()
 })

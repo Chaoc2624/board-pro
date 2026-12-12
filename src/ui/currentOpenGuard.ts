@@ -50,6 +50,8 @@ export function isCurrentCardOpenBlocked(
   localFocusedCardId: string | null | undefined
 ): boolean {
   if (!targetId) return false
+  // Historical turn snapshots can always be re-opened to scroll/locate back to that turn.
+  if (targetId.startsWith('turn:')) return false
   const currentId = resolveCurrentBoardCardId(snapshot, localFocusedCardId)
   if (!currentId) return false
   if (targetId === currentId) return true

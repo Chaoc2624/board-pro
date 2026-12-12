@@ -875,6 +875,7 @@ html.dark .card.is-running-beam[data-duration-tier='critical'] {
   background: var(--heat-badge-bg, var(--accent-soft));
   color: var(--heat-badge-text, var(--accent));
   border-color: var(--heat-badge-border, transparent);
+  font-variant-numeric: tabular-nums;
 }
 .badge-running .dot,
 .badge-accent .dot {
@@ -906,7 +907,17 @@ html.dark .card.is-running-beam[data-duration-tier='critical'] {
 .card.is-snoozed.is-current { background: var(--green-soft); }
 .card.is-clickable { cursor: pointer; }
 .card.is-clickable:hover { border-color: var(--accent); background: var(--hover); }
+.card.is-clickable:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-border); }
 .card.is-clickable.is-busy { cursor: progress; opacity: 0.78; }
+.card.is-clickable .btn-row,
+.card.is-clickable .rs-panel,
+.card.is-clickable .reply-box,
+.card.is-clickable .option-list,
+.card.is-clickable .multi-submit-row,
+.card.is-clickable .preview-actions,
+.card.is-clickable .task-steps-box {
+  cursor: default;
+}
 
 .subtask-row {
   display: flex;

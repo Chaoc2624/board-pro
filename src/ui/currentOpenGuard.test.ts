@@ -219,9 +219,11 @@ describe('ui/currentOpenGuard', () => {
     assert.ok(panelSrc.includes('renderArchivedCardsList(filteredArchived, currentId)'))
 
     // 4. Legitimate actions on current cards stay enabled (only disabled when `busy`, never by `isCurrent`).
+    const cardOpenSrc = readFileSync(path.join(uiDir, 'cardOpenInteraction.ts'), 'utf8')
+    const uiRenderSrc = `${panelSrc}\n${cardOpenSrc}`
     for (const action of ['complete', 'snooze', 'unsnooze', 'reopen', 'archive', 'unarchive', 'open-reply']) {
-      const re = new RegExp(`data-action="${action}"[^>]*\\$\\{busy \\? 'disabled' : ''\\}`)
-      assert.ok(re.test(panelSrc), `expected action "${action}" to stay clickable on current card`)
+      const re = new RegExp(`data-action="${action}"[^>]*\\$\\{(?:busy \\? 'disabled' : ''|disabledAttr|opts\\.busy \\? 'disabled' : '')\\}`)
+      assert.ok(re.test(uiRenderSrc), `expected action "${action}" to stay clickable on current card`)
     }
 
     // 5. CSS explicitly sets default cursor for non-clickable current cards and disabled current-window buttons.
@@ -233,5 +235,37 @@ describe('ui/currentOpenGuard', () => {
     const currentBtnRule = cssSrc.match(/\.btn-current-window,\s*\.btn-current-window:disabled\s*\{[\s\S]*?\}/)
     assert.ok(currentBtnRule, 'expected .btn-current-window:disabled CSS rule')
     assert.ok(currentBtnRule[0].includes('cursor: default;'))
+  })
+
+  test('historical turn snapshot cards (`turn:*`) are never blocked from re-opening even when source chat is focused', () => {
+    const liveCard = makeCard({
+      id: 'chat:echo-home',
+      bucket: 'done',
+      worktreeId: 'folder:echo-home',
+      workspace: 'Echo'
+    })
+    const snapCard = makeCard({
+      id: 'turn:chat:echo-home:fp-2220',
+      bucket: 'done',
+      isTurnSnapshot: true,
+      sourceSessionId: 'chat:echo-home',
+      worktreeId: 'folder:echo-home',
+      workspace: 'Echo'
+    })
+    const slice = {
+      cards: [liveCard, snapCard],
+      archivedCards: [],
+      focusedSessionId: 'chat:echo-home',
+      focusedWorkspaceId: 'folder:echo-home',
+      focusedWorkspace: 'Echo'
+    }
+    // Live current-turn card is still blocked when already open.
+    assert.equal(isCurrentCardOpenBlocked('chat:echo-home', slice, 'chat:echo-home'), true)
+    // Historical turn snapshot card must stay openable so clicking it again re-locates to that old turn.
+    assert.equal(isCurrentCardOpenBlocked('turn:chat:echo-home:fp-2220', slice, 'chat:echo-home'), false)
+    assert.equal(
+      isCurrentCardOpenBlocked('turn:chat:echo-home:fp-2220', slice, 'turn:chat:echo-home:fp-2220'),
+      false
+    )
   })
 })

@@ -154,7 +154,10 @@ describe('split「继续 ▾」button', () => {
   })
 
   test('native Bot quota stop shows a one-line pointer to Orca\'s own picker, other stops do not', () => {
-    assert.ok(renderNativeSwitchHint(makeCard({ resumeSwitch: 'native' })).includes('原生模型选择器'))
+    const hint = renderNativeSwitchHint(makeCard({ resumeSwitch: 'native' }))
+    assert.ok(hint.includes('原生模型选择器'))
+    assert.ok(hint.includes('点卡片回到原窗口'))
+    assert.equal(hint.includes('点「查看」'), false)
     assert.equal(renderNativeSwitchHint(makeCard({ resumeSwitch: 'native', interruption: { kind: 'network', label: 'x' } })), '')
     assert.equal(renderNativeSwitchHint(makeCard({ resumeSwitch: 'relay' })), '')
   })
@@ -459,10 +462,11 @@ describe('panel wiring + 360px layout invariants', () => {
     }
   })
 
-  test('every interrupted card still lays out its resume control as ONE grid cell (button count unchanged)', () => {
-    assert.equal((panelSrc.match(/\$\{renderResumeButton\(card, busy\)\}/g) ?? []).length, 1)
+  test('every interrupted card lays out its resume control as ONE grid cell (review uses cols-2 without 查看)', () => {
+    const cardOpenSrc = readFileSync(path.join(uiDir, 'cardOpenInteraction.ts'), 'utf8')
+    assert.equal((panelSrc.match(/resumeButtonHtml: hasInterruption \? renderResumeButton\(card, busy\) : ''/g) ?? []).length, 1)
     assert.equal((panelSrc.match(/card\.interruption \? renderResumeButton\(card, busy\) : ''/g) ?? []).length, 2)
-    assert.ok(/btn-grid cols-3">\s*\$\{renderResumeButton\(card, busy\)\}\s*\$\{renderCardOpenButton/.test(panelSrc))
+    assert.ok(/btn-grid cols-2">\s*\$\{resumeButtonHtml\}\s*<button[^>]*data-action="complete"/.test(cardOpenSrc))
   })
 
   test('CSS: split button sits inside the grid cell; the picker matches the native look (12px radius, 1px lines, own scroll, no gradients, theme vars only)', () => {

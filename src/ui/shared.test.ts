@@ -863,4 +863,29 @@ describe('ui/shared helpers', () => {
     assert.equal(workingCardSrc.includes('renderCardOpenButton('), false)
     assert.equal(workingCardSrc.includes('parentSessionId'), false)
   })
+
+  test('working card duration badge merges running status & elapsed time cleanly without redundant 已运行 text', () => {
+    const uiDir = path.dirname(fileURLToPath(import.meta.url))
+    const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
+    const cssSrc = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
+
+    const workingCardStart = panelSrc.indexOf('function renderWorkingCard(')
+    const workingCardEnd = panelSrc.indexOf('function renderSnoozedCard(')
+    const workingCardSrc = panelSrc.slice(workingCardStart, workingCardEnd)
+
+    // Running badge embeds live duration inside a dedicated span so updating textContent never wipes the pulsing dot.
+    assert.ok(workingCardSrc.includes('<span class="badge badge-running" title="正在运行"><i class="dot"></i><span class="live-duration" data-live-since="${sinceMs}"></span></span>'))
+    // Second row only renders `.card-time` when card is NOT actively running (e.g. waiting on subtasks).
+    assert.ok(workingCardSrc.includes('const showMetaDuration = !isActuallyRunning && sinceMs > 0'))
+    assert.ok(workingCardSrc.includes('${showMetaDuration ? `<span class="card-time" data-live-since="${sinceMs}"></span>` : \'\'}'))
+
+    const timerStart = panelSrc.indexOf('function refreshLiveWorkingDurations(')
+    const timerEnd = panelSrc.indexOf('function renderReviewView(')
+    const timerSrc = panelSrc.slice(timerStart, timerEnd)
+    assert.equal(timerSrc.includes('已运行 '), false, 'must not prepend redundant 已运行 prefix')
+    assert.ok(timerSrc.includes('正在运行 · 已耗时'))
+
+    const badgeRule = cssSrc.match(/\.badge-running\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(badgeRule.includes('font-variant-numeric: tabular-nums;'))
+  })
 })

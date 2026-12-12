@@ -391,7 +391,7 @@ export function renderSwitchSuccessStrip(card: Pick<ReviewCard, 'id'>, success: 
 /** Bot main chats have no plugin-callable switch: point at Orca's own picker (quota stops only). */
 export function renderNativeSwitchHint(card: Pick<ReviewCard, 'resumeSwitch' | 'interruption'>): string {
   if (card.resumeSwitch !== 'native' || card.interruption?.kind !== 'quota') return ''
-  return '<div class="rs-native-hint">额度不足时点「查看」回到原窗口，用输入框里的原生模型选择器切换 Agent / 模型。</div>'
+  return '<div class="rs-native-hint">额度不足时点卡片回到原窗口，用输入框里的原生模型选择器切换 Agent / 模型。</div>'
 }
 
 /** Persisted handoff line shown on the card after the switch (e.g. in 已完成). */

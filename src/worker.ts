@@ -29,6 +29,7 @@ import type {
   TodoMutationResult,
   TodoSnapshot,
   TodoWorkspaceOption,
+  TurnLocateFallback,
   WorklogCommit,
   WorklogSnapshot,
   WorkspaceScopeSetting
@@ -64,8 +65,10 @@ import {
   resolveHomeChatDisplayTitle,
   titleNeedsAiUpgrade,
   type PersistedTitleLedger,
-  type TitleConfig
+  type TitleConfig,
+  type TranscriptMessage
 } from './titler'
+import { formatTurnLocateFallback, pickTurnSearchSnippet } from './turnLocate'
 import { bareSessionId, createOrcaCliAdapter, type ListSessionsOptions, type OrcaCliAdapter } from './orcaCli'
 import {
   serializeQuestionAnswerEntries,
@@ -90,6 +93,7 @@ import {
   unarchiveCard,
   undoClearCards,
   unsnoozeCard,
+  type CompletedTurnSnapshot,
   type PersistedReviewStore,
   type StoredSessionRecord
 } from './state'
@@ -118,6 +122,7 @@ import {
   emptyWorklogStore,
   fitWorklogStoreForStorage,
   mergeHistorySessions,
+  mergeWorklogStores,
   normalizeWorklogStore,
   recordDecisionToWorklog,
   recordSessionToWorklog,
@@ -196,6 +201,7 @@ let injectedAdapter: OrcaCliAdapter | null = null
 let injectedLegacyDir: string | null | undefined = undefined
 let injectedTitleGenerator: ((ctx: ReturnType<typeof buildTitleContextFromTranscript>, cfg: TitleConfig) => Promise<string | null>) | null = null
 let autoTitleEnabledInTests = false
+let startupBootEnabledInTests = false
 let activeStop: (() => void) | null = null
 
 /** Test hook: inject a mock Orca CLI adapter so unit tests never spawn real CLI processes. */
@@ -218,6 +224,11 @@ export function __setTitleGeneratorForTests(
 /** Test hook: opt-in to running the automatic background title queue under a mock CLI adapter. */
 export function __setAutoTitleInTestsForTests(enabled: boolean): void {
   autoTitleEnabledInTests = enabled
+}
+
+/** Test hook: opt-in to running the real activate() startup boot sequence (migration -> refresh + history sync) in tests. */
+export function __setStartupBootInTestsForTests(enabled: boolean): void {
+  startupBootEnabledInTests = enabled
 }
 
 interface LegacyMigrationCandidate {
@@ -389,6 +400,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   let undoSeq = 0
   let lastUndoEntry: UndoEntry | null = null
   const replyDetailCache = new Map<string, string>()
+  let migrationRetryPending = false
+  let startupMigrationInFlight: Promise<void> | null = null
 
   // Storage persistence queue ONLY for storage.set calls (NEVER wraps CLI subprocess calls!).
   let persistChain: Promise<unknown> = Promise.resolve()
@@ -435,11 +448,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     return cachedStore
   }
 
-  async function persistResumeStore(next: ResumeSwitchStore): Promise<void> {
+  async function persistResumeStore(next: ResumeSwitchStore): Promise<boolean> {
     cachedResume = next
+    let ok = false
     await enqueuePersist(async () => {
-      await guardedStorageSet(RESUME_SWITCH_STORE_KEY, next)
+      ok = await guardedStorageSet(RESUME_SWITCH_STORE_KEY, next)
     })
+    return ok
   }
 
   async function ensureWorklogLoaded(): Promise<PersistedWorklogStore> {
@@ -459,18 +474,22 @@ export default function activate(orca: OrcaWorkerApi): void {
     return cachedTodos
   }
 
-  async function persistWorklog(store: PersistedWorklogStore): Promise<void> {
+  async function persistWorklog(store: PersistedWorklogStore): Promise<boolean> {
     cachedWorklog = store
+    let ok = false
     await enqueuePersist(async () => {
-      await guardedStorageSet(WORKLOG_STORE_KEY, store, fitWorklogStoreForStorage)
+      ok = await guardedStorageSet(WORKLOG_STORE_KEY, store, fitWorklogStoreForStorage)
     })
+    return ok
   }
 
-  async function persistTodos(store: PersistedTodoStore): Promise<void> {
+  async function persistTodos(store: PersistedTodoStore): Promise<boolean> {
     cachedTodos = store
+    let ok = false
     await enqueuePersist(async () => {
-      await guardedStorageSet(TODO_STORE_KEY, store)
+      ok = await guardedStorageSet(TODO_STORE_KEY, store)
     })
+    return ok
   }
 
   function readRecentGitCommits(repoPath: string | null | undefined, sinceMs: number): Promise<WorklogCommit[]> {
@@ -520,6 +539,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   async function syncHistoryIntoWorklog(force = false): Promise<WorklogSnapshot> {
+    await ensureStartupMigrationReady()
     await ensureWorklogLoaded()
     const now = Date.now()
     let store = cachedWorklog
@@ -642,10 +662,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     return cachedTitleLedger
   }
 
-  async function persistTitleLedger(next: PersistedTitleLedger): Promise<void> {
+  async function persistTitleLedger(next: PersistedTitleLedger): Promise<boolean> {
     cachedTitleLedger = next
     titleLedgerLoaded = true
-    await guardedStorageSet(TITLE_LEDGER_KEY, next, fitTitleLedgerForStorage)
+    let ok = false
+    await enqueuePersist(async () => {
+      ok = await guardedStorageSet(TITLE_LEDGER_KEY, next, fitTitleLedgerForStorage)
+    })
+    return ok
   }
 
   async function readTitleConfig(): Promise<TitleConfig> {
@@ -1153,6 +1177,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  async function persistReviewStoreOnly(storeToSave: PersistedReviewStore): Promise<boolean> {
+    let ok = false
+    await enqueuePersist(async () => {
+      ok = await guardedStorageSet(STORE_KEY, storeToSave, fitReviewStoreForStorage)
+    })
+    return ok
+  }
+
   async function persistStoreAndViewCache(
     storeToSave: PersistedReviewStore | null,
     snapshotToCache: BoardSnapshot | null
@@ -1222,7 +1254,8 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   async function tryOneTimeLegacyMigration(
     sessions: readonly LiveSession[],
-    now: number
+    now: number,
+    options: { v2Only?: boolean } = {}
   ): Promise<{ migrated: boolean; store: PersistedReviewStore }> {
     const candidates = resolveLegacyDataCandidates(isTestAdapter)
     if (candidates.length === 0) {
@@ -1279,75 +1312,129 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (!rawObj || !looksLikeV2) {
           continue
         }
-        const importedReview = normalizeStore(rawObj[STORE_KEY])
-        const hasReviewRecords = Object.keys(importedReview.records).length > 0
-        const migratedReview: PersistedReviewStore = {
-          ...importedReview,
-          bootstrapped: importedReview.bootstrapped || hasReviewRecords,
-          migratedFromLegacyV1: true
-        }
 
-        let worklogCount = 0
-        if (rawObj[WORKLOG_STORE_KEY] !== undefined) {
-          const currentWl = await ensureWorklogLoaded()
-          if (Object.keys(currentWl.entries).length === 0) {
+        let allPersisted = true
+        let worklogImported = 0
+        let worklogMergedTotal = 0
+        let worklogFittedCount = 0
+        let worklogTrimmedCount = 0
+        let todoCount = 0
+        let titleCount = 0
+        let resumeCount = 0
+
+        try {
+          if (rawObj[WORKLOG_STORE_KEY] !== undefined) {
+            const currentWl = await ensureWorklogLoaded()
             const importedWl = normalizeWorklogStore(rawObj[WORKLOG_STORE_KEY])
-            const count = Object.keys(importedWl.entries).length
-            if (count > 0) {
-              await persistWorklog(importedWl)
-              worklogCount = count
+            worklogImported = Object.keys(importedWl.entries).length
+            if (worklogImported > 0) {
+              const merged = mergeWorklogStores(currentWl, importedWl, now)
+              worklogMergedTotal = Object.keys(merged.store.entries).length
+              const fittedPreview = fitWorklogStoreForStorage(merged.store)
+              worklogFittedCount = Object.keys(fittedPreview.entries).length
+              worklogTrimmedCount = Math.max(0, worklogMergedTotal - worklogFittedCount)
+              const wlOk = await persistWorklog(merged.store)
+              if (!wlOk) allPersisted = false
             }
           }
-        }
 
-        let todoCount = 0
-        if (rawObj[TODO_STORE_KEY] !== undefined) {
-          const currentTodos = await ensureTodosLoaded()
-          if (Object.keys(currentTodos.items).length === 0) {
+          if (rawObj[TODO_STORE_KEY] !== undefined) {
+            const currentTodos = await ensureTodosLoaded()
             const importedTodos = normalizeTodoStore(rawObj[TODO_STORE_KEY])
             if (Object.keys(importedTodos.items).length > 0) {
-              await persistTodos(importedTodos)
-              todoCount = Object.keys(importedTodos.items).length
+              const mergedItems = { ...importedTodos.items, ...currentTodos.items }
+              const nextTodos: PersistedTodoStore = {
+                version: 1,
+                seq: Math.max(currentTodos.seq, importedTodos.seq),
+                items: mergedItems
+              }
+              const todosOk = await persistTodos(nextTodos)
+              if (!todosOk) allPersisted = false
+              todoCount = Object.keys(nextTodos.items).length
             }
           }
-        }
 
-        let titleCount = 0
-        if (rawObj[TITLE_LEDGER_KEY] !== undefined) {
-          const currentTitles = await ensureTitleLedgerLoaded()
-          if (Object.keys(currentTitles.records).length === 0) {
+          if (rawObj[TITLE_LEDGER_KEY] !== undefined) {
+            const currentTitles = await ensureTitleLedgerLoaded()
             const importedTitles = normalizeTitleLedger(rawObj[TITLE_LEDGER_KEY])
             if (Object.keys(importedTitles.records).length > 0) {
-              await persistTitleLedger(importedTitles)
-              titleCount = Object.keys(importedTitles.records).length
+              const mergedRecords = { ...importedTitles.records, ...currentTitles.records }
+              const nextTitles: PersistedTitleLedger = { version: 1, records: mergedRecords }
+              const titlesOk = await persistTitleLedger(nextTitles)
+              if (!titlesOk) allPersisted = false
+              titleCount = Object.keys(nextTitles.records).length
             }
           }
-        }
 
-        let resumeCount = 0
-        if (rawObj[RESUME_SWITCH_STORE_KEY] !== undefined) {
-          const hasExistingResume =
-            Boolean(cachedResume.prefs.agent) ||
-            Object.keys(cachedResume.prefs.byAgent).length > 0 ||
-            Object.keys(cachedResume.handoffs).length > 0
-          if (!hasExistingResume) {
+          if (rawObj[RESUME_SWITCH_STORE_KEY] !== undefined) {
             const importedResume = normalizeResumeSwitchStore(rawObj[RESUME_SWITCH_STORE_KEY])
+            const mergedResume: ResumeSwitchStore = {
+              prefs: {
+                agent: cachedResume.prefs.agent ?? importedResume.prefs.agent,
+                byAgent: { ...importedResume.prefs.byAgent, ...cachedResume.prefs.byAgent }
+              },
+              handoffs: { ...importedResume.handoffs, ...cachedResume.handoffs }
+            }
             const count =
-              (importedResume.prefs.agent ? 1 : 0) +
-              Object.keys(importedResume.prefs.byAgent).length +
-              Object.keys(importedResume.handoffs).length
+              (mergedResume.prefs.agent ? 1 : 0) +
+              Object.keys(mergedResume.prefs.byAgent).length +
+              Object.keys(mergedResume.handoffs).length
             if (count > 0) {
-              await persistResumeStore(importedResume)
+              const resumeOk = await persistResumeStore(mergedResume)
+              if (!resumeOk) allPersisted = false
               resumeCount = count
             }
           }
+        } catch (err) {
+          allPersisted = false
+          orca.log(`legacy v2 read-only migration sub-store error (will retry): ${(err as Error).message}`)
         }
 
+        if (!allPersisted) {
+          migrationRetryPending = true
+          const unflagged: PersistedReviewStore = { ...cachedStore, migratedFromLegacyV1: false }
+          cachedStore = unflagged
+          orca.log('legacy v2 read-only migration incomplete (persist failed); keeping migratedFromLegacyV1=false for retry')
+          return { migrated: false, store: unflagged }
+        }
+
+        const importedReview = normalizeStore(rawObj[STORE_KEY])
+        const mergedReviewRecords: Record<string, StoredSessionRecord> = { ...importedReview.records }
+        for (const [id, curRec] of Object.entries(cachedStore.records)) {
+          const prevRec = mergedReviewRecords[id]
+          if (!prevRec || (curRec.lastUpdatedAt ?? 0) >= (prevRec.lastUpdatedAt ?? 0)) {
+            mergedReviewRecords[id] = curRec
+          }
+        }
+        const hasReviewRecords = Object.keys(mergedReviewRecords).length > 0
+        const migratedReview: PersistedReviewStore = {
+          ...importedReview,
+          records: mergedReviewRecords,
+          bootstrapped: importedReview.bootstrapped || cachedStore.bootstrapped || hasReviewRecords,
+          migratedFromLegacyV1: true
+        }
+
+        const reviewOk = await persistReviewStoreOnly(migratedReview)
+        if (!reviewOk) {
+          migrationRetryPending = true
+          const unflagged: PersistedReviewStore = { ...cachedStore, migratedFromLegacyV1: false }
+          cachedStore = unflagged
+          orca.log('legacy v2 read-only migration triage-store persist failed; keeping migratedFromLegacyV1=false for retry')
+          return { migrated: false, store: unflagged }
+        }
+
+        migrationRetryPending = false
+        cachedStore = migratedReview
         orca.log(
           `legacy v2 read-only migration done: triage=${Object.keys(migratedReview.records).length}, ` +
-            `worklog=${worklogCount}, todos=${todoCount}, titles=${titleCount}, resume=${resumeCount}, settings=${settingsCopied}`
+            `worklog=${worklogMergedTotal} (imported=${worklogImported}, fitted=${worklogFittedCount}, trimmed=${worklogTrimmedCount}), ` +
+            `todos=${todoCount}, titles=${titleCount}, resume=${resumeCount}, settings=${settingsCopied}`
         )
         return { migrated: true, store: migratedReview }
+      }
+
+      if (options.v2Only) {
+        return { migrated: false, store: cachedStore }
       }
 
       // Fallback: legacy v1 (`ahang008.review-board`) store migration.
@@ -1367,8 +1454,33 @@ export default function activate(orca: OrcaWorkerApi): void {
       return { migrated: true, store: migratedStore }
     }
 
+    if (options.v2Only) {
+      return { migrated: false, store: cachedStore }
+    }
+
     const marked: PersistedReviewStore = { ...cachedStore, migratedFromLegacyV1: true }
     return { migrated: false, store: marked }
+  }
+
+  async function ensureStartupMigrationReady(): Promise<void> {
+    if (startupMigrationInFlight) {
+      await startupMigrationInFlight
+      return
+    }
+    const run = (async () => {
+      await ensureStoreLoaded()
+      if (!cachedStore.migratedFromLegacyV1 && (Object.keys(cachedStore.records).length === 0 || migrationRetryPending)) {
+        await tryOneTimeLegacyMigration([], Date.now(), { v2Only: true })
+      }
+    })()
+    startupMigrationInFlight = run
+    try {
+      await run
+    } finally {
+      if (startupMigrationInFlight === run) {
+        startupMigrationInFlight = null
+      }
+    }
   }
 
   function nextPollIntervalMs(): number {
@@ -1486,7 +1598,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     const now = Date.now()
     let didMigrate = false
-    if (!cachedStore.migratedFromLegacyV1 && Object.keys(cachedStore.records).length === 0) {
+    if (!cachedStore.migratedFromLegacyV1 && (Object.keys(cachedStore.records).length === 0 || migrationRetryPending)) {
       const mig = await tryOneTimeLegacyMigration(fetched, now)
       if (stateRevision !== startRev) {
         return latestSnapshot ?? buildSnapshot(cachedStore)
@@ -2016,12 +2128,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     let session = liveSessions.find((s) => s.id === id)
+    let turnSnap: CompletedTurnSnapshot | undefined
     if (!session) {
       await ensureStoreLoaded()
-      const turnSnap = cachedStore.turnSnapshots?.[id]
+      turnSnap = cachedStore.turnSnapshots?.[id]
       if (turnSnap) {
         session =
-          liveSessions.find((s) => bareSessionId(s.id) === bareSessionId(turnSnap.sessionId)) ?? {
+          liveSessions.find((s) => bareSessionId(s.id) === bareSessionId(turnSnap!.sessionId)) ?? {
             id: turnSnap.sessionId,
             kind: 'chat',
             agent: turnSnap.agent,
@@ -2040,19 +2153,85 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     if (!session) return { ok: false, message: '该对话已关闭或不存在' }
 
+    const buildTurnLocateOutcome = async (
+      openedSession: LiveSession,
+      chatTabFocused: boolean
+    ): Promise<ActionResult> => {
+      const snapshot = await markOpenedFocus(openedSession)
+      if (!turnSnap) {
+        return { ok: true, snapshot }
+      }
+
+      let transcript: TranscriptMessage[] | undefined
+      if (cli.readSessionTranscript) {
+        try {
+          transcript = await Promise.race<TranscriptMessage[] | undefined>([
+            cli.readSessionTranscript(turnSnap.sessionId),
+            new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 3500))
+          ])
+        } catch (err) {
+          orca.log(`readSessionTranscript for turn locate failed: ${(err as Error).message}`)
+        }
+      }
+
+      const snippet = pickTurnSearchSnippet({
+        promptPreview: turnSnap.promptPreview,
+        replyPreview: turnSnap.replyPreview,
+        title: turnSnap.title,
+        turnFingerprint: turnSnap.turnFingerprint,
+        transcript
+      })
+      const query = snippet?.query || ''
+
+      const makeFallback = (reason: string): TurnLocateFallback => ({
+        message: formatTurnLocateFallback(turnSnap!.completedAt, query),
+        ...(query ? { copyText: query } : {}),
+        reason
+      })
+
+      if (!chatTabFocused) {
+        return { ok: true, snapshot, locateFallback: makeFallback('chat_not_focused') }
+      }
+      if (!query) {
+        return { ok: true, snapshot, locateFallback: makeFallback('empty_query') }
+      }
+      if (!cli.locateTurnInActiveChat) {
+        return { ok: true, snapshot, locateFallback: makeFallback('locator_unavailable') }
+      }
+
+      try {
+        const loc = await cli.locateTurnInActiveChat({
+          query,
+          chatHint: turnSnap.title
+        })
+        if (loc.ok && loc.matched) {
+          return { ok: true, snapshot }
+        }
+        orca.log(
+          `locateTurnInActiveChat degraded (${turnSnap.id}, reason=${loc.reason || 'unknown'}): ${loc.detail || loc.matchText || ''}`
+        )
+        return { ok: true, snapshot, locateFallback: makeFallback(loc.reason || 'no_results') }
+      } catch (err) {
+        orca.log(`locateTurnInActiveChat threw (${turnSnap.id}): ${(err as Error).message}`)
+        return { ok: true, snapshot, locateFallback: makeFallback('locator_error') }
+      }
+    }
+
     // Only real Bot Home chats go through `focusBotChat` (NEVER non-BotHome child worktrees!).
     const isRealBotChat = Boolean(session.isBotChat ?? (session.botName && !session.ownerBotName))
     if (isRealBotChat && session.botName) {
       const botFocused = await cli.focusBotChat(session.botName, session.id)
       if (botFocused.ok) {
-        const snapshot = await markOpenedFocus(session)
-        return { ok: true, snapshot }
+        return buildTurnLocateOutcome(session, true)
       }
       orca.log(`focusBotChat fallback (${session.botName}/${session.id}): ${botFocused.error || 'failed'}`)
     }
     if (session.kind === 'terminal') {
       const focused = await cli.focusSession(session)
       if (focused.ok) {
+        if (turnSnap) {
+          return buildTurnLocateOutcome(session, false)
+        }
         const snapshot = await markOpenedFocus(session)
         return { ...focused, snapshot }
       }
@@ -2085,14 +2264,16 @@ export default function activate(orca: OrcaWorkerApi): void {
           openedWorkspace && i === 0 ? { initialDelayMs: 180 } : undefined
         )
         if (tabFocus.ok) {
-          const snapshot = await markOpenedFocus(session)
-          return { ok: true, snapshot }
+          return buildTurnLocateOutcome(session, true)
         }
         orca.log(`focusNativeChatTab fallback (${candidate}): ${tabFocus.error || 'not found'}`)
       }
     }
 
     if (openedWorkspace) {
+      if (turnSnap) {
+        return buildTurnLocateOutcome(session, false)
+      }
       const snapshot = await markOpenedFocus(session)
       return {
         ok: true,
@@ -2102,6 +2283,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     const fallback = await cli.focusSession(session)
     if (fallback.ok) {
+      if (turnSnap) {
+        return buildTurnLocateOutcome(session, false)
+      }
       const snapshot = await markOpenedFocus(session)
       return { ...fallback, snapshot }
     }
@@ -2791,9 +2975,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
-  if (!isTestAdapter) {
-    enqueueCoalescedRefresh({ track: 'slow', forceOrchestration: true })
-    void syncHistoryIntoWorklog(false).catch(() => undefined)
+  if (!isTestAdapter || startupBootEnabledInTests) {
+    void (async () => {
+      try {
+        await ensureStartupMigrationReady()
+      } catch (err) {
+        orca.log(`startup legacy migration error (will retry): ${(err as Error).message}`)
+      }
+      if (disposed) return
+      enqueueCoalescedRefresh({ track: 'slow', forceOrchestration: true })
+      void syncHistoryIntoWorklog(false).catch(() => undefined)
+    })()
   }
 
   activeStop = () => {

@@ -1,0 +1,358 @@
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { assert, describe, test } from 'orca/testing'
+import {
+  CARD_CLICK_DRAG_THRESHOLD_PX,
+  createCardPointerGestureTracker,
+  hasNonEmptySelection,
+  isCardOpenInteractiveTarget,
+  renderNeedsYouCardFooter,
+  renderReviewCardActionRow,
+  resolveCardOpenIdOnKeydown
+} from './cardOpenInteraction'
+import { renderSplitResume } from './resumeSwitcher'
+
+interface MockNodeInit {
+  tag: string
+  classes?: string[]
+  attrs?: Record<string, string>
+  dataset?: Record<string, string>
+  parent?: MockEl | null
+}
+
+class MockEl {
+  readonly tag: string
+  readonly classes: Set<string>
+  readonly attrs: Record<string, string>
+  readonly dataset: Record<string, string>
+  parentElement: MockEl | null
+
+  constructor(init: MockNodeInit) {
+    this.tag = init.tag.toLowerCase()
+    this.classes = new Set(init.classes ?? [])
+    this.attrs = { ...(init.attrs ?? {}) }
+    this.dataset = { ...(init.dataset ?? {}) }
+    for (const [k, v] of Object.entries(this.dataset)) {
+      const attrName = 'data-' + k.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)
+      this.attrs[attrName] = v
+    }
+    this.parentElement = init.parent ?? null
+  }
+
+  matchesSingle(rawSelector: string): boolean {
+    const sel = rawSelector.trim()
+    if (!sel) return false
+
+    let rest = sel
+    const notMatches: string[] = []
+    rest = rest.replace(/:not\(([^)]+)\)/g, (_m, inner: string) => {
+      notMatches.push(inner.trim())
+      return ''
+    })
+
+    for (const neg of notMatches) {
+      if (this.matchesSingle(neg)) return false
+    }
+
+    const attrMatches = [...rest.matchAll(/\[([^\]=]+)(?:="([^"]*)")?\]/g)]
+    rest = rest.replace(/\[[^\]]+\]/g, '')
+    for (const m of attrMatches) {
+      const name = m[1]
+      const expected = m[2]
+      if (!(name in this.attrs)) return false
+      if (expected !== undefined && this.attrs[name] !== expected) return false
+    }
+
+    const parts = rest.split('.').filter((p, idx) => idx === 0 || p.length > 0)
+    const tagPart = rest.startsWith('.') ? '' : (parts[0] ?? '')
+    const classParts = rest.startsWith('.') ? parts : parts.slice(1)
+
+    if (tagPart && this.tag !== tagPart.toLowerCase()) return false
+    for (const cls of classParts) {
+      if (cls && !this.classes.has(cls)) return false
+    }
+    return true
+  }
+
+  matches(selectorList: string): boolean {
+    return selectorList.split(',').some((s) => this.matchesSingle(s))
+  }
+
+  closest(selectorList: string): MockEl | null {
+    let cur: MockEl | null = this
+    while (cur) {
+      if (cur.matches(selectorList)) return cur
+      cur = cur.parentElement
+    }
+    return null
+  }
+}
+
+function makeClickableCard(id = 'chat:review-1'): MockEl {
+  return new MockEl({
+    tag: 'article',
+    classes: ['card', 'is-clickable'],
+    attrs: { role: 'button', tabindex: '0' },
+    dataset: { cardId: id, cardOpen: id }
+  })
+}
+
+function makeChild(parent: MockEl, init: Omit<MockNodeInit, 'parent'>): MockEl {
+  return new MockEl({ ...init, parent })
+}
+
+describe('ui/cardOpenInteraction — 点击卡片空白处打开 & 防误跳', () => {
+  test('点击卡片空白处、标题、meta、回复摘要文本会触发打开（含微抖 < 阈值）', () => {
+    const card = makeClickableCard('chat:normal-1')
+    const titleEl = makeChild(card, { tag: 'div', classes: ['card-title'] })
+    const titleSpan = makeChild(titleEl, { tag: 'span', classes: ['title-text'] })
+    const metaEl = makeChild(card, { tag: 'div', classes: ['card-meta'] })
+    const previewText = makeChild(card, { tag: 'div', classes: ['preview-text', 'clamp'] })
+    const textNodeLike = { parentElement: previewText }
+
+    for (const target of [card, titleEl, titleSpan, metaEl, previewText, textNodeLike]) {
+      const tracker = createCardPointerGestureTracker()
+      tracker.onPointerDown({ button: 0, clientX: 120, clientY: 80, target })
+      tracker.onPointerMove({ clientX: 122, clientY: 81 })
+      assert.equal(
+        tracker.shouldOpenOnClick({ clientX: 122, clientY: 81, target, selection: '' }),
+        true,
+        '点击非交互区域应打开原对话'
+      )
+    }
+
+    // 合成点击（无 pointerdown）同样正常打开
+    const tracker = createCardPointerGestureTracker()
+    assert.equal(tracker.shouldOpenOnClick({ clientX: 0, clientY: 0, target: card, selection: '' }), true)
+  })
+
+  test('点击各类交互元素及其子节点均不触发打开', () => {
+    const card = makeClickableCard('chat:interactive-1')
+
+    // 1. 普通按钮（完成 / 回复 / 暂缓）与 disabled 按钮及其内部 svg/path、按钮行缝隙
+    const btnRow = makeChild(card, { tag: 'div', classes: ['btn-row'] })
+    const btnGrid = makeChild(btnRow, { tag: 'div', classes: ['btn-grid', 'cols-2'] })
+    const completeBtn = makeChild(btnGrid, { tag: 'button', classes: ['btn', 'btn-solid-success'], dataset: { action: 'complete', id: 'chat:interactive-1' } })
+    const snoozeBtn = makeChild(btnRow, { tag: 'button', classes: ['icon-btn'], dataset: { action: 'snooze', id: 'chat:interactive-1' } })
+    const snoozeSvg = makeChild(snoozeBtn, { tag: 'svg' })
+    const disabledBtn = makeChild(btnGrid, { tag: 'button', classes: ['btn'], attrs: { disabled: '' } })
+
+    // 2. 分体按钮主按钮与小箭头
+    const splitWrap = makeChild(btnGrid, { tag: 'div', classes: ['split-btn'] })
+    const splitMain = makeChild(splitWrap, { tag: 'button', classes: ['btn', 'split-main'], dataset: { action: 'resume' } })
+    const splitCaret = makeChild(splitWrap, { tag: 'button', classes: ['btn', 'split-caret'], dataset: { action: 'rs-toggle' } })
+    const splitCaretIcon = makeChild(splitCaret, { tag: 'svg' })
+
+    // 3. 换模型面板（空白区、搜索框、Agent 图标、模型行、推理强度滑块、底部取消/继续按钮）
+    const rsPanel = makeChild(card, { tag: 'div', classes: ['rs-panel'], dataset: { rsCard: 'chat:interactive-1' } })
+    const rsSearchLabel = makeChild(rsPanel, { tag: 'label', classes: ['rs-search'] })
+    const rsSearchInput = makeChild(rsSearchLabel, { tag: 'input', dataset: { rsSearch: 'chat:interactive-1' } })
+    const rsSlider = makeChild(rsPanel, { tag: 'div', classes: ['rs-slider'], attrs: { role: 'slider' }, dataset: { rsSlider: 'chat:interactive-1' } })
+    const rsSliderThumb = makeChild(rsSlider, { tag: 'span', classes: ['rs-thumb'] })
+    const rsRow = makeChild(rsPanel, { tag: 'button', classes: ['rs-row'], attrs: { role: 'option' }, dataset: { action: 'rs-model' } })
+    const rsNote = makeChild(rsPanel, { tag: 'span', classes: ['rs-note'] })
+
+    // 4. 回复输入框与回复框区域
+    const replyBox = makeChild(card, { tag: 'div', classes: ['reply-box'] })
+    const replyTa = makeChild(replyBox, { tag: 'textarea', classes: ['textarea-input'], dataset: { replyInput: 'chat:interactive-1' } })
+    const replyHint = makeChild(replyBox, { tag: 'span' })
+
+    // 5. 单选 / 多选项 & 提交按钮 &「其他」行与输入框
+    const optList = makeChild(card, { tag: 'div', classes: ['option-list'] })
+    const radioOpt = makeChild(optList, { tag: 'button', classes: ['option-choice'], attrs: { role: 'radio' }, dataset: { action: 'select-item-option' } })
+    const radioLabel = makeChild(radioOpt, { tag: 'span', classes: ['option-choice-label'] })
+    const multiOpt = makeChild(optList, { tag: 'button', classes: ['option-choice', 'is-multi'], attrs: { role: 'checkbox' }, dataset: { action: 'select-item-option' } })
+    const otherRow = makeChild(optList, { tag: 'div', classes: ['option-choice', 'option-choice-other', 'is-editing'], dataset: { otherRow: 'chat:interactive-1' } })
+    const otherInput = makeChild(otherRow, { tag: 'textarea', classes: ['option-other-input'], dataset: { otherInput: 'chat:interactive-1' } })
+    const submitRow = makeChild(card, { tag: 'div', classes: ['multi-submit-row'] })
+    const submitBtn = makeChild(submitRow, { tag: 'button', classes: ['btn'], dataset: { action: 'submit-item-selections' } })
+
+    // 6. 「展开全文 / 收起」「展开背景 / 收起背景」
+    const previewActions = makeChild(card, { tag: 'div', classes: ['preview-actions'] })
+    const expandBtn = makeChild(previewActions, { tag: 'button', classes: ['btn', 'btn-xs', 'btn-ghost'], dataset: { action: 'toggle-detail' } })
+    const ctxBtn = makeChild(previewActions, { tag: 'button', classes: ['btn', 'btn-xs', 'btn-ghost'], dataset: { action: 'toggle-ctx' } })
+
+    // 7. 链接 & 路径复制 & 任务清单
+    const extLink = makeChild(card, { tag: 'a', classes: ['md-link'], attrs: { href: 'https://example.com' } })
+    const extLinkText = makeChild(extLink, { tag: 'span' })
+    const copyPath = makeChild(card, { tag: 'span', classes: ['md-file-link'], dataset: { copyPath: '/tmp/a.ts' } })
+    const taskSteps = makeChild(card, { tag: 'div', classes: ['task-steps-box'] })
+    const taskStepTitle = makeChild(taskSteps, { tag: 'span', classes: ['task-step-title'] })
+
+    const blockedTargets: Array<[string, MockEl]> = [
+      ['btn-row gap', btnRow],
+      ['btn-grid gap', btnGrid],
+      ['complete button', completeBtn],
+      ['snooze icon button', snoozeBtn],
+      ['snooze svg', snoozeSvg],
+      ['disabled button', disabledBtn],
+      ['split-btn wrapper', splitWrap],
+      ['split-main button', splitMain],
+      ['split-caret button', splitCaret],
+      ['split-caret svg', splitCaretIcon],
+      ['rs-panel blank', rsPanel],
+      ['rs-search label', rsSearchLabel],
+      ['rs-search input', rsSearchInput],
+      ['rs-slider', rsSlider],
+      ['rs-slider thumb', rsSliderThumb],
+      ['rs-model option', rsRow],
+      ['rs-note text inside switcher', rsNote],
+      ['reply-box blank', replyBox],
+      ['reply textarea', replyTa],
+      ['reply hint inside reply-box', replyHint],
+      ['option-list gap', optList],
+      ['radio option', radioOpt],
+      ['radio option label', radioLabel],
+      ['checkbox option', multiOpt],
+      ['other row container', otherRow],
+      ['other textarea', otherInput],
+      ['multi-submit-row', submitRow],
+      ['submit selections btn', submitBtn],
+      ['preview-actions gap', previewActions],
+      ['toggle-detail btn', expandBtn],
+      ['toggle-ctx btn', ctxBtn],
+      ['external link', extLink],
+      ['external link inner span', extLinkText],
+      ['copy-path chip', copyPath],
+      ['task-steps-box', taskSteps],
+      ['task-step title', taskStepTitle]
+    ]
+
+    for (const [label, el] of blockedTargets) {
+      assert.equal(isCardOpenInteractiveTarget(el), true, `应拦截交互目标：${label}`)
+      const tracker = createCardPointerGestureTracker()
+      tracker.onPointerDown({ button: 0, clientX: 50, clientY: 50, target: el })
+      assert.equal(
+        tracker.shouldOpenOnClick({ clientX: 50, clientY: 50, target: el, selection: '' }),
+        false,
+        `点击 ${label} 不应触发 card.open`
+      )
+    }
+  })
+
+  test('鼠标拖动划选文字或移动超过阈值后松开不触发打开', () => {
+    const card = makeClickableCard('chat:drag-1')
+    const bodyText = makeChild(card, { tag: 'div', classes: ['preview-full', 'md-body'] })
+
+    // 1. 有选中文字（即便拖动距离很小）
+    const t1 = createCardPointerGestureTracker()
+    t1.onPointerDown({ button: 0, clientX: 10, clientY: 10, target: bodyText })
+    assert.equal(
+      t1.shouldOpenOnClick({ clientX: 12, clientY: 10, target: bodyText, selection: { toString: () => '选中一段文字' } }),
+      false
+    )
+    assert.equal(hasNonEmptySelection({ toString: () => 'a' }), true)
+    assert.equal(hasNonEmptySelection({ toString: () => '' }), false)
+
+    // 2. 拖动距离 >= 阈值（即使未产生选区）
+    const t2 = createCardPointerGestureTracker()
+    t2.onPointerDown({ button: 0, clientX: 100, clientY: 100, target: bodyText })
+    t2.onPointerMove({ clientX: 100 + CARD_CLICK_DRAG_THRESHOLD_PX, clientY: 100 })
+    assert.equal(
+      t2.shouldOpenOnClick({ clientX: 100 + CARD_CLICK_DRAG_THRESHOLD_PX, clientY: 100, target: bodyText, selection: '' }),
+      false
+    )
+
+    // 3. 拖出超过阈值又拖回原坐标松手（无选区）
+    const t3 = createCardPointerGestureTracker()
+    t3.onPointerDown({ button: 0, clientX: 100, clientY: 100, target: bodyText })
+    t3.onPointerMove({ clientX: 130, clientY: 100 })
+    t3.onPointerMove({ clientX: 100, clientY: 100 })
+    assert.equal(t3.shouldOpenOnClick({ clientX: 100, clientY: 100, target: bodyText, selection: '' }), false)
+
+    // 4. 在交互元素（如滑块/输入框）内按下、拖到卡片空白处松手
+    const rsPanel = makeChild(card, { tag: 'div', classes: ['rs-panel'] })
+    const slider = makeChild(rsPanel, { tag: 'div', classes: ['rs-slider'], dataset: { rsSlider: 'chat:drag-1' } })
+    const t4 = createCardPointerGestureTracker()
+    t4.onPointerDown({ button: 0, clientX: 60, clientY: 200, target: slider })
+    assert.equal(t4.shouldOpenOnClick({ clientX: 62, clientY: 200, target: card, selection: '' }), false)
+
+    // 5. 拖动状态消费完毕后，下一次普通点击应恢复正常打开
+    t2.onPointerDown({ button: 0, clientX: 50, clientY: 50, target: card })
+    assert.equal(t2.shouldOpenOnClick({ clientX: 51, clientY: 50, target: card, selection: '' }), true)
+  })
+
+  test('键盘聚焦卡片自身时 Enter / Space 打开，焦点在内部交互控件时不触发卡片打开', () => {
+    const card = makeClickableCard('chat:kbd-1')
+    const innerBtn = makeChild(card, { tag: 'button', dataset: { action: 'complete' } })
+    const innerTa = makeChild(card, { tag: 'textarea', dataset: { replyInput: 'chat:kbd-1' } })
+
+    assert.equal(resolveCardOpenIdOnKeydown({ key: 'Enter', target: card }), 'chat:kbd-1')
+    assert.equal(resolveCardOpenIdOnKeydown({ key: ' ', target: card }), 'chat:kbd-1')
+    assert.equal(resolveCardOpenIdOnKeydown({ key: 'Enter', metaKey: true, target: card }), null)
+    assert.equal(resolveCardOpenIdOnKeydown({ key: 'Enter', ctrlKey: true, target: card }), null)
+    assert.equal(resolveCardOpenIdOnKeydown({ key: 'Escape', target: card }), null)
+    assert.equal(resolveCardOpenIdOnKeydown({ key: 'Enter', target: innerBtn }), null)
+    assert.equal(resolveCardOpenIdOnKeydown({ key: ' ', target: innerBtn }), null)
+    assert.equal(resolveCardOpenIdOnKeydown({ key: 'Enter', target: innerTa }), null)
+  })
+})
+
+describe('ui/cardOpenInteraction — 待审卡片不再渲染查看按钮且剩余按钮均分宽度', () => {
+  test('普通待审卡（含离线补回卡/旧回合快照卡）：完成 / 回复 / 暂缓，无查看按钮且 cols-2 均分', () => {
+    const html = renderReviewCardActionRow(
+      { id: 'chat:normal', needsDecision: false },
+      { isCurrent: false, busy: false, hasPendingQuestions: false, hasInterruption: false }
+    )
+    assert.equal(html.includes('data-action="open"'), false)
+    assert.equal(html.includes('>查看<'), false)
+    assert.ok(html.includes('btn-grid cols-2'))
+    assert.ok(html.includes('data-action="complete"'))
+    assert.ok(html.includes('data-action="open-reply"'))
+    assert.ok(html.includes('data-action="snooze"'))
+  })
+
+  test('中断待审卡：继续 / 完成 / 回复，无查看按钮且 cols-2 均分', () => {
+    const resumeHtml = renderSplitResume(
+      { id: 'chat:quota', resumeSwitch: 'relay' },
+      { busy: false, resuming: false, open: false }
+    )
+    const html = renderReviewCardActionRow(
+      { id: 'chat:quota', needsDecision: false },
+      { isCurrent: false, busy: false, hasPendingQuestions: false, hasInterruption: true, resumeButtonHtml: resumeHtml }
+    )
+    assert.equal(html.includes('data-action="open"'), false)
+    assert.equal(html.includes('>查看<'), false)
+    assert.ok(html.includes('btn-grid cols-2'))
+    assert.ok(html.includes('data-action="resume"'))
+    assert.ok(html.includes('data-action="rs-toggle"'))
+    assert.ok(html.includes('data-action="complete"'))
+    assert.ok(html.includes('data-action="open-reply"'))
+  })
+
+  test('Needs you 拍板卡底部：只留自定义回复，无查看对话按钮且 cols-1 撑满', () => {
+    const html = renderNeedsYouCardFooter('item:42', { busy: false })
+    assert.equal(html.includes('data-action="open"'), false)
+    assert.equal(html.includes('查看对话'), false)
+    assert.ok(html.includes('btn-grid cols-1'))
+    assert.ok(html.includes('data-action="open-reply"'))
+    assert.ok(html.includes('>自定义回复</button>'))
+  })
+
+  test('panel.ts 不变量：待审卡片（普通 / 中断 / Needs you）均复用 renderWorkingCardOpenAttrs 且不渲染查看按钮', () => {
+    const uiDir = path.dirname(fileURLToPath(import.meta.url))
+    const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
+
+    // 1. renderNeedsYouCard 与 renderReviewCard 都不含「查看对话」或「查看」按钮
+    const needsYouStart = panelSrc.indexOf('function renderNeedsYouCard(')
+    const needsYouEnd = panelSrc.indexOf('function renderReplyPreviewBlock(')
+    const needsYouBody = panelSrc.slice(needsYouStart, needsYouEnd)
+    assert.ok(needsYouBody.includes('${renderWorkingCardOpenAttrs(card.id, isCurrent)}'))
+    assert.ok(needsYouBody.includes("'is-clickable'"))
+    assert.equal(needsYouBody.includes('查看对话'), false)
+    assert.equal(needsYouBody.includes('renderCardOpenButton'), false)
+
+    const reviewStart = panelSrc.indexOf('function renderReviewCard(')
+    const reviewEnd = panelSrc.indexOf('function pickSmartReviewTab(')
+    const reviewBody = panelSrc.slice(reviewStart, reviewEnd)
+    assert.ok(reviewBody.includes('${renderWorkingCardOpenAttrs(card.id, isCurrent)}'))
+    assert.ok(reviewBody.includes("const classes = isCurrent ? ['card'] : ['card', 'is-clickable']"))
+    assert.equal(reviewBody.includes("'查看'"), false)
+    assert.equal(reviewBody.includes('renderCardOpenButton'), false)
+
+    // 2. renderWorkingCard、renderReviewCard、renderNeedsYouCard 共 3 处复用 renderWorkingCardOpenAttrs
+    const openAttrCalls = (panelSrc.match(/\$\{renderWorkingCardOpenAttrs\(card\.id, isCurrent\)\}/g) ?? []).length
+    assert.equal(openAttrCalls, 3)
+  })
+})

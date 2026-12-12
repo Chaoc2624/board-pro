@@ -171,6 +171,41 @@ export function pruneWorklogStore(store: PersistedWorklogStore, now: number): Pe
   return { version: 1, entries }
 }
 
+/**
+ * Merges `incoming` worklog entries into `current` by entry key.
+ * When both stores contain the same key, keeps the newer entry (`at`); on equal timestamps,
+ * keeps the entry with higher source precedence (`completed > live > history`).
+ */
+export function mergeWorklogStores(
+  current: PersistedWorklogStore,
+  incoming: PersistedWorklogStore,
+  now = Date.now()
+): { store: PersistedWorklogStore; added: number; replaced: number } {
+  const entries: Record<string, WorklogEntry> = { ...current.entries }
+  let added = 0
+  let replaced = 0
+  for (const [id, inc] of Object.entries(incoming.entries)) {
+    const cur = entries[id]
+    if (!cur) {
+      entries[id] = inc
+      added += 1
+      continue
+    }
+    const incNewer =
+      inc.at > cur.at ||
+      (inc.at === cur.at && SOURCE_RANK[inc.source] > SOURCE_RANK[cur.source])
+    if (incNewer) {
+      entries[id] = inc
+      replaced += 1
+    }
+  }
+  return {
+    store: pruneWorklogStore({ version: 1, entries }, now),
+    added,
+    replaced
+  }
+}
+
 export function upsertWorklogEntry(
   prev: PersistedWorklogStore,
   incoming: WorklogEntry,
