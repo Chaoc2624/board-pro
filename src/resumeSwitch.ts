@@ -1,0 +1,559 @@
+// Pure logic for「继续 ▾」— continue an interrupted card with a different Agent / model / effort.
+//
+// Verified Orca interfaces (Orca 1.4.304):
+// - quota:   `orca account list --json` → result.rateLimits.<provider>.{status,session,weekly,monthly}
+// - catalog: `orca agent installed --json` + `orca agent models --agent <id> --json`
+// - launch:  `orca agent launch --agent --model --effort --worktree --surface chat --prompt` (plugin-callable)
+// - worker:  `orca orchestration worker-start --task --retry-of --agent --model --effort` needs a coordinator
+//            identity the plugin does not have, so a Worker card is switched by handing the request to its
+//            coordinator Bot (`orchestration send --from plugin:board-pro --to bot:<name> --type handoff`).
+// - Fast mode / Ultracode have NO CLI surface (`--effort ultracode` is refused, there is no --fast) — they are
+//   only ever mentioned as a hint; nothing here ever sends them.
+import type {
+  InterruptionKind,
+  LiveSession,
+  ResumeAgentOption,
+  ResumeAgentQuota,
+  ResumeHandoffInfo,
+  ResumeModelOption,
+  ResumeSwitchPrefs,
+  ResumeSwitchRoute,
+  ResumeSwitchSupport
+} from './protocol'
+
+export const RESUME_SWITCH_STORE_KEY = 'resume-switch-v1'
+export const RESUME_HANDOFF_MAX_ENTRIES = 80
+export const RELAY_PROMPT_MAX_CHARS = 6000
+const RELAY_TASK_MAX_CHARS = 2800
+const RELAY_REPLY_MAX_CHARS = 2000
+
+// ───────────────────────────── classification ─────────────────────────────
+
+function bare(id: string | null | undefined): string {
+  return (id || '')
+    .replace(/^chat:/i, '')
+    .replace(/^orca_session_id:/i, '')
+    .trim()
+    .toLowerCase()
+}
+
+/** A real Bot main chat (not a child worktree owned by a Bot). */
+export function isRealBotChat(s: Pick<LiveSession, 'isBotChat' | 'botName' | 'ownerBotName'>): boolean {
+  return Boolean(s.isBotChat ?? (s.botName && !s.ownerBotName))
+}
+
+/** Bot that coordinates a supervised Worker: its parent / mail sender chat, else the Bot owning its workspace. */
+export function resolveCoordinatorBot(
+  s: Pick<LiveSession, 'parentSessionId' | 'promptMailFromSessionId' | 'ownerBotName'>,
+  byBareId: ReadonlyMap<string, Pick<LiveSession, 'isBotChat' | 'botName' | 'ownerBotName'>>
+): string | undefined {
+  for (const candidate of [s.parentSessionId, s.promptMailFromSessionId]) {
+    const key = bare(candidate)
+    if (!key) continue
+    const hit = byBareId.get(key)
+    if (hit && isRealBotChat(hit) && hit.botName?.trim()) return hit.botName.trim()
+  }
+  const owner = (s.ownerBotName || '').trim()
+  return owner || undefined
+}
+
+export function isSupervisedWorkerSession(
+  s: Pick<LiveSession, 'isSupervisedWorker' | 'isDispatchedWorkerPrompt'>
+): boolean {
+  return Boolean(s.isSupervisedWorker || s.isDispatchedWorkerPrompt)
+}
+
+export interface ResumeSwitchClassification {
+  support: ResumeSwitchSupport
+  coordinator?: string
+}
+
+export function classifyResumeSwitch(
+  s: LiveSession,
+  byBareId: ReadonlyMap<string, LiveSession>
+): ResumeSwitchClassification {
+  if (isRealBotChat(s)) return { support: 'native' }
+  if (isSupervisedWorkerSession(s)) {
+    const coordinator = resolveCoordinatorBot(s, byBareId)
+    return coordinator ? { support: 'worker', coordinator } : { support: 'worker' }
+  }
+  return { support: 'relay' }
+}
+
+// ───────────────────────────── quota ─────────────────────────────
+
+interface RawRateWindow {
+  usedPercent?: number | null
+  resetsAt?: number | null
+}
+
+export interface RawRateLimit {
+  status?: string
+  session?: RawRateWindow | null
+  weekly?: RawRateWindow | null
+  monthly?: RawRateWindow | null
+}
+
+/** Orca agent id → key inside `account list` rateLimits (omitted agents expose no quota). */
+export const AGENT_RATE_LIMIT_KEY: Readonly<Record<string, string>> = {
+  claude: 'claude',
+  codex: 'codex',
+  antigravity: 'antigravity',
+  dsh: 'deepseek',
+  cursor: 'cursor',
+  copilot: 'copilot',
+  grok: 'grok',
+  kimi: 'kimi',
+  muse: 'muse',
+  zcode: 'zcode'
+}
+
+export const UNKNOWN_QUOTA: ResumeAgentQuota = {
+  status: 'unknown',
+  usedPercent: null,
+  sessionPercent: null,
+  weeklyPercent: null,
+  resetsAt: null,
+  exhausted: false
+}
+
+function windowPercent(w: RawRateWindow | null | undefined): number | null {
+  const v = w?.usedPercent
+  return typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.min(100, Math.round(v))) : null
+}
+
+/** `unavailable` / missing data is `unknown`, never exhausted. A window whose reset time already passed no longer counts. */
+export function quotaFromRateLimit(raw: RawRateLimit | null | undefined, now = Date.now()): ResumeAgentQuota {
+  if (!raw || raw.status !== 'ok') return UNKNOWN_QUOTA
+  const windows = [raw.session, raw.weekly, raw.monthly]
+  const percents = windows.map(windowPercent)
+  const known = percents.filter((p): p is number => p !== null)
+  if (known.length === 0) return UNKNOWN_QUOTA
+  let exhausted = false
+  let resetsAt: number | null = null
+  windows.forEach((w, i) => {
+    const pct = percents[i]
+    if (pct === null || pct < 100) return
+    const reset = typeof w?.resetsAt === 'number' && Number.isFinite(w.resetsAt) ? w.resetsAt : null
+    if (reset !== null && reset <= now) return
+    exhausted = true
+    if (reset !== null && (resetsAt === null || reset < resetsAt)) resetsAt = reset
+  })
+  return {
+    status: 'ok',
+    usedPercent: Math.max(...known),
+    sessionPercent: percents[0],
+    weeklyPercent: percents[1],
+    resetsAt: exhausted ? resetsAt : null,
+    exhausted
+  }
+}
+
+export function quotaForAgent(
+  agentId: string,
+  rateLimits: Readonly<Record<string, RawRateLimit | null | undefined>> | null | undefined,
+  now = Date.now()
+): ResumeAgentQuota {
+  const key = AGENT_RATE_LIMIT_KEY[agentId]
+  if (!key || !rateLimits) return UNKNOWN_QUOTA
+  return quotaFromRateLimit(rateLimits[key], now)
+}
+
+// ───────────────────────────── model catalog ─────────────────────────────
+
+interface RawEffort {
+  value?: unknown
+  label?: unknown
+}
+
+export interface RawCatalogModel {
+  id?: unknown
+  label?: unknown
+  isDefault?: unknown
+  efforts?: unknown
+  chatEfforts?: unknown
+  defaultEffort?: unknown
+  supportsFastMode?: unknown
+  serviceTiers?: unknown
+}
+
+function parseEfforts(raw: unknown): { value: string; label: string }[] {
+  if (!Array.isArray(raw)) return []
+  const out: { value: string; label: string }[] = []
+  const seen = new Set<string>()
+  for (const entry of raw as RawEffort[]) {
+    const value = typeof entry?.value === 'string' ? entry.value.trim() : ''
+    if (!value || seen.has(value)) continue
+    seen.add(value)
+    const label = typeof entry.label === 'string' && entry.label.trim() ? entry.label.trim() : value
+    out.push({ value, label })
+  }
+  return out
+}
+
+/** Maps `orca agent models --json` rows; efforts are the CLI-valid ones only (never `ultracode`). */
+export function parseModelCatalog(rawModels: unknown): ResumeModelOption[] {
+  if (!Array.isArray(rawModels)) return []
+  const out: ResumeModelOption[] = []
+  const seen = new Set<string>()
+  for (const entry of rawModels as RawCatalogModel[]) {
+    const id = typeof entry?.id === 'string' ? entry.id.trim() : ''
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    const efforts = parseEfforts(entry.efforts).filter((e) => e.value !== 'ultracode')
+    const defaultEffort =
+      typeof entry.defaultEffort === 'string' && efforts.some((e) => e.value === entry.defaultEffort)
+        ? (entry.defaultEffort as string)
+        : undefined
+    const supportsUltracode = parseEfforts(entry.chatEfforts).some((e) => e.value === 'ultracode')
+    const supportsFastMode =
+      entry.supportsFastMode === true || (Array.isArray(entry.serviceTiers) && entry.serviceTiers.length > 0)
+    out.push({
+      id,
+      label: typeof entry.label === 'string' && entry.label.trim() ? entry.label.trim() : id,
+      isDefault: entry.isDefault === true,
+      efforts,
+      ...(defaultEffort ? { defaultEffort } : {}),
+      ...(supportsFastMode ? { supportsFastMode: true } : {}),
+      ...(supportsUltracode ? { supportsUltracode: true } : {})
+    })
+  }
+  return out
+}
+
+// ───────────────────────────── default pick ─────────────────────────────
+
+const PREFERRED_AGENT_ORDER = ['claude', 'codex', 'antigravity']
+
+function agentUsable(a: ResumeAgentOption): boolean {
+  return !a.modelsError && a.models.length > 0
+}
+
+function agentRank(a: ResumeAgentOption): [number, number, number] {
+  const known = a.quota.status === 'ok' && a.quota.usedPercent !== null
+  const order = PREFERRED_AGENT_ORDER.indexOf(a.id)
+  return [known ? 0 : 1, known ? (a.quota.usedPercent as number) : 0, order === -1 ? 99 : order]
+}
+
+/**
+ * Agent preselected when the switcher opens.
+ * Quota interruption (or an agent already out of quota): another usable agent that still has quota — the remembered
+ * one when it qualifies, else lowest usage (claude wins ties). Otherwise: stay on the card's own agent.
+ */
+export function pickRecommendedAgent(input: {
+  currentAgent: string
+  interruptionKind?: InterruptionKind
+  agents: readonly ResumeAgentOption[]
+  prefs: ResumeSwitchPrefs
+}): string | null {
+  const { currentAgent, interruptionKind, agents, prefs } = input
+  const usable = agents.filter(agentUsable)
+  if (usable.length === 0) return null
+  const current = usable.find((a) => a.id === currentAgent)
+  const needsOtherAgent =
+    interruptionKind === 'quota' ||
+    agents.some((a) => a.id === currentAgent && a.quota.exhausted) ||
+    (!current && usable.length > 0)
+  if (!needsOtherAgent) return current ? current.id : usable[0].id
+
+  const candidates = usable.filter((a) => a.id !== currentAgent && !a.quota.exhausted)
+  if (candidates.length === 0) return current && !current.quota.exhausted ? current.id : null
+  const remembered = prefs.agent ? candidates.find((a) => a.id === prefs.agent) : undefined
+  if (remembered) return remembered.id
+  const sorted = [...candidates].sort((a, b) => {
+    const ra = agentRank(a)
+    const rb = agentRank(b)
+    return ra[0] - rb[0] || ra[1] - rb[1] || ra[2] - rb[2]
+  })
+  return sorted[0].id
+}
+
+// ───────────────────────────── validation + launch args ─────────────────────────────
+
+export interface SwitchChoice {
+  agent: string
+  model?: string
+  effort?: string
+}
+
+export type ValidatedChoice =
+  | { ok: true; agent: string; model?: string; effort?: string; modelLabel?: string; agentName: string }
+  | { ok: false; message: string }
+
+/** `--effort` requires `--model` and must be one of that model's efforts; `ultracode` is never forwarded. */
+export function validateSwitchChoice(
+  choice: SwitchChoice,
+  agents: readonly ResumeAgentOption[]
+): ValidatedChoice {
+  const agent = agents.find((a) => a.id === choice.agent)
+  if (!agent) return { ok: false, message: `Agent「${choice.agent}」未安装或已被禁用` }
+  if (agent.quota.exhausted) {
+    return { ok: false, message: `${agent.name} 的额度已用尽，请换一个还有额度的 Agent` }
+  }
+  const modelId = (choice.model || '').trim()
+  if (!modelId) return { ok: true, agent: agent.id, agentName: agent.name }
+  const model = agent.models.find((m) => m.id === modelId)
+  if (!model) return { ok: false, message: `${agent.name} 没有模型「${modelId}」` }
+  const effort = (choice.effort || '').trim()
+  if (effort) {
+    if (effort === 'ultracode' || !model.efforts.some((e) => e.value === effort)) {
+      return { ok: false, message: `${model.label} 不支持强度「${effort}」` }
+    }
+  }
+  return {
+    ok: true,
+    agent: agent.id,
+    agentName: agent.name,
+    model: model.id,
+    modelLabel: model.label,
+    ...(effort ? { effort } : {})
+  }
+}
+
+/** Orca worktree selector for a LiveSession.worktreeId (`folder:<id>` stays, `<repo>::<path>` becomes `id:`). */
+export function worktreeSelector(worktreeId: string): string {
+  const id = worktreeId.trim()
+  return /^(?:folder:|id:|identity:|name:|path:)/.test(id) ? id : `id:${id}`
+}
+
+export function buildAgentLaunchArgs(input: {
+  agent: string
+  model?: string
+  effort?: string
+  worktreeId: string
+  prompt: string
+}): string[] {
+  return [
+    'agent',
+    'launch',
+    '--agent',
+    input.agent,
+    ...(input.model ? ['--model', input.model, ...(input.effort ? ['--effort', input.effort] : [])] : []),
+    '--worktree',
+    worktreeSelector(input.worktreeId),
+    '--surface',
+    'chat',
+    `--prompt=${input.prompt}`,
+    '--json'
+  ]
+}
+
+export function choiceSummary(agentName: string, modelLabel?: string, effort?: string): string {
+  return [agentName, modelLabel, effort].filter((p): p is string => Boolean(p && p.trim())).join(' · ')
+}
+
+// ───────────────────────────── prompts ─────────────────────────────
+
+export function truncateKeepHead(text: string, max: number): string {
+  const clean = text.trim()
+  if (clean.length <= max) return clean
+  return `${clean.slice(0, Math.max(0, max - 1)).trimEnd()}…`
+}
+
+export function truncateKeepTail(text: string, max: number): string {
+  const clean = text.trim()
+  if (clean.length <= max) return clean
+  return `…${clean.slice(clean.length - Math.max(0, max - 1)).trimStart()}`
+}
+
+/** Removes the Orca dispatch preamble (keeps text after `=== TASK ===`) and mail envelope lines. */
+export function extractTaskText(raw: string | null | undefined): string {
+  let text = (raw || '').trim()
+  if (!text) return ''
+  const marker = text.search(/^=== TASK ===\s*$/m)
+  if (marker >= 0) {
+    text = text.slice(marker).replace(/^=== TASK ===\s*/, '')
+  }
+  text = text.replace(/^[-─—–━\s]*From:.*$/gim, '').trim()
+  if (/^You are working inside Orca/i.test(text)) return ''
+  return text
+}
+
+export function buildRelayPrompt(input: {
+  workspace: string
+  fromAgentLabel: string
+  interruptionLabel?: string
+  task: string
+  lastReply: string
+  toLabel: string
+}): string {
+  const task = truncateKeepHead(input.task, RELAY_TASK_MAX_CHARS)
+  const reply = truncateKeepTail(input.lastReply, RELAY_REPLY_MAX_CHARS)
+  const why = input.interruptionLabel ? `因「${input.interruptionLabel}」` : ''
+  const parts = [
+    `你是接力会话（${input.toLabel}）：原会话（${input.fromAgentLabel}）${why}中断，主人让你在当前工作区「${input.workspace}」接着把任务做完。`,
+    task ? `【原任务】\n${task}` : '',
+    reply ? `【原会话最后的进展】\n${reply}` : '',
+    '请先快速核对工作区现状（git status、相关文件改动），再从中断处继续；已完成的部分不要重做。完成后用简短中文汇报结果。'
+  ].filter(Boolean)
+  return truncateKeepHead(parts.join('\n\n'), RELAY_PROMPT_MAX_CHARS)
+}
+
+// ───────────────────────────── worker identity + coordinator handoff ─────────────────────────────
+
+export interface WorkerIdentity {
+  taskId: string
+  dispatchId: string
+}
+
+export interface WorkerListRow {
+  dispatchId?: string
+  taskId?: string
+  terminal?: string
+  state?: string
+  workspace?: string
+}
+
+/** `Your task ID is: task_x` / `--dispatch-id ctx_y` as printed in the dispatch preamble. */
+export function extractDispatchIdentity(text: string | null | undefined): Partial<WorkerIdentity> {
+  const src = text || ''
+  const task = src.match(/\btask[_ ]?ID is:\s*(task_[a-z0-9]+)/i) ?? src.match(/--task-id\s+(task_[a-z0-9]+)/i)
+  const dispatch = src.match(/--dispatch-id\s+(ctx_[a-z0-9]+)/i) ?? src.match(/\b(ctx_[a-f0-9]{8,})\b/i)
+  return {
+    ...(task ? { taskId: task[1] } : {}),
+    ...(dispatch ? { dispatchId: dispatch[1] } : {})
+  }
+}
+
+/** Worker terminals are `structworker_<session uuid>`; the newest matching row wins (rows arrive newest-first or not — we prefer an exact session match). */
+export function resolveWorkerIdentity(input: {
+  sessionId: string
+  openDispatchId?: string
+  rows: readonly WorkerListRow[]
+  preambleText?: string
+}): WorkerIdentity | null {
+  const sid = bare(input.sessionId)
+  const open = (input.openDispatchId || '').replace(/^dispatch:/i, '').trim()
+  const byTerminal = input.rows.filter((r) => sid && (r.terminal || '').toLowerCase().includes(sid))
+  const byOpen = open ? input.rows.filter((r) => r.dispatchId === open) : []
+  const row = byOpen[0] ?? byTerminal[0]
+  const fromText = extractDispatchIdentity(input.preambleText)
+  const dispatchId = row?.dispatchId || open || fromText.dispatchId || ''
+  const taskId = row?.taskId || fromText.taskId || ''
+  if (!dispatchId || !taskId) return null
+  return { taskId, dispatchId }
+}
+
+export function buildCoordinatorHandoff(input: {
+  title: string
+  workspace: string
+  worktreeSelector: string
+  identity: WorkerIdentity
+  fromAgentLabel: string
+  interruptionLabel?: string
+  agent: string
+  model?: string
+  effort?: string
+  summary: string
+}): { subject: string; body: string } {
+  const cmd = [
+    'orca orchestration worker-start',
+    `--task ${input.identity.taskId}`,
+    `--retry-of ${input.identity.dispatchId}`,
+    `--agent ${input.agent}`,
+    ...(input.model ? [`--model ${input.model}`, ...(input.effort ? [`--effort ${input.effort}`] : [])] : [])
+  ].join(' ')
+  const why = input.interruptionLabel ? `（${input.interruptionLabel}）` : ''
+  const body = [
+    `用户在 Board Pro 看板上选择：Worker「${truncateKeepHead(input.title, 60)}」中断${why}，换 ${input.summary} 续跑。请你执行：`,
+    '',
+    cmd,
+    '',
+    `- dispatch id：${input.identity.dispatchId}`,
+    `- task id：${input.identity.taskId}`,
+    `- 原工作区：${input.workspace}（${input.worktreeSelector}）`,
+    `- 原 agent：${input.fromAgentLabel}`,
+    `- 选择：agent=${input.agent}${input.model ? ` model=${input.model}` : ''}${input.effort ? ` effort=${input.effort}` : ''}`,
+    '',
+    `--retry-of 只接受已失败/已停止的 Dispatch；若 ${input.identity.dispatchId} 仍显示进行中，请先 orca orchestration worker-stop --dispatch ${input.identity.dispatchId} 再重试。新 Worker 沿用原工作区，结束时照常 worker_done。`
+  ].join('\n')
+  return { subject: `换 ${input.summary} 续跑「${truncateKeepHead(input.title, 24)}」`, body }
+}
+
+// ───────────────────────────── persistence ─────────────────────────────
+
+export interface ResumeSwitchStore {
+  prefs: ResumeSwitchPrefs
+  handoffs: Record<string, ResumeHandoffInfo>
+}
+
+export function emptyResumeSwitchStore(): ResumeSwitchStore {
+  return { prefs: { byAgent: {} }, handoffs: {} }
+}
+
+function cleanStr(v: unknown, max = 200): string | undefined {
+  return typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : undefined
+}
+
+export function normalizeResumeSwitchStore(raw: unknown): ResumeSwitchStore {
+  const out = emptyResumeSwitchStore()
+  if (!raw || typeof raw !== 'object') return out
+  const src = raw as { prefs?: unknown; handoffs?: unknown }
+  const prefs = src.prefs as { agent?: unknown; byAgent?: unknown } | undefined
+  if (prefs && typeof prefs === 'object') {
+    const agent = cleanStr(prefs.agent, 64)
+    if (agent) out.prefs.agent = agent
+    if (prefs.byAgent && typeof prefs.byAgent === 'object') {
+      for (const [k, v] of Object.entries(prefs.byAgent as Record<string, unknown>).slice(0, 32)) {
+        const entry = v as { model?: unknown; effort?: unknown } | null
+        const model = cleanStr(entry?.model, 200)
+        const effort = cleanStr(entry?.effort, 32)
+        if (model || effort) out.prefs.byAgent[k.slice(0, 64)] = { ...(model ? { model } : {}), ...(effort ? { effort } : {}) }
+      }
+    }
+  }
+  if (src.handoffs && typeof src.handoffs === 'object') {
+    for (const [k, v] of Object.entries(src.handoffs as Record<string, unknown>)) {
+      const h = v as Partial<ResumeHandoffInfo> | null
+      const toAgent = cleanStr(h?.toAgent, 64)
+      const toAgentLabel = cleanStr(h?.toAgentLabel, 80)
+      if (!toAgent || !toAgentLabel || typeof h?.at !== 'number') continue
+      out.handoffs[k] = {
+        toAgent,
+        toAgentLabel,
+        at: h.at,
+        ...(cleanStr(h.modelLabel, 120) ? { modelLabel: cleanStr(h.modelLabel, 120) } : {}),
+        ...(cleanStr(h.effort, 32) ? { effort: cleanStr(h.effort, 32) } : {}),
+        ...(cleanStr(h.newSessionId, 80) ? { newSessionId: cleanStr(h.newSessionId, 80) } : {}),
+        ...(h.route === 'handoff' || h.route === 'relay' ? { route: h.route } : {}),
+        ...(cleanStr(h.coordinator, 80) ? { coordinator: cleanStr(h.coordinator, 80) } : {})
+      }
+    }
+  }
+  return trimHandoffs(out)
+}
+
+export function trimHandoffs(store: ResumeSwitchStore): ResumeSwitchStore {
+  const entries = Object.entries(store.handoffs)
+  if (entries.length <= RESUME_HANDOFF_MAX_ENTRIES) return store
+  entries.sort((a, b) => b[1].at - a[1].at)
+  return { ...store, handoffs: Object.fromEntries(entries.slice(0, RESUME_HANDOFF_MAX_ENTRIES)) }
+}
+
+/** Remembers the last confirmed choice (agent + per-agent model/effort). */
+export function rememberChoice(store: ResumeSwitchStore, choice: SwitchChoice): ResumeSwitchStore {
+  const entry = {
+    ...(choice.model ? { model: choice.model } : {}),
+    ...(choice.model && choice.effort ? { effort: choice.effort } : {})
+  }
+  return {
+    ...store,
+    prefs: {
+      agent: choice.agent,
+      byAgent: { ...store.prefs.byAgent, [choice.agent]: entry }
+    }
+  }
+}
+
+export function recordHandoff(store: ResumeSwitchStore, sessionId: string, info: ResumeHandoffInfo): ResumeSwitchStore {
+  return trimHandoffs({ ...store, handoffs: { ...store.handoffs, [bare(sessionId)]: info } })
+}
+
+export function handoffForSession(
+  store: ResumeSwitchStore | null | undefined,
+  sessionId: string
+): ResumeHandoffInfo | undefined {
+  return store?.handoffs[bare(sessionId)]
+}
+
+export type { ResumeSwitchRoute }

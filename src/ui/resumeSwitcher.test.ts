@@ -1,0 +1,486 @@
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { assert, describe, test } from 'orca/testing'
+import type { ResumeAgentOption, ResumeModelOption, ResumeOptionsResult, ReviewCard } from '../protocol'
+import {
+  NATIVE_PICKER_HINT,
+  agentIconHtml,
+  agentTooltip,
+  applyOptions,
+  canConfirm,
+  chooseAgent,
+  chooseEffort,
+  chooseModel,
+  confirmLabel,
+  createSwitcherState,
+  draftForAgent,
+  draftToRequest,
+  effortIndexFromRatio,
+  formatResetTime,
+  mergeGhostCards,
+  modelRowText,
+  pruneExpiredSuccess,
+  quotaLabel,
+  renderHandoffLine,
+  renderNativeSwitchHint,
+  renderSplitResume,
+  renderSwitchSuccessStrip,
+  renderSwitcher,
+  renderSwitcherLists,
+  routeNote,
+  searchModels,
+  setQuery,
+  stepEffort,
+  type SwitchSuccess
+} from './resumeSwitcher'
+
+const NOW = 1_800_000_000_000
+const HOUR = 3_600_000
+
+function model(id: string, over: Partial<ResumeModelOption> = {}): ResumeModelOption {
+  return {
+    id,
+    label: id.toUpperCase(),
+    isDefault: false,
+    efforts: [
+      { value: 'low', label: 'Low' },
+      { value: 'medium', label: 'Medium' },
+      { value: 'high', label: 'High' },
+      { value: 'xhigh', label: 'Extra high' }
+    ],
+    defaultEffort: 'high',
+    ...over
+  }
+}
+
+function agent(id: string, name: string, over: Partial<ResumeAgentOption> = {}): ResumeAgentOption {
+  return {
+    id,
+    name,
+    isCurrent: false,
+    quota: { status: 'ok', usedPercent: 34, sessionPercent: 34, weeklyPercent: 5, resetsAt: null, exhausted: false },
+    models: [model(`${id}-a`, { isDefault: true }), model(`${id}-b`)],
+    ...over
+  }
+}
+
+function options(over: Partial<ResumeOptionsResult> = {}): ResumeOptionsResult {
+  return {
+    ok: true,
+    currentAgent: 'antigravity',
+    recommendedAgent: 'claude',
+    prefs: { byAgent: {} },
+    interruptionKind: 'quota',
+    route: 'relay',
+    agents: [
+      agent('antigravity', 'Antigravity', {
+        isCurrent: true,
+        quota: { status: 'ok', usedPercent: 100, sessionPercent: 100, weeklyPercent: 26, resetsAt: NOW + HOUR, exhausted: true }
+      }),
+      agent('claude', 'Claude', {
+        models: [
+          model('claude-sonnet', { label: 'Sonnet 5.5', isDefault: true }),
+          model('claude-opus', { label: 'Opus 5.5', supportsFastMode: true, supportsUltracode: true })
+        ]
+      }),
+      agent('codex', 'Codex', { quota: { status: 'ok', usedPercent: 80, sessionPercent: 80, weeklyPercent: null, resetsAt: null, exhausted: false } }),
+      agent('dsh', 'DeepSeek Harness', { models: [], modelsError: 'model_catalog_unavailable' })
+    ],
+    ...over
+  }
+}
+
+function makeCard(over: Partial<ReviewCard> = {}): ReviewCard {
+  return {
+    id: 'chat:s-1',
+    kind: 'chat',
+    agent: 'antigravity',
+    rawState: 'done',
+    bucket: 'review',
+    needsDecision: false,
+    activeChildCount: 0,
+    waitingForChildren: false,
+    worktreeId: 'wt-1',
+    workspace: 'app',
+    repo: 'r',
+    paneKey: 'p',
+    title: '配额中断',
+    replyPreview: 'quota',
+    updatedAt: NOW,
+    reviewSinceAt: NOW,
+    completedAt: null,
+    interruption: { kind: 'quota', label: '配额不足' },
+    resumeSwitch: 'relay',
+    ...over
+  }
+}
+
+function readyState(over: Partial<ResumeOptionsResult> = {}) {
+  return applyOptions(createSwitcherState('chat:s-1'), options(over))
+}
+
+describe('split「继续 ▾」button', () => {
+  test('relay and worker cards get main + caret inside ONE grid cell; main keeps data-action=resume', () => {
+    for (const support of ['relay', 'worker'] as const) {
+      const html = renderSplitResume({ id: 'chat:s-1', resumeSwitch: support }, { busy: false, resuming: false, open: false })
+      assert.ok(html.startsWith('<div class="split-btn'))
+      assert.ok(html.includes('data-action="resume" data-id="chat:s-1"'))
+      assert.ok(html.includes('data-action="rs-toggle" data-id="chat:s-1"'))
+      assert.ok(html.includes('aria-expanded="false"'))
+      assert.equal((html.match(/<button/g) ?? []).length, 2)
+      assert.equal((html.match(/^<div/g) ?? []).length, 1)
+    }
+    const open = renderSplitResume({ id: 'c', resumeSwitch: 'relay' }, { busy: false, resuming: false, open: true })
+    assert.ok(open.includes('split-btn is-open'))
+    assert.ok(open.includes('aria-expanded="true"'))
+  })
+
+  test('Bot main chats (native) and unknown cards keep the plain single 继续 button with no arrow', () => {
+    for (const support of ['native', undefined] as const) {
+      const html = renderSplitResume({ id: 'bot-1', resumeSwitch: support }, { busy: false, resuming: false, open: false })
+      assert.equal(html.includes('split-caret'), false)
+      assert.equal(html.includes('rs-toggle'), false)
+      assert.ok(html.startsWith('<button'))
+      assert.ok(html.includes('data-action="resume"'))
+    }
+  })
+
+  test('busy / resuming disables both halves and shows 继续中…', () => {
+    const busy = renderSplitResume({ id: 'c', resumeSwitch: 'relay' }, { busy: true, resuming: false, open: false })
+    assert.equal((busy.match(/disabled/g) ?? []).length, 2)
+    const resuming = renderSplitResume({ id: 'c', resumeSwitch: 'relay' }, { busy: false, resuming: true, open: false })
+    assert.ok(resuming.includes('继续中…'))
+  })
+
+  test('native Bot quota stop shows a one-line pointer to Orca\'s own picker, other stops do not', () => {
+    assert.ok(renderNativeSwitchHint(makeCard({ resumeSwitch: 'native' })).includes('原生模型选择器'))
+    assert.equal(renderNativeSwitchHint(makeCard({ resumeSwitch: 'native', interruption: { kind: 'network', label: 'x' } })), '')
+    assert.equal(renderNativeSwitchHint(makeCard({ resumeSwitch: 'relay' })), '')
+  })
+})
+
+describe('switcher state machine', () => {
+  test('quota stop preselects the recommended agent with its default model + default effort; exhausted current agent is not selectable', () => {
+    const st = readyState()
+    assert.equal(st.draft.agent, 'claude')
+    assert.equal(st.draft.model, 'claude-sonnet')
+    assert.equal(st.draft.effort, 'high')
+    assert.equal(canConfirm(st), true)
+    // clicking the exhausted agent is a no-op
+    assert.equal(chooseAgent(st, 'antigravity').draft.agent, 'claude')
+    // agent with a broken catalog is a no-op too
+    assert.equal(chooseAgent(st, 'dsh').draft.agent, 'claude')
+    assert.equal(chooseAgent(st, 'codex').draft.agent, 'codex')
+  })
+
+  test('remembered per-agent model/effort win over defaults and fall back when no longer valid', () => {
+    const opts = options({ prefs: { agent: 'claude', byAgent: { claude: { model: 'claude-opus', effort: 'low' }, codex: { model: 'gone', effort: 'nope' } } } })
+    const claude = draftForAgent(opts, 'claude')
+    assert.deepEqual(claude, { agent: 'claude', model: 'claude-opus', effort: 'low' })
+    const codex = draftForAgent(opts, 'codex')
+    assert.equal(codex.model, 'codex-a')
+    assert.equal(codex.effort, 'high')
+  })
+
+  test('chooseModel keeps a still-valid effort on the same agent, chooseEffort ignores values outside the model scale', () => {
+    let st = readyState()
+    st = chooseEffort(st, 'xhigh')
+    assert.equal(st.draft.effort, 'xhigh')
+    st = chooseModel(st, 'claude', 'claude-opus')
+    assert.equal(st.draft.model, 'claude-opus')
+    assert.equal(st.draft.effort, 'xhigh')
+    assert.equal(chooseEffort(st, 'ultracode').draft.effort, 'xhigh')
+    assert.equal(chooseEffort(st, 'bogus').draft.effort, 'xhigh')
+  })
+
+  test('models without effort levels (Antigravity orchestrators) confirm with model only and send no effort', () => {
+    const opts = options({
+      agents: [
+        agent('antigravity', 'Antigravity', { models: [model('orch', { efforts: [], defaultEffort: undefined, isDefault: true })] }),
+        agent('claude', 'Claude')
+      ],
+      currentAgent: 'claude',
+      recommendedAgent: 'antigravity'
+    })
+    const st = applyOptions(createSwitcherState('c'), opts)
+    assert.equal(st.draft.effort, null)
+    assert.deepEqual(draftToRequest(st), { agent: 'antigravity', model: 'orch' })
+    assert.ok(renderSwitcher(st, NOW).includes('该模型无强度档位'))
+  })
+
+  test('draftToRequest never carries fast / ultracode', () => {
+    const st = chooseModel(readyState(), 'claude', 'claude-opus')
+    const req = draftToRequest(st)
+    assert.deepEqual(req, { agent: 'claude', model: 'claude-opus', effort: 'high' })
+    assert.deepEqual(Object.keys(req).sort(), ['agent', 'effort', 'model'])
+  })
+
+  test('failed options load keeps the panel open with the error and cannot confirm', () => {
+    const st = applyOptions(createSwitcherState('c'), { ...options(), ok: false, message: '读取 Agent 列表失败', agents: [] })
+    assert.equal(canConfirm(st), false)
+    assert.ok(renderSwitcher(st, NOW).includes('读取 Agent 列表失败'))
+    assert.ok(renderSwitcher(st, NOW).includes('role="alert"'))
+  })
+
+  test('submitting disables confirm/cancel and shows 切换中…', () => {
+    const st = { ...readyState(), phase: 'submitting' as const }
+    assert.equal(canConfirm(st), false)
+    assert.equal(confirmLabel(st), '切换中…')
+    const html = renderSwitcher(st, NOW)
+    assert.ok(html.includes('切换中…'))
+  })
+})
+
+describe('search (native-picker style: all models and agents)', () => {
+  test('matches agent names and model labels across agents, all tokens required, skips agents without catalog', () => {
+    const opts = options()
+    const rows = searchModels(opts, 'claude opus')
+    assert.equal(rows.length, 1)
+    assert.equal(rows[0].model.id, 'claude-opus')
+    assert.ok(searchModels(opts, 'sonnet').some((r) => r.agent.id === 'claude'))
+    assert.equal(searchModels(opts, 'deepseek').length, 0)
+    assert.equal(searchModels(opts, '   ').length, 0)
+    assert.equal(searchModels(null, 'x').length, 0)
+  })
+
+  test('a query swaps the two columns for a flat result list and an empty result explains itself', () => {
+    const st = setQuery(readyState(), 'opus')
+    const lists = renderSwitcherLists(st, NOW)
+    assert.ok(lists.includes('rs-results'))
+    assert.equal(lists.includes('rs-agents'), false)
+    assert.ok(lists.includes('OPUS 5.5') || lists.includes('Opus 5.5'))
+    const none = renderSwitcherLists(setQuery(readyState(), 'zzz'), NOW)
+    assert.ok(none.includes('没有匹配'))
+  })
+})
+
+describe('switcher markup (native model picker structure)', () => {
+  test('search row, icon rail, ✓ model rows, effort bar, footer — in that order, no title bar / close button', () => {
+    const html = renderSwitcher(readyState(), NOW)
+    const order = ['rs-search', 'rs-agents', 'rs-models', 'rs-bar', 'rs-foot']
+    let last = -1
+    for (const cls of order) {
+      const at = html.indexOf(`class="${cls}`)
+      assert.ok(at > last, `${cls} must come after the previous section`)
+      last = at
+    }
+    assert.ok(html.includes('placeholder="搜索模型和 Agent…"'))
+    assert.equal(html.includes('rs-head'), false)
+    assert.equal(html.includes('rs-x'), false)
+    assert.ok(html.includes('data-action="rs-cancel"'))
+    assert.ok(html.includes('data-action="rs-confirm"'))
+  })
+
+  test('agent rail is icon-only buttons (no text), one per agent, selected one pressed, no-quota ones dimmed with the reset tooltip', () => {
+    const html = renderSwitcher(readyState(), NOW)
+    const rail = html.match(/<div class="rs-agents"[^>]*>([\s\S]*?)<\/div><div class="rs-models"/)?.[1] ?? ''
+    const buttons = rail.match(/<button[\s\S]*?<\/button>/g) ?? []
+    assert.equal(buttons.length, 4)
+    for (const b of buttons) {
+      const inner = b.replace(/<button[^>]*>/, '').replace('</button>', '')
+      assert.equal(inner.replace(/<svg[\s\S]*?<\/svg>|<span class="rs-mono"[\s\S]*?<\/span>/g, '').trim(), '', 'rail buttons carry only an icon')
+      assert.ok(/aria-label="[^"]+"/.test(b))
+    }
+    const anti = buttons.find((b) => b.includes('data-agent="antigravity"')) ?? ''
+    assert.ok(anti.includes('is-dim'))
+    assert.ok(anti.includes('aria-disabled="true"'))
+    assert.match(anti, /title="Antigravity · 额度已用完，\d{2}:\d{2}后重置"/)
+    const claude = buttons.find((b) => b.includes('data-agent="claude"')) ?? ''
+    assert.ok(claude.includes('is-selected'))
+    assert.ok(claude.includes('aria-pressed="true"'))
+    const dsh = buttons.find((b) => b.includes('data-agent="dsh"')) ?? ''
+    assert.ok(dsh.includes('is-dim'))
+    assert.ok(dsh.includes('title="DeepSeek Harness：模型列表不可用"'))
+  })
+
+  test('model rows read「模型名 · Agent 名」, only the selected row carries ✓ and aria-selected', () => {
+    const html = renderSwitcher(readyState(), NOW)
+    const rows = html.match(/<button class="rs-row[\s\S]*?<\/button>/g) ?? []
+    assert.equal(rows.length, 2)
+    assert.equal((html.match(/class="rs-check"/g) ?? []).length, 1)
+    const selected = rows.find((r) => r.includes('is-selected')) ?? ''
+    assert.ok(selected.includes('rs-check'))
+    assert.ok(selected.includes('aria-selected="true"'))
+    assert.ok(selected.includes('CLAUDE-SONNET') || selected.includes('Sonnet 5.5 · Claude'))
+    assert.equal(modelRowText({ name: 'Claude' }, { label: 'Sonnet 5.5' }), 'Sonnet 5.5 · Claude')
+    assert.equal(modelRowText({ name: 'Claude' }, { label: 'Opus 5.5 · Claude Code' }), 'Opus 5.5 · Claude Code')
+  })
+
+  test('brand icons exist for known agents; unknown agents fall back to a monogram', () => {
+    for (const id of ['claude', 'antigravity', 'codex', 'dsh']) {
+      assert.ok(agentIconHtml({ id, name: id }).startsWith('<svg class="rs-ico"'))
+    }
+    assert.ok(agentIconHtml({ id: 'omp', name: 'OMP' }).includes('>O</span>'))
+    assert.equal(agentTooltip(options().agents[1], NOW), 'Claude · 已用 34%')
+  })
+
+  test('effort bar: current effort text + dot slider with exactly the model\'s real efforts, ARIA slider semantics', () => {
+    const html = renderSwitcher(readyState(), NOW)
+    assert.ok(html.includes('data-rs-effort-label>High<'))
+    assert.equal((html.match(/class="rs-pip/g) ?? []).length, 4)
+    assert.ok(html.includes('role="slider"'))
+    assert.ok(html.includes('aria-valuemax="3"'))
+    assert.ok(html.includes('aria-valuenow="2"'))
+    assert.ok(html.includes('aria-valuetext="High"'))
+    assert.ok(html.includes('--rs-i:2;--rs-nm1:3'))
+    assert.equal((html.match(/rs-pip is-on/g) ?? []).length, 3)
+    assert.equal(/data-effort=|data-action="rs-effort"/.test(html), false)
+  })
+
+  test('slider helpers: pointer ratio snaps to the nearest step, keyboard steps clamp, ultracode can never be reached', () => {
+    assert.equal(effortIndexFromRatio(0, 4), 0)
+    assert.equal(effortIndexFromRatio(1, 4), 3)
+    assert.equal(effortIndexFromRatio(0.5, 4), 2)
+    assert.equal(effortIndexFromRatio(0.34, 4), 1)
+    assert.equal(effortIndexFromRatio(-3, 4), 0)
+    assert.equal(effortIndexFromRatio(9, 4), 3)
+    assert.equal(effortIndexFromRatio(0.5, 1), 0)
+    assert.equal(effortIndexFromRatio(Number.NaN, 4), 0)
+    let st = readyState()
+    st = stepEffort(st, 1)
+    assert.equal(st.draft.effort, 'xhigh')
+    assert.equal(stepEffort(st, 1).draft.effort, 'xhigh')
+    assert.equal(stepEffort(st, 0, true).draft.effort, 'low')
+    assert.equal(stepEffort(st, -9).draft.effort, 'low')
+    assert.equal(stepEffort(st, 99, true).draft.effort, 'xhigh')
+  })
+
+  test('NO fast / Ultracode toggles anywhere; one small hint only when the selected model supports them', () => {
+    const sonnet = renderSwitcher(readyState(), NOW)
+    assert.equal(sonnet.includes(NATIVE_PICKER_HINT), false)
+    const opus = renderSwitcher(chooseModel(readyState(), 'claude', 'claude-opus'), NOW)
+    assert.ok(opus.includes('快速 / Ultracode 请在 Orca 原生选择器开启'))
+    assert.equal((opus.match(/rs-hint/g) ?? []).length, 1)
+    for (const html of [sonnet, opus]) {
+      assert.equal(/type="checkbox"|role="switch"|data-action="rs-(fast|ultracode)"/i.test(html), false)
+      assert.equal(/>\s*(快速|Ultracode)\s*</.test(html), false)
+    }
+    assert.equal(NATIVE_PICKER_HINT, '快速 / Ultracode 请在 Orca 原生选择器开启')
+  })
+
+  test('footer note: relay says a NEW chat is launched, handoff names the Bot and model, fallback leads with the reason; primary button is 继续', () => {
+    assert.equal(routeNote(options(), 'Claude'), '将在原工作区新开 Claude 会话接力')
+    const handoff = options({ route: 'handoff', coordinator: 'Atlas' })
+    assert.equal(routeNote(handoff, 'Claude', 'Opus 5.5'), '将请 Atlas 用 Opus 5.5 续跑')
+    const fb = options({ route: 'relay', fallbackReason: '未能确定协调者 Bot' })
+    assert.equal(routeNote(fb, 'Claude'), '未能确定协调者 Bot，将在原工作区新开 Claude 会话接力')
+    assert.equal(confirmLabel(readyState()), '继续')
+    assert.equal(confirmLabel(applyOptions(createSwitcherState('c'), handoff)), '继续')
+    const html = renderSwitcher(readyState(), NOW)
+    assert.ok(html.includes('class="rs-note">将在原工作区新开 Claude 会话接力<'))
+    assert.ok(/class="rs-btn is-primary"[^>]*>继续</.test(html))
+  })
+
+  test('exhausted current agent is called out in one plain line (no boxes) while another agent is preselected', () => {
+    const html = renderSwitcher(readyState(), NOW)
+    assert.match(html, /<div class="rs-warn">Antigravity 额度已用完，\d{2}:\d{2}后重置<\/div>/)
+    const stay = renderSwitcher(chooseAgent(readyState(), 'codex'), NOW)
+    assert.ok(stay.includes('rs-warn'))
+  })
+
+  test('loading state disables search and shows progress; switcher text is HTML-escaped', () => {
+    const loading = renderSwitcher(createSwitcherState('chat:s-1'), NOW)
+    assert.ok(loading.includes('正在读取 Agent、模型与额度…'))
+    assert.ok(/<input[^>]*disabled/.test(loading))
+    const evil = applyOptions(createSwitcherState('c'), options({ agents: [agent('x', '<img onerror=1>')], currentAgent: 'x', recommendedAgent: 'x' }))
+    const html = renderSwitcher(evil, NOW)
+    assert.equal(html.includes('<img onerror=1>'), false)
+    assert.ok(html.includes('&lt;img onerror=1&gt;'))
+  })
+})
+
+describe('quota + time labels', () => {
+  test('quotaLabel: exhausted shows reset time, known shows used %, unknown shows nothing', () => {
+    const exhausted = options().agents[0]
+    const label = quotaLabel(exhausted, NOW)
+    assert.equal(label?.tone, 'danger')
+    assert.match(label?.text ?? '', /^额度已用完，\d{2}:\d{2}后重置$/)
+    assert.equal(quotaLabel(options().agents[1], NOW)?.text, '已用 34%')
+    const hot = agent('h', 'H', { quota: { status: 'ok', usedPercent: 92, sessionPercent: 92, weeklyPercent: null, resetsAt: null, exhausted: false } })
+    assert.equal(quotaLabel(hot, NOW)?.tone, 'warn')
+    const unknown = agent('u', 'U', { quota: { status: 'unknown', usedPercent: null, sessionPercent: null, weeklyPercent: null, resetsAt: null, exhausted: false } })
+    assert.equal(quotaLabel(unknown, NOW), null)
+  })
+
+  test('formatResetTime: HH:MM within a day, M/D HH:MM beyond, empty when unknown', () => {
+    assert.match(formatResetTime(NOW + 2 * HOUR, NOW), /^\d{2}:\d{2}$/)
+    assert.match(formatResetTime(NOW + 30 * HOUR, NOW), /^\d{1,2}\/\d{1,2} \d{2}:\d{2}$/)
+    assert.equal(formatResetTime(null, NOW), '')
+  })
+})
+
+describe('in-place result', () => {
+  test('success strip + persisted handoff line render the switch result on the card', () => {
+    const strip = renderSwitchSuccessStrip({ id: 'chat:s-1' }, { message: '已在原工作区新开 Claude · Sonnet 5.5 · high 会话接力，原会话已转交' })
+    assert.ok(strip.includes('已在原工作区新开 Claude'))
+    assert.ok(strip.includes('role="status"'))
+    const relay = renderHandoffLine({ handoff: { toAgent: 'claude', toAgentLabel: 'Claude', modelLabel: 'Sonnet 5.5', effort: 'high', route: 'relay', at: NOW } })
+    assert.ok(relay.includes('已转交 Claude · Sonnet 5.5 · high 新会话接力'))
+    const handoff = renderHandoffLine({ handoff: { toAgent: 'claude', toAgentLabel: 'Claude', modelLabel: 'Sonnet 5.5', route: 'handoff', coordinator: 'Atlas', at: NOW } })
+    assert.ok(handoff.includes('已请 Atlas 用 Claude · Sonnet 5.5 续跑'))
+    assert.equal(renderHandoffLine({}), '')
+  })
+
+  test('ghost cards keep a just-switched card in its slot until the strip expires', () => {
+    const a = makeCard({ id: 'a' })
+    const b = makeCard({ id: 'b' })
+    const ghost = makeCard({ id: 'g' })
+    const map = new Map<string, SwitchSuccess>([['g', { message: 'ok', at: NOW, card: ghost, index: 1 }]])
+    assert.deepEqual(mergeGhostCards([a, b], map).map((c) => c.id), ['a', 'g', 'b'])
+    // already present (e.g. still in review) → no duplicate
+    assert.deepEqual(mergeGhostCards([a, ghost, b], map).map((c) => c.id), ['a', 'g', 'b'])
+    assert.deepEqual(mergeGhostCards([a], map).map((c) => c.id), ['a', 'g'])
+    assert.deepEqual(mergeGhostCards([a, b], new Map()).map((c) => c.id), ['a', 'b'])
+    assert.deepEqual(pruneExpiredSuccess(map, NOW + 1000), [])
+    assert.deepEqual(pruneExpiredSuccess(map, NOW + 7000), ['g'])
+    assert.equal(map.size, 0)
+  })
+})
+
+describe('panel wiring + 360px layout invariants', () => {
+  const uiDir = path.dirname(fileURLToPath(import.meta.url))
+  const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
+  const cssSrc = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
+
+  test('panel.ts routes every switcher action to the worker and renders the switcher under all three card kinds', () => {
+    for (const action of ['rs-toggle', 'rs-cancel', 'rs-confirm', 'rs-agent', 'rs-model']) {
+      assert.ok(panelSrc.includes(`'${action}'`), `missing handler for ${action}`)
+    }
+    assert.ok(panelSrc.includes("'card.resumeOptions'"))
+    assert.ok(panelSrc.includes("'card.resumeWith'"))
+    assert.ok(panelSrc.includes('[data-rs-search]'))
+    assert.ok(panelSrc.includes('renderSwitcherLists('))
+    assert.equal((panelSrc.match(/withResumeSwitcher\(/g) ?? []).length >= 4, true)
+    assert.ok(panelSrc.includes('mergeGhostCards('))
+    // effort slider: pointer drag + keyboard, painted without re-rendering so pointer capture survives
+    for (const needle of ["'pointerdown'", "'pointermove'", "'pointerup'", 'setPointerCapture', '[data-rs-slider]', 'paintSwitcherEffort(', 'ArrowLeft']) {
+      assert.ok(panelSrc.includes(needle), `slider wiring missing ${needle}`)
+    }
+  })
+
+  test('every interrupted card still lays out its resume control as ONE grid cell (button count unchanged)', () => {
+    assert.equal((panelSrc.match(/\$\{renderResumeButton\(card, busy\)\}/g) ?? []).length, 1)
+    assert.equal((panelSrc.match(/card\.interruption \? renderResumeButton\(card, busy\) : ''/g) ?? []).length, 2)
+    assert.ok(/btn-grid cols-3">\s*\$\{renderResumeButton\(card, busy\)\}\s*\$\{renderCardOpenButton/.test(panelSrc))
+  })
+
+  test('CSS: split button sits inside the grid cell; the picker matches the native look (12px radius, 1px lines, own scroll, no gradients, theme vars only)', () => {
+    for (const rule of ['.split-btn', '.split-caret', '.rs-panel', '.rs-cols', '.rs-slider', '.rs-thumb', '.rs-agent', '.rs-row', '.rs-foot', '.rs-done']) {
+      assert.ok(cssSrc.includes(rule), `missing css for ${rule}`)
+    }
+    const block = cssSrc.slice(cssSrc.indexOf('Panel mirrors Orca'))
+    assert.ok(/\.rs-panel\s*\{[^}]*border-radius:\s*12px;[^}]*border:\s*1px solid var\(--border-strong\)/.test(block))
+    assert.ok(/\.rs-panel\s*\{[^}]*min-width:\s*0/.test(block))
+    assert.ok(/\.rs-search\s*\{[^}]*border-bottom:\s*1px solid var\(--border\)/.test(block))
+    assert.ok(/\.rs-agents\s*\{[^}]*border-right:\s*1px solid var\(--border\)/.test(block))
+    assert.ok(/\.rs-cols\s*\{[^}]*grid-template-columns:\s*56px minmax\(0, 1fr\)/.test(block))
+    assert.ok(/\.rs-models,\s*\.rs-results\s*\{[^}]*overflow-y:\s*auto/.test(block))
+    assert.ok(/\.rs-row-text\s*\{[^}]*text-overflow:\s*ellipsis/.test(block))
+    assert.ok(/\.rs-agent\.is-selected\s*\{\s*background:/.test(block))
+    assert.ok(/\.rs-row\.is-selected\s*\{\s*background:/.test(block))
+    assert.equal(/border-left/.test(block), false, 'no left accent bars')
+    assert.equal(/gradient\(/.test(block), false, 'no gradients')
+    assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(block.replace(/\.rs-btn\.is-primary[^}]*\}/, '')), false, 'colors come from theme variables')
+  })
+})

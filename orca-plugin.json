@@ -1,0 +1,283 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "id": "board-pro",
+  "name": "Board Pro",
+  "version": "0.7.0",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "Board Pro — 4-in-1 Agent Command Center with Review Board, Command Room, Daily Worklog and Todo Dispatch"
+  },
+  "screenshots": [
+    {
+      "path": "assets/screenshots/01-review-board.png",
+      "alt": "Board Pro right sidebar showing Review Board with inline Needs You decisions and model-switch resume",
+      "caption": "Review Board sidebar: inline Needs You decisions, monotonic triage buckets, and one-click model-switch resume",
+      "theme": "dark"
+    },
+    {
+      "path": "assets/screenshots/02-command-room.png",
+      "alt": "Board Pro Command Room showing live Bot topology overview, active workers progress, and project office map",
+      "caption": "Command Room: live Bot topology overview, active workers progress, and project office map",
+      "theme": "dark"
+    },
+    {
+      "path": "assets/screenshots/03-worklog-summary.png",
+      "alt": "Board Pro Daily Worklog and AI Summary showing deliverable table, commit links, and task statechart",
+      "caption": "Daily Worklog & AI Summary: deliverable ledger, commit correlation, Markdown export, and task statechart",
+      "theme": "dark"
+    },
+    {
+      "path": "assets/screenshots/04-todo-kanban.png",
+      "alt": "Board Pro Todo Dispatch Kanban showing 4 columns with priority badges and one-click agent launch",
+      "caption": "Todo Dispatch Kanban: 4-column board with one-click agent launch into any workspace",
+      "theme": "dark"
+    }
+  ],
+  "description": "Board Pro — 四合一 Agent 指挥中心：审查看板（Needs you 原地拍板 + 前端动态时间 + 后台 AI 语义改标题）、指挥室（Bot 拓扑总览 + 项目办公室）、按天日志与 AI 总结以及待办派单看板。",
+  "author": {
+    "name": "Chaoc2624",
+    "url": "https://github.com/Chaoc2624"
+  },
+  "license": "MIT",
+  "repository": "https://github.com/Chaoc2624/board-pro",
+  "homepage": "https://github.com/Chaoc2624/board-pro",
+  "engines": {
+    "orca": ">=1.4.274"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "board-pro",
+        "title": "Board Pro",
+        "icon": {
+          "path": "M 28 142 H 70 A 12 12 0 0 1 82 154 V 164 A 18 18 0 0 0 100 182 H 156 A 18 18 0 0 0 174 164 V 154 A 12 12 0 0 1 186 142 H 228 A 12 12 0 0 1 240 154 V 192 A 40 40 0 0 1 200 232 H 56 A 40 40 0 0 1 16 192 V 154 A 12 12 0 0 1 28 142 Z M 68 24 H 188 A 24 24 0 0 1 212 48 V 102 A 24 24 0 0 1 188 126 H 68 A 24 24 0 0 1 44 102 V 48 A 24 24 0 0 1 68 24 Z M 96 66 L 116 86 L 158 44 L 174 60 L 116 118 L 80 82 Z",
+          "viewBox": "0 0 256 256",
+          "mode": "fill"
+        },
+        "entry": "src/ui/panel.html"
+      }
+    ],
+    "customEditors": [
+      {
+        "id": "workspace-hub",
+        "title": "Board Pro",
+        "extensions": [
+          ".boardpro"
+        ],
+        "filenames": [
+          "BoardPro"
+        ],
+        "entry": "src/ui/hub.html"
+      }
+    ],
+    "newFiles": [
+      {
+        "id": "workspace-hub",
+        "title": "打开 Board Pro 大看板",
+        "extension": ".boardpro"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      },
+      {
+        "on": "workspace.changed"
+      }
+    ],
+    "commands": [
+      {
+        "id": "toggle-sidebar",
+        "title": "Board Pro：打开或收起右侧栏",
+        "action": "sidebar.right.toggle"
+      },
+      {
+        "id": "refresh",
+        "title": "Board Pro：立即刷新"
+      },
+      {
+        "id": "open-hub",
+        "title": "Board Pro：打开全屏大看板"
+      },
+      {
+        "id": "retitle-active",
+        "title": "Board Pro：用 AI 重新生成当前会话标题"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "toggle-sidebar",
+        "key": "Mod+Alt+R"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "review-badge",
+        "text": "Board Pro",
+        "icon": "layers",
+        "tone": "neutral",
+        "tooltip": "点击打开或收起 Board Pro",
+        "command": "toggle-sidebar"
+      }
+    ],
+    "settings": [
+      {
+        "key": "workspaceScope",
+        "title": "默认工作区范围",
+        "description": "看板打开时默认查看全部工作区，还是只跟随当前所在的工作区。",
+        "type": "string",
+        "default": "all",
+        "enum": [
+          "all",
+          "focused"
+        ],
+        "enumLabels": [
+          "全部工作区",
+          "仅当前工作区"
+        ]
+      },
+      {
+        "key": "defaultDensity",
+        "title": "默认卡片密度",
+        "description": "标准态默认展示完整回复摘要与上下文；紧凑态一屏可扫更多待审项。",
+        "type": "string",
+        "default": "standard",
+        "enum": [
+          "standard",
+          "compact"
+        ],
+        "enumLabels": [
+          "标准态（默认）",
+          "紧凑态"
+        ]
+      },
+      {
+        "key": "defaultSnoozeMode",
+        "title": "默认暂缓时长",
+        "description": "点击卡片「暂缓」时的默认唤醒策略，移出待审红点直到满足条件自动唤醒。",
+        "type": "string",
+        "default": "until_new_reply",
+        "enum": [
+          "until_new_reply",
+          "2h",
+          "tomorrow_9am"
+        ],
+        "enumLabels": [
+          "直到有新回复（默认）",
+          "2 小时后提醒",
+          "明天 9:00 提醒"
+        ]
+      },
+      {
+        "key": "showLastReply",
+        "title": "显示助手最后回复摘要",
+        "description": "在「待审」卡片中直接预览助手最后一条回复要点，方便快速审查。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "notifyOnReviewReady",
+        "title": "进入待审时桌面提醒",
+        "description": "当有对话回复完毕或需拍板并自动进入「待审」时，弹出系统桌面通知。",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "seedExistingDoneOnFirstRun",
+        "title": "首次启用时将历史静默对话归为已完成",
+        "description": "避免首次打开看板时被大量历史旧对话刷屏；之后只要这些对话有新回复，仍会自动进入「待审」。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "hiddenWorkspaces",
+        "title": "忽略的工作区名称",
+        "description": "不想在审查看板里跟踪的工作区名称，多个名称用英文逗号或中文逗号隔开（例如：归档项目, 临时草稿）。",
+        "type": "string",
+        "default": "",
+        "placeholder": "例如：归档项目, 临时草稿"
+      },
+      {
+        "key": "autoTitleEnabled",
+        "title": "后台 AI 自动整理会话标题",
+        "description": "根据前 1–3 轮对话内容自动提炼 8–18 字纯净主题并写回 Orca 标签（不写死日期与分类词，时间由前端动态显示；开启后建议停用其他自动改标题插件）。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "titleProvider",
+        "title": "AI 改标题模型通道",
+        "description": "默认优先调用本机已登录的轻量 CLI（Claude Haiku -> Codex，零 API Key），也可切换为自定义 OpenAI 兼容接口。",
+        "type": "string",
+        "default": "auto",
+        "enum": [
+          "auto",
+          "claude",
+          "codex",
+          "openai-compatible"
+        ],
+        "enumLabels": [
+          "自动（本机 Claude Haiku 优先，回退 Codex）",
+          "本机 Claude CLI",
+          "本机 Codex CLI",
+          "自定义 OpenAI 兼容 API"
+        ]
+      },
+      {
+        "key": "titleModel",
+        "title": "AI 改标题模型名（可选）",
+        "description": "留空使用通道默认轻量模型（如 haiku / gpt-4o-mini）；可按需指定其他模型名。",
+        "type": "string",
+        "default": "",
+        "placeholder": "例如：haiku 或 deepseek-chat"
+      },
+      {
+        "key": "titleApiBaseUrl",
+        "title": "自定义 API Base URL（仅 OpenAI 兼容通道）",
+        "description": "选择自定义 OpenAI 兼容 API 时填写，例如 https://api.openai.com/v1。",
+        "type": "string",
+        "default": "",
+        "placeholder": "https://api.openai.com/v1"
+      },
+      {
+        "key": "titleApiKey",
+        "title": "自定义 API Key（仅 OpenAI 兼容通道）",
+        "description": "选择自定义 OpenAI 兼容 API 时填写，仅保存在本机插件配置中。",
+        "type": "string",
+        "default": "",
+        "placeholder": "sk-..."
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "agent:launch"
+    },
+    {
+      "kind": "history:read"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ]
+}
