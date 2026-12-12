@@ -50,6 +50,7 @@ declare module 'node:fs' {
   export function appendFileSync(path: string, data: string, encoding?: 'utf8'): void
   export function mkdirSync(path: string, options?: { recursive?: boolean }): string | undefined
   export function mkdtempSync(prefix: string): string
+  export function readdirSync(path: string): string[]
   export function rmSync(path: string, options?: { recursive?: boolean; force?: boolean }): void
 }
 
@@ -70,6 +71,7 @@ declare module 'node:path' {
 
 declare module 'node:url' {
   export function fileURLToPath(url: string | URL): string
+  export function pathToFileURL(path: string): URL
 }
 
 declare module 'node:crypto' {

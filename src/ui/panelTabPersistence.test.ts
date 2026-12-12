@@ -1,0 +1,722 @@
+// Behavioural regression tests for Review bucket tab stability.
+//
+// The panel (`panel.ts`) is a top-level script, so these tests mount the REAL panel code against a tiny fake DOM
+// and a fake `orca` frame API (no Orca window, screenshots or computer-use involved), then drive it the way the
+// user and the background worker do: manual tab clicks, mode switches, `board.changed` pushes, `card.open`
+// responses and panel restarts. After every step the visible tab must still be the last one the user picked
+// by hand, and nothing but a manual click may ever write the persisted tab preference.
+//
+// All fixtures are fictional (no real session ids, item numbers, local paths or private conversations).
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { assert, describe, test } from 'orca/testing'
+import type { BoardSnapshot, ReviewBucket, ReviewCard } from '../protocol'
+import { ACTIVE_TAB_PREF_KEY } from './reviewTabAutoSwitch'
+
+const BUCKETS: ReviewBucket[] = ['review', 'working', 'snoozed', 'done']
+const VIEW_CACHE_KEY = 'board-view-cache-v1'
+
+// ---------------------------------------------------------------------------------------------------------------
+// Minimal fake DOM
+// ---------------------------------------------------------------------------------------------------------------
+
+type Listener = (ev: any) => unknown
+
+function attrsOf(tag: string): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const m of tag.matchAll(/([a-zA-Z_:][-\w:.]*)\s*=\s*"([^"]*)"/g)) out[m[1]] = m[2]
+  return out
+}
+
+function camel(name: string): string {
+  return name.replace(/-([a-z])/g, (_m, c: string) => c.toUpperCase())
+}
+
+class FakeEl {
+  tagName: string
+  readonly dataset: Record<string, string> = {}
+  readonly attrs: Record<string, string> = {}
+  readonly classes = new Set<string>()
+  readonly listeners = new Map<string, Listener[]>()
+  readonly children: FakeEl[] = []
+  readonly style: Record<string, any> = {
+    setProperty(this: Record<string, string>, k: string, v: string) {
+      this[k] = v
+    },
+    removeProperty(this: Record<string, string>, k: string) {
+      delete this[k]
+    }
+  }
+  parentElement: FakeEl | null = null
+  hidden = false
+  disabled = false
+  value = ''
+  textContent = ''
+  content: { firstElementChild: FakeEl | null } = { firstElementChild: null }
+  private html = ''
+
+  constructor(tag = 'div') {
+    this.tagName = tag.toUpperCase()
+  }
+
+  get className(): string {
+    return [...this.classes].join(' ')
+  }
+  set className(v: string) {
+    this.classes.clear()
+    for (const c of v.split(/\s+/).filter(Boolean)) this.classes.add(c)
+  }
+
+  get classList() {
+    const self = this
+    return {
+      add: (...c: string[]) => c.forEach((x) => self.classes.add(x)),
+      remove: (...c: string[]) => c.forEach((x) => self.classes.delete(x)),
+      contains: (c: string) => self.classes.has(c),
+      toggle(c: string, force?: boolean) {
+        const on = force === undefined ? !self.classes.has(c) : force
+        if (on) self.classes.add(c)
+        else self.classes.delete(c)
+        return on
+      }
+    }
+  }
+
+  get firstElementChild(): FakeEl | null {
+    return this.children[0] ?? null
+  }
+
+  get innerHTML(): string {
+    return this.html
+  }
+  set innerHTML(v: string) {
+    this.html = v
+    this.children.length = 0
+    if (this.tagName === 'TEMPLATE') this.content = { firstElementChild: parseFirstElement(v) }
+  }
+
+  setAttribute(name: string, value: string): void {
+    this.attrs[name] = String(value)
+    if (name.startsWith('data-')) this.dataset[camel(name.slice(5))] = String(value)
+  }
+  getAttribute(name: string): string | null {
+    return name in this.attrs ? this.attrs[name] : null
+  }
+  removeAttribute(name: string): void {
+    delete this.attrs[name]
+  }
+
+  addEventListener(type: string, fn: Listener): void {
+    const list = this.listeners.get(type) ?? []
+    list.push(fn)
+    this.listeners.set(type, list)
+  }
+  removeEventListener(): void {}
+  dispatch(type: string, ev: Record<string, unknown> = {}): void {
+    for (const fn of this.listeners.get(type) ?? []) fn({ target: this, stopPropagation() {}, preventDefault() {}, ...ev })
+  }
+  click(): void {
+    this.dispatch('click')
+  }
+
+  contains(node: unknown): boolean {
+    if (node === this) return true
+    return this.children.some((c) => c.contains(node))
+  }
+  removeChild(node: FakeEl): FakeEl {
+    const i = this.children.indexOf(node)
+    if (i >= 0) this.children.splice(i, 1)
+    node.parentElement = null
+    return node
+  }
+  appendChild(node: FakeEl): FakeEl {
+    return this.insertBefore(node, null)
+  }
+  insertBefore(node: FakeEl, ref: FakeEl | null): FakeEl {
+    const old = this.children.indexOf(node)
+    if (old >= 0) this.children.splice(old, 1)
+    const at = ref ? this.children.indexOf(ref) : -1
+    if (at >= 0) this.children.splice(at, 0, node)
+    else this.children.push(node)
+    node.parentElement = this
+    return node
+  }
+
+  querySelector(sel: string): FakeEl | null {
+    return this.querySelectorAll(sel)[0] ?? null
+  }
+  querySelectorAll(sel: string): FakeEl[] {
+    const out: FakeEl[] = []
+    const walk = (el: FakeEl): void => {
+      for (const c of el.children) {
+        if (c.matches(sel)) out.push(c)
+        walk(c)
+      }
+    }
+    walk(this)
+    return out
+  }
+  matches(sel: string): boolean {
+    // Only the simple selectors the panel uses on list rows: `article[data-card-id]`, `.cls`, `[data-x]`.
+    const m = /^([a-z]+)?((?:\.[\w-]+)*)(?:\[(data-[\w-]+)\])?$/.exec(sel.trim())
+    if (!m) return false
+    if (m[1] && this.tagName.toLowerCase() !== m[1]) return false
+    for (const cls of (m[2] || '').split('.').filter(Boolean)) if (!this.classes.has(cls)) return false
+    if (m[3] && !(m[3] in this.attrs)) return false
+    return true
+  }
+  closest(): FakeEl | null {
+    return null
+  }
+  focus(): void {}
+  blur(): void {}
+  scrollIntoView(): void {}
+  getBoundingClientRect() {
+    return { top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 }
+  }
+}
+
+/** Parses the first element of an HTML string (plus nested elements that carry `data-card-id`). */
+function parseFirstElement(html: string): FakeEl | null {
+  const tags = [...html.trim().matchAll(/<([a-zA-Z][\w-]*)([^>]*)>/g)]
+  if (tags.length === 0) return null
+  const build = (name: string, rest: string): FakeEl => {
+    const el = new FakeEl(name)
+    const attrs = attrsOf(rest)
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k === 'class') el.className = v
+      else el.setAttribute(k, v)
+    }
+    return el
+  }
+  const root = build(tags[0][1], tags[0][2])
+  for (const t of tags.slice(1)) {
+    if (/data-card-id=/.test(t[2])) root.appendChild(build(t[1], t[2]))
+  }
+  return root
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Fixtures (fictional)
+// ---------------------------------------------------------------------------------------------------------------
+
+function makeCard(id: string, bucket: ReviewBucket): ReviewCard {
+  return {
+    id,
+    kind: 'chat',
+    agent: 'claude',
+    rawState: bucket === 'working' ? 'working' : 'done',
+    bucket,
+    needsDecision: false,
+    activeChildCount: 0,
+    waitingForChildren: false,
+    worktreeId: 'wt-demo',
+    workspace: 'demo-workspace',
+    repo: 'demo-repo',
+    paneKey: `pane-${id}`,
+    title: `Demo task ${id}`,
+    replyPreview: 'Demo reply preview.',
+    updatedAt: 1_700_000_000_000,
+    workingSinceAt: bucket === 'working' ? 1_700_000_000_000 : null,
+    reviewSinceAt: bucket === 'review' ? 1_700_000_000_000 : null,
+    completedAt: bucket === 'done' ? 1_700_000_000_000 : null
+  }
+}
+
+function makeSnapshot(placement: Record<string, ReviewBucket>, revision: number, error: string | null = null): BoardSnapshot {
+  const cards = Object.entries(placement).map(([id, bucket]) => makeCard(id, bucket))
+  const count = (b: ReviewBucket): number => cards.filter((c) => c.bucket === b).length
+  return {
+    cards,
+    archivedCards: [],
+    workspaces: [{ name: 'demo-workspace', repo: 'demo-repo', reviewCount: count('review'), workingCount: count('working'), snoozedCount: count('snoozed') }],
+    focusedWorkspace: null,
+    focusedSessionId: null,
+    settings: {
+      workspaceScope: 'all',
+      defaultDensity: 'standard',
+      defaultSnoozeMode: 'until_new_reply',
+      showLastReply: true,
+      notifyOnReviewReady: false,
+      hiddenWorkspaces: []
+    },
+    counts: { review: count('review'), needsDecision: 0, working: count('working'), snoozed: count('snoozed'), done: count('done') },
+    revision,
+    refreshedAt: 1_700_000_000_000 + revision,
+    error
+  }
+}
+
+const EMPTY_TITLE: Record<ReviewBucket, string> = {
+  review: '当前没有待审事项',
+  working: '暂无运行中的对话',
+  snoozed: '暂无暂缓对话',
+  done: '暂无已完成记录'
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Panel harness: copies the UI sources to a throw-away dir so every mount gets a fresh module instance
+// (the runner's loader ignores `?query` cache busting), installs fake globals, boots the real panel.ts.
+// ---------------------------------------------------------------------------------------------------------------
+
+type Deferred<T> = { promise: Promise<T>; resolve: (v: T) => void }
+function defer<T>(): Deferred<T> {
+  let resolve!: (v: T) => void
+  const promise = new Promise<T>((r) => (resolve = r))
+  return { promise, resolve }
+}
+
+const SRC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+
+function copySources(): string {
+  // Lives under the git-ignored `.orca/` folder: the runner's loader only resolves extensionless imports inside the plugin.
+  const parent = path.join(SRC_DIR, '..', '.orca', 'tmp-panel-instances')
+  mkdirSync(parent, { recursive: true })
+  const dest = mkdtempSync(path.join(parent, 'instance-'))
+  const copyDir = (from: string, to: string): void => {
+    mkdirSync(to, { recursive: true })
+    for (const name of readdirSync(from)) {
+      const src = path.join(from, name)
+      if (statSync(src).isDirectory()) copyDir(src, path.join(to, name))
+      else if (name.endsWith('.ts') && !name.endsWith('.test.ts')) writeFileSync(path.join(to, name), readFileSync(src, 'utf8'), 'utf8')
+    }
+  }
+  copyDir(SRC_DIR, dest)
+  return dest
+}
+
+interface MountOptions {
+  /** Persisted plugin storage, shared across mounts to model a plugin restart. */
+  storage: Map<string, unknown>
+  /** What `board.get` returns on boot. */
+  initial: BoardSnapshot
+  /** Optional gate that holds back the persisted-tab read (to model a click that races boot). */
+  holdTabRead?: Promise<void>
+  /** Optional hook for `card.open` responses. */
+  onOpen?: (id: string) => BoardSnapshot | null
+}
+
+class PanelHarness {
+  readonly els = new Map<string, FakeEl>()
+  readonly tabBtns: FakeEl[] = BUCKETS.map((b) => {
+    const el = new FakeEl('button')
+    el.className = 'tab-btn'
+    el.setAttribute('data-tab', b)
+    return el
+  })
+  readonly modeBtns: FakeEl[] = (['review', 'worklog', 'todos'] as const).map((m) => {
+    const el = new FakeEl('button')
+    el.className = 'mode-btn'
+    el.setAttribute('data-mode', m)
+    return el
+  })
+  readonly storageWrites: Array<[string, unknown]> = []
+  readonly pushHandlers = new Map<string, Listener[]>()
+  readonly requests: string[] = []
+  readonly pendingTimeouts = new Map<number, () => void>()
+  private timerSeq = 0
+  private tmpDir = ''
+  private savedGlobals = new Map<string, PropertyDescriptor | undefined>()
+
+  constructor(private readonly opts: MountOptions) {}
+
+  el(id: string): FakeEl {
+    let el = this.els.get(id)
+    if (!el) {
+      el = new FakeEl(id.startsWith('view-') ? 'section' : 'div')
+      this.els.set(id, el)
+    }
+    return el
+  }
+
+  private setGlobal(name: string, value: unknown): void {
+    if (!this.savedGlobals.has(name)) this.savedGlobals.set(name, Object.getOwnPropertyDescriptor(globalThis, name))
+    Object.defineProperty(globalThis, name, { value, configurable: true, writable: true })
+  }
+
+  async boot(): Promise<void> {
+    const self = this
+    const documentListeners = new Map<string, Listener[]>()
+    const doc = {
+      hidden: false,
+      activeElement: null,
+      body: new FakeEl('body'),
+      documentElement: new FakeEl('html'),
+      getElementById: (id: string) => (id === 'wl-range-pills' ? null : self.el(id)),
+      createElement: (tag: string) => new FakeEl(tag),
+      contains: () => false,
+      querySelector: (sel: string) => (sel === '.tab-btn[data-tab="review"]' ? self.tabBtns[0] : null),
+      querySelectorAll: (sel: string) => (sel === '.tab-btn' ? self.tabBtns : sel === '.mode-btn' ? self.modeBtns : []),
+      addEventListener: (type: string, fn: Listener) => documentListeners.set(type, [...(documentListeners.get(type) ?? []), fn]),
+      removeEventListener: () => {}
+    }
+    const win = {
+      innerWidth: 320,
+      innerHeight: 640,
+      getSelection: () => null,
+      addEventListener: () => {},
+      setTimeout: (fn: () => void) => {
+        const id = ++self.timerSeq
+        self.pendingTimeouts.set(id, fn)
+        return id
+      },
+      clearTimeout: (id: number) => void self.pendingTimeouts.delete(id),
+      setInterval: () => ++self.timerSeq,
+      clearInterval: () => {}
+    }
+    const opts = this.opts
+    const orcaApi = {
+      on: () => {},
+      storage: {
+        get: async (key: string) => {
+          if (key === ACTIVE_TAB_PREF_KEY && opts.holdTabRead) await opts.holdTabRead
+          return opts.storage.has(key) ? opts.storage.get(key) : null
+        },
+        set: async (key: string, value: unknown) => {
+          self.storageWrites.push([key, value])
+          opts.storage.set(key, value)
+        }
+      },
+      plugin: {
+        on: (event: string, fn: Listener) => self.pushHandlers.set(event, [...(self.pushHandlers.get(event) ?? []), fn]),
+        request: async (name: string, params?: { id?: string }) => {
+          self.requests.push(name)
+          if (name === 'board.get') return opts.initial
+          if (name === 'card.open') {
+            const snapshot = opts.onOpen?.(params?.id ?? '') ?? undefined
+            return { ok: true, snapshot }
+          }
+          if (name === 'worklog.get') return { entries: [], days: [], projects: [], agents: [], refreshedAt: 1 }
+          if (name === 'todo.get') return { items: [], workspaces: [], agents: [], updatedAt: 1 }
+          return { ok: true }
+        }
+      }
+    }
+    this.setGlobal('document', doc)
+    this.setGlobal('window', win)
+    this.setGlobal('orca', orcaApi)
+    this.setGlobal('navigator', { clipboard: undefined })
+
+    this.tmpDir = copySources()
+    await import(pathToFileURL(path.join(this.tmpDir, 'ui', 'panel.ts')).href)
+    await this.settle()
+  }
+
+  dispose(): void {
+    for (const [name, desc] of this.savedGlobals) {
+      if (desc) Object.defineProperty(globalThis, name, desc)
+      else delete (globalThis as Record<string, unknown>)[name]
+    }
+    this.savedGlobals.clear()
+    if (this.tmpDir) rmSync(this.tmpDir, { recursive: true, force: true })
+  }
+
+  async settle(): Promise<void> {
+    for (let i = 0; i < 6; i += 1) await new Promise<void>((r) => setTimeout(r, 0))
+  }
+
+  /** Fires every pending one-shot timer (optimistic-focus expiry, toast timeouts, ...). */
+  async fireTimers(): Promise<void> {
+    const due = [...this.pendingTimeouts.entries()]
+    this.pendingTimeouts.clear()
+    for (const [, fn] of due) fn()
+    await this.settle()
+  }
+
+  async clickTab(bucket: ReviewBucket): Promise<void> {
+    this.tabBtns.find((b) => b.dataset.tab === bucket)!.click()
+    await this.settle()
+  }
+  async clickMode(mode: 'review' | 'worklog' | 'todos'): Promise<void> {
+    this.modeBtns.find((b) => b.dataset.mode === mode)!.click()
+    await this.settle()
+  }
+  async push(snapshot: BoardSnapshot): Promise<void> {
+    for (const fn of this.pushHandlers.get('board.changed') ?? []) fn(snapshot)
+    await this.settle()
+  }
+  async clickCard(id: string): Promise<void> {
+    const target = { closest: (sel: string) => (sel === '[data-card-open]' ? { dataset: { cardOpen: id } } : null) }
+    this.el('review-list').dispatch('click', { target, clientX: 0, clientY: 0 })
+    await this.settle()
+  }
+
+  /** The tab the user sees: the single highlighted tab button (class + aria-selected must agree). */
+  visibleTab(): ReviewBucket {
+    const active = this.tabBtns.filter((b) => b.classes.has('active'))
+    assert.equal(active.length, 1, 'exactly one tab button must be highlighted')
+    assert.equal(active[0].attrs['aria-selected'], 'true')
+    for (const b of this.tabBtns) if (b !== active[0]) assert.equal(b.attrs['aria-selected'], 'false')
+    return active[0].dataset.tab as ReviewBucket
+  }
+  listCardIds(): string[] {
+    return this.el('review-list').children.map((c) => c.dataset.cardId).filter((x): x is string => Boolean(x))
+  }
+  listHtml(): string {
+    return this.el('review-list').innerHTML
+  }
+  persistedTabWrites(): unknown[] {
+    return this.storageWrites.filter(([k]) => k === ACTIVE_TAB_PREF_KEY).map(([, v]) => v)
+  }
+
+  /** Asserts the panel is still parked on `expected` and renders that bucket's content, not another one's. */
+  assertParkedOn(expected: ReviewBucket, snapshot: BoardSnapshot, label: string): void {
+    assert.equal(this.visibleTab(), expected, `${label}: visible tab must stay on ${expected}`)
+    const inBucket = snapshot.cards.filter((c) => c.bucket === expected).map((c) => c.id)
+    if (inBucket.length === 0) {
+      if (expected !== 'done') {
+        assert.ok(this.listHtml().includes(EMPTY_TITLE[expected]), `${label}: empty state of ${expected} must be shown`)
+        assert.deepEqual(this.listCardIds(), [], `${label}: no cards of other buckets may leak into ${expected}`)
+      }
+    } else {
+      assert.deepEqual([...this.listCardIds()].sort(), [...inBucket].sort(), `${label}: list must show only ${expected} cards`)
+    }
+  }
+}
+
+async function withPanel(opts: MountOptions, body: (h: PanelHarness) => Promise<void>): Promise<void> {
+  const h = new PanelHarness(opts)
+  try {
+    await h.boot()
+    await body(h)
+  } finally {
+    h.dispose()
+  }
+}
+
+/** Every card moves to the next bucket (review→working→snoozed→done→review). */
+function rotate(placement: Record<string, ReviewBucket>): Record<string, ReviewBucket> {
+  const out: Record<string, ReviewBucket> = {}
+  for (const [id, b] of Object.entries(placement)) out[id] = BUCKETS[(BUCKETS.indexOf(b) + 1) % BUCKETS.length]
+  return out
+}
+
+const SPREAD: Record<string, ReviewBucket> = {
+  'demo-a': 'review',
+  'demo-b': 'working',
+  'demo-c': 'snoozed',
+  'demo-d': 'done'
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------------------------
+
+describe('ui/panelTabPersistence — the visible tab only ever follows the user', () => {
+  test('harness sanity: the real panel mounts, renders the default Review tab, and a manual click selects + persists a tab', async () => {
+    const storage = new Map<string, unknown>()
+    const snap = makeSnapshot(SPREAD, 1)
+    await withPanel({ storage, initial: snap }, async (h) => {
+      h.assertParkedOn('review', snap, 'fresh boot')
+      assert.deepEqual(h.listCardIds(), ['demo-a'])
+      await h.clickTab('done')
+      h.assertParkedOn('done', snap, 'after manual click')
+      assert.deepEqual(h.persistedTabWrites(), ['done'])
+      assert.equal(storage.get(ACTIVE_TAB_PREF_KEY), 'done')
+    })
+  })
+
+  for (const [outcome, target] of [
+    ['进行中 (working)', 'working'],
+    ['已完成 (done)', 'done'],
+    ['暂缓 (snoozed)', 'snoozed']
+  ] as const) {
+    test(`user parked on 待审 opens a review card that then becomes ${outcome}: review count hits 0 and the tab does not move`, async () => {
+      const storage = new Map<string, unknown>()
+      const before = makeSnapshot({ 'demo-a': 'review', 'demo-w': 'working', 'demo-s': 'snoozed', 'demo-d': 'done' }, 1)
+      const after = makeSnapshot({ 'demo-a': target, 'demo-w': 'working', 'demo-s': 'snoozed', 'demo-d': 'done' }, 2)
+      assert.equal(after.cards.filter((c) => c.bucket === 'review').length, 0)
+
+      await withPanel({ storage, initial: before, onOpen: () => after }, async (h) => {
+        // The user deliberately lands on 待审 (leaves and comes back), then opens the card.
+        await h.clickTab('working')
+        await h.clickTab('review')
+        h.assertParkedOn('review', before, 'before open')
+        await h.clickCard('demo-a')
+        assert.ok(h.requests.includes('card.open'), 'card.open must have been requested')
+
+        // Open response already carried the new snapshot (review count 0, other buckets non-empty).
+        h.assertParkedOn('review', after, 'after card.open response')
+        // Background refreshes keep arriving, optimistic focus window expires, panel regains focus/visibility.
+        await h.push(after)
+        await h.push(makeSnapshot({ 'demo-a': target, 'demo-w': 'working', 'demo-s': 'snoozed', 'demo-d': 'done' }, 3))
+        await h.fireTimers()
+        await h.push(after)
+        h.assertParkedOn('review', after, 'after background refreshes + timers')
+        assert.deepEqual(h.persistedTabWrites(), ['working', 'review'], 'only manual clicks may persist the tab')
+        assert.equal(storage.get(ACTIVE_TAB_PREF_KEY), 'review')
+      })
+    })
+  }
+
+  test('review count drops to 0 while ONLY working cards remain (the old auto-jump condition) and then board is wiped entirely', async () => {
+    const storage = new Map<string, unknown>()
+    const first = makeSnapshot({ 'demo-a': 'review', 'demo-b': 'review', 'demo-w': 'working' }, 1)
+    await withPanel({ storage, initial: first }, async (h) => {
+      const steps = [
+        makeSnapshot({ 'demo-a': 'working', 'demo-b': 'review', 'demo-w': 'working' }, 2),
+        makeSnapshot({ 'demo-a': 'working', 'demo-b': 'working', 'demo-w': 'working' }, 3),
+        makeSnapshot({}, 4),
+        makeSnapshot({}, 5, 'demo transient refresh error'),
+        makeSnapshot({ 'demo-a': 'review' }, 6)
+      ]
+      for (const [i, s] of steps.entries()) {
+        await h.push(s)
+        h.assertParkedOn('review', s, `step ${i + 1}`)
+      }
+      assert.deepEqual(h.persistedTabWrites(), [], 'no manual click happened, so nothing may be persisted')
+    })
+  })
+
+  for (const parked of BUCKETS) {
+    test(`background refresh rotates every card through all four tabs while the user stays on ${parked}`, async () => {
+      const storage = new Map<string, unknown>()
+      let placement = { ...SPREAD }
+      const first = makeSnapshot(placement, 1)
+      await withPanel({ storage, initial: first }, async (h) => {
+        await h.clickTab(parked)
+        h.assertParkedOn(parked, first, 'initial')
+        let rev = 1
+        for (let round = 0; round < 5; round += 1) {
+          placement = rotate(placement)
+          rev += 1
+          const snap = makeSnapshot(placement, rev)
+          await h.push(snap)
+          h.assertParkedOn(parked, snap, `rotation ${round + 1}`)
+        }
+        // Extreme shapes: this bucket empty while others are busy, all cards in this bucket, and everything gone.
+        const others = makeSnapshot(Object.fromEntries(Object.keys(SPREAD).map((id) => [id, BUCKETS[(BUCKETS.indexOf(parked) + 1) % 4]])), ++rev)
+        await h.push(others)
+        h.assertParkedOn(parked, others, 'this bucket empty, others busy')
+        const only = makeSnapshot(Object.fromEntries(Object.keys(SPREAD).map((id) => [id, parked])), ++rev)
+        await h.push(only)
+        h.assertParkedOn(parked, only, 'only this bucket populated')
+        const wiped = makeSnapshot({}, ++rev)
+        await h.push(wiped)
+        h.assertParkedOn(parked, wiped, 'board wiped')
+        // Clicking the already-active tab is a no-op, so the default 待审 writes nothing.
+        assert.deepEqual(h.persistedTabWrites(), parked === 'review' ? [] : [parked], 'only the manual click is persisted')
+      })
+    })
+  }
+
+  test('the last manual pick wins across a long mixed sequence of clicks and background changes', async () => {
+    const storage = new Map<string, unknown>()
+    let placement = { ...SPREAD }
+    const first = makeSnapshot(placement, 1)
+    await withPanel({ storage, initial: first }, async (h) => {
+      let rev = 1
+      let snap = first
+      const picks: ReviewBucket[] = ['done', 'working', 'snoozed', 'review', 'done', 'review', 'snoozed']
+      for (const pick of picks) {
+        await h.clickTab(pick)
+        for (let i = 0; i < 2; i += 1) {
+          placement = rotate(placement)
+          snap = makeSnapshot(placement, ++rev)
+          await h.push(snap)
+        }
+        h.assertParkedOn(pick, snap, `after picking ${pick}`)
+      }
+      assert.equal(storage.get(ACTIVE_TAB_PREF_KEY), 'snoozed')
+    })
+  })
+
+  for (const parked of BUCKETS) {
+    test(`switching to 日志 / 待办 mode and back keeps the ${parked} tab, even when the board changes underneath`, async () => {
+      const storage = new Map<string, unknown>()
+      let placement = { ...SPREAD }
+      const first = makeSnapshot(placement, 1)
+      await withPanel({ storage, initial: first }, async (h) => {
+        await h.clickTab(parked)
+        let rev = 1
+        for (const mode of ['worklog', 'todos'] as const) {
+          await h.clickMode(mode)
+          // While the other mode is on screen the board keeps changing (this runs the odometer-only path).
+          placement = rotate(placement)
+          await h.push(makeSnapshot(placement, ++rev))
+          placement = rotate(placement)
+          await h.push(makeSnapshot(placement, ++rev))
+          await h.push(makeSnapshot({}, ++rev))
+          const snap = makeSnapshot(placement, ++rev)
+          await h.push(snap)
+
+          await h.clickMode('review')
+          h.assertParkedOn(parked, snap, `back from ${mode}`)
+        }
+        // Mode hopping with the review bucket empty and working non-empty used to jump to 进行中.
+        const reviewEmpty = makeSnapshot({ 'demo-w': 'working', 'demo-d': 'done' }, ++rev)
+        await h.push(reviewEmpty)
+        await h.clickMode('worklog')
+        await h.clickMode('review')
+        h.assertParkedOn(parked, reviewEmpty, 'back with an empty review bucket')
+        assert.deepEqual(h.persistedTabWrites(), parked === 'review' ? [] : [parked], 'mode switches must not write the tab preference')
+      })
+    })
+  }
+
+  for (const parked of BUCKETS) {
+    test(`plugin restart restores the persisted ${parked} tab instead of picking a "smart" one`, async () => {
+      const storage = new Map<string, unknown>()
+      // Session 1: the user picks a tab by hand.
+      const live = makeSnapshot(SPREAD, 1)
+      await withPanel({ storage, initial: live }, async (h) => {
+        if (parked === 'review') await h.clickTab('working') // clicking the already-active default tab is a no-op
+        await h.clickTab(parked)
+        assert.equal(storage.get(ACTIVE_TAB_PREF_KEY), parked)
+      })
+
+      // Session 2 (restart): the parked bucket is EMPTY and another bucket is busy — the old smart pick would jump.
+      const busyElsewhere = BUCKETS.filter((b) => b !== parked)[0]
+      const restarted = makeSnapshot({ 'demo-x': busyElsewhere, 'demo-y': busyElsewhere }, 10)
+      storage.set(VIEW_CACHE_KEY, restarted)
+      await withPanel({ storage, initial: restarted }, async (h) => {
+        h.assertParkedOn(parked, restarted, 'after restart (cache + live fetch)')
+        await h.push(makeSnapshot({ 'demo-x': 'review', 'demo-z': 'working' }, 11))
+        h.assertParkedOn(parked, makeSnapshot({ 'demo-x': 'review', 'demo-z': 'working' }, 11), 'after first live push')
+        assert.deepEqual(h.persistedTabWrites(), [], 'restoring must not rewrite the preference')
+      })
+
+      // Session 3: restart again with no cached snapshot at all, the live board only arrives later.
+      storage.delete(VIEW_CACHE_KEY)
+      await withPanel({ storage, initial: restarted }, async (h) => {
+        h.assertParkedOn(parked, restarted, 'second restart without view cache')
+      })
+      assert.equal(storage.get(ACTIVE_TAB_PREF_KEY), parked)
+    })
+  }
+
+  test('a missing or corrupted persisted tab falls back to 待审, never to a smart pick based on counts', async () => {
+    for (const raw of [undefined, null, '', 'all', 'worklog', 42, { tab: 'done' }]) {
+      const storage = new Map<string, unknown>()
+      if (raw !== undefined) storage.set(ACTIVE_TAB_PREF_KEY, raw)
+      const snap = makeSnapshot({ 'demo-w': 'working', 'demo-d': 'done' }, 1)
+      storage.set(VIEW_CACHE_KEY, snap)
+      await withPanel({ storage, initial: snap }, async (h) => {
+        h.assertParkedOn('review', snap, `persisted=${JSON.stringify(raw)}`)
+        assert.deepEqual(h.persistedTabWrites(), [])
+      })
+    }
+  })
+
+  test('a manual click made while the persisted tab is still loading is not overwritten by the late restore', async () => {
+    const storage = new Map<string, unknown>([[ACTIVE_TAB_PREF_KEY, 'done']])
+    const snap = makeSnapshot(SPREAD, 1)
+    storage.set(VIEW_CACHE_KEY, snap)
+    const gate = defer<void>()
+    const h = new PanelHarness({ storage, initial: snap, holdTabRead: gate.promise })
+    try {
+      const booting = h.boot()
+      for (let i = 0; i < 200 && !h.tabBtns[0].listeners.has('click'); i += 1) await new Promise<void>((r) => setTimeout(r, 5))
+      assert.ok(h.tabBtns[0].listeners.has('click'), 'panel module must have mounted')
+      await h.clickTab('snoozed')
+      gate.resolve()
+      await booting
+      await h.settle()
+      h.assertParkedOn('snoozed', snap, 'late restore must lose to the click')
+      assert.equal(storage.get(ACTIVE_TAB_PREF_KEY), 'snoozed')
+    } finally {
+      h.dispose()
+    }
+  })
+})
