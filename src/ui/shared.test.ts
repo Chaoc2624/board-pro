@@ -81,7 +81,7 @@ describe('ui/shared helpers', () => {
 
   test('renderSimpleMarkdown formats ordered/nested lists, local file link pills without raw paths, safe http links, and recommended badges', () => {
     const sample = [
-      '已完成 `analytics-pipeline` 源码调研（[调研报告](/Users/alice/workspace/reports/analytics-arch-audit-report.md)），参考 [官方文档](https://example.com/docs) 与 [恶意链接](javascript:alert(1))。',
+      '已完成 `analytics-pipeline` 源码调研（[调研报告](/srv/demo/workspace/reports/analytics-arch-audit-report.md)），参考 [官方文档](https://example.com/docs) 与 [恶意链接](javascript:alert(1))。',
       '',
       '核心事实：',
       '1. `acme-board` 线上已统一为 **TanStack Start** + `better-sqlite3`。',
@@ -101,7 +101,7 @@ describe('ui/shared helpers', () => {
     assert.ok(html.includes('class="md-file-link"'))
     assert.ok(html.includes('>调研报告</button>'))
     assert.ok(!html.includes('>[调研报告]'))
-    assert.ok(html.includes('data-copy-path="/Users/alice/workspace/reports/analytics-arch-audit-report.md"'))
+    assert.ok(html.includes('data-copy-path="/srv/demo/workspace/reports/analytics-arch-audit-report.md"'))
     // Safe external link allowed; javascript: link stripped to harmless text.
     assert.ok(html.includes('href="https://example.com/docs"'))
     assert.ok(!html.includes('javascript:alert'))
@@ -110,7 +110,7 @@ describe('ui/shared helpers', () => {
     // Collapsed preview strips raw Markdown link targets and inline code backticks cleanly.
     const collapsed = compactMarkdownPreview(sample, 100)
     assert.ok(collapsed.includes('调研报告'))
-    assert.ok(!collapsed.includes('/Users/alice/'))
+    assert.ok(!collapsed.includes('/srv/demo/'))
     assert.ok(!collapsed.includes('[调研报告]'))
     assert.ok(!collapsed.includes('`'))
   })
@@ -532,7 +532,7 @@ describe('ui/shared helpers', () => {
     const subtaskPeriods = tiers.map((tier) => resolveWorkingAnimationPeriodMs(tier, true))
 
     assert.deepEqual(parentPeriods, [1600, 2200, 2800, 3600])
-    assert.deepEqual(subtaskPeriods, [1800, 2800, 4200, 6500])
+    assert.deepEqual(subtaskPeriods, [5400, 8400, 12600, 19500])
 
     for (let i = 1; i < tiers.length; i += 1) {
       assert.ok(parentPeriods[i] > parentPeriods[i - 1], `parent dot pulse period must slow with age: ${tiers[i - 1]} -> ${tiers[i]}`)
@@ -541,9 +541,9 @@ describe('ui/shared helpers', () => {
 
     // Invalid/missing tier falls back safely to normal
     assert.equal(resolveWorkingAnimationPeriodMs(undefined, false), 1600)
-    assert.equal(resolveWorkingAnimationPeriodMs(null, true), 1800)
+    assert.equal(resolveWorkingAnimationPeriodMs(null, true), 5400)
     assert.equal(resolveWorkingAnimationPeriodMs('unknown', false), 1600)
-    assert.equal(resolveWorkingAnimationPeriodMs('', true), 1800)
+    assert.equal(resolveWorkingAnimationPeriodMs('', true), 5400)
   })
 
   test('Plan B running heat & subtask shimmer invariants: quiet parent dot/timer heat without orbiting marquee, subtask neutral-border sheen, zero left accent bars', () => {
@@ -623,16 +623,47 @@ describe('ui/shared helpers', () => {
     assert.ok(beamSection.includes('.card.is-subtask.is-running-beam::before'))
     assert.ok(beamSection.includes('subtask-sheen-sweep'))
     assert.ok(cssSrc.includes('@keyframes subtask-sheen-sweep'))
-    // Seamless conveyor: strip is 200% wide, tiles one band per card width (50%), and the sweep moves exactly one tile (50%).
-    const sheenBlock = beamSection.slice(beamSection.indexOf('.card.is-subtask.is-running-beam::before'))
-    assert.ok(/left:\s*-100%;/.test(sheenBlock) && /width:\s*200%;/.test(sheenBlock))
-    assert.ok(/background-size:\s*50% 100%;/.test(sheenBlock) && /background-repeat:\s*repeat-x;/.test(sheenBlock))
-    assert.ok(cssSrc.includes('0% { transform: translate3d(0, 0, 0); }'))
-    assert.ok(cssSrc.includes('100% { transform: translate3d(50%, 0, 0); }'))
-    assert.ok(sheenBlock.includes('calc(var(--sheen-period) / 2)'), 'loop duration must divide --sheen-period for the wall-clock phase lock')
-    assert.equal(cssSrc.includes('translate3d(-115%, 0, 0)'), false)
+    // Single-band sweep + rest: inset: 0 single sheen band, sweeps completely off-card before resting outside for >= 60% of the period.
+    const sheenBlockStart = beamSection.indexOf('.card.is-subtask.is-running-beam::before')
+    const sheenBlockEnd = beamSection.indexOf('}', sheenBlockStart)
+    const sheenBlock = beamSection.slice(sheenBlockStart, sheenBlockEnd + 1)
+    assert.ok(/inset:\s*0;/.test(sheenBlock), 'single-band sheen should use inset: 0')
+    assert.equal(/width:\s*200%;/.test(sheenBlock), false, 'single-band sheen must not use 200% conveyor strip')
+    assert.equal(/left:\s*-100%;/.test(sheenBlock), false, 'single-band sheen must not offset left: -100%')
+    assert.equal(/background-size:\s*50% 100%;/.test(sheenBlock), false, 'single-band sheen must not tile 50% bands')
+    assert.equal(/background-repeat:\s*repeat-x;/.test(sheenBlock), false, 'single-band sheen must not repeat-x')
+    assert.ok(sheenBlock.includes('110deg'), 'sheen must keep 110deg diagonal angle')
+    assert.ok(
+      /animation:\s*subtask-sheen-sweep\s+var\(--sheen-period\)\s+linear\s+var\(--beam-delay,\s*0ms\)\s+infinite;/.test(sheenBlock),
+      'loop duration must match --sheen-period 1:1 for syncWorkingBeamPhase wall-clock phase lock'
+    )
+    assert.equal(sheenBlock.includes('calc(var(--sheen-period) / 2)'), false)
+
+    const keyframesStart = cssSrc.indexOf('@keyframes subtask-sheen-sweep')
+    assert.ok(keyframesStart >= 0, 'expected @keyframes subtask-sheen-sweep block')
+    const keyframesEnd = cssSrc.indexOf('\n}', keyframesStart)
+    assert.ok(keyframesEnd > keyframesStart, 'expected closing brace for @keyframes subtask-sheen-sweep')
+    const keyframesBody = cssSrc.slice(keyframesStart, keyframesEnd + 2)
+    const stopMatches = Array.from(
+      keyframesBody.matchAll(/([0-9.]+)%\s*\{\s*transform:\s*translate3d\(\s*(-?[0-9.]+)%\s*,\s*0\s*,\s*0\s*\)\s*;\s*\}/g),
+      (m) => ({ pct: Number(m[1]), tx: Number(m[2]) })
+    )
+    assert.equal(stopMatches.length, 3, 'expected 3 keyframe stops: start off-left, end sweep off-right, hold rest off-right')
+    const [startStop, sweepEndStop, holdEndStop] = stopMatches
+    assert.equal(startStop.pct, 0)
+    assert.ok(startStop.tx <= -100, `start stop must be completely off the left edge (got ${startStop.tx}%)`)
+    assert.ok(
+      sweepEndStop.pct >= 20 && sweepEndStop.pct <= 36,
+      `sweep segment should leave a ~2x-3x rest window (got sweep end ${sweepEndStop.pct}%)`
+    )
+    assert.ok(sweepEndStop.tx >= 100, `sweep end must be completely off the right edge (got ${sweepEndStop.tx}%)`)
+    assert.equal(holdEndStop.pct, 100)
+    assert.equal(holdEndStop.tx, sweepEndStop.tx, 'rest segment must hold stationary off the right edge until cycle end')
+
     assert.ok(beamSection.includes('.card.is-subtask.is-running-beam:not(.is-current)'))
     assert.ok(beamSection.includes('border-color: var(--border);'))
+    assert.ok(beamSection.includes('@media (prefers-reduced-motion: reduce)'))
+    assert.ok(beamSection.includes('.card.is-subtask.is-running-beam::before { animation: none; opacity: 0; }'))
   })
 
   test('unread review tab tiered borderless feathered strobe invariants: zero border/box-shadow/rect fill, green-slow 2.4s breathe vs red-fast 0.34s burst, reduced-motion fallback, panel wiring', () => {

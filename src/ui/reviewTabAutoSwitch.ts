@@ -1,7 +1,37 @@
-// Pure decision helpers for automatically returning from an emptied Review tab to Working.
+// Pure decision helpers for Review sidebar tab persistence and incremental list-row identity.
 import type { ReviewBucket, ReviewCard } from '../protocol'
 
 export type ReviewSidebarMode = 'review' | 'worklog' | 'todos'
+
+/** Persisted storage key remembering the user's last manually selected Review bucket tab. */
+export const ACTIVE_TAB_PREF_KEY = 'board-active-tab-v1'
+
+const VALID_REVIEW_BUCKETS = new Set<ReviewBucket>(['review', 'working', 'snoozed', 'done'])
+
+/** Validates a persisted tab preference loaded from `orca.storage`. */
+export function normalizeSavedReviewTab(raw: unknown): ReviewBucket | null {
+  if (typeof raw !== 'string') return null
+  return VALID_REVIEW_BUCKETS.has(raw as ReviewBucket) ? (raw as ReviewBucket) : null
+}
+
+export interface CardRowElementLike {
+  dataset?: { cardId?: string }
+  querySelector?: (selector: string) => { dataset?: { cardId?: string } } | null
+}
+
+/**
+ * Extracts the card ID from a direct child row inside `#review-list`:
+ * - Top-level `<article data-card-id="...">` rows (standard cards)
+ * - Wrapper `<div class="subtask-row">...<article data-card-id="...">` rows (working subtasks)
+ * Returning the stable card ID allows incremental DOM reuse without tearing down subtask rows on every poll.
+ */
+export function resolveCardListRowId(el: CardRowElementLike | null | undefined): string | null {
+  if (!el) return null
+  const direct = el.dataset?.cardId?.trim()
+  if (direct) return direct
+  const nested = el.querySelector?.('article[data-card-id]')?.dataset?.cardId?.trim()
+  return nested || null
+}
 
 /** Actions performed on the Review tab that consume or dismiss pending review items. */
 export const REVIEW_CONSUMING_ACTIONS = new Set<string>([
@@ -33,17 +63,11 @@ export interface AutoSwitchFromEmptyReviewInput {
 }
 
 /**
- * Returns true when the sidebar should silently switch from the emptied Review tab
- * back to the Working tab without overriding manual visits to an already-empty Review tab.
+ * Auto-switching tabs is permanently disabled: the user's current Review bucket tab
+ * must never jump automatically to Working or Done on background polls, reloads, or empty states.
  */
-export function shouldAutoSwitchFromEmptyReview(input: AutoSwitchFromEmptyReviewInput): boolean {
-  if (input.activeMode !== 'review' || input.activeTab !== 'review') return false
-  if (input.searchQuery.trim() !== '') return false
-  if (input.workspaceFilterChanged) return false
-  if (input.nextReviewCount !== 0 || input.workingCount <= 0) return false
-
-  const becameEmpty = typeof input.prevReviewCount === 'number' && input.prevReviewCount > 0
-  return becameEmpty || Boolean(input.justConsumedReviewAction)
+export function shouldAutoSwitchFromEmptyReview(_input: AutoSwitchFromEmptyReviewInput): boolean {
+  return false
 }
 
 export function countReviewAndWorking(cards: readonly Pick<ReviewCard, 'bucket'>[]): {

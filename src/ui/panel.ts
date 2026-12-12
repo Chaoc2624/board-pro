@@ -50,15 +50,23 @@ import {
 } from './shared'
 import {
   createCardPointerGestureTracker,
+  renderDoneCardFooter,
+  renderDoneHeaderActions,
   renderNeedsYouCardFooter,
   renderReviewCardActionRow,
+  renderSnoozedCardActionRow,
   resolveCardOpenIdOnKeydown
 } from './cardOpenInteraction'
 import {
+  createOptimisticFocus,
   isCurrentCardOpenBlocked,
+  OPTIMISTIC_FOCUS_WINDOW_MS,
+  reconcileOptimisticFocus,
   renderCardOpenButton,
   renderWorkingCardOpenAttrs,
-  resolveCurrentBoardCardId
+  resolveCardOpenToast,
+  resolveCurrentBoardCardId,
+  type OptimisticFocusState
 } from './currentOpenGuard'
 import {
   applyOptions as applySwitcherOptions,
@@ -86,9 +94,10 @@ import {
   type SwitcherState
 } from './resumeSwitcher'
 import {
-  countReviewAndWorking,
+  ACTIVE_TAB_PREF_KEY,
   isReviewConsumingAction,
-  shouldAutoSwitchFromEmptyReview
+  normalizeSavedReviewTab,
+  resolveCardListRowId
 } from './reviewTabAutoSwitch'
 import {
   isTaskStepsDefaultOpen,
@@ -140,7 +149,9 @@ let workspaceFilter = '__all__'
 let searchQuery = ''
 let doneLimit = DONE_PAGE_SIZE
 let showingArchivedDone = false
-let localFocusedCardId: string | null = null
+let optimisticFocus: OptimisticFocusState | null = null
+let optimisticFocusTimer: number | null = null
+let openCardRequestSeq = 0
 
 let board: BoardSnapshot | null = null
 let worklog: WorklogSnapshot | null = null
@@ -158,12 +169,7 @@ let taskStepsOpenOverride = new Map<string, boolean>()
 let collapsedContextIds = new Set<string>()
 let expandedWlChildrenIds = new Set<string>()
 let collapsedWorkingParentIds = new Set<string>()
-let lastWorkingRenderSig = ''
 let userPickedTabManually = false
-let initialTabResolved = false
-let lastReviewCount: number | null = null
-let lastReviewCountScopeKey: string | null = null
-let pendingReviewConsume = false
 let detailCache = new Map<string, { hash: string; text: string; loading?: boolean }>()
 let openReplyCardId: string | null = null
 let replyDrafts = new Map<string, string>()
@@ -172,6 +178,9 @@ let isImeComposing = false
 let deferredReviewRender = false
 const cardRenderHtmlCache = new WeakMap<HTMLElement, string>()
 let lastReviewSubbarHtml = ''
+let lastListSubbarHtml = ''
+let lastListTailHtml = ''
+let lastStaticListHtml = ''
 let openDispatchTodoId: string | null = null
 let dispatchSelections = new Map<string, { workspaceId: string; agent: string }>()
 let toasts: ToastItem[] = []
@@ -307,12 +316,6 @@ function getFilteredArchivedCards(): ReviewCard[] {
   if (!board?.archivedCards?.length) return []
   const q = searchQuery.trim().toLowerCase()
   return board.archivedCards.filter((c) => matchesCardFilter(c, q))
-}
-
-function syncObservedReviewCount(filtered: readonly ReviewCard[]): void {
-  const { reviewCount } = countReviewAndWorking(filtered)
-  lastReviewCount = reviewCount
-  lastReviewCountScopeKey = workspaceFilter
 }
 
 function syncWorkspaceSelect(): void {
@@ -586,6 +589,95 @@ function syncReviewListDom(
     if (ta !== document.activeElement) {
       autoResizeTextarea(ta)
     }
+  }
+}
+
+/**
+ * Incrementally patches `working` / `snoozed` / `done` card lists by `data-card-id`
+ * so clicks, focus changes, and background polls never tear down unchanged card DOM nodes.
+ */
+function syncCardListDom(
+  subbarHtml: string,
+  cards: readonly ReviewCard[],
+  renderCard: (card: ReviewCard, index: number) => string,
+  tailHtml = '',
+  onCardInserted?: (el: HTMLElement) => void
+): void {
+  lastStaticListHtml = ''
+  let existingSubbar: HTMLElement | null = null
+  let existingTail: HTMLElement | null = null
+  const existingCards = new Map<string, HTMLElement>()
+  for (const child of Array.from(reviewListEl.children) as HTMLElement[]) {
+    if (child.classList.contains('subbar') && !existingSubbar) {
+      existingSubbar = child
+    } else if (child.dataset.action === 'load-more-done' && !existingTail) {
+      existingTail = child
+    } else {
+      const rowCardId = resolveCardListRowId(child)
+      if (rowCardId) {
+        existingCards.set(rowCardId, child)
+      }
+    }
+  }
+
+  let subbarNode: HTMLElement
+  if (existingSubbar && lastListSubbarHtml === subbarHtml) {
+    subbarNode = existingSubbar
+  } else {
+    subbarNode = parseSingleHtmlElement(subbarHtml)
+    lastListSubbarHtml = subbarHtml
+  }
+
+  const desiredNodes: HTMLElement[] = [subbarNode]
+  const keepSet = new Set<HTMLElement>([subbarNode])
+  const insertedCards: HTMLElement[] = []
+
+  for (let i = 0; i < cards.length; i += 1) {
+    const card = cards[i]
+    const nextHtml = renderCard(card, i)
+    const existingEl = existingCards.get(card.id)
+    if (existingEl && cardRenderHtmlCache.get(existingEl) === nextHtml) {
+      desiredNodes.push(existingEl)
+      keepSet.add(existingEl)
+      continue
+    }
+    const freshEl = parseSingleHtmlElement(nextHtml)
+    cardRenderHtmlCache.set(freshEl, nextHtml)
+    desiredNodes.push(freshEl)
+    keepSet.add(freshEl)
+    insertedCards.push(freshEl)
+  }
+
+  if (tailHtml) {
+    let tailNode: HTMLElement
+    if (existingTail && lastListTailHtml === tailHtml) {
+      tailNode = existingTail
+    } else {
+      tailNode = parseSingleHtmlElement(tailHtml)
+      lastListTailHtml = tailHtml
+    }
+    desiredNodes.push(tailNode)
+    keepSet.add(tailNode)
+  } else {
+    lastListTailHtml = ''
+  }
+
+  for (const child of Array.from(reviewListEl.children) as HTMLElement[]) {
+    if (!keepSet.has(child)) {
+      reviewListEl.removeChild(child)
+    }
+  }
+
+  for (let i = 0; i < desiredNodes.length; i += 1) {
+    const node = desiredNodes[i]
+    const currentAtIdx = reviewListEl.children[i] as HTMLElement | undefined
+    if (currentAtIdx !== node) {
+      reviewListEl.insertBefore(node, currentAtIdx ?? null)
+    }
+  }
+
+  if (onCardInserted && insertedCards.length > 0) {
+    for (const el of insertedCards) onCardInserted(el)
   }
 }
 
@@ -1121,21 +1213,6 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
     </article>`
 }
 
-function pickSmartReviewTab(cards: readonly ReviewCard[]): ReviewBucket {
-  let review = 0
-  let working = 0
-  let done = 0
-  for (const c of cards) {
-    if (c.bucket === 'review') review += 1
-    else if (c.bucket === 'working') working += 1
-    else if (c.bucket === 'done') done += 1
-  }
-  if (review > 0) return 'review'
-  if (working > 0) return 'working'
-  if (done > 0) return 'done'
-  return 'review'
-}
-
 function renderWorkingCard(
   card: ReviewCard,
   currentId: string | null,
@@ -1237,9 +1314,9 @@ function renderSnoozedCard(card: ReviewCard, currentId: string | null): string {
   const busy = busyIds.has(card.id)
   const promptText = cleanCardPrompt(card.promptPreview)
   const previewBlock = renderReplyPreviewBlock(card, compact)
-  const classes = ['card', 'is-snoozed']
+  const classes = isCurrent ? ['card', 'is-snoozed'] : ['card', 'is-snoozed', 'is-clickable']
   if (compact) classes.push('compact')
-  if (isCurrent) classes.push('is-current')
+  if (busy) classes.push('is-busy')
 
   const snoozeDesc =
     card.snooze?.mode === 'until_time' && card.snooze.untilAt
@@ -1247,12 +1324,11 @@ function renderSnoozedCard(card: ReviewCard, currentId: string | null): string {
       : '有新回复时自动唤醒'
 
   return `
-    <article class="${classes.join(' ')}" data-card-id="${esc(card.id)}">
+    <article class="${classes.join(' ')}" data-card-id="${esc(card.id)}"${renderWorkingCardOpenAttrs(card.id, isCurrent)}>
       <div class="card-head">
         ${renderCardTitleEl(card, card.updatedAt)}
         <div class="card-tags">
           ${renderInterruptionBadge(card)}
-          ${isCurrent ? `<span class="badge badge-success"><i class="dot"></i>当前</span>` : ''}
           <span class="badge badge-neutral">暂缓</span>
         </div>
       </div>
@@ -1264,16 +1340,7 @@ function renderSnoozedCard(card: ReviewCard, currentId: string | null): string {
       ${!compact && promptText ? `<div class="card-prompt">问：${esc(compactSnippet(promptText, 76))}</div>` : ''}
       ${previewBlock}
       ${renderHandoffLine(card)}
-      ${withResumeSwitcher(
-        card,
-        `<div class="btn-row">
-        <div class="btn-grid ${card.interruption ? 'cols-3' : 'cols-2'}">
-          ${card.interruption ? renderResumeButton(card, busy) : ''}
-          <button class="btn" type="button" data-action="unsnooze" data-id="${esc(card.id)}" ${busy ? 'disabled' : ''}>唤醒</button>
-          ${renderCardOpenButton(card.id, '查看', { isCurrent, busy })}
-        </div>
-      </div>`
-      )}
+      ${renderSnoozedCardActionRow(card, { busy })}
     </article>`
 }
 
@@ -1284,35 +1351,22 @@ function renderDoneCard(card: ReviewCard, currentId: string | null): string {
   const busy = busyIds.has(card.id)
   const promptText = cleanCardPrompt(card.promptPreview)
   const previewBlock = renderReplyPreviewBlock(card, compact)
-  const classes = ['card']
+  const classes = isCurrent ? ['card'] : ['card', 'is-clickable']
   if (compact) classes.push('compact')
-  if (isCurrent) classes.push('is-current')
-  const actionRow = isTurnSnap
-    ? `<div class="btn-row">
-        <div class="btn-grid cols-2">
-          ${renderCardOpenButton(card.id, '查看', { isCurrent: false, busy })}
-          <button class="btn" type="button" data-action="archive" data-id="${esc(card.id)}" title="完成并归档此旧回合快照" ${busy ? 'disabled' : ''}>完成</button>
-        </div>
-      </div>`
-    : withResumeSwitcher(
-        card,
-        `<div class="btn-row">
-        <div class="btn-grid ${card.interruption ? 'cols-3' : 'cols-2'}">
-          ${card.interruption ? renderResumeButton(card, busy) : ''}
-          ${renderCardOpenButton(card.id, '查看', { isCurrent, busy })}
-          <button class="btn" type="button" data-action="reopen" data-id="${esc(card.id)}" ${busy ? 'disabled' : ''}>${card.interruption ? '回待审' : '移回待审'}</button>
-        </div>
-        <button class="btn btn-ghost btn-archive" type="button" data-action="archive" data-id="${esc(card.id)}" title="归档清理，有新消息时自动恢复" ${busy ? 'disabled' : ''}>归档</button>
-      </div>`
-      )
+  if (busy) classes.push('is-busy')
+  const footerHtml = renderDoneCardFooter(card, {
+    busy,
+    resumeButtonHtml: !isTurnSnap && card.interruption ? renderResumeButton(card, busy) : ''
+  })
+  const actionRow = isTurnSnap ? '' : withResumeSwitcher(card, footerHtml)
   return `
-    <article class="${classes.join(' ')}" data-card-id="${esc(card.id)}">
+    <article class="${classes.join(' ')}" data-card-id="${esc(card.id)}"${renderWorkingCardOpenAttrs(card.id, isCurrent)}>
       <div class="card-head">
         ${renderCardTitleEl(card, card.completedAt || card.updatedAt)}
         <div class="card-tags">
           ${isTurnSnap ? `<span class="badge badge-neutral">旧回合</span>` : ''}
           ${renderInterruptionBadge(card)}
-          ${isCurrent ? `<span class="badge badge-success"><i class="dot"></i>当前</span>` : ''}
+          ${renderDoneHeaderActions(card, { busy })}
         </div>
       </div>
       <div class="card-meta">
@@ -1408,8 +1462,10 @@ function refreshLiveWorkingDurations(): void {
 
 function renderReviewView(opts?: { forceCardId?: string }): void {
   if (!board) {
-    lastWorkingRenderSig = ''
     lastReviewSubbarHtml = ''
+    lastListSubbarHtml = ''
+    lastListTailHtml = ''
+    lastStaticListHtml = ''
     reviewListEl.innerHTML = `<div class="empty-state"><div class="empty-title">正在同步工作区会话…</div></div>`
     return
   }
@@ -1417,26 +1473,6 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
   if (switcher && !board.cards.some((c) => c.id === switcher!.cardId)) switcher = null
   syncWorkspaceSelect()
   const filtered = getFilteredCards()
-  const { reviewCount, workingCount } = countReviewAndWorking(filtered)
-  const workspaceFilterChanged = lastReviewCountScopeKey !== null && lastReviewCountScopeKey !== workspaceFilter
-  const consumedReviewAction = pendingReviewConsume
-  pendingReviewConsume = false
-  if (
-    shouldAutoSwitchFromEmptyReview({
-      activeMode,
-      activeTab,
-      searchQuery,
-      prevReviewCount: workspaceFilterChanged ? null : lastReviewCount,
-      nextReviewCount: reviewCount,
-      workingCount,
-      justConsumedReviewAction: consumedReviewAction,
-      workspaceFilterChanged
-    })
-  ) {
-    activeTab = 'working'
-  }
-  lastReviewCount = reviewCount
-  lastReviewCountScopeKey = workspaceFilter
   updateTabOdometers(filtered)
 
   document.querySelectorAll<HTMLButtonElement>('.tab-btn').forEach((btn) => {
@@ -1445,7 +1481,7 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
     btn.setAttribute('aria-selected', String(isAct))
   })
 
-  const currentId = resolveCurrentBoardCardId(board, localFocusedCardId)
+  const currentId = resolveCurrentBoardCardId(board, optimisticFocus)
 
   const baseBucketCards = filtered.filter((c) => c.bucket === activeTab)
   const bucketCards = activeTab === 'review' ? mergeGhostCards(baseBucketCards, switchSuccess) : baseBucketCards
@@ -1458,18 +1494,25 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
       done: { title: '暂无已完成记录', desc: '审查确认完成的对话会归档于此，也可随时移回待审。' }
     }
     const info = emptyMap[activeTab]
-    lastWorkingRenderSig = ''
     lastReviewSubbarHtml = ''
-    reviewListEl.innerHTML = `
+    lastListSubbarHtml = ''
+    lastListTailHtml = ''
+    const emptyHtml = `
       <div class="empty-state">
         <div class="empty-title">${info.title}</div>
         <div class="empty-desc">${info.desc}</div>
       </div>`
+    if (lastStaticListHtml !== emptyHtml) {
+      lastStaticListHtml = emptyHtml
+      reviewListEl.innerHTML = emptyHtml
+    }
     return
   }
 
   if (activeTab === 'review') {
-    lastWorkingRenderSig = ''
+    lastListSubbarHtml = ''
+    lastListTailHtml = ''
+    lastStaticListHtml = ''
     const clearableIds = bucketCards.filter((c) => c.kind !== 'item' && !c.needsDecision).map((c) => c.id)
     const subbar = `
       <div class="subbar">
@@ -1504,8 +1547,11 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
       (c) => !(c.parentSessionId && workingIds.has(c.parentSessionId) && collapsedWorkingParentIds.has(c.parentSessionId))
     )
 
-    const cardsHtml = visibleWorking
-      .map((card, idx) => {
+    const nowPerf = performance.now()
+    syncCardListDom(
+      subbar,
+      visibleWorking,
+      (card, idx) => {
         const isChildInWorking = Boolean(card.parentSessionId && workingIds.has(card.parentSessionId))
         let glyph: '├' | '└' | null = null
         if (isChildInWorking) {
@@ -1514,31 +1560,28 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
           glyph = nextSameParent ? '├' : '└'
         }
         return renderWorkingCard(card, currentId, glyph, childCountByParent.get(card.id) ?? 0)
-      })
-      .join('')
-    const nextWorkingHtml = subbar + cardsHtml
-    if (nextWorkingHtml !== lastWorkingRenderSig) {
-      lastWorkingRenderSig = nextWorkingHtml
-      reviewListEl.innerHTML = nextWorkingHtml
-      // Lock active parent dot pulses & subtask sheen sweeps to the monotonic wall clock so DOM rebuilds stay phase-continuous.
-      const nowPerf = performance.now()
-      reviewListEl.querySelectorAll<HTMLElement>('.card.is-running-beam').forEach((el) => {
-        syncWorkingBeamPhase(el, nowPerf)
-      })
-    }
+      },
+      '',
+      (el) => {
+        const beamEl = el.classList.contains('is-running-beam')
+          ? el
+          : el.querySelector<HTMLElement>('.card.is-running-beam')
+        if (beamEl) {
+          syncWorkingBeamPhase(beamEl, nowPerf)
+        }
+      }
+    )
     refreshLiveWorkingDurations()
     return
   }
 
   if (activeTab === 'snoozed') {
-    lastWorkingRenderSig = ''
     lastReviewSubbarHtml = ''
     const subbar = `<div class="subbar"><span>共 ${bucketCards.length} 条已暂缓</span></div>`
-    reviewListEl.innerHTML = subbar + bucketCards.map((c) => renderSnoozedCard(c, currentId)).join('')
+    syncCardListDom(subbar, bucketCards, (c) => renderSnoozedCard(c, currentId))
     return
   }
 
-  lastWorkingRenderSig = ''
   lastReviewSubbarHtml = ''
   const archivedCount = filteredArchived.length
   const archiveIcon = `<svg class="subbar-toggle-ico" viewBox="0 0 14 14" aria-hidden="true"><path d="M2 3.2h10v2.2H2zM3 5.4v5.6a.8.8 0 0 0 .8.8h6.4a.8.8 0 0 0 .8-.8V5.4M5.6 7.8h2.8" /></svg>`
@@ -1547,12 +1590,18 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
     : `<button class="subbar-toggle${archivedCount === 0 ? ' is-muted' : ''}" type="button" data-action="toggle-archived" aria-pressed="false" title="查看已归档对话">${archiveIcon}<span>已归档 <span class="subbar-toggle-num">${archivedCount}</span></span></button>`
 
   if (showingArchivedDone) {
+    lastListSubbarHtml = ''
+    lastListTailHtml = ''
     const subbar = `
       <div class="subbar">
         <span>共 ${archivedCount} 条已归档</span>
         ${archivedToggleBtn}
       </div>`
-    reviewListEl.innerHTML = subbar + renderArchivedCardsList(filteredArchived, currentId)
+    const archivedHtml = subbar + renderArchivedCardsList(filteredArchived, currentId)
+    if (lastStaticListHtml !== archivedHtml) {
+      lastStaticListHtml = archivedHtml
+      reviewListEl.innerHTML = archivedHtml
+    }
     return
   }
 
@@ -1562,16 +1611,22 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
       ${archivedToggleBtn}
     </div>`
   if (bucketCards.length === 0) {
+    lastListSubbarHtml = ''
+    lastListTailHtml = ''
     const desc =
       archivedCount > 0
         ? `当前已完成列表已清空，可在右上角点击「已归档 ${archivedCount}」查看或还原。`
         : '审查确认完成的对话会归档于此，也可随时移回待审。'
-    reviewListEl.innerHTML =
+    const doneEmptyHtml =
       subbar +
       `<div class="empty-state">
         <div class="empty-title">暂无已完成记录</div>
         <div class="empty-desc">${desc}</div>
       </div>`
+    if (lastStaticListHtml !== doneEmptyHtml) {
+      lastStaticListHtml = doneEmptyHtml
+      reviewListEl.innerHTML = doneEmptyHtml
+    }
     return
   }
   const visibleDone = bucketCards.slice(0, doneLimit)
@@ -1579,7 +1634,7 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
   const moreBtn = hasMore
     ? `<button class="btn" type="button" data-action="load-more-done">加载更多（剩余 ${bucketCards.length - visibleDone.length} 条）</button>`
     : ''
-  reviewListEl.innerHTML = subbar + visibleDone.map((c) => renderDoneCard(c, currentId)).join('') + moreBtn
+  syncCardListDom(subbar, visibleDone, (c) => renderDoneCard(c, currentId), moreBtn)
 }
 
 // --- Worklog Mini View ---
@@ -1848,34 +1903,114 @@ async function openHub(preferredView: 'worklog' | 'summary' | 'todos', summaryRa
   }
 }
 
-function rememberLocalFocusedCard(openId: string): void {
+function clearOptimisticFocus(): void {
+  optimisticFocus = null
+  if (optimisticFocusTimer !== null) {
+    window.clearTimeout(optimisticFocusTimer)
+    optimisticFocusTimer = null
+  }
+}
+
+function setOptimisticFocus(openId: string): void {
+  let targetId = openId
   if (openId.startsWith('turn:')) {
     const snapCard =
       board?.cards.find((c) => c.id === openId) ?? board?.archivedCards?.find((c) => c.id === openId)
-    if (snapCard?.sourceSessionId) {
-      localFocusedCardId = snapCard.sourceSessionId
-    }
-    return
+    if (!snapCard?.sourceSessionId) return
+    targetId = snapCard.sourceSessionId
   }
-  localFocusedCardId = openId
+  const next = createOptimisticFocus(targetId, Date.now(), OPTIMISTIC_FOCUS_WINDOW_MS)
+  if (!next) return
+  optimisticFocus = next
+  if (optimisticFocusTimer !== null) {
+    window.clearTimeout(optimisticFocusTimer)
+  }
+  const expectedExpiresAt = next.expiresAt
+  optimisticFocusTimer = window.setTimeout(() => {
+    optimisticFocusTimer = null
+    if (optimisticFocus && optimisticFocus.expiresAt === expectedExpiresAt) {
+      optimisticFocus = null
+      if (activeMode === 'review') renderReviewView()
+    }
+  }, OPTIMISTIC_FOCUS_WINDOW_MS + 20)
+}
+
+function syncOptimisticFocusFromSnapshot(next: BoardSnapshot): void {
+  const reconciled = reconcileOptimisticFocus(optimisticFocus, next, Date.now())
+  if (!reconciled) {
+    clearOptimisticFocus()
+  } else {
+    optimisticFocus = reconciled
+  }
+}
+
+async function openCardFromPanel(
+  openId: string,
+  requestFn: () => Promise<{ ok: boolean; message?: string; snapshot?: BoardSnapshot; locateFallback?: TurnLocateFallback }>
+): Promise<void> {
+  const seq = ++openCardRequestSeq
+  setOptimisticFocus(openId)
+  renderReviewView()
+  try {
+    const res = await requestFn()
+    if (seq !== openCardRequestSeq) return
+    if (res.snapshot) {
+      board = res.snapshot
+      syncOptimisticFocusFromSnapshot(res.snapshot)
+    }
+    if (!res.ok) {
+      clearOptimisticFocus()
+      const toast = resolveCardOpenToast(res)
+      if (toast) {
+        pushToast(toast.text, { tone: toast.tone, replaceId: toast.replaceId, ttlMs: 3600 })
+      }
+    } else if (res.locateFallback) {
+      const fb = res.locateFallback
+      const copyText = fb.copyText?.trim() || ''
+      pushToast(fb.message, {
+        tone: 'warning',
+        ttlMs: 12000,
+        replaceId: 'turn-locate-fallback',
+        ...(copyText
+          ? {
+              actionLabel: '复制关键词',
+              onAction: () => {
+                void copyTextToClipboard(copyText).then((copied) => {
+                  pushToast(copied ? '已复制定位关键词' : '复制失败，请手动复制', {
+                    tone: copied ? 'success' : 'warning',
+                    ttlMs: 2200,
+                    replaceId: 'turn-locate-copy'
+                  })
+                })
+              }
+            }
+          : {})
+      })
+    }
+    renderReviewView()
+  } catch (err) {
+    if (seq !== openCardRequestSeq) return
+    clearOptimisticFocus()
+    const toast = resolveCardOpenToast({ ok: false, message: (err as Error).message || '切换会话失败' })
+    if (toast) {
+      pushToast(toast.text, { tone: toast.tone, replaceId: toast.replaceId, ttlMs: 3600 })
+    }
+    renderReviewView()
+  }
 }
 
 async function runCardAction(
   cardId: string,
   fn: () => Promise<{ ok: boolean; message?: string; snapshot?: BoardSnapshot; locateFallback?: TurnLocateFallback }>,
   successToast?: string,
-  options?: { consumeReviewAction?: boolean }
+  _options?: { consumeReviewAction?: boolean }
 ): Promise<void> {
   if (busyIds.has(cardId)) return
-  const startedOnReviewTab = activeMode === 'review' && activeTab === 'review'
   busyIds.add(cardId)
   renderReviewView({ forceCardId: cardId })
   try {
     const res = await fn()
     if (res.snapshot) board = res.snapshot
-    if (res.ok && startedOnReviewTab && options?.consumeReviewAction) {
-      pendingReviewConsume = true
-    }
     if (!res.ok) {
       pushToast(res.message || '操作失败', { tone: 'danger' })
     } else if (res.locateFallback) {
@@ -1913,7 +2048,6 @@ async function runCardAction(
 
 async function handleResumeCard(cardId: string): Promise<void> {
   if (busyIds.has(cardId) || resumingIds.has(cardId)) return
-  const startedOnReviewTab = activeMode === 'review' && activeTab === 'review'
   busyIds.add(cardId)
   resumingIds.add(cardId)
   renderReviewView()
@@ -1923,9 +2057,6 @@ async function handleResumeCard(cardId: string): Promise<void> {
     if (!res.ok) {
       pushToast(res.message || '发送继续指令失败', { tone: 'danger' })
     } else {
-      if (startedOnReviewTab && isReviewConsumingAction('resume')) {
-        pendingReviewConsume = true
-      }
       if (openReplyCardId === cardId) openReplyCardId = null
       pushToast(res.message || '已发送继续指令', { tone: 'success' })
     }
@@ -2102,12 +2233,8 @@ async function handleClearNonBlocking(): Promise<void> {
     .map((c) => c.id)
   if (clearable.length === 0) return
 
-  const startedOnReviewTab = activeMode === 'review' && activeTab === 'review'
   const res = await orca.plugin.request('board.clearNonBlocking', { sessionIds: clearable })
   if (res.snapshot) board = res.snapshot
-  if (res.ok && startedOnReviewTab && isReviewConsumingAction('clear-non-blocking')) {
-    pendingReviewConsume = true
-  }
   renderReviewView()
 
   if (!res.ok) {
@@ -2162,13 +2289,6 @@ document.querySelectorAll<HTMLButtonElement>('.mode-btn').forEach((btn) => {
     const next = btn.dataset.mode as SidebarMode
     if (!next || next === activeMode) return
     activeMode = next
-    if (next === 'review' && board) {
-      const filtered = getFilteredCards()
-      const currentBucketCount = filtered.filter((c) => c.bucket === activeTab).length
-      if (currentBucketCount === 0 || activeTab === 'review') {
-        activeTab = pickSmartReviewTab(filtered)
-      }
-    }
     renderActiveMode()
     if (next === 'worklog' && !worklog) void loadWorklog(false)
     if (next === 'todos' && !todos) void loadTodos(false)
@@ -2210,7 +2330,6 @@ searchInput.addEventListener('input', () => {
 
 workspaceSelect.addEventListener('change', () => {
   workspaceFilter = workspaceSelect.value || '__all__'
-  pendingReviewConsume = false
   renderReviewView()
 })
 
@@ -2219,10 +2338,10 @@ document.querySelectorAll<HTMLButtonElement>('.tab-btn').forEach((btn) => {
     const next = btn.dataset.tab as ReviewBucket
     if (!next || next === activeTab) return
     userPickedTabManually = true
-    pendingReviewConsume = false
     activeTab = next
     showingArchivedDone = false
     doneLimit = DONE_PAGE_SIZE
+    void orca.storage.set(ACTIVE_TAB_PREF_KEY, next).catch(() => undefined)
     renderReviewView()
   })
 })
@@ -2371,11 +2490,9 @@ reviewListEl.addEventListener('keydown', (ev) => {
   }
   const keyOpenId = resolveCardOpenIdOnKeydown(ev)
   if (keyOpenId) {
-    if (isCurrentCardOpenBlocked(keyOpenId, board, localFocusedCardId)) return
+    if (isCurrentCardOpenBlocked(keyOpenId, board, optimisticFocus)) return
     ev.preventDefault()
-    rememberLocalFocusedCard(keyOpenId)
-    renderReviewView()
-    void runCardAction(keyOpenId, () => orca.plugin.request('card.open', { id: keyOpenId }), '')
+    void openCardFromPanel(keyOpenId, () => orca.plugin.request('card.open', { id: keyOpenId }))
     return
   }
   if (!(ev.metaKey || ev.ctrlKey) || ev.key !== 'Enter') return
@@ -2511,10 +2628,8 @@ reviewListEl.addEventListener('click', (ev) => {
     const cardEl = (ev.target as HTMLElement).closest<HTMLElement>('[data-card-open]')
     const openId = cardEl?.dataset.cardOpen
     if (openId) {
-      if (isCurrentCardOpenBlocked(openId, board, localFocusedCardId)) return
-      rememberLocalFocusedCard(openId)
-      renderReviewView()
-      void runCardAction(openId, () => orca.plugin.request('card.open', { id: openId }), '')
+      if (isCurrentCardOpenBlocked(openId, board, optimisticFocus)) return
+      void openCardFromPanel(openId, () => orca.plugin.request('card.open', { id: openId }))
     }
     return
   }
@@ -2590,12 +2705,10 @@ reviewListEl.addEventListener('click', (ev) => {
   } else if (action === 'unarchive') {
     void runCardAction(id, () => orca.plugin.request('card.unarchive', { id }), '已还原至已完成')
   } else if (action === 'open') {
-    if (btn.disabled || btn.getAttribute('aria-disabled') === 'true' || isCurrentCardOpenBlocked(id, board, localFocusedCardId)) {
+    if (btn.disabled || btn.getAttribute('aria-disabled') === 'true' || isCurrentCardOpenBlocked(id, board, optimisticFocus)) {
       return
     }
-    rememberLocalFocusedCard(id)
-    renderReviewView()
-    void runCardAction(id, () => orca.plugin.request('card.open', { id }), '')
+    void openCardFromPanel(id, () => orca.plugin.request('card.open', { id }))
   } else if (action === 'toggle-detail') {
     void toggleDetail(id)
   } else if (action === 'toggle-ctx') {
@@ -2872,23 +2985,21 @@ function applyTheme(scheme: 'light' | 'dark'): void {
   document.documentElement.classList.toggle('light', scheme === 'light')
 }
 
-function resolveInitialTabIfNeeded(): void {
-  if (initialTabResolved || userPickedTabManually || !board) return
-  initialTabResolved = true
-  activeTab = pickSmartReviewTab(getFilteredCards())
-}
-
 async function boot(): Promise<void> {
-  // 1. Instant hydration from persisted view cache (~0.5ms).
+  // 1. Restore the user's last manually selected tab and hydrate persisted view cache (~0.5ms).
   try {
-    const cached = (await orca.storage.get(VIEW_CACHE_KEY)) as BoardSnapshot | null
+    const [savedTabRaw, cached] = (await Promise.all([
+      orca.storage.get(ACTIVE_TAB_PREF_KEY).catch(() => null),
+      orca.storage.get(VIEW_CACHE_KEY).catch(() => null)
+    ])) as [unknown, BoardSnapshot | null]
+    const savedTab = normalizeSavedReviewTab(savedTabRaw)
+    if (savedTab && !userPickedTabManually) {
+      activeTab = savedTab
+    }
     if (cached && Array.isArray(cached.cards)) {
       board = cached
       if (cached.settings.workspaceScope === 'focused' && cached.focusedWorkspace) {
         workspaceFilter = cached.focusedWorkspace
-      }
-      if (cached.cards.length > 0) {
-        resolveInitialTabIfNeeded()
       }
       renderActiveMode()
     }
@@ -2901,7 +3012,7 @@ async function boot(): Promise<void> {
 
   orca.plugin.on('board.changed', (next: BoardSnapshot) => {
     board = next
-    resolveInitialTabIfNeeded()
+    syncOptimisticFocusFromSnapshot(next)
     if (next.error) {
       pushToast(next.error, { tone: 'danger', replaceId: 'board-err', ttlMs: 6000 })
     } else {
@@ -2910,9 +3021,7 @@ async function boot(): Promise<void> {
     if (activeMode === 'review') {
       renderReviewView()
     } else {
-      const filtered = getFilteredCards()
-      syncObservedReviewCount(filtered)
-      updateTabOdometers(filtered)
+      updateTabOdometers(getFilteredCards())
     }
   })
 
@@ -2944,10 +3053,10 @@ async function boot(): Promise<void> {
   try {
     const snap = await orca.plugin.request('board.get', { refresh: false })
     board = snap
+    syncOptimisticFocusFromSnapshot(snap)
     if (snap.settings.workspaceScope === 'focused' && snap.focusedWorkspace && workspaceFilter === '__all__') {
       workspaceFilter = snap.focusedWorkspace
     }
-    resolveInitialTabIfNeeded()
     renderActiveMode()
   } catch (err) {
     pushToast(`初始化失败：${(err as Error).message}`, { tone: 'danger' })

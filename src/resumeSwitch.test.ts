@@ -276,8 +276,8 @@ test('extractTaskText strips the dispatch preamble and mail envelopes; buildRela
 // ── worker identity + coordinator handoff ────────────────────────────
 
 test('extractDispatchIdentity / resolveWorkerIdentity read the dispatch preamble and worker-list rows', () => {
-  const preamble = 'Your task ID is: task_3f919170804c\n--task-id task_3f919170804c --dispatch-id ctx_d57e1ac04533'
-  assert.deepEqual(extractDispatchIdentity(preamble), { taskId: 'task_3f919170804c', dispatchId: 'ctx_d57e1ac04533' })
+  const preamble = 'Your task ID is: task_aaaa00000001\n--task-id task_aaaa00000001 --dispatch-id ctx_bbbb00000001'
+  assert.deepEqual(extractDispatchIdentity(preamble), { taskId: 'task_aaaa00000001', dispatchId: 'ctx_bbbb00000001' })
 
   const rows = [
     { dispatchId: 'ctx_old', taskId: 'task_old', terminal: 'structworker_other' },
@@ -292,8 +292,8 @@ test('extractDispatchIdentity / resolveWorkerIdentity read the dispatch preamble
     { taskId: 'task_old', dispatchId: 'ctx_old' }
   )
   assert.deepEqual(resolveWorkerIdentity({ sessionId: 'zzz', rows: [], preambleText: preamble }), {
-    taskId: 'task_3f919170804c',
-    dispatchId: 'ctx_d57e1ac04533'
+    taskId: 'task_aaaa00000001',
+    dispatchId: 'ctx_bbbb00000001'
   })
   assert.equal(resolveWorkerIdentity({ sessionId: 'zzz', rows: [] }), null)
 })

@@ -19,9 +19,14 @@ import { classifyResumeSwitch } from './resumeSwitch'
 import { JsonRecordMapSizer, measureJsonBytes, STORAGE_SAFE_BUDGET_BYTES } from './storageBudget'
 import {
   computeHomeChatTurnFingerprint,
+  extractOwnerPromptText,
   extractSemanticText,
+  isNonOwnerPersistedTurnText,
+  isNonOwnerTurnPrompt,
   isVagueOpeningMessage,
-  stripLegacyStampPrefix
+  stripLeadingSystemHints,
+  stripLegacyStampPrefix,
+  stripMailEnvelopeHeader
 } from './titler'
 
 export interface AckCursor {
@@ -130,6 +135,8 @@ export interface PersistedReviewStore {
   version: 2
   bootstrapped: boolean
   migratedFromLegacyV1?: boolean
+  /** True once historical non-owner CompletedTurnSnapshot / activeTurn entries have been purged on startup. */
+  nonOwnerTurnSnapshotsCleanedV1?: boolean
   records: Record<string, StoredSessionRecord>
   /** Historical completed-turn snapshots from multi-turn chats (capped and age-pruned). */
   turnSnapshots?: Record<string, CompletedTurnSnapshot>
@@ -140,6 +147,8 @@ export type PersistedReviewStoreInput =
   | {
       version: 1 | 2
       bootstrapped: boolean
+      migratedFromLegacyV1?: boolean
+      nonOwnerTurnSnapshotsCleanedV1?: boolean
       records: Record<string, Partial<StoredSessionRecord> & { id: string }>
       turnSnapshots?: Record<string, Partial<CompletedTurnSnapshot>>
     }
@@ -427,6 +436,7 @@ export function normalizeStore(raw: unknown): PersistedReviewStore {
     version?: number
     bootstrapped?: boolean
     migratedFromLegacyV1?: boolean
+    nonOwnerTurnSnapshotsCleanedV1?: boolean
     records?: Record<string, unknown>
     turnSnapshots?: Record<string, unknown>
   }
@@ -449,6 +459,7 @@ export function normalizeStore(raw: unknown): PersistedReviewStore {
     version: 2,
     bootstrapped: Boolean(v.bootstrapped),
     ...(v.migratedFromLegacyV1 ? { migratedFromLegacyV1: true } : {}),
+    ...(v.nonOwnerTurnSnapshotsCleanedV1 ? { nonOwnerTurnSnapshotsCleanedV1: true } : {}),
     records,
     ...(Object.keys(turnSnapshots).length > 0 ? { turnSnapshots } : {})
   }
@@ -506,7 +517,7 @@ function normalizeMailCandidate(text: string, maxLen: number, stripRePrefix = fa
  * extracts meaningful body text (or readable `Subject:`), and returns `''` for pure internal mail notifications.
  */
 export function cleanPromptPreview(prompt: string | null | undefined, maxLen = 100): string {
-  const raw = (prompt || '').trim()
+  const raw = stripLeadingSystemHints((prompt || '').trim())
   if (!raw) return ''
   if (!ENVELOPE_PREFIX_RE.test(raw)) {
     return compactReply(raw, maxLen)
@@ -829,6 +840,171 @@ function pruneTurnSnapshots(
   return { snapshots: out, pruned }
 }
 
+export interface NonOwnerTurnCleanupHints {
+  /** Session IDs whose turns were exclusively triggered by Orca automations. */
+  automationSessionIds?: Iterable<string>
+  /** Raw non-owner prompts per session ID (bare or prefixed) for matching legacy stripped-envelope snapshots/activeTurns. */
+  nonOwnerPromptsBySession?: Record<string, readonly string[]>
+}
+
+export interface PurgeNonOwnerSnapshotsResult {
+  store: PersistedReviewStore
+  removedSnapshots: CompletedTurnSnapshot[]
+  clearedActiveTurnCount: number
+  changed: boolean
+}
+
+function legacyTurnFingerprintFromPrompt(rawPrompt: string): string | null {
+  const cleanPrompt = stripMailEnvelopeHeader(rawPrompt || '')
+  if (!cleanPrompt) return null
+  const keyText = cleanPrompt.slice(0, 180).toLowerCase()
+  let h = 0x811c9dc5
+  for (let i = 0; i < keyText.length; i += 1) {
+    h ^= keyText.charCodeAt(i)
+    h = Math.imul(h, 0x01000193)
+  }
+  return `p:${keyText.length}:${(h >>> 0).toString(36)}`
+}
+
+function buildLegacyNonOwnerPromptMatcher(
+  prompts: readonly string[] | undefined
+): { fingerprints: Set<string>; previewPrefixes: string[] } | null {
+  if (!prompts || prompts.length === 0) return null
+  const fingerprints = new Set<string>()
+  const previewPrefixes: string[] = []
+  const addVariant = (text: string): void => {
+    const t = text.trim()
+    if (!t) return
+    const fp = legacyTurnFingerprintFromPrompt(t)
+    if (fp) fingerprints.add(fp)
+    const preview = cleanPromptPreview(t, 100).toLowerCase()
+    if (preview.length >= 12) {
+      previewPrefixes.push(preview.slice(0, 48))
+    }
+    const strippedHeader = stripMailEnvelopeHeader(t)
+      .replace(/^Subject\s*:\s*/i, '')
+      .trim()
+      .toLowerCase()
+    if (strippedHeader.length >= 12) {
+      previewPrefixes.push(strippedHeader.slice(0, 48))
+    }
+  }
+  for (const raw of prompts) {
+    addVariant(raw)
+    const collapsed = raw.replace(/\s+/g, ' ').trim()
+    if (collapsed !== raw) addVariant(collapsed)
+    const stripped = stripLeadingSystemHints(raw)
+    if (stripped && stripped !== raw) {
+      addVariant(stripped)
+      const strippedCollapsed = stripped.replace(/\s+/g, ' ').trim()
+      if (strippedCollapsed !== stripped) addVariant(strippedCollapsed)
+    }
+  }
+  return fingerprints.size > 0 || previewPrefixes.length > 0 ? { fingerprints, previewPrefixes } : null
+}
+
+function matchesLegacyNonOwnerPrompt(
+  fingerprint: string | undefined,
+  promptPreview: string | undefined,
+  matcher: { fingerprints: Set<string>; previewPrefixes: string[] } | null
+): boolean {
+  if (!matcher) return false
+  if (fingerprint && matcher.fingerprints.has(fingerprint)) return true
+  const normPreview = (promptPreview || '').trim().toLowerCase()
+  if (normPreview.length >= 12) {
+    for (const prefix of matcher.previewPrefixes) {
+      if (normPreview.startsWith(prefix) || prefix.startsWith(normPreview.slice(0, 48))) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+export function isNonOwnerTurnSnapshot(
+  snap: Pick<CompletedTurnSnapshot, 'sessionId' | 'turnFingerprint' | 'title' | 'promptPreview'>,
+  automationBareIds?: ReadonlySet<string>,
+  legacyPromptMatcher?: { fingerprints: Set<string>; previewPrefixes: string[] } | null
+): boolean {
+  if (automationBareIds && automationBareIds.has(bareId(snap.sessionId))) return true
+  if (isNonOwnerPersistedTurnText(snap.promptPreview)) return true
+  if (isNonOwnerPersistedTurnText(snap.title)) return true
+  if (matchesLegacyNonOwnerPrompt(snap.turnFingerprint, snap.promptPreview, legacyPromptMatcher ?? null)) {
+    return true
+  }
+  return false
+}
+
+/**
+ * One-time startup purge removing historical `CompletedTurnSnapshot` cards and polluted `activeTurn` records
+ * created from non-owner system/Worker/Item/Plugin/automation turns, while leaving genuine owner snapshots untouched.
+ */
+export function purgeNonOwnerTurnSnapshots(
+  prevInput: PersistedReviewStoreInput,
+  hints?: NonOwnerTurnCleanupHints
+): PurgeNonOwnerSnapshotsResult {
+  const prev = normalizeStore(prevInput)
+  const automationBareIds = new Set<string>()
+  if (hints?.automationSessionIds) {
+    for (const sid of hints.automationSessionIds) {
+      const b = bareId(sid)
+      if (b) automationBareIds.add(b)
+    }
+  }
+  const matcherByBare = new Map<string, { fingerprints: Set<string>; previewPrefixes: string[] } | null>()
+  const getMatcher = (sessionId: string) => {
+    const b = bareId(sessionId)
+    if (!b || !hints?.nonOwnerPromptsBySession) return null
+    if (!matcherByBare.has(b)) {
+      const rawList = hints.nonOwnerPromptsBySession[b] ?? hints.nonOwnerPromptsBySession[sessionId]
+      matcherByBare.set(b, buildLegacyNonOwnerPromptMatcher(rawList))
+    }
+    return matcherByBare.get(b) ?? null
+  }
+
+  const nextSnapshots: Record<string, CompletedTurnSnapshot> = {}
+  const removedSnapshots: CompletedTurnSnapshot[] = []
+  for (const [id, snap] of Object.entries(prev.turnSnapshots ?? {})) {
+    if (isNonOwnerTurnSnapshot(snap, automationBareIds, getMatcher(snap.sessionId))) {
+      removedSnapshots.push(snap)
+    } else {
+      nextSnapshots[id] = snap
+    }
+  }
+
+  const nextRecords: Record<string, StoredSessionRecord> = {}
+  let clearedActiveTurnCount = 0
+  for (const [id, rec] of Object.entries(prev.records)) {
+    const at = rec.activeTurn
+    if (
+      at &&
+      isNonOwnerTurnSnapshot(
+        { sessionId: id, turnFingerprint: at.fingerprint, title: at.title, promptPreview: at.promptPreview },
+        automationBareIds,
+        getMatcher(id)
+      )
+    ) {
+      const { activeTurn: _drop, ...rest } = rec
+      nextRecords[id] = rest
+      clearedActiveTurnCount += 1
+    } else {
+      nextRecords[id] = rec
+    }
+  }
+
+  const changed =
+    removedSnapshots.length > 0 || clearedActiveTurnCount > 0 || !prev.nonOwnerTurnSnapshotsCleanedV1
+  const store: PersistedReviewStore = {
+    version: 2,
+    bootstrapped: prev.bootstrapped,
+    ...(prev.migratedFromLegacyV1 ? { migratedFromLegacyV1: true } : {}),
+    nonOwnerTurnSnapshotsCleanedV1: true,
+    records: nextRecords,
+    ...(Object.keys(nextSnapshots).length > 0 ? { turnSnapshots: nextSnapshots } : {})
+  }
+  return { store, removedSnapshots, clearedActiveTurnCount, changed }
+}
+
 function updateActiveTurnAndCaptureSnapshot(
   s: LiveSession,
   old: StoredSessionRecord | undefined,
@@ -843,11 +1019,27 @@ function updateActiveTurnAndCaptureSnapshot(
     return { activeTurn: old?.activeTurn ?? null, snapshotAdded: false }
   }
 
+  const nonOwnerMeta = {
+    isAutomationRun: s.isAutomationRun,
+    promptMailType: s.promptMailType,
+    isDispatchedWorkerPrompt: s.isDispatchedWorkerPrompt,
+    isSupervisedWorker: s.isSupervisedWorker
+  }
+  // Never track or snapshot non-owner turns (Worker/Item/Plugin mail, pure [Orca: ...] system hints, automation runs).
+  if (isNonOwnerTurnPrompt(s.prompt, nonOwnerMeta)) {
+    return {
+      activeTurn: s.isAutomationRun ? null : (old?.activeTurn ?? null),
+      snapshotAdded: false
+    }
+  }
+
+  const ownerPrompt = extractOwnerPromptText(s.prompt, nonOwnerMeta)
   const prevTurn = old?.activeTurn ?? null
   const fp = computeHomeChatTurnFingerprint({
-    prompt: s.prompt,
+    prompt: ownerPrompt,
     lastAssistantMessage: s.lastAssistantMessage,
-    existingFingerprint: prevTurn?.fingerprint
+    existingFingerprint: prevTurn?.fingerprint,
+    ...nonOwnerMeta
   })
   if (!fp) {
     return { activeTurn: prevTurn, snapshotAdded: false }
@@ -862,6 +1054,8 @@ function updateActiveTurnAndCaptureSnapshot(
     prevTurn.completed &&
     prevTurn.replyHash &&
     isSubstantiveTurnReply(prevTurn.replyPreview) &&
+    !isNonOwnerPersistedTurnText(prevTurn.promptPreview) &&
+    !isNonOwnerPersistedTurnText(prevTurn.title) &&
     !(old?.agentDelegatedPromptHash && !old?.pendingHumanTurn && !s.isBotChat)
   ) {
     const existingTitles = new Set<string>()
@@ -908,8 +1102,8 @@ function updateActiveTurnAndCaptureSnapshot(
     Boolean(normHash) &&
     isSubstantiveTurnReply(s.lastAssistantMessage)
   const cleanSessionTitle = stripLegacyStampPrefix(s.title).trim() || (s.title || '').trim()
-  const rawPromptPreview = cleanPromptPreview(s.prompt, 100) || undefined
-  const isPromptSubstantive = Boolean(s.prompt && !isVagueOpeningMessage(s.prompt))
+  const rawPromptPreview = cleanPromptPreview(ownerPrompt, 100) || undefined
+  const isPromptSubstantive = Boolean(ownerPrompt && !isVagueOpeningMessage(ownerPrompt))
 
   if (!switchedToNewSubstantiveTurn && prevTurn) {
     let nextTitle = prevTurn.title
@@ -1874,6 +2068,7 @@ export function reconcileSessions(
       version: 2,
       bootstrapped: nextBootstrapped,
       ...(prev.migratedFromLegacyV1 ? { migratedFromLegacyV1: true } : {}),
+      ...(prev.nonOwnerTurnSnapshotsCleanedV1 ? { nonOwnerTurnSnapshotsCleanedV1: true } : {}),
       records: nextRecords,
       ...(Object.keys(prunedSnapRes.snapshots).length > 0 ? { turnSnapshots: prunedSnapRes.snapshots } : {})
     },
@@ -2787,35 +2982,43 @@ export function buildCards(
     return ordered
   }
 
-  const workingCardsSorted = sortWorkingTopologically(cards.filter((c) => c.bucket === 'working'))
-  const otherCards = cards.filter((c) => c.bucket !== 'working')
-  otherCards.sort((a, b) => {
-    if (a.bucket === 'review' && b.bucket === 'review') {
+  const reviewCardsSorted = cards
+    .filter((c) => c.bucket === 'review')
+    .sort((a, b) => {
       const aIsItem = a.kind === 'item'
       const bIsItem = b.kind === 'item'
-      if (aIsItem !== bIsItem) {
-        return aIsItem ? -1 : 1
-      }
-      if (a.needsDecision !== b.needsDecision) {
-        return a.needsDecision ? -1 : 1
-      }
-      return (b.reviewSinceAt ?? b.updatedAt) - (a.reviewSinceAt ?? a.updatedAt)
-    }
-    if (a.bucket === 'snoozed' && b.bucket === 'snoozed') {
+      if (aIsItem !== bIsItem) return aIsItem ? -1 : 1
+      if (a.needsDecision !== b.needsDecision) return a.needsDecision ? -1 : 1
+      const diff = (b.reviewSinceAt ?? b.updatedAt) - (a.reviewSinceAt ?? a.updatedAt)
+      return diff !== 0 ? diff : a.id.localeCompare(b.id)
+    })
+  const workingCardsSorted = sortWorkingTopologically(cards.filter((c) => c.bucket === 'working'))
+  const snoozedCardsSorted = cards
+    .filter((c) => c.bucket === 'snoozed')
+    .sort((a, b) => {
       const aUntil = a.snooze?.untilAt ?? Number.MAX_SAFE_INTEGER
       const bUntil = b.snooze?.untilAt ?? Number.MAX_SAFE_INTEGER
       if (aUntil !== bUntil) return aUntil - bUntil
-      return b.updatedAt - a.updatedAt
-    }
-    return b.updatedAt - a.updatedAt
-  })
+      const aTs = a.snooze?.snoozedAt ?? a.updatedAt
+      const bTs = b.snooze?.snoozedAt ?? b.updatedAt
+      if (bTs !== aTs) return bTs - aTs
+      return a.id.localeCompare(b.id)
+    })
+  const doneCardsSorted = cards
+    .filter((c) => c.bucket === 'done')
+    .sort((a, b) => {
+      const aTs = a.completedAt ?? a.updatedAt
+      const bTs = b.completedAt ?? b.updatedAt
+      if (bTs !== aTs) return bTs - aTs
+      return a.id.localeCompare(b.id)
+    })
 
   // Keep global bucket order deterministic: review -> working -> snoozed -> done.
   const orderedCards = [
-    ...otherCards.filter((c) => c.bucket === 'review'),
+    ...reviewCardsSorted,
     ...workingCardsSorted,
-    ...otherCards.filter((c) => c.bucket === 'snoozed'),
-    ...otherCards.filter((c) => c.bucket === 'done')
+    ...snoozedCardsSorted,
+    ...doneCardsSorted
   ]
 
   const workspaces = [...wsMap.values()].sort((a, b) => {
@@ -2939,6 +3142,7 @@ export function fitReviewStoreForStorageWithReport(
     version: 2,
     bootstrapped: store.bootstrapped,
     ...(store.migratedFromLegacyV1 ? { migratedFromLegacyV1: true } : {}),
+    ...(store.nonOwnerTurnSnapshotsCleanedV1 ? { nonOwnerTurnSnapshotsCleanedV1: true } : {}),
     records,
     ...(Object.keys(snaps).length > 0 ? { turnSnapshots: snaps } : {})
   })

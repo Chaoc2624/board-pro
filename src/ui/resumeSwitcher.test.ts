@@ -446,7 +446,7 @@ describe('panel wiring + 360px layout invariants', () => {
   const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
   const cssSrc = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
 
-  test('panel.ts routes every switcher action to the worker and renders the switcher under all three card kinds', () => {
+  test('panel.ts routes every switcher action to the worker and renders the switcher under review and done cards', () => {
     for (const action of ['rs-toggle', 'rs-cancel', 'rs-confirm', 'rs-agent', 'rs-model']) {
       assert.ok(panelSrc.includes(`'${action}'`), `missing handler for ${action}`)
     }
@@ -454,7 +454,7 @@ describe('panel wiring + 360px layout invariants', () => {
     assert.ok(panelSrc.includes("'card.resumeWith'"))
     assert.ok(panelSrc.includes('[data-rs-search]'))
     assert.ok(panelSrc.includes('renderSwitcherLists('))
-    assert.equal((panelSrc.match(/withResumeSwitcher\(/g) ?? []).length >= 4, true)
+    assert.equal((panelSrc.match(/withResumeSwitcher\(/g) ?? []).length >= 3, true)
     assert.ok(panelSrc.includes('mergeGhostCards('))
     // effort slider: pointer drag + keyboard, painted without re-rendering so pointer capture survives
     for (const needle of ["'pointerdown'", "'pointermove'", "'pointerup'", 'setPointerCapture', '[data-rs-slider]', 'paintSwitcherEffort(', 'ArrowLeft']) {
@@ -462,10 +462,10 @@ describe('panel wiring + 360px layout invariants', () => {
     }
   })
 
-  test('every interrupted card lays out its resume control as ONE grid cell (review uses cols-2 without 查看)', () => {
+  test('interrupted review & done cards wire resume control cleanly (review uses cols-2 without 查看; snoozed keeps only 唤醒 + 标记为已完成)', () => {
     const cardOpenSrc = readFileSync(path.join(uiDir, 'cardOpenInteraction.ts'), 'utf8')
     assert.equal((panelSrc.match(/resumeButtonHtml: hasInterruption \? renderResumeButton\(card, busy\) : ''/g) ?? []).length, 1)
-    assert.equal((panelSrc.match(/card\.interruption \? renderResumeButton\(card, busy\) : ''/g) ?? []).length, 2)
+    assert.equal((panelSrc.match(/card\.interruption \? renderResumeButton\(card, busy\) : ''/g) ?? []).length, 1)
     assert.ok(/btn-grid cols-2">\s*\$\{resumeButtonHtml\}\s*<button[^>]*data-action="complete"/.test(cardOpenSrc))
   })
 

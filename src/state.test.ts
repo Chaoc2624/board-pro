@@ -40,6 +40,7 @@ import {
   markCardWorking,
   normalizeStore,
   parseHiddenWorkspaces,
+  purgeNonOwnerTurnSnapshots,
   reconcileSessions,
   snoozeCard,
   reopenCardToReview,
@@ -1773,7 +1774,7 @@ describe('review state machine', () => {
     })
     const child = session({
       id: 'worker-1',
-      workspace: 'triage-v040',
+      workspace: 'triage-demo',
       repo: 'acme-board',
       paneKey: 'structured-agent-session-worker-1:conv-2',
       title: '隔离研发子任务',
@@ -1792,7 +1793,7 @@ describe('review state machine', () => {
         },
         {
           repo: 'acme-board',
-          displayName: 'triage-v040',
+          displayName: 'triage-demo',
           agents: [
             {
               orcaSessionId: 'worker-1',
@@ -1837,7 +1838,7 @@ describe('review state machine', () => {
     })
     const child = session({
       id: 'worker-sub',
-      workspace: 'triage-v040',
+      workspace: 'triage-demo',
       repo: 'acme-board',
       title: '隔离研发子任务',
       rawState: 'working',
@@ -1937,7 +1938,7 @@ describe('review state machine', () => {
 
   test('parseNeedsYouItem extracts real ev.data.ask.{context, questions} with preserved newlines and falls back to plain multi-line ask text', () => {
     const contextMd = [
-      '已完成 `analytics-pipeline` 源码调研（[调研报告](/Users/alice/workspace/report.md)）。',
+      '已完成 `analytics-pipeline` 源码调研（[调研报告](/srv/demo/workspace/report.md)）。',
       '',
       '核心事实：',
       '1. `acme-board` 线上已统一为 TanStack Start + `better-sqlite3`。',
@@ -2098,7 +2099,7 @@ describe('review state machine', () => {
     const t0 = 1_797_000_000_000
     const takenOverWorker = session({
       id: 'dddd0001-0000-4000-8000-000000000003',
-      workspace: 'triage-v040-needs-you-icon',
+      workspace: 'feat-needs-you-icon',
       title: '1211｜修复｜应该都变成一个在这个插件窗口底部',
       rawState: 'working',
       prompt: '把这个按钮改成在插件窗口底部统一显示',
@@ -2893,7 +2894,7 @@ describe('review state machine', () => {
     const now = 1_797_014_800_000
     const elevenDaysAgo = now - 11 * 24 * H
 
-    // 1. Reproduce 894ca137: was done 11 days ago, pushed into `review` by v0.6.5 false interruption with ackCursor intact & completedAt=null
+    // 1. Reproduce stale-session case: was done 11 days ago, pushed into `review` by v0.6.5 false interruption with ackCursor intact & completedAt=null
     const staleSess = session({
       id: 'dddd0001-0000-4000-8000-000000000005',
       rawState: 'done',
@@ -3345,5 +3346,505 @@ describe('review state machine', () => {
     assert.equal(fitRes.report.withinBudget, true)
     assert.ok((fitRes.report.droppedTurnSnapshots ?? 0) > 0)
     assert.ok(Buffer.byteLength(JSON.stringify(fitRes.store), 'utf8') <= 4 * 1024)
+  })
+
+  test('non-owner turns never create CompletedTurnSnapshot or hijack activeTurn, [Orca: ...] prefixed owner turns survive, and purgeNonOwnerTurnSnapshots cleans legacy junk', () => {
+    const H = 60 * 60 * 1000
+    const now = 1_797_090_000_000
+
+    // Owner turn 1 with [Orca: ...] system hint prefix -> must be tracked cleanly with hint stripped!
+    const ownerTurn1Done = session({
+      id: 'bot-atlas-chat',
+      workspace: 'Atlas',
+      repo: 'Bots',
+      isBotChat: true,
+      botName: 'Atlas',
+      title: '示例功能自动定位',
+      prompt:
+        '[Orca: if you asked your owner a question in this chat, put it on an item as Needs you.]\n\n帮我给示例卡片加上打开后自动查找的功能',
+      rawState: 'done',
+      lastAssistantMessage: '查清楚了，打开示例卡片后可以自动触发查找。',
+      updatedAt: now - 3 * H
+    })
+    let store = reconcileSessions(emptyStore(), [ownerTurn1Done], {
+      now: now - 3 * H,
+      seedExistingDoneOnFirstRun: false
+    }).store
+    assert.equal(Object.keys(store.turnSnapshots ?? {}).length, 0)
+    assert.equal(
+      store.records['bot-atlas-chat']?.activeTurn?.promptPreview,
+      '帮我给示例卡片加上打开后自动查找的功能'
+    )
+    const ownerTurn1Fp = store.records['bot-atlas-chat']?.activeTurn?.fingerprint
+    assert.ok(ownerTurn1Fp && ownerTurn1Fp.startsWith('p:'))
+
+    // Interleaved non-owner turns: Worker escalation, worker_done, dispatch question, item mail, plugin handoff, pure [Orca: ...], automation Result of
+    const nonOwnerPrompts: Array<{ prompt: string; promptMailType?: string; isAutomationRun?: boolean }> = [
+      {
+        prompt:
+          '──── From: STRUCTWORKER_AAAA0001-0000-4000-8000-000000000001 (structworker_aaaa0001-0000-4000-8000-000000000001) [HIGH] (escalation) ────\nSubject: Worker stopped without reporting\nWorker structworker_aaaa0001 ended its turn without sending worker_done',
+        promptMailType: 'escalation'
+      },
+      {
+        prompt:
+          '──── From: STRUCTWORKER_AAAA0001-0000-4000-8000-000000000001 (structworker_aaaa0001-0000-4000-8000-000000000001) (worker_done) ────\nSubject: v1.0.0 已落地并实测通过\n已完成全部门禁验收',
+        promptMailType: 'worker_done'
+      },
+      {
+        prompt: '──── From: DISPATCH:CTX_AAAA00000002 (dispatch:ctx_aaaa00000002) (question) ────\nSubject: Question\n是否回滚迁移？',
+        promptMailType: 'question'
+      },
+      {
+        prompt: '──── From: ORCA:ITEMS (orca:items) (status) ────\nSubject: Your owner updated (item 3 "示例任务丙")\nYour owner answered',
+        promptMailType: 'status'
+      },
+      {
+        prompt:
+          '──── From: PLUGIN:TRIAGE-INBOX (plugin:triage-inbox) (handoff) ────\nSubject: 回复事项 #3\n针对事项 #3「示例任务丙」的拍板回复：自动查找',
+        promptMailType: 'handoff'
+      },
+      {
+        prompt: '[Orca: Item 3 is In progress but nothing is running for it.]'
+      },
+      {
+        prompt: 'Result of "定时巡检任务 (/nightly-check)":\n\n今日完成 6 项巡检。'
+      },
+      {
+        prompt: '检查示例插件的审核结果。',
+        isAutomationRun: true
+      }
+    ]
+
+    for (let i = 0; i < nonOwnerPrompts.length; i += 1) {
+      const item = nonOwnerPrompts[i]
+      const sysSession: LiveSession = {
+        ...ownerTurn1Done,
+        prompt: item.prompt,
+        promptMailType: item.promptMailType,
+        isAutomationRun: item.isAutomationRun,
+        rawState: 'done',
+        lastAssistantMessage: `已处理系统通知 #${i}，并更新了对应的后台任务状态。`,
+        updatedAt: now - (2 * H - i * 60_000)
+      }
+      store = reconcileSessions(store, [sysSession], {
+        now: now - (2 * H - i * 60_000),
+        seedExistingDoneOnFirstRun: false
+      }).store
+      assert.equal(
+        Object.keys(store.turnSnapshots ?? {}).length,
+        0,
+        `non-owner turn #${i} must NOT spawn a snapshot card`
+      )
+      if (!item.isAutomationRun) {
+        assert.equal(
+          store.records['bot-atlas-chat']?.activeTurn?.fingerprint,
+          ownerTurn1Fp,
+          `non-owner turn #${i} must preserve previous owner activeTurn`
+        )
+      }
+    }
+
+    // Dedicated automation chat must never produce a snapshot even across turns
+    const autoChat1 = session({
+      id: 'auto-daily-check',
+      workspace: 'Nova',
+      repo: 'Bots',
+      isBotChat: true,
+      botName: 'Nova',
+      title: '每日服务健康巡检',
+      prompt: '你是 Nova，执行每日服务静默健康巡检，严禁修改任何代码。',
+      isAutomationRun: true,
+      rawState: 'done',
+      lastAssistantMessage: '每日服务健康巡检报告：全部正常。',
+      updatedAt: now - H
+    })
+    store = reconcileSessions(store, [autoChat1], { now: now - H, seedExistingDoneOnFirstRun: false }).store
+    assert.equal(store.records['auto-daily-check']?.activeTurn, undefined)
+    assert.equal(Object.keys(store.turnSnapshots ?? {}).length, 0)
+
+    // Now test purgeNonOwnerTurnSnapshots on realistic legacy persisted store
+    const ownerSnap = {
+      id: 'turn:echo-home:p:34:1vd8fg3',
+      sessionId: 'echo-home',
+      turnFingerprint: 'p:34:1vd8fg3',
+      title: '关闭开关后是否仍受影响',
+      promptPreview: '如果不关闭开关，它不是已经生效了吗？我的配置还会有这个问题吗',
+      replyPreview: '会的——即使切到备用模式，只要该开关开着仍会冲突。',
+      replyHash: 'hash-owner-1',
+      completedAt: now - 2 * H,
+      workspace: 'Echo',
+      repo: 'Bots',
+      worktreeId: 'folder:echo',
+      agent: 'antigravity',
+      isBotChat: true,
+      botName: 'Echo'
+    }
+    const legacyWorkerStoppedSnap = {
+      id: 'turn:demo-coord-1:p:62:1xne982',
+      sessionId: 'demo-coord-1',
+      turnFingerprint: 'p:62:1xne982',
+      title: 'Worker stopped without …',
+      promptPreview: 'Worker stopped without reporting Worker structworker',
+      replyPreview: '示例问题查清楚了：需要你选替代做法。',
+      replyHash: 'hash-worker-esc',
+      completedAt: now - H,
+      workspace: 'Atlas',
+      repo: 'Bots',
+      worktreeId: 'folder:atlas',
+      agent: 'claude',
+      isBotChat: true,
+      botName: 'Atlas'
+    }
+    const legacyAutoSnap = {
+      id: 'turn:demo-auto-1:a:160:1atkyck',
+      sessionId: 'demo-auto-1',
+      turnFingerprint: 'a:160:1atkyck',
+      title: 'Nova',
+      replyPreview: '每日服务健康巡检异常报告',
+      replyHash: 'hash-auto',
+      completedAt: now - 3 * H,
+      workspace: 'Nova',
+      repo: 'Bots',
+      worktreeId: 'folder:nova',
+      agent: 'antigravity',
+      isBotChat: true,
+      botName: 'Nova'
+    }
+    const legacyHandoffSnap = {
+      id: 'turn:demo-coord-1:p:40:handoff',
+      sessionId: 'demo-coord-1',
+      turnFingerprint: 'p:40:handoff',
+      title: '回复事项 #1',
+      promptPreview: '针对事项 #1「示例任务甲」的拍板回复：要，示例任务单独留一张已完成卡',
+      replyPreview: '已按拍板方案推进。',
+      replyHash: 'hash-handoff',
+      completedAt: now - 4 * H,
+      workspace: 'Atlas',
+      repo: 'Bots',
+      worktreeId: 'folder:atlas',
+      agent: 'claude',
+      isBotChat: true,
+      botName: 'Atlas'
+    }
+
+    const dirtyStore = {
+      version: 2 as const,
+      bootstrapped: true,
+      records: {
+        'demo-coord-1': {
+          id: 'demo-coord-1',
+          bucket: 'done' as const,
+          lastRawState: 'done' as const,
+          lastUpdatedAt: now - 10_000,
+          lastReplyHash: 'h1',
+          reviewSinceAt: null,
+          completedAt: now - 10_000,
+          ackCursor: null,
+          activeTurn: {
+            fingerprint: 'p:68:v13juv',
+            title: '示例功能落地并实测通过（v0…',
+            promptPreview: '示例功能落地并实测通过（v1.0.0） 已按方案 C 实现示例功能',
+            replyHash: 'h1',
+            replyPreview: '已更新到 v1.0.0。',
+            completedAt: now - 10_000,
+            completed: true
+          },
+          lastSeenAt: now
+        }
+      },
+      turnSnapshots: {
+        [ownerSnap.id]: ownerSnap,
+        [legacyWorkerStoppedSnap.id]: legacyWorkerStoppedSnap,
+        [legacyAutoSnap.id]: legacyAutoSnap,
+        [legacyHandoffSnap.id]: legacyHandoffSnap
+      }
+    }
+
+    const purged = purgeNonOwnerTurnSnapshots(dirtyStore, {
+      automationSessionIds: ['demo-auto-1'],
+      nonOwnerPromptsBySession: {
+        'demo-coord-1': [
+          '──── From: STRUCTWORKER_AAAA0001-0000-4000-8000-000000000001 (structworker_aaaa0001-0000-4000-8000-000000000001) (worker_done) ────\nSubject: 示例功能落地并实测通过（v1.0.0）\n已按方案 C 实现示例功能'
+        ]
+      }
+    })
+    assert.equal(purged.changed, true)
+    assert.equal(purged.removedSnapshots.length, 3)
+    assert.equal(purged.clearedActiveTurnCount, 1)
+    assert.equal(purged.store.nonOwnerTurnSnapshotsCleanedV1, true)
+    assert.deepEqual(Object.keys(purged.store.turnSnapshots ?? {}), [ownerSnap.id])
+    assert.equal(purged.store.records['demo-coord-1']?.activeTurn, undefined)
+  })
+
+  test('snoozed card transitions directly to done via markCardDone (clears snooze, stays done past old wake time, revives only on genuine new reply)', () => {
+    const t0 = 1_770_000_000_000
+    const s = session({
+      id: 'chat-snooze-done',
+      rawState: 'done',
+      title: '暂缓后直接标记完成',
+      lastAssistantMessage: '第一版方案已整理好，先暂缓稍后看。',
+      updatedAt: t0
+    })
+
+    // 1. Review -> Snoozed (2h timer)
+    let store = reconcileSessions(emptyStore(), [s], { now: t0 + 1_000, seedExistingDoneOnFirstRun: false }).store
+    assert.equal(store.records[s.id]?.bucket, 'review')
+
+    store = snoozeCard(store, s, '2h', t0 + 2_000)
+    assert.equal(store.records[s.id]?.bucket, 'snoozed')
+    const oldUntilAt = store.records[s.id]?.snooze?.untilAt ?? 0
+    assert.ok(oldUntilAt > t0 + 2_000)
+
+    // 2. Snoozed -> Done directly via markCardDone
+    const completedAt = t0 + 10_000
+    store = markCardDone(store, s, completedAt)
+    const rec = store.records[s.id]
+    assert.equal(rec?.bucket, 'done')
+    assert.equal(rec?.snooze, null)
+    assert.equal(rec?.completedAt, completedAt)
+    assert.equal(rec?.archivedAt, null)
+
+    const builtDone = buildCards(store, [s], [])
+    assert.equal(builtDone.counts.snoozed, 0)
+    assert.equal(builtDone.counts.done, 1)
+    assert.equal(builtDone.cards[0]?.bucket, 'done')
+    assert.equal(builtDone.cards[0]?.snooze, null)
+
+    // 3. Past the old snooze wake-up timestamp, unchanged session MUST stay in done (never wakes back into review)
+    const afterOldWake = reconcileSessions(store, [s], {
+      now: oldUntilAt + 60_000,
+      seedExistingDoneOnFirstRun: false
+    })
+    assert.equal(afterOldWake.store.records[s.id]?.bucket, 'done')
+    assert.equal(afterOldWake.store.records[s.id]?.snooze, null)
+    assert.equal(afterOldWake.newlyInReview.length, 0)
+
+    // 4. Genuine new reply arrives later -> enters review normally
+    const sNewReply: LiveSession = {
+      ...s,
+      lastAssistantMessage: '又补充了一版详细验收清单，请审阅。',
+      updatedAt: oldUntilAt + 120_000
+    }
+    const afterNewReply = reconcileSessions(afterOldWake.store, [sNewReply], {
+      now: oldUntilAt + 121_000,
+      seedExistingDoneOnFirstRun: false
+    })
+    assert.equal(afterNewReply.store.records[s.id]?.bucket, 'review')
+    assert.equal(afterNewReply.newlyInReview.length, 1)
+  })
+
+  test('self-threaded worker question (thread_id === id) NEVER hijacks run:<id> coordinator or attaches sibling workers as children', () => {
+    const coordId = 'aaaa1111-1111-4111-8111-111111111111'
+    const workerAId = 'bbbb2222-2222-4222-8222-222222222222'
+    const workerBId = 'cccc3333-3333-4333-8333-333333333333'
+    const runId = 'run_shared1234'
+
+    const enriched = applyWorktreeHierarchy(
+      [
+        session({ id: coordId, paneKey: `p:${coordId}`, title: '总控助手', workspace: '总控助手', rawState: 'done', updatedAt: 9_000_000 }),
+        session({ id: workerAId, paneKey: `p:${workerAId}`, title: '任务A', workspace: 'worker-a', rawState: 'done', updatedAt: 9_010_000 }),
+        session({ id: workerBId, paneKey: `p:${workerBId}`, title: '任务B', workspace: 'worker-b', rawState: 'working', updatedAt: 9_020_000 })
+      ],
+      [
+        { repo: 'Bots', bot: '总控助手', agents: [{ orcaSessionId: coordId, paneKey: `p:${coordId}`, state: 'done' }] },
+        { agents: [{ orcaSessionId: workerAId, paneKey: `p:${workerAId}`, state: 'done' }] },
+        { agents: [{ orcaSessionId: workerBId, paneKey: `p:${workerBId}`, state: 'working' }] }
+      ],
+      [
+        // Root question from workerA with thread_id === id (real Orca inbox shape!)
+        {
+          id: 'msg_q_root',
+          type: 'question',
+          from_handle: 'dispatch:ctx_worker_a',
+          to_handle: `run:${runId}`,
+          thread_id: 'msg_q_root',
+          created_at: new Date(9_001_000).toISOString()
+        },
+        // Coordinator reply on the same thread
+        {
+          id: 'msg_q_reply',
+          type: 'status',
+          from_handle: `run:${runId}`,
+          to_handle: 'dispatch:ctx_worker_a',
+          thread_id: 'msg_q_root',
+          created_at: new Date(9_002_000).toISOString()
+        },
+        // Direct status from real coordinator session to sibling workerB
+        {
+          id: 'msg_coord_to_b',
+          type: 'status',
+          from_handle: `orca_session_id:${coordId}`,
+          to_handle: 'dispatch:ctx_worker_b',
+          thread_id: null,
+          created_at: new Date(9_005_000).toISOString()
+        }
+      ],
+      9_030_000,
+      [
+        {
+          dispatchId: 'ctx_worker_a',
+          runId,
+          workerState: 'succeeded',
+          dispatchStatus: 'completed',
+          agentTerminalHandle: 'structworker_a',
+          resource: { endpointIncarnation: `structured:${workerAId}` }
+        },
+        {
+          dispatchId: 'ctx_worker_b',
+          runId,
+          workerState: 'ready',
+          dispatchStatus: 'dispatched',
+          agentTerminalHandle: 'structworker_b',
+          resource: { endpointIncarnation: `structured:${workerBId}` }
+        }
+      ],
+      [{ id: runId, objective: '共享 Run', coordinator_handle: null }]
+    )
+
+    const coord = enriched.find((x) => x.id === coordId)!
+    const workerA = enriched.find((x) => x.id === workerAId)!
+    const workerB = enriched.find((x) => x.id === workerBId)!
+
+    // Worker A MUST NOT hijack run:<id> and MUST NOT claim sibling Worker B as its child!
+    assert.equal(workerA.activeChildCount ?? 0, 0)
+    assert.equal(workerA.activeChildSessionIds, undefined)
+    assert.equal(workerA.parentSessionId, coordId)
+    assert.notEqual(workerB.parentSessionId, workerAId)
+
+    // Real coordinator MUST own run:<id> and see active sibling Worker B as its child.
+    assert.equal(workerB.parentSessionId, coordId)
+    assert.equal(coord.activeChildCount, 1)
+    assert.deepEqual(coord.activeChildSessionIds, [workerBId])
+  })
+
+  test('self-referencing inbox question thread_id NEVER binds run:<id> to a child worker, and closed dispatches reopened by human never hop parents', () => {
+    const coordId = 'c0000001-1111-4111-8111-000000000001'
+    const oldWorkerSwitchId = 'c0000001-1111-4111-8111-000000000002'
+    const reopenedWorkerFeatId = 'c0000001-1111-4111-8111-000000000003'
+    const activeWorkerA = 'c0000001-1111-4111-8111-000000000004'
+    const activeWorkerB = 'c0000001-1111-4111-8111-000000000005'
+    const activeWorkerC = 'c0000001-1111-4111-8111-000000000006'
+
+    const coordPane = `structured-agent-session-${coordId}:p-coord`
+    const sessions = [
+      session({ id: coordId, paneKey: coordPane, workspace: '总控助手', repo: 'Bots', isBotChat: true, botName: '总控助手', rawState: 'done', updatedAt: 20_000_000 }),
+      session({ id: oldWorkerSwitchId, paneKey: `structured-agent-session-${oldWorkerSwitchId}:p-sw`, workspace: 'Switch model task', rawState: 'done', updatedAt: 19_000_000 }),
+      session({ id: reopenedWorkerFeatId, paneKey: `structured-agent-session-${reopenedWorkerFeatId}:p-feat`, workspace: 'Feature follow-up task', rawState: 'working', updatedAt: 20_050_000 }),
+      session({ id: activeWorkerA, paneKey: `structured-agent-session-${activeWorkerA}:p-a`, workspace: 'worker-a', rawState: 'working', updatedAt: 20_040_000 }),
+      session({ id: activeWorkerB, paneKey: `structured-agent-session-${activeWorkerB}:p-b`, workspace: 'worker-b', rawState: 'working', updatedAt: 20_030_000 }),
+      session({ id: activeWorkerC, paneKey: `structured-agent-session-${activeWorkerC}:p-c`, workspace: 'worker-c', rawState: 'working', updatedAt: 20_020_000 })
+    ]
+
+    const worktrees = [
+      {
+        repo: 'Bots',
+        bot: '总控助手',
+        botHome: true,
+        agents: [{ orcaSessionId: coordId, paneKey: coordPane, state: 'done', prompt: '主人普通追问，不是 worker_done' }]
+      },
+      {
+        repo: 'board-pro',
+        agents: [
+          { orcaSessionId: oldWorkerSwitchId, paneKey: `structured-agent-session-${oldWorkerSwitchId}:p-sw`, parentPaneKey: null, state: 'done', prompt: '──── From: RUN:RUN_AAAA00000001 (run:run_aaaa00000001) (status) ──── Re: Question' },
+          { orcaSessionId: reopenedWorkerFeatId, paneKey: `structured-agent-session-${reopenedWorkerFeatId}:p-feat`, parentPaneKey: null, state: 'working', prompt: '/correct sample feedback' },
+          { orcaSessionId: activeWorkerA, paneKey: `structured-agent-session-${activeWorkerA}:p-a`, parentPaneKey: coordPane, state: 'working', prompt: `You are working inside Orca, a multi-agent IDE. You are a dispatched worker.\nYour coordinator's Orca session ID is: orca_session_id:${coordId}\nYour task ID is: task_a` },
+          { orcaSessionId: activeWorkerB, paneKey: `structured-agent-session-${activeWorkerB}:p-b`, parentPaneKey: coordPane, state: 'working', prompt: `You are working inside Orca, a multi-agent IDE. Your task ID is: task_b` },
+          { orcaSessionId: activeWorkerC, paneKey: `structured-agent-session-${activeWorkerC}:p-c`, parentPaneKey: null, state: 'working', prompt: `You are working inside Orca, a multi-agent IDE. Your coordinator's Orca session ID is: orca_session_id:${coordId}\nYour task ID is: task_c` }
+        ]
+      }
+    ]
+
+    const workers = [
+      { dispatchId: 'ctx_sw', runId: 'run_aaaa00000001', dispatchStatus: 'completed', workerState: 'succeeded', agentTerminalHandle: 'structworker_sw', resource: { endpointIncarnation: `structured:${oldWorkerSwitchId}` } },
+      { dispatchId: 'ctx_feat', runId: 'run_aaaa00000001', dispatchStatus: 'completed', workerState: 'succeeded', agentTerminalHandle: 'structworker_feat', resource: { endpointIncarnation: `structured:${reopenedWorkerFeatId}` } },
+      { dispatchId: 'ctx_a', runId: 'run_aaaa00000001', dispatchStatus: 'dispatched', workerState: 'ready', agentTerminalHandle: 'structworker_a', resource: { endpointIncarnation: `structured:${activeWorkerA}` } },
+      { dispatchId: 'ctx_b', runId: 'run_aaaa00000001', dispatchStatus: 'dispatched', workerState: 'ready', agentTerminalHandle: 'structworker_b', resource: { endpointIncarnation: `structured:${activeWorkerB}` } },
+      { dispatchId: 'ctx_c', runId: 'run_aaaa00000001', dispatchStatus: 'dispatched', workerState: 'ready', agentTerminalHandle: 'structworker_c', resource: { endpointIncarnation: `structured:${activeWorkerC}` } }
+    ]
+
+    // Coordinator handle is null (just like live Orca run-list!), and the root question self-references `thread_id === id`.
+    const runs = [{ id: 'run_aaaa00000001', objective: 'Board Pro', coordinator_handle: null }]
+    const inbox = [
+      {
+        id: 'msg_q_self',
+        thread_id: 'msg_q_self',
+        type: 'question',
+        from_handle: 'dispatch:ctx_sw',
+        to_handle: 'run:run_aaaa00000001',
+        sender_pane_key: null,
+        read: 1,
+        created_at: new Date(19_500_000).toISOString()
+      },
+      {
+        id: 'msg_feat_done',
+        thread_id: null,
+        type: 'worker_done',
+        from_handle: 'structworker_feat',
+        to_handle: 'run:run_aaaa00000001',
+        sender_pane_key: `structured-agent-session-${reopenedWorkerFeatId}:p-feat`,
+        read: 1,
+        created_at: new Date(19_800_000).toISOString()
+      }
+    ]
+
+    const enriched = applyWorktreeHierarchy(sessions, worktrees, inbox, 20_060_000, workers, runs)
+    const coord = enriched.find((s) => s.id === coordId)!
+    const oldSw = enriched.find((s) => s.id === oldWorkerSwitchId)!
+    const feat = enriched.find((s) => s.id === reopenedWorkerFeatId)!
+    const wa = enriched.find((s) => s.id === activeWorkerA)!
+    const wb = enriched.find((s) => s.id === activeWorkerB)!
+    const wc = enriched.find((s) => s.id === activeWorkerC)!
+
+    // 1. Completed worker `oldSw` MUST NOT hijack `run_aaaa00000001` or show fake waiting children.
+    assert.equal(oldSw.activeChildCount, 0)
+    // 2. Real coordinator owns all 3 active dispatched workers (including worker C whose parentPaneKey is null).
+    assert.equal(coord.activeChildCount, 3)
+    assert.equal(wa.parentSessionId, coordId)
+    assert.equal(wb.parentSessionId, coordId)
+    assert.equal(wc.parentSessionId, coordId)
+    // 3. Reopened human turn after closed dispatch stays an independent root card and NEVER hops under `oldSw`.
+    assert.equal(feat.parentSessionId, undefined)
+  })
+
+  test('buildCards keeps stable ordering across all 4 tabs (review, working, snoozed, done) despite updatedAt jitter', () => {
+    const base = 1_700_000_000_000
+    const mkSessions = (jitter: number): LiveSession[] => [
+      session({ id: 'rev-1', rawState: 'done', title: 'R1', updatedAt: base + 1000 + jitter }),
+      session({ id: 'rev-2', rawState: 'done', title: 'R2', updatedAt: base + 2000 }),
+      session({ id: 'wrk-p', rawState: 'done', activeChildCount: 2, title: 'WP', updatedAt: base + 3000 }),
+      session({ id: 'wrk-c1', rawState: 'working', parentSessionId: 'wrk-p', title: 'WC1', updatedAt: base + 3100 + jitter }),
+      session({ id: 'wrk-c2', rawState: 'working', parentSessionId: 'wrk-p', title: 'WC2', updatedAt: base + 3200 }),
+      session({ id: 'snz-1', rawState: 'done', title: 'S1', updatedAt: base + 4000 + jitter }),
+      session({ id: 'snz-2', rawState: 'done', title: 'S2', updatedAt: base + 4100 }),
+      session({ id: 'done-1', rawState: 'done', title: 'D1', updatedAt: base + 5000 + jitter }),
+      session({ id: 'done-2', rawState: 'done', title: 'D2', updatedAt: base + 5100 })
+    ]
+
+    const store = {
+      ...emptyStore(),
+      bootstrapped: true,
+      records: {
+        'rev-1': { id: 'rev-1', bucket: 'review' as const, lastRawState: 'done' as const, lastUpdatedAt: base + 1000, lastReplyHash: 'h1', reviewSinceAt: base + 1000, completedAt: null, ackCursor: null, lastSeenAt: base },
+        'rev-2': { id: 'rev-2', bucket: 'review' as const, lastRawState: 'done' as const, lastUpdatedAt: base + 2000, lastReplyHash: 'h2', reviewSinceAt: base + 2000, completedAt: null, ackCursor: null, lastSeenAt: base },
+        'wrk-p': { id: 'wrk-p', bucket: 'working' as const, lastRawState: 'done' as const, lastUpdatedAt: base + 3000, lastReplyHash: '', reviewSinceAt: null, workingSinceAt: base + 3000, completedAt: null, ackCursor: null, lastSeenAt: base },
+        'wrk-c1': { id: 'wrk-c1', bucket: 'working' as const, lastRawState: 'working' as const, lastUpdatedAt: base + 3100, lastReplyHash: '', reviewSinceAt: null, workingSinceAt: base + 3100, completedAt: null, ackCursor: null, lastSeenAt: base },
+        'wrk-c2': { id: 'wrk-c2', bucket: 'working' as const, lastRawState: 'working' as const, lastUpdatedAt: base + 3200, lastReplyHash: '', reviewSinceAt: null, workingSinceAt: base + 3200, completedAt: null, ackCursor: null, lastSeenAt: base },
+        'snz-1': { id: 'snz-1', bucket: 'snoozed' as const, lastRawState: 'done' as const, lastUpdatedAt: base + 4000, lastReplyHash: 'hs1', reviewSinceAt: null, completedAt: null, snooze: { mode: 'until_new_reply' as const, snoozedAt: base + 4000, untilAt: null, baselineReplyHash: 'hs1', baselineTurnAt: base + 4000 }, ackCursor: null, lastSeenAt: base },
+        'snz-2': { id: 'snz-2', bucket: 'snoozed' as const, lastRawState: 'done' as const, lastUpdatedAt: base + 4100, lastReplyHash: 'hs2', reviewSinceAt: null, completedAt: null, snooze: { mode: 'until_new_reply' as const, snoozedAt: base + 4100, untilAt: null, baselineReplyHash: 'hs2', baselineTurnAt: base + 4100 }, ackCursor: null, lastSeenAt: base },
+        'done-1': { id: 'done-1', bucket: 'done' as const, lastRawState: 'done' as const, lastUpdatedAt: base + 5000, lastReplyHash: 'hd1', reviewSinceAt: null, completedAt: base + 5000, ackCursor: null, lastSeenAt: base },
+        'done-2': { id: 'done-2', bucket: 'done' as const, lastRawState: 'done' as const, lastUpdatedAt: base + 5100, lastReplyHash: 'hd2', reviewSinceAt: null, completedAt: base + 5100, ackCursor: null, lastSeenAt: base }
+      }
+    }
+
+    const before = buildCards(store, mkSessions(0), [])
+    const afterJitter = buildCards(store, mkSessions(900_000), [])
+
+    for (const bucket of ['review', 'working', 'snoozed', 'done'] as const) {
+      assert.deepEqual(
+        afterJitter.cards.filter((c) => c.bucket === bucket).map((c) => c.id),
+        before.cards.filter((c) => c.bucket === bucket).map((c) => c.id),
+        `bucket "${bucket}" order must remain stable under updatedAt jitter`
+      )
+    }
   })
 })

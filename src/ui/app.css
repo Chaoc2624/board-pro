@@ -686,11 +686,12 @@ html.dark .tab-btn.is-unread-review.is-unread-danger:not(.active)::before {
 
 /* --- Cards --- */
 /* --- Running cards: quiet Plan B parent heat status dot + subtask shimmer sweep --- */
-/* Seamless conveyor: the ::before strip is 200% of the card wide and tiles one sheen band per card width (50% of the strip).
-   The sweep slides it by exactly 50% of its own width = one tile period, so the last frame equals the first and a band is always on the card. */
+/* Single-band sweep + rest: sweep across the card (0% -> 33%) at the same visual speed as v0.6.18,
+   then hold completely outside the right edge (33% -> 100%) for ~2x pause so running cards stay noticeable without constant visual noise. */
 @keyframes subtask-sheen-sweep {
-  0% { transform: translate3d(0, 0, 0); }
-  100% { transform: translate3d(50%, 0, 0); }
+  0% { transform: translate3d(-110%, 0, 0); }
+  33% { transform: translate3d(110%, 0, 0); }
+  100% { transform: translate3d(110%, 0, 0); }
 }
 
 @keyframes pulse-dot {
@@ -721,7 +722,7 @@ html.dark .tab-btn.is-unread-review.is-unread-danger:not(.active)::before {
 .card.is-running-beam {
   --dot-pulse-period: 1.6s;
   --heat-dot-glow: rgba(59, 120, 231, 0.45);
-  --sheen-period: 1.8s;
+  --sheen-period: 5.4s;
   --sheen-tint: rgba(59, 120, 231, 0.045);
   --sheen-edge: rgba(59, 120, 231, 0.08);
   --sheen-core: rgba(59, 120, 231, 0.17);
@@ -742,7 +743,7 @@ html.dark .card.is-running-beam {
 .card.is-running-beam[data-duration-tier='warm'] {
   --dot-pulse-period: 2.2s;
   --heat-dot-glow: rgba(217, 119, 6, 0.45);
-  --sheen-period: 2.8s;
+  --sheen-period: 8.4s;
   --sheen-tint: rgba(245, 158, 11, 0.055);
   --sheen-edge: rgba(217, 119, 6, 0.09);
   --sheen-core: rgba(245, 158, 11, 0.2);
@@ -770,7 +771,7 @@ html.dark .card.is-running-beam[data-duration-tier='warm'] {
 .card.is-running-beam[data-duration-tier='warn'] {
   --dot-pulse-period: 2.8s;
   --heat-dot-glow: rgba(234, 88, 12, 0.5);
-  --sheen-period: 4.2s;
+  --sheen-period: 12.6s;
   --sheen-tint: rgba(249, 115, 22, 0.065);
   --sheen-edge: rgba(234, 88, 12, 0.1);
   --sheen-core: rgba(249, 115, 22, 0.22);
@@ -799,7 +800,7 @@ html.dark .card.is-running-beam[data-duration-tier='warn'] {
 .card.is-running-beam[data-duration-tier='critical'] {
   --dot-pulse-period: 3.6s;
   --heat-dot-glow: rgba(220, 38, 38, 0.55);
-  --sheen-period: 6.5s;
+  --sheen-period: 19.5s;
   --sheen-tint: rgba(239, 68, 68, 0.075);
   --sheen-edge: rgba(220, 38, 38, 0.11);
   --sheen-core: rgba(239, 68, 68, 0.24);
@@ -846,13 +847,10 @@ html.dark .card.is-running-beam[data-duration-tier='critical'] {
 .card.is-subtask.is-running-beam::before {
   content: '';
   position: absolute;
-  top: 0;
-  bottom: 0;
-  left: -100%;
-  width: 200%;
+  inset: 0;
   pointer-events: none;
   z-index: 0;
-  background-image: linear-gradient(
+  background: linear-gradient(
     110deg,
     transparent 0%,
     transparent 24%,
@@ -864,11 +862,9 @@ html.dark .card.is-running-beam[data-duration-tier='critical'] {
     transparent 80%,
     transparent 100%
   );
-  background-size: 50% 100%;
-  background-repeat: repeat-x;
   will-change: transform;
-  /* Duration is --sheen-period / 2 so the panel's wall-clock phase lock (nowPerf % period) stays an exact multiple of one loop. */
-  animation: subtask-sheen-sweep calc(var(--sheen-period) / 2) linear var(--beam-delay, 0ms) infinite;
+  /* Duration equals --sheen-period so the panel's wall-clock phase lock (nowPerf % period) keeps sibling cards synchronized. */
+  animation: subtask-sheen-sweep var(--sheen-period) linear var(--beam-delay, 0ms) infinite;
 }
 
 .badge-running {
@@ -910,6 +906,8 @@ html.dark .card.is-running-beam[data-duration-tier='critical'] {
 .card.is-clickable:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-border); }
 .card.is-clickable.is-busy { cursor: progress; opacity: 0.78; }
 .card.is-clickable .btn-row,
+.card.is-clickable .card-head-actions,
+.card.is-clickable .card-footer-actions,
 .card.is-clickable .rs-panel,
 .card.is-clickable .reply-box,
 .card.is-clickable .option-list,
@@ -1554,6 +1552,75 @@ html.dark .card.is-running-beam[data-duration-tier='critical'] {
 }
 .btn-archive:hover:not(:disabled) {
   color: var(--text-2);
+}
+.card-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  margin: -5px -4px -5px 0;
+}
+.card-head-icon-btn {
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
+  margin: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-3);
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background 120ms, border-color 120ms, color 120ms, transform 80ms;
+}
+.card-head-icon-btn:hover:not(:disabled) {
+  background: var(--active);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.card-head-icon-btn:active:not(:disabled) {
+  transform: scale(0.95);
+}
+.card-head-icon-btn:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-border);
+}
+.card-head-icon-btn svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.65;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.card-footer-compact {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: 0;
+}
+.card-footer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  min-width: 0;
+}
+.card-footer-actions .split-btn {
+  flex: 0 1 auto;
+}
+.card-footer-actions .split-btn .btn {
+  height: 23px;
+  font-size: 11.5px;
+  padding: 0 7px;
+}
+.card-footer-actions .split-btn .split-caret {
+  flex: 0 0 22px;
+  width: 22px;
+  padding: 0;
 }
 .btn-current-window,
 .btn-current-window:disabled {

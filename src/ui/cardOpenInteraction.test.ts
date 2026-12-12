@@ -7,8 +7,13 @@ import {
   createCardPointerGestureTracker,
   hasNonEmptySelection,
   isCardOpenInteractiveTarget,
+  renderDoneArchiveIconButton,
+  renderDoneCardFooter,
+  renderDoneHeaderActions,
+  renderDoneReopenIconButton,
   renderNeedsYouCardFooter,
   renderReviewCardActionRow,
+  renderSnoozedCardActionRow,
   resolveCardOpenIdOnKeydown
 } from './cardOpenInteraction'
 import { renderSplitResume } from './resumeSwitcher'
@@ -173,12 +178,31 @@ describe('ui/cardOpenInteraction — 点击卡片空白处打开 & 防误跳', (
     const expandBtn = makeChild(previewActions, { tag: 'button', classes: ['btn', 'btn-xs', 'btn-ghost'], dataset: { action: 'toggle-detail' } })
     const ctxBtn = makeChild(previewActions, { tag: 'button', classes: ['btn', 'btn-xs', 'btn-ghost'], dataset: { action: 'toggle-ctx' } })
 
-    // 7. 链接 & 路径复制 & 任务清单
+    // 7. 链接 & 路径复制 & 任务清单 & 已完成右上角双图标按钮（移回待审 / 归档）及其容器缝隙
     const extLink = makeChild(card, { tag: 'a', classes: ['md-link'], attrs: { href: 'https://example.com' } })
     const extLinkText = makeChild(extLink, { tag: 'span' })
     const copyPath = makeChild(card, { tag: 'span', classes: ['md-file-link'], dataset: { copyPath: '/tmp/a.ts' } })
     const taskSteps = makeChild(card, { tag: 'div', classes: ['task-steps-box'] })
     const taskStepTitle = makeChild(taskSteps, { tag: 'span', classes: ['task-step-title'] })
+    const headActions = makeChild(card, { tag: 'div', classes: ['card-head-actions'] })
+    const reopenIconBtn = makeChild(headActions, {
+      tag: 'button',
+      classes: ['icon-btn', 'card-head-icon-btn', 'card-reopen-btn'],
+      attrs: { title: '移回待审', 'aria-label': '移回待审' },
+      dataset: { action: 'reopen', id: 'chat:interactive-1' }
+    })
+    const reopenIconSvg = makeChild(reopenIconBtn, { tag: 'svg' })
+    const reopenIconPath = makeChild(reopenIconSvg, { tag: 'path' })
+    const archiveIconBtn = makeChild(headActions, {
+      tag: 'button',
+      classes: ['icon-btn', 'card-head-icon-btn', 'card-archive-btn'],
+      attrs: { title: '归档', 'aria-label': '归档' },
+      dataset: { action: 'archive', id: 'chat:interactive-1' }
+    })
+    const archiveIconSvg = makeChild(archiveIconBtn, { tag: 'svg' })
+    const archiveIconPath = makeChild(archiveIconSvg, { tag: 'path' })
+    const compactFooter = makeChild(card, { tag: 'div', classes: ['card-footer-compact'] })
+    const compactFooterActions = makeChild(compactFooter, { tag: 'div', classes: ['card-footer-actions'] })
 
     const blockedTargets: Array<[string, MockEl]> = [
       ['btn-row gap', btnRow],
@@ -216,8 +240,19 @@ describe('ui/cardOpenInteraction — 点击卡片空白处打开 & 防误跳', (
       ['external link inner span', extLinkText],
       ['copy-path chip', copyPath],
       ['task-steps-box', taskSteps],
-      ['task-step title', taskStepTitle]
+      ['task-step title', taskStepTitle],
+      ['done head actions gap', headActions],
+      ['done reopen icon button', reopenIconBtn],
+      ['done reopen icon svg', reopenIconSvg],
+      ['done reopen icon path', reopenIconPath],
+      ['done archive icon button', archiveIconBtn],
+      ['done archive icon svg', archiveIconSvg],
+      ['done archive icon path', archiveIconPath],
+      ['compact footer actions wrapper', compactFooterActions]
     ]
+
+    // 紧凑底部左侧空白区（card-footer-compact 本身）不属于交互区，点中空白处仍应触发打开
+    assert.equal(isCardOpenInteractiveTarget(compactFooter), false)
 
     for (const [label, el] of blockedTargets) {
       assert.equal(isCardOpenInteractiveTarget(el), true, `应拦截交互目标：${label}`)
@@ -344,15 +379,123 @@ describe('ui/cardOpenInteraction — 待审卡片不再渲染查看按钮且剩�
     assert.equal(needsYouBody.includes('renderCardOpenButton'), false)
 
     const reviewStart = panelSrc.indexOf('function renderReviewCard(')
-    const reviewEnd = panelSrc.indexOf('function pickSmartReviewTab(')
+    const reviewEnd = panelSrc.indexOf('function renderWorkingCard(')
     const reviewBody = panelSrc.slice(reviewStart, reviewEnd)
     assert.ok(reviewBody.includes('${renderWorkingCardOpenAttrs(card.id, isCurrent)}'))
     assert.ok(reviewBody.includes("const classes = isCurrent ? ['card'] : ['card', 'is-clickable']"))
     assert.equal(reviewBody.includes("'查看'"), false)
     assert.equal(reviewBody.includes('renderCardOpenButton'), false)
 
-    // 2. renderWorkingCard、renderReviewCard、renderNeedsYouCard 共 3 处复用 renderWorkingCardOpenAttrs
+    // 2. renderWorkingCard、renderReviewCard、renderNeedsYouCard、renderSnoozedCard、renderDoneCard 共 5 处复用 renderWorkingCardOpenAttrs
     const openAttrCalls = (panelSrc.match(/\$\{renderWorkingCardOpenAttrs\(card\.id, isCurrent\)\}/g) ?? []).length
-    assert.equal(openAttrCalls, 3)
+    assert.equal(openAttrCalls, 5)
+
+    // 3. renderSnoozedCard 与 renderDoneCard 均复用点击卡片空白处打开、不含「查看」、不显示「当前」；待审与进行中仍保留「当前」
+    assert.ok(reviewBody.includes('>当前</span>'))
+    const workingStart = panelSrc.indexOf('function renderWorkingCard(')
+    const workingEnd = panelSrc.indexOf('function renderSnoozedCard(')
+    const workingBody = panelSrc.slice(workingStart, workingEnd)
+    assert.ok(workingBody.includes('>当前</span>'))
+
+    const snoozedStart = panelSrc.indexOf('function renderSnoozedCard(')
+    const snoozedEnd = panelSrc.indexOf('function renderDoneCard(')
+    const snoozedBody = panelSrc.slice(snoozedStart, snoozedEnd)
+    assert.ok(snoozedBody.includes('${renderWorkingCardOpenAttrs(card.id, isCurrent)}'))
+    assert.ok(snoozedBody.includes("'is-clickable'"))
+    assert.equal(snoozedBody.includes("'查看'"), false)
+    assert.equal(snoozedBody.includes('renderCardOpenButton'), false)
+    assert.equal(snoozedBody.includes('>当前</span>'), false)
+    assert.equal(snoozedBody.includes("'is-current'"), false)
+    assert.ok(snoozedBody.includes('renderSnoozedCardActionRow(card, { busy })'))
+
+    const doneStart = panelSrc.indexOf('function renderDoneCard(')
+    const doneEnd = panelSrc.indexOf('function renderArchivedCardsList(')
+    const doneBody = panelSrc.slice(doneStart, doneEnd)
+    assert.ok(doneBody.includes('${renderWorkingCardOpenAttrs(card.id, isCurrent)}'))
+    assert.ok(doneBody.includes("const classes = isCurrent ? ['card'] : ['card', 'is-clickable']"))
+    assert.equal(doneBody.includes("'查看'"), false)
+    assert.equal(doneBody.includes('renderCardOpenButton'), false)
+    assert.equal(doneBody.includes('>完成<'), false)
+    assert.equal(doneBody.includes('>当前</span>'), false)
+    assert.equal(doneBody.includes("'is-current'"), false)
+    assert.ok(doneBody.includes('renderDoneHeaderActions(card, { busy })'))
+    assert.ok(doneBody.includes('renderDoneCardFooter(card,'))
+
+    // 4. CSS 保证右上角双图标按钮同尺寸 28x28px 且有明确间距
+    const cssSrc = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
+    const headActionsRule = cssSrc.match(/\.card-head-actions\s*\{[\s\S]*?\}/)
+    assert.ok(headActionsRule, 'expected .card-head-actions CSS rule')
+    assert.ok(headActionsRule[0].includes('gap: 6px;'))
+    assert.ok(headActionsRule[0].includes('flex-shrink: 0;'))
+    const headIconRule = cssSrc.match(/\.card-head-icon-btn\s*\{[\s\S]*?\}/)
+    assert.ok(headIconRule, 'expected .card-head-icon-btn CSS rule')
+    assert.ok(headIconRule[0].includes('width: 28px;'))
+    assert.ok(headIconRule[0].includes('height: 28px;'))
+  })
+})
+
+describe('ui/cardOpenInteraction — 已完成与暂缓卡片按钮精简', () => {
+  test('已完成归档与移回待审小图标按钮：同尺寸图标、悬停提示与 aria-label，不触发打开', () => {
+    const archHtml = renderDoneArchiveIconButton('turn:chat-1:fp-1', { busy: false })
+    assert.ok(archHtml.includes('class="icon-btn card-head-icon-btn card-archive-btn"'))
+    assert.ok(archHtml.includes('data-action="archive"'))
+    assert.ok(archHtml.includes('data-id="turn:chat-1:fp-1"'))
+    assert.ok(archHtml.includes('title="归档"'))
+    assert.ok(archHtml.includes('aria-label="归档"'))
+    assert.ok(archHtml.includes('<svg viewBox="0 0 16 16"'))
+    assert.equal(archHtml.includes('>完成<'), false)
+    assert.equal(archHtml.includes('>查看<'), false)
+
+    const reopenHtml = renderDoneReopenIconButton('chat:done-1', { busy: false })
+    assert.ok(reopenHtml.includes('class="icon-btn card-head-icon-btn card-reopen-btn"'))
+    assert.ok(reopenHtml.includes('data-action="reopen"'))
+    assert.ok(reopenHtml.includes('data-id="chat:done-1"'))
+    assert.ok(reopenHtml.includes('title="移回待审"'))
+    assert.ok(reopenHtml.includes('aria-label="移回待审"'))
+    assert.ok(reopenHtml.includes('<svg viewBox="0 0 16 16"'))
+
+    const busyReopen = renderDoneReopenIconButton('chat:done-1', { busy: true })
+    const busyArch = renderDoneArchiveIconButton('chat:done-1', { busy: true })
+    assert.ok(busyReopen.includes(' disabled>'))
+    assert.ok(busyArch.includes(' disabled>'))
+  })
+
+  test('已完成右上角动作组合：普通已完成卡渲染移回待审+归档两颗图标，旧回合卡仅渲染归档图标', () => {
+    const normalHead = renderDoneHeaderActions({ id: 'chat:done-normal', isTurnSnapshot: false }, { busy: false })
+    assert.ok(normalHead.includes('class="card-head-actions"'))
+    assert.ok(normalHead.includes('data-action="reopen"'))
+    assert.ok(normalHead.includes('data-action="archive"'))
+    assert.ok(normalHead.indexOf('data-action="reopen"') < normalHead.indexOf('data-action="archive"'))
+
+    const turnHead = renderDoneHeaderActions({ id: 'turn:chat-1:fp-1', isTurnSnapshot: true }, { busy: false })
+    assert.ok(turnHead.includes('class="card-head-actions"'))
+    assert.equal(turnHead.includes('data-action="reopen"'), false)
+    assert.ok(turnHead.includes('data-action="archive"'))
+  })
+
+  test('已完成旧回合卡与普通已完成卡底部均无按钮行（无查看、无完成、无底部移回待审）', () => {
+    const turnFooter = renderDoneCardFooter(
+      { id: 'turn:chat-1:fp-1', isTurnSnapshot: true },
+      { busy: false }
+    )
+    assert.equal(turnFooter, '')
+
+    const normalFooter = renderDoneCardFooter(
+      { id: 'chat:done-normal', isTurnSnapshot: false },
+      { busy: false }
+    )
+    assert.equal(normalFooter, '')
+  })
+
+  test('暂缓卡底部只留「唤醒」和「标记为已完成」两颗平分宽度按钮，不再渲染「查看」', () => {
+    const html = renderSnoozedCardActionRow({ id: 'chat:snoozed-1' }, { busy: false })
+    assert.ok(html.includes('btn-grid cols-2'))
+    assert.ok(html.includes('data-action="unsnooze"'))
+    assert.ok(html.includes('>唤醒</button>'))
+    assert.ok(html.includes('data-action="complete"'))
+    assert.ok(html.includes('>标记为已完成</button>'))
+    assert.equal(html.includes('data-action="open"'), false)
+    assert.equal(html.includes('>查看<'), false)
+    assert.equal(html.includes('cols-3'), false)
   })
 })

@@ -3,6 +3,7 @@
 // then writes them back via `orca chat rename` / `orca terminal rename`. Time prefixes stay strictly dynamic in UI.
 import { spawn } from 'node:child_process'
 import { existsSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import path from 'node:path'
 import type { TitleProviderSetting } from './protocol'
 import { JsonRecordMapSizer, STORAGE_SAFE_BUDGET_BYTES } from './storageBudget'
@@ -25,6 +26,16 @@ export interface TitleUpgradeOptions {
 export interface BuildTitleContextOptions {
   isHomeChat?: boolean
   currentPrompt?: string | null
+  isAutomationRun?: boolean
+  promptMailType?: string
+  isDispatchedWorkerPrompt?: boolean
+}
+
+export interface NonOwnerTurnMeta {
+  isAutomationRun?: boolean
+  promptMailType?: string
+  isDispatchedWorkerPrompt?: boolean
+  isSupervisedWorker?: boolean
 }
 
 export interface PersistedTitleLedger {
@@ -63,6 +74,173 @@ const IMAGE_TAG_RE = /\[Image\s*#?\d*\]/gi
 const ENVELOPE_RE = /^[-─—–━\s]*From:.*$/gim
 const INLINE_ENVELOPE_HEADER_RE = /^[-─—–━\s]*From:[^\n]*?(?:[-─—–━]{2,}\s*|(?=\bSubject\s*:)|\n|$)/gim
 const NO_REPLY_RE = /^NO_REPLY$/i
+
+// Real Orca non-owner / system prompt signatures sampled from local Bot chats & agent-session-domain.db:
+const MAIL_ENVELOPE_START_RE = /^[─—–━-]{2,}\s*From:/i
+const AUTOMATION_RESULT_START_RE = /^Result of\s+["“][^"”\r\n]+["”]\s*:/i
+const AUTOMATION_TIME_MARKER_RE = /\[Orca:\s*it is \d{4}-\d{2}-\d{2}T[\d:.]+Z,\s*the time you were asked to act at\b/i
+const ORCA_RESTARTED_START_RE = /^Orca restarted\.\s+Resume the original unfinished user task\b/i
+const ORCA_CONTINUE_RETRY_START_RE = /^Continue where you left off\.\s+Retry with the same models you were using\b/i
+const ORCA_TIDY_UP_START_RE = /^Tidy-?up\s*:/i
+const ORCA_BOT_CREATED_START_RE = /^Orca:\s*you were just created\./i
+const ORCA_WORKER_PREAMBLE_START_RE = /^You are working inside Orca,\s*a multi-agent IDE\./i
+
+// Persisted snapshot text signatures left behind after older versions stripped `──── From: ... ──── Subject:`:
+const PERSISTED_NON_OWNER_TEXT_PATTERNS: readonly RegExp[] = [
+  /^Worker\s+(?:stopped(?:\s+on an error)?|lost)\s+without\s+reporting\b/i,
+  /^Worker\s+stopped\s+without\s*(?:…|\.\.\.)?$/i,
+  /^Worker\s+(?:hit|is still on)\s+its\s+usage\s+limit\b/i,
+  /^Worker\s+structworker_[a-f0-9-]+\b/i,
+  /^Setup\s+failed\s+for\s+worker\s+ctx_/i,
+  /^Mail\s+did\s+not\s+reach\s+the\s+finished\s+worker\b/i,
+  /^Inherited\s+active\s+work\s+from\s+replaced\s+Home\s+Chat\b/i,
+  /^Your\s+owner\s+(?:updated|commented)\s+\(item\s+\d+/i,
+  /^(?:回复事项\s*#\d+|针对事项\s*#\d+「[^」]+」的拍板回复)/,
+  /^【连通性测试】Orca Board Pro/i
+]
+
+function findMatchingBracketEnd(text: string, openIdx: number): number {
+  let depth = 0
+  let inChevrons = false
+  for (let i = openIdx; i < text.length; i += 1) {
+    if (!inChevrons && text.startsWith('<<<', i) && (i === 0 || text[i - 1] === '\n' || text[i - 1] === '\r')) {
+      inChevrons = true
+      i += 2
+      continue
+    }
+    if (inChevrons && text.startsWith('>>>', i) && (i === 0 || text[i - 1] === '\n' || text[i - 1] === '\r')) {
+      inChevrons = false
+      i += 2
+      continue
+    }
+    if (inChevrons) continue
+    const ch = text[i]
+    if (ch === '[') {
+      depth += 1
+    } else if (ch === ']') {
+      depth -= 1
+      if (depth === 0) return i
+    }
+  }
+  return -1
+}
+
+function consumeLeadingChevronBlock(text: string): string | null {
+  const trimmed = text.trimStart()
+  if (!trimmed.startsWith('<<<')) return null
+  const closeMatch = trimmed.match(/\r?\n>>>(?:\s*(?:\r?\n|$))/)
+  if (!closeMatch || closeMatch.index === undefined) return ''
+  return trimmed.slice(closeMatch.index + closeMatch[0].length).trimStart()
+}
+
+/**
+ * Strips leading Orca-injected system hint blocks (`[Orca: ...]`, optional trailing `<<<...>>>` data blocks,
+ * `[Orca rules update: ...]`, `[Your MEMORY.md changed ...]`, `[Your SOUL.md was updated...]`)
+ * while preserving any genuine owner-typed text that follows.
+ * Returns `''` when the entire message (or its truncated preview) consists solely of system hint blocks.
+ */
+export function stripLeadingSystemHints(raw: string): string {
+  let rest = (raw || '').trimStart()
+  for (let iter = 0; iter < 12 && rest; iter += 1) {
+    if (/^\[Orca rules update:/i.test(rest)) {
+      return ''
+    }
+    if (/^\[Orca:/i.test(rest)) {
+      const closeIdx = findMatchingBracketEnd(rest, 0)
+      if (closeIdx < 0) return ''
+      rest = rest.slice(closeIdx + 1).trimStart()
+      const afterChevron = consumeLeadingChevronBlock(rest)
+      if (afterChevron !== null) {
+        rest = afterChevron
+      }
+      continue
+    }
+    if (/^\[Your MEMORY\.md changed\b/i.test(rest)) {
+      const closeIdx = findMatchingBracketEnd(rest, 0)
+      if (closeIdx < 0) return ''
+      let after = rest.slice(closeIdx + 1).trimStart()
+      let consumedAnyBlock = false
+      while (after) {
+        const labelMatch = after.match(/^(?:Added|Removed|Changed|Updated)\s*:\s*/i)
+        const probe = labelMatch ? after.slice(labelMatch[0].length) : after
+        const nextAfter = consumeLeadingChevronBlock(probe)
+        if (nextAfter === null) break
+        consumedAnyBlock = true
+        after = nextAfter
+      }
+      if (!consumedAnyBlock) return ''
+      rest = after
+      continue
+    }
+    if (/^\[Your SOUL\.md was updated\b/i.test(rest)) {
+      const nextOrcaIdx = rest.search(/\r?\n\[Orca:/i)
+      if (nextOrcaIdx >= 0) {
+        rest = rest.slice(nextOrcaIdx).trimStart()
+        continue
+      }
+      const nextChevronIdx = rest.search(/\r?\n<<<(?:\r?\n|$)/)
+      if (nextChevronIdx >= 0) {
+        const afterChevron = consumeLeadingChevronBlock(rest.slice(nextChevronIdx))
+        rest = afterChevron ?? ''
+        continue
+      }
+      return ''
+    }
+    break
+  }
+  return rest.trim()
+}
+
+/**
+ * Returns true when a turn's triggering prompt is NOT initiated by the owner:
+ * - Orca inter-agent / Worker / Dispatch / Plugin / Item mail (`──── From: ...`)
+ * - Pure `[Orca: ...]` / `[Orca rules update: ...]` / `[Your SOUL.md ...]` / `[Your MEMORY.md ...]` system hints
+ * - Automation runs (`isAutomationRun`, `Result of "...":`, `[Orca: it is <ISO>, the time you were asked to act at...]`)
+ * - Orca system restart / auto-continue / Tidy-up / bot-created / dispatched worker preamble prompts
+ *
+ * Owner-typed text prefixed with `[Orca: ...]` hints is NOT excluded: the leading hints are stripped first
+ * and the remaining text is judged on its own merits.
+ */
+export function isNonOwnerTurnPrompt(raw: string | null | undefined, meta?: NonOwnerTurnMeta): boolean {
+  if (meta?.isAutomationRun) return true
+  if (meta?.promptMailType) return true
+  if (meta?.isDispatchedWorkerPrompt) return true
+
+  const trimmed = (raw || '').trim()
+  if (!trimmed) return false
+  if (AUTOMATION_TIME_MARKER_RE.test(trimmed)) return true
+
+  const stripped = stripLeadingSystemHints(trimmed)
+  if (!stripped) return true
+
+  if (MAIL_ENVELOPE_START_RE.test(stripped)) return true
+  if (AUTOMATION_RESULT_START_RE.test(stripped)) return true
+  if (ORCA_RESTARTED_START_RE.test(stripped)) return true
+  if (ORCA_CONTINUE_RETRY_START_RE.test(stripped)) return true
+  if (ORCA_TIDY_UP_START_RE.test(stripped)) return true
+  if (ORCA_BOT_CREATED_START_RE.test(stripped)) return true
+  if (ORCA_WORKER_PREAMBLE_START_RE.test(stripped)) return true
+  return false
+}
+
+/** Returns the owner's actual prompt text with leading `[Orca: ...]` hints stripped, or `''` for non-owner turns. */
+export function extractOwnerPromptText(raw: string | null | undefined, meta?: NonOwnerTurnMeta): string {
+  if (isNonOwnerTurnPrompt(raw, meta)) return ''
+  return stripLeadingSystemHints(raw || '').trim()
+}
+
+/**
+ * Detects persisted snapshot/activeTurn text (title or promptPreview) originating from a non-owner turn,
+ * including legacy records whose `──── From: ... ──── Subject:` header had already been stripped.
+ */
+export function isNonOwnerPersistedTurnText(text: string | null | undefined): boolean {
+  const trimmed = (text || '').trim()
+  if (!trimmed) return false
+  if (isNonOwnerTurnPrompt(trimmed)) return true
+  const stripped = stripLeadingSystemHints(trimmed)
+  if (!stripped) return true
+  return PERSISTED_NON_OWNER_TEXT_PATTERNS.some((re) => re.test(stripped))
+}
 
 const LEDGER_MAX_RECORDS = 400
 
@@ -135,9 +313,9 @@ function hashFingerprintText(input: string): string {
   return `${input.length}:${(h >>> 0).toString(36)}`
 }
 
-/** Strips slash commands, image placeholders, URLs, and mail envelopes to judge real semantic substance. */
+/** Strips slash commands, image placeholders, URLs, system hints, and mail envelopes to judge real semantic substance. */
 export function extractSemanticText(raw: string): string {
-  return stripMailEnvelopeHeader(raw)
+  return stripMailEnvelopeHeader(stripLeadingSystemHints(raw))
     .replace(IMAGE_TAG_RE, ' ')
     .replace(URL_RE, ' ')
     .replace(SLASH_CMD_RE, ' ')
@@ -147,21 +325,36 @@ export function extractSemanticText(raw: string): string {
 
 /**
  * Computes a stable turn fingerprint for a multi-turn Home Chat so:
- * - Switching to a new concrete task prompt (human or Agent Mail/Item) produces a new fingerprint and invalidates the old title.
+ * - Switching to a new concrete owner-initiated task prompt produces a new fingerprint and invalidates the old title.
+ * - Non-owner turns (Worker/Item/Plugin mail, `[Orca: ...]` system hints, automation runs) preserve `existingFingerprint`
+ *   and never hijack the fingerprint or invalidate the previous owner turn's title.
  * - Vague follow-ups (e.g. "/short", "继续", "ok") or streaming ticks preserve `existingFingerprint` to avoid redundant AI churn.
  */
 export function computeHomeChatTurnFingerprint(input: {
   prompt?: string | null
   lastAssistantMessage?: string | null
   existingFingerprint?: string | null
+  isAutomationRun?: boolean
+  promptMailType?: string
+  isDispatchedWorkerPrompt?: boolean
 }): string | null {
-  const cleanPrompt = stripMailEnvelopeHeader(input.prompt || '')
+  const existing = (input.existingFingerprint || '').trim()
+  const nonOwnerMeta: NonOwnerTurnMeta = {
+    isAutomationRun: input.isAutomationRun,
+    promptMailType: input.promptMailType,
+    isDispatchedWorkerPrompt: input.isDispatchedWorkerPrompt
+  }
+  if (isNonOwnerTurnPrompt(input.prompt, nonOwnerMeta)) {
+    return existing || null
+  }
+
+  const cleanPrompt = extractOwnerPromptText(input.prompt, nonOwnerMeta)
   if (cleanPrompt && !isVagueOpeningMessage(cleanPrompt)) {
     const keyText = cleanPrompt.slice(0, 180).toLowerCase()
     return `p:${hashFingerprintText(keyText)}`
   }
-  const existing = (input.existingFingerprint || '').trim()
   if (existing) return existing
+  if (input.isAutomationRun) return null
 
   const cleanAssistant = stripMailEnvelopeHeader(input.lastAssistantMessage || '')
   if (cleanAssistant && !NO_REPLY_RE.test(cleanAssistant) && extractSemanticText(cleanAssistant).length >= 24) {
@@ -176,13 +369,19 @@ export function resolveHomeChatDisplayTitle(
   input: {
     prompt?: string | null
     lastAssistantMessage?: string | null
+    isAutomationRun?: boolean
+    promptMailType?: string
+    isDispatchedWorkerPrompt?: boolean
   },
   ledgerRec?: TitleLedgerRecord
 ): { title: string; turnFingerprint: string | null; stale: boolean } {
   const turnFingerprint = computeHomeChatTurnFingerprint({
     prompt: input.prompt,
     lastAssistantMessage: input.lastAssistantMessage,
-    existingFingerprint: ledgerRec?.turnFingerprint
+    existingFingerprint: ledgerRec?.turnFingerprint,
+    isAutomationRun: input.isAutomationRun,
+    promptMailType: input.promptMailType,
+    isDispatchedWorkerPrompt: input.isDispatchedWorkerPrompt
   })
   const cachedTitle = (ledgerRec?.title || '').trim()
   const isPlaceholder = !cachedTitle || /^(?:主聊天|Home|Home Chat)$/i.test(cachedTitle)
@@ -251,21 +450,53 @@ export function titleNeedsAiUpgrade(
   return !ledgerRec
 }
 
+function filterOwnerTranscriptMessages(messages: readonly TranscriptMessage[]): TranscriptMessage[] {
+  const out: TranscriptMessage[] = []
+  let skipAssistantForNonOwnerTurn = false
+  let sawAnyUser = false
+  for (const m of messages) {
+    if (m.role === 'user') {
+      sawAnyUser = true
+      if (isNonOwnerTurnPrompt(m.text)) {
+        skipAssistantForNonOwnerTurn = true
+        continue
+      }
+      skipAssistantForNonOwnerTurn = false
+      const ownerText = extractOwnerPromptText(m.text)
+      if (ownerText) {
+        out.push({ role: 'user', text: ownerText })
+      }
+    } else if (m.role === 'assistant') {
+      if (skipAssistantForNonOwnerTurn) continue
+      const clean = stripMailEnvelopeHeader(m.text || '')
+      if (clean && !NO_REPLY_RE.test(clean)) {
+        out.push({ role: 'assistant', text: clean })
+      }
+    }
+  }
+  // If the transcript contained user turns and EVERY single one was non-owner, do not fabricate a title from stray replies.
+  if (sawAnyUser && !out.some((m) => m.role === 'user')) {
+    return []
+  }
+  return out
+}
+
 function buildHomeChatTitleContextFromTranscript(
   messages: readonly TranscriptMessage[],
-  currentPrompt?: string | null
+  opts?: BuildTitleContextOptions
 ): TitleContext {
-  const cleaned = messages
-    .map((m) => ({
-      role: m.role,
-      text: stripMailEnvelopeHeader(m.text || '')
-    }))
-    .filter((m) => Boolean(m.text) && !(m.role === 'assistant' && NO_REPLY_RE.test(m.text)))
+  const cleaned = filterOwnerTranscriptMessages(messages)
 
-  const cleanPrompt = stripMailEnvelopeHeader(currentPrompt || '')
+  const nonOwnerMeta: NonOwnerTurnMeta = {
+    isAutomationRun: opts?.isAutomationRun,
+    promptMailType: opts?.promptMailType,
+    isDispatchedWorkerPrompt: opts?.isDispatchedWorkerPrompt
+  }
+  const cleanPrompt = extractOwnerPromptText(opts?.currentPrompt, nonOwnerMeta)
   const promptIsClear = Boolean(cleanPrompt && !isVagueOpeningMessage(cleanPrompt))
 
-  // Scan backwards from the tail to locate the most recent concrete task turn (ignoring vague follow-ups like "/short" or "继续").
+  // Scan backwards from the tail to locate the most recent concrete OWNER task turn
+  // (ignoring non-owner system/Worker/Item/Plugin/automation turns and vague follow-ups like "/short" or "继续").
   let anchorIdx = -1
   for (let i = cleaned.length - 1; i >= 0; i -= 1) {
     if (cleaned[i].role === 'user' && !isVagueOpeningMessage(cleaned[i].text)) {
@@ -290,7 +521,7 @@ function buildHomeChatTitleContextFromTranscript(
     }
   } else {
     // No concrete user turn in the returned tail window (e.g. long history truncated to a short command + wrap-up reply):
-    // collect the latest meaningful assistant summary and trailing user prompts.
+    // collect the latest meaningful assistant summary and trailing owner prompts.
     for (let i = cleaned.length - 1; i >= 0; i -= 1) {
       const m = cleaned[i]
       if (m.role === 'assistant') {
@@ -306,7 +537,7 @@ function buildHomeChatTitleContextFromTranscript(
     }
   }
 
-  // If the live `currentPrompt` represents a brand-new concrete task not yet reflected at the transcript anchor,
+  // If the live `currentPrompt` represents a brand-new concrete owner task not yet reflected at the transcript anchor,
   // prioritize `currentPrompt` and discard any earlier task's stale assistant summary!
   if (promptIsClear) {
     const promptPrefix = cleanPrompt.slice(0, 48).toLowerCase()
@@ -343,20 +574,21 @@ function buildHomeChatTitleContextFromTranscript(
   }
 }
 
-/** Collects the first 1-3 meaningful turns (or latest concrete task turn for Home Chats) so AI summarizes the real goal. */
+/** Collects the first 1-3 meaningful owner turns (or latest concrete owner turn for Home Chats) so AI summarizes the real goal. */
 export function buildTitleContextFromTranscript(
   messages: readonly TranscriptMessage[],
   opts?: BuildTitleContextOptions
 ): TitleContext {
   if (opts?.isHomeChat) {
-    return buildHomeChatTitleContextFromTranscript(messages, opts.currentPrompt)
+    return buildHomeChatTitleContextFromTranscript(messages, opts)
   }
 
+  const ownerMessages = filterOwnerTranscriptMessages(messages)
   const users: string[] = []
   let assistantSample = ''
 
-  for (const m of messages) {
-    const clean = stripMailEnvelopeHeader(m.text || '')
+  for (const m of ownerMessages) {
+    const clean = m.text
     if (!clean) continue
     if (m.role === 'user') {
       if (users.length < 3) users.push(clean.slice(0, 320))
@@ -491,10 +723,12 @@ function execText(
   bin: string,
   args: string[],
   stdinText: string | undefined,
-  timeoutMs: number
+  timeoutMs: number,
+  cwd: string = tmpdir()
 ): Promise<{ ok: boolean; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
     const child = spawn(bin, args, {
+      cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
       env: { ...process.env }
     })
@@ -537,17 +771,36 @@ function execText(
   })
 }
 
+export function buildClaudeCliArgs(model: string): string[] {
+  const effModel = model.trim() || 'haiku'
+  return [
+    '-p',
+    '--model',
+    effModel,
+    '--output-format',
+    'text',
+    '--no-session-persistence',
+    '--tools',
+    '',
+    '--disable-slash-commands',
+    '--strict-mcp-config',
+    '--mcp-config',
+    '{"mcpServers":{}}'
+  ]
+}
+
+export function buildCodexCliArgs(model: string): string[] {
+  const args = ['exec', '--skip-git-repo-check', '--sandbox', 'read-only', '--ephemeral']
+  if (model.trim()) args.push('--model', model.trim())
+  args.push('-')
+  return args
+}
+
 async function generateViaClaudeCli(prompt: string, model: string): Promise<string | null> {
   const home = process.env.HOME || ''
   const bin = findBinaryOnPath('claude', [path.join(home, '.local/bin/claude'), '/usr/local/bin/claude', '/opt/homebrew/bin/claude'])
   if (!bin) return null
-  const effModel = model.trim() || 'haiku'
-  const res = await execText(
-    bin,
-    ['-p', '--model', effModel, '--output-format', 'text', '--no-session-persistence'],
-    prompt,
-    20_000
-  )
+  const res = await execText(bin, buildClaudeCliArgs(model), prompt, 20_000, tmpdir())
   if (!res.ok) return null
   const clean = sanitizeGeneratedTitle(res.stdout)
   return clean || null
@@ -556,10 +809,7 @@ async function generateViaClaudeCli(prompt: string, model: string): Promise<stri
 async function generateViaCodexCli(prompt: string, model: string): Promise<string | null> {
   const bin = findBinaryOnPath('codex', ['/opt/homebrew/bin/codex', '/usr/local/bin/codex'])
   if (!bin) return null
-  const args = ['exec', '--skip-git-repo-check', '--sandbox', 'read-only']
-  if (model.trim()) args.push('--model', model.trim())
-  args.push(prompt)
-  const res = await execText(bin, args, undefined, 25_000)
+  const res = await execText(bin, buildCodexCliArgs(model), prompt, 25_000, tmpdir())
   if (!res.ok) return null
   const clean = sanitizeGeneratedTitle(res.stdout)
   return clean || null

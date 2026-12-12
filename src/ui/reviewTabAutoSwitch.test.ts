@@ -3,13 +3,16 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, describe, test } from 'orca/testing'
 import {
+  ACTIVE_TAB_PREF_KEY,
   countReviewAndWorking,
   isReviewConsumingAction,
+  normalizeSavedReviewTab,
+  resolveCardListRowId,
   shouldAutoSwitchFromEmptyReview
 } from './reviewTabAutoSwitch'
 
 describe('ui/reviewTabAutoSwitch', () => {
-  test('switches back to working when review transitions from >0 to 0 while working tasks exist', () => {
+  test('never auto-switches away from Review tab even when review empties and working tasks exist', () => {
     assert.equal(
       shouldAutoSwitchFromEmptyReview({
         activeMode: 'review',
@@ -19,10 +22,9 @@ describe('ui/reviewTabAutoSwitch', () => {
         nextReviewCount: 0,
         workingCount: 1
       }),
-      true
+      false
     )
 
-    // Batch clear (e.g. 3 -> 0) with whitespace-only search still switches cleanly.
     assert.equal(
       shouldAutoSwitchFromEmptyReview({
         activeMode: 'review',
@@ -30,48 +32,8 @@ describe('ui/reviewTabAutoSwitch', () => {
         searchQuery: '   ',
         prevReviewCount: 3,
         nextReviewCount: 0,
-        workingCount: 2
-      }),
-      true
-    )
-  })
-
-  test('stays on review empty state when workingCount is 0 even after review becomes empty', () => {
-    assert.equal(
-      shouldAutoSwitchFromEmptyReview({
-        activeMode: 'review',
-        activeTab: 'review',
-        searchQuery: '',
-        prevReviewCount: 1,
-        nextReviewCount: 0,
-        workingCount: 0
-      }),
-      false
-    )
-
-    assert.equal(
-      shouldAutoSwitchFromEmptyReview({
-        activeMode: 'review',
-        activeTab: 'review',
-        searchQuery: '',
-        prevReviewCount: 1,
-        nextReviewCount: 0,
-        workingCount: 0,
+        workingCount: 2,
         justConsumedReviewAction: true
-      }),
-      false
-    )
-  })
-
-  test('never bounces user away when manually visiting an already-empty review tab (0 -> 0 or null -> 0)', () => {
-    assert.equal(
-      shouldAutoSwitchFromEmptyReview({
-        activeMode: 'review',
-        activeTab: 'review',
-        searchQuery: '',
-        prevReviewCount: 0,
-        nextReviewCount: 0,
-        workingCount: 3
       }),
       false
     )
@@ -83,123 +45,50 @@ describe('ui/reviewTabAutoSwitch', () => {
         searchQuery: '',
         prevReviewCount: null,
         nextReviewCount: 0,
-        workingCount: 2
+        workingCount: 4,
+        justConsumedReviewAction: true
       }),
       false
     )
   })
 
-  test('does not switch when search query is non-empty, review is not empty, or workspace filter just changed', () => {
-    assert.equal(
-      shouldAutoSwitchFromEmptyReview({
-        activeMode: 'review',
-        activeTab: 'review',
-        searchQuery: 'deploy',
-        prevReviewCount: 1,
-        nextReviewCount: 0,
-        workingCount: 2
-      }),
-      false
-    )
+  test('normalizeSavedReviewTab accepts only the four review buckets', () => {
+    assert.equal(normalizeSavedReviewTab('review'), 'review')
+    assert.equal(normalizeSavedReviewTab('working'), 'working')
+    assert.equal(normalizeSavedReviewTab('snoozed'), 'snoozed')
+    assert.equal(normalizeSavedReviewTab('done'), 'done')
 
-    assert.equal(
-      shouldAutoSwitchFromEmptyReview({
-        activeMode: 'review',
-        activeTab: 'review',
-        searchQuery: ' deploy ',
-        prevReviewCount: 1,
-        nextReviewCount: 0,
-        workingCount: 2,
-        justConsumedReviewAction: true
-      }),
-      false
-    )
-
-    assert.equal(
-      shouldAutoSwitchFromEmptyReview({
-        activeMode: 'review',
-        activeTab: 'review',
-        searchQuery: '',
-        prevReviewCount: 2,
-        nextReviewCount: 1,
-        workingCount: 2,
-        justConsumedReviewAction: true
-      }),
-      false
-    )
-
-    assert.equal(
-      shouldAutoSwitchFromEmptyReview({
-        activeMode: 'review',
-        activeTab: 'review',
-        searchQuery: '',
-        prevReviewCount: 2,
-        nextReviewCount: 0,
-        workingCount: 2,
-        workspaceFilterChanged: true
-      }),
-      false
-    )
-  })
-
-  test('does not switch when outside review mode or on another review bucket tab', () => {
-    for (const activeTab of ['working', 'snoozed', 'done'] as const) {
-      assert.equal(
-        shouldAutoSwitchFromEmptyReview({
-          activeMode: 'review',
-          activeTab,
-          searchQuery: '',
-          prevReviewCount: 1,
-          nextReviewCount: 0,
-          workingCount: 2,
-          justConsumedReviewAction: true
-        }),
-        false
-      )
-    }
-
-    for (const activeMode of ['worklog', 'todos'] as const) {
-      assert.equal(
-        shouldAutoSwitchFromEmptyReview({
-          activeMode,
-          activeTab: 'review',
-          searchQuery: '',
-          prevReviewCount: 1,
-          nextReviewCount: 0,
-          workingCount: 2,
-          justConsumedReviewAction: true
-        }),
-        false
-      )
+    for (const invalid of [null, undefined, '', 'all', 'worklog', 'todos', 123, {}]) {
+      assert.equal(normalizeSavedReviewTab(invalid), null)
     }
   })
 
-  test('switches back to working immediately after a consuming review action empties review', () => {
+  test('resolveCardListRowId extracts IDs from both top-level articles and subtask-row wrappers', () => {
     assert.equal(
-      shouldAutoSwitchFromEmptyReview({
-        activeMode: 'review',
-        activeTab: 'review',
-        searchQuery: '',
-        prevReviewCount: null,
-        nextReviewCount: 0,
-        workingCount: 1,
-        justConsumedReviewAction: true
+      resolveCardListRowId({
+        dataset: { cardId: 'session-parent' }
       }),
-      true
+      'session-parent'
     )
 
+    // Subtask rows wrap `<article data-card-id="...">` inside `<div class="subtask-row">`.
     assert.equal(
-      shouldAutoSwitchFromEmptyReview({
-        activeMode: 'review',
-        activeTab: 'review',
-        searchQuery: '',
-        prevReviewCount: 0,
-        nextReviewCount: 0,
-        workingCount: 1,
-        justConsumedReviewAction: true
+      resolveCardListRowId({
+        dataset: {},
+        querySelector: (sel) => (sel === 'article[data-card-id]' ? { dataset: { cardId: 'session-child-1' } } : null)
       }),
-      true
+      'session-child-1'
     )
+
+    // Subbars / empty states / load-more buttons have no card ID.
+    assert.equal(
+      resolveCardListRowId({
+        dataset: {},
+        querySelector: () => null
+      }),
+      null
+    )
+    assert.equal(resolveCardListRowId(null), null)
   })
 
   test('isReviewConsumingAction classifies consuming vs non-consuming actions accurately', () => {
@@ -236,22 +125,26 @@ describe('ui/reviewTabAutoSwitch', () => {
     assert.deepEqual(countReviewAndWorking([]), { reviewCount: 0, workingCount: 0 })
   })
 
-  test('panel.ts wiring invariants: evaluates auto-switch before tab highlights and marks consuming review actions', () => {
+  test('panel.ts wiring invariants: zero automatic tab switching and full subtask-row DOM reuse', () => {
     const uiDir = path.dirname(fileURLToPath(import.meta.url))
     const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
 
-    const autoSwitchIdx = panelSrc.indexOf('shouldAutoSwitchFromEmptyReview({')
-    const odometerIdx = panelSrc.indexOf('updateTabOdometers(filtered)', autoSwitchIdx)
-    assert.ok(autoSwitchIdx > 0, 'expected panel.ts to call shouldAutoSwitchFromEmptyReview')
-    assert.ok(odometerIdx > autoSwitchIdx, 'expected shouldAutoSwitchFromEmptyReview to run before updateTabOdometers in renderReviewView')
+    // No automatic tab jump helpers remain in panel.ts.
+    assert.equal(panelSrc.includes('pickSmartReviewTab'), false, 'pickSmartReviewTab must not exist in panel.ts')
+    assert.equal(panelSrc.includes('resolveInitialTabIfNeeded'), false, 'resolveInitialTabIfNeeded must not exist in panel.ts')
+    assert.equal(panelSrc.includes('shouldAutoSwitchFromEmptyReview'), false, 'shouldAutoSwitchFromEmptyReview must not auto-switch in panel.ts')
 
-    // Consuming action sites are wired cleanly.
-    assert.ok(panelSrc.includes("isReviewConsumingAction('clear-non-blocking')"))
-    assert.ok(panelSrc.includes("isReviewConsumingAction('submit-item-answer')"))
-    assert.ok(panelSrc.includes("isReviewConsumingAction('submit-reply')"))
-    assert.ok(panelSrc.includes('consumeReviewAction: isReviewConsumingAction(action)'))
+    // Only manual tab click (`activeTab = next`) and persisted boot restore (`activeTab = savedTab`) may assign activeTab.
+    const tabAssignments = Array.from(panelSrc.matchAll(/\bactiveTab\s*=(?!=)\s*([^\n;]+)/g)).map((m) => m[1].trim())
+    assert.deepEqual(tabAssignments.sort(), ['next', 'savedTab'])
 
-    // Manual tab selection still sets userPickedTabManually without being overwritten.
-    assert.ok(panelSrc.includes('userPickedTabManually = true'))
+    // Manual tab choice persists via ACTIVE_TAB_PREF_KEY so panel remounts keep the user's tab.
+    assert.ok(panelSrc.includes(`orca.storage.set(ACTIVE_TAB_PREF_KEY, next)`))
+    assert.ok(panelSrc.includes(`orca.storage.get(ACTIVE_TAB_PREF_KEY)`))
+    assert.equal(ACTIVE_TAB_PREF_KEY, 'board-active-tab-v1')
+
+    // Incremental list patcher reuses `.subtask-row` nodes via resolveCardListRowId and syncs nested beam phase.
+    assert.ok(panelSrc.includes('const rowCardId = resolveCardListRowId(child)'))
+    assert.ok(panelSrc.includes("el.querySelector<HTMLElement>('.card.is-running-beam')"))
   })
 })

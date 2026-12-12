@@ -4,10 +4,15 @@ import { fileURLToPath } from 'node:url'
 import { assert, describe, test } from 'orca/testing'
 import type { ReviewCard } from '../protocol'
 import {
+  createOptimisticFocus,
   isCurrentCardOpenBlocked,
+  OPTIMISTIC_FOCUS_WINDOW_MS,
+  reconcileOptimisticFocus,
   renderCardOpenButton,
   renderWorkingCardOpenAttrs,
-  resolveCurrentBoardCardId
+  resolveCardOpenToast,
+  resolveCurrentBoardCardId,
+  resolveHostCurrentBoardCardId
 } from './currentOpenGuard'
 
 function makeCard(overrides: Partial<ReviewCard> = {}): ReviewCard {
@@ -267,5 +272,77 @@ describe('ui/currentOpenGuard', () => {
       isCurrentCardOpenBlocked('turn:chat:echo-home:fp-2220', slice, 'turn:chat:echo-home:fp-2220'),
       false
     )
+  })
+
+  test('optimistic click focus resists lagging cross-workspace poll snapshots, converges when Orca catches up, and expires after 3s', () => {
+    const t0 = 1_700_000_000_000
+    const cardA = makeCard({ id: 'chat:worker-a', bucket: 'working', worktreeId: 'wt-a', workspace: 'worker-a' })
+    const cardB = makeCard({ id: 'chat:worker-b', bucket: 'working', worktreeId: 'wt-b', workspace: 'worker-b' })
+    const cardC = makeCard({ id: 'chat:worker-c', bucket: 'working', worktreeId: 'wt-c', workspace: 'worker-c' })
+
+    // Snapshot still reports old workspace A after user clicks B.
+    const laggingSnapA = {
+      cards: [cardA, cardB, cardC],
+      archivedCards: [],
+      focusedSessionId: 'chat:worker-a',
+      focusedWorkspaceId: 'wt-a',
+      focusedWorkspace: 'worker-a'
+    }
+
+    const optB = createOptimisticFocus('chat:worker-b', t0)
+    assert.ok(optB)
+    // Authoritative host focus is still A, but optimistic focus keeps highlight strictly on B (never bounces back to A).
+    assert.equal(resolveHostCurrentBoardCardId(laggingSnapA), 'chat:worker-a')
+    assert.equal(resolveCurrentBoardCardId(laggingSnapA, optB, t0 + 300), 'chat:worker-b')
+    assert.equal(reconcileOptimisticFocus(optB, laggingSnapA, t0 + 800)?.cardId, 'chat:worker-b')
+
+    // Even when an intermediate workspace.changed snapshot temporarily clears focusedSessionId, B stays highlighted.
+    const transientEmptySnap = {
+      cards: [cardA, cardB, cardC],
+      archivedCards: [],
+      focusedSessionId: null,
+      focusedWorkspaceId: 'wt-a',
+      focusedWorkspace: 'worker-a'
+    }
+    assert.equal(resolveCurrentBoardCardId(transientEmptySnap, optB, t0 + 1200), 'chat:worker-b')
+
+    // Once Orca reports B as the real focused card, optimistic override clears immediately and yields to Orca.
+    const convergedSnapB = {
+      cards: [cardA, cardB, cardC],
+      archivedCards: [],
+      focusedSessionId: 'chat:worker-b',
+      focusedWorkspaceId: 'wt-b',
+      focusedWorkspace: 'worker-b'
+    }
+    assert.equal(reconcileOptimisticFocus(optB, convergedSnapB, t0 + 1500), null)
+    assert.equal(resolveCurrentBoardCardId(convergedSnapB, null, t0 + 1500), 'chat:worker-b')
+
+    // If Orca never catches up within the 3s protection window, highlight falls back to Orca's actual focus.
+    assert.equal(reconcileOptimisticFocus(optB, laggingSnapA, t0 + OPTIMISTIC_FOCUS_WINDOW_MS), null)
+    assert.equal(resolveCurrentBoardCardId(laggingSnapA, optB, t0 + OPTIMISTIC_FOCUS_WINDOW_MS), 'chat:worker-a')
+  })
+
+  test('card.open toast policy: zero toast on success, single replaced error toast on failure, and no legacy workspace-switched copy', () => {
+    // Success produces NO toast (even if a legacy message string were ever passed).
+    assert.equal(resolveCardOpenToast({ ok: true }), null)
+    assert.equal(resolveCardOpenToast({ ok: true, message: '已切到工作区' }), null)
+
+    // Repeated failures all collapse onto the same `replaceId` so at most 1 error toast is ever displayed.
+    const err1 = resolveCardOpenToast({ ok: false, message: '无法打开工作区 A' })
+    const err2 = resolveCardOpenToast({ ok: false, message: '无法打开工作区 B' })
+    const err3 = resolveCardOpenToast({ ok: false })
+    assert.deepEqual(err1, { text: '无法打开工作区 A', tone: 'danger', replaceId: 'card-open-error' })
+    assert.deepEqual(err2, { text: '无法打开工作区 B', tone: 'danger', replaceId: 'card-open-error' })
+    assert.deepEqual(err3, { text: '切换会话失败', tone: 'danger', replaceId: 'card-open-error' })
+
+    // Static guard: legacy "已切到工作区…点击…即可继续" copy must be completely gone from worker & CLI.
+    const uiDir = path.dirname(fileURLToPath(import.meta.url))
+    const srcDir = path.resolve(uiDir, '..')
+    const workerSrc = readFileSync(path.join(srcDir, 'worker.ts'), 'utf8')
+    const cliSrc = readFileSync(path.join(srcDir, 'orcaCli.ts'), 'utf8')
+    const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
+    assert.equal(workerSrc.includes('已切到工作区'), false)
+    assert.equal(cliSrc.includes('已打开工作区'), false)
+    assert.ok(panelSrc.includes('resolveCardOpenToast('))
   })
 })

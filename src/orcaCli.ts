@@ -95,6 +95,10 @@ export interface OrcaCliAdapter {
   readLatestReply(sessionId: string): Promise<{ ok: boolean; text: string; error?: string }>
   listBots?(): Promise<BotCatalogRow[]>
   readSessionTranscript?(sessionId: string): Promise<TranscriptMessage[]>
+  inspectNonOwnerSnapshotHints?(sessionIds: readonly string[]): Promise<{
+    automationSessionIds: string[]
+    nonOwnerPromptsBySession: Record<string, string[]>
+  }>
   renameSessionTitle?(
     session: Pick<LiveSession, 'id' | 'kind' | 'paneKey' | 'botName' | 'isHomeChat'>,
     title: string
@@ -923,7 +927,16 @@ export function parseInterAgentPrompt(prompt: string): ParsedInterAgentPrompt | 
 }
 
 export function isOrcaWorkerPreamble(prompt: string): boolean {
-  return /^You are working inside Orca, a multi-agent IDE\.\s*Your task ID is:\s*task_/i.test((prompt || '').trimStart())
+  return /^You are working inside Orca, a multi-agent IDE\.\s*(?:You are a dispatched worker\.\s*)?(?:Your coordinator's Orca session ID is:[^\r\n]+\s*)?Your task ID is:\s*task_/i.test(
+    (prompt || '').trimStart()
+  )
+}
+
+export function parseCoordinatorSessionIdFromPreamble(prompt: string): string | null {
+  const text = (prompt || '').trimStart()
+  if (!/^You are working inside Orca, a multi-agent IDE\./i.test(text)) return null
+  const m = text.match(/Your coordinator's Orca session ID is:\s*(?:chat:)?orca_session_id:([a-f0-9-]{8,})/i)
+  return m ? m[1].toLowerCase() : null
 }
 
 export function parseDelegatedLaunchPrompt(prompt: string): ParsedDelegatedLaunchPrompt | null {
@@ -1180,7 +1193,8 @@ export function applyWorktreeHierarchy(
   runs: readonly RawRunRow[] = [],
   launchDelegationsBySessionId: ReadonlyMap<string, ParsedDelegatedLaunchPrompt> = new Map(),
   botMetaByName: ReadonlyMap<string, BotChatsMeta> = new Map(),
-  homeTitleOverrides: ReadonlyMap<string, string> = new Map()
+  homeTitleOverrides: ReadonlyMap<string, string> = new Map(),
+  stickyRunCoordByRunId: ReadonlyMap<string, string> = new Map()
 ): LiveSession[] {
   const psByPane = new Map<string, RawPsAgent>()
   const psBySessionId = new Map<string, RawPsAgent>()
@@ -1301,11 +1315,16 @@ export function applyWorktreeHierarchy(
   }
 
   const parsedPromptById = new Map<string, ParsedInterAgentPrompt | null>()
+  const preambleCoordIdById = new Map<string, string>()
   for (const s of sessions) {
     const sid = bareSessionId(s.id)
     const ps = (s.paneKey ? psByPane.get(s.paneKey) : undefined) ?? psBySessionId.get(sid)
     const prompt = (ps?.prompt ?? s.prompt ?? '').trim()
     parsedPromptById.set(sid, prompt ? parseInterAgentPrompt(prompt) : null)
+    const preambleCoord = prompt ? parseCoordinatorSessionIdFromPreamble(prompt) : null
+    if (preambleCoord && preambleCoord !== sid) {
+      preambleCoordIdById.set(sid, preambleCoord)
+    }
   }
 
   const msgById = new Map<string, RawInboxMessage>()
@@ -1325,13 +1344,22 @@ export function applyWorktreeHierarchy(
 
   const handleToSession = new Map<string, LiveSession>()
   const supervisedWorkerIds = new Set<string>()
-  const workerRunIdsBySession = new Map<string, Set<string>>()
+  const allWorkerRunIdsBySession = new Map<string, Set<string>>()
+  const activeWorkerRunIdsBySession = new Map<string, Set<string>>()
   const openDispatchIdBySession = new Map<string, string>()
+
+  const isWorkerOfRun = (sessionId: string, runId: string): boolean => {
+    const cleanRun = runId.replace(/^run:/i, '').trim().toLowerCase()
+    if (!cleanRun) return false
+    return Boolean(allWorkerRunIdsBySession.get(bareSessionId(sessionId))?.has(cleanRun))
+  }
 
   const registerHandle = (handle: string | null | undefined, target: LiveSession | undefined): boolean => {
     if (!handle || !target) return false
     const key = handle.trim().toLowerCase()
     if (!key || !isDynamicOrchestrationHandle(key)) return false
+    // A worker belonging to `run:<id>` can NEVER be registered as the coordinator of its own run.
+    if (key.startsWith('run:') && isWorkerOfRun(target.id, key)) return false
     if (handleToSession.has(key)) return false
     handleToSession.set(key, target)
     return true
@@ -1341,7 +1369,8 @@ export function applyWorktreeHierarchy(
     let added = false
     const sid = bareSessionId(target.id)
     supervisedWorkerIds.add(sid)
-    if (!isWorkerDispatchClosed(w)) {
+    const closed = isWorkerDispatchClosed(w)
+    if (!closed) {
       const candidateDispatch = (w.dispatchId || w.resource?.ownerDispatchId || w.resource?.originDispatchId || '')
         .replace(/^dispatch:/i, '')
         .trim()
@@ -1352,12 +1381,26 @@ export function applyWorktreeHierarchy(
     if (w.runId) {
       const runKey = w.runId.trim().toLowerCase()
       if (runKey) {
-        let set = workerRunIdsBySession.get(sid)
-        if (!set) {
-          set = new Set<string>()
-          workerRunIdsBySession.set(sid, set)
+        let allSet = allWorkerRunIdsBySession.get(sid)
+        if (!allSet) {
+          allSet = new Set<string>()
+          allWorkerRunIdsBySession.set(sid, allSet)
         }
-        set.add(runKey)
+        allSet.add(runKey)
+        if (!closed) {
+          let activeSet = activeWorkerRunIdsBySession.get(sid)
+          if (!activeSet) {
+            activeSet = new Set<string>()
+            activeWorkerRunIdsBySession.set(sid, activeSet)
+          }
+          activeSet.add(runKey)
+        }
+        // Evict any earlier mistaken `run:<runKey>` binding pointing to this worker itself.
+        const runHandle = runKey.startsWith('run:') ? runKey : `run:${runKey}`
+        const existingCoord = handleToSession.get(runHandle)
+        if (existingCoord && bareSessionId(existingCoord.id) === sid) {
+          handleToSession.delete(runHandle)
+        }
       }
     }
     const termHandles = [w.agentTerminalHandle, w.resource?.terminalHandle, w.terminal]
@@ -1420,10 +1463,50 @@ export function applyWorktreeHierarchy(
       if (coord && registerHandle(runHandle, coord)) changed = true
     }
 
+    // Authoritative coordinator inference when `run-list` omits `coordinator_handle`:
+    // derive `run:<id>` from live workers' `parentPaneKey` or explicit dispatch preamble coordinator session ID.
+    for (const [workerSid, runIds] of allWorkerRunIdsBySession.entries()) {
+      const workerSess = sessionById.get(workerSid)
+      const ps = workerSess
+        ? (workerSess.paneKey ? psByPane.get(workerSess.paneKey) : undefined) ?? psBySessionId.get(workerSid)
+        : psBySessionId.get(workerSid)
+      const parentSess = ps?.parentPaneKey ? sessionFromPaneKey(ps.parentPaneKey) : undefined
+      const preambleCoordId = preambleCoordIdById.get(workerSid)
+      const preambleCoordSess = preambleCoordId ? sessionById.get(preambleCoordId) : undefined
+      const authCoord = parentSess ?? preambleCoordSess
+      if (!authCoord || bareSessionId(authCoord.id) === workerSid) continue
+      for (const runId of runIds) {
+        const runHandle = runId.startsWith('run:') ? runId : `run:${runId}`
+        if (registerHandle(runHandle, authCoord)) changed = true
+      }
+    }
+
+    // Infer `run:<id>` from explicit coordinator-to-worker inbox messages (e.g. `orca_session_id:... -> dispatch:...`).
+    for (const m of inboxMessages) {
+      const fromSess = resolveBaseHandle(m.from_handle)
+      const toSess = resolveHandle(m.to_handle)
+      if (!fromSess || !toSess || bareSessionId(fromSess.id) === bareSessionId(toSess.id)) continue
+      const toRunIds = allWorkerRunIdsBySession.get(bareSessionId(toSess.id))
+      if (!toRunIds || toRunIds.size === 0) continue
+      for (const runId of toRunIds) {
+        const runHandle = runId.startsWith('run:') ? runId : `run:${runId}`
+        if (registerHandle(runHandle, fromSess)) changed = true
+      }
+    }
+
     for (const m of inboxMessages) {
       if (!m.thread_id) continue
+      // CRITICAL: Orca root question messages self-reference `thread_id === id`.
+      // Never treat the original sender (or a same-sender follow-up) as the responder of `orig.to_handle` (e.g. `run:<id>`)!
       const orig = msgById.get(m.thread_id)
-      if (!orig) continue
+      const isRootSelfThread = Boolean(m.id && m.thread_id === m.id) || orig === m
+      const sameSenderAsOrig = Boolean(
+        orig &&
+          m.from_handle &&
+          orig.from_handle &&
+          m.from_handle.trim().toLowerCase() === orig.from_handle.trim().toLowerCase()
+      )
+      if (!orig || isRootSelfThread || sameSenderAsOrig) continue
       const responder = resolveHandle(m.from_handle) ?? sessionFromPaneKey(m.sender_pane_key)
       if (responder && orig.to_handle && registerHandle(orig.to_handle, responder)) {
         changed = true
@@ -1446,6 +1529,15 @@ export function applyWorktreeHierarchy(
         if (toHandle.startsWith('run:') && registerHandle(toHandle, s)) {
           changed = true
         }
+      }
+    }
+
+    // Sticky fallback across polls so inbox window eviction never detaches an already-known `run:<id>` coordinator.
+    for (const [runKey, coordSid] of stickyRunCoordByRunId.entries()) {
+      const runHandle = runKey.startsWith('run:') ? runKey : `run:${runKey}`
+      const coord = sessionById.get(bareSessionId(coordSid))
+      if (coord && registerHandle(runHandle, coord)) {
+        changed = true
       }
     }
 
@@ -1478,21 +1570,27 @@ export function applyWorktreeHierarchy(
 
   const runWorkersByCoord = new Map<string, Set<string>>()
   const liveRunParentBySession = new Map<string, LiveSession>()
-  for (const [workerSid, runIds] of workerRunIdsBySession.entries()) {
+  const historicalRunParentBySession = new Map<string, LiveSession>()
+  for (const [workerSid, runIds] of allWorkerRunIdsBySession.entries()) {
     for (const runId of runIds) {
       const runHandle = runId.startsWith('run:') ? runId : `run:${runId}`
       const coord = resolveHandle(runHandle)
       if (!coord) continue
       const coordId = bareSessionId(coord.id)
       if (coordId === workerSid) continue
-      let set = runWorkersByCoord.get(coordId)
-      if (!set) {
-        set = new Set<string>()
-        runWorkersByCoord.set(coordId, set)
+      if (!historicalRunParentBySession.has(workerSid)) {
+        historicalRunParentBySession.set(workerSid, coord)
       }
-      set.add(workerSid)
-      if (!liveRunParentBySession.has(workerSid)) {
-        liveRunParentBySession.set(workerSid, coord)
+      if (activeWorkerRunIdsBySession.get(workerSid)?.has(runId)) {
+        let set = runWorkersByCoord.get(coordId)
+        if (!set) {
+          set = new Set<string>()
+          runWorkersByCoord.set(coordId, set)
+        }
+        set.add(workerSid)
+        if (!liveRunParentBySession.has(workerSid)) {
+          liveRunParentBySession.set(workerSid, coord)
+        }
       }
     }
   }
@@ -1511,7 +1609,7 @@ export function applyWorktreeHierarchy(
   const lastInDelegById = new Map<string, { ts: number; from: LiveSession }>()
   const repliedThreadIds = new Set<string>()
   for (const m of sortedInbox) {
-    if (m.thread_id && AGENT_REPLY_TYPES.has((m.type || '').toLowerCase())) {
+    if (m.thread_id && m.thread_id !== m.id && AGENT_REPLY_TYPES.has((m.type || '').toLowerCase())) {
       repliedThreadIds.add(m.thread_id)
     }
   }
@@ -1656,6 +1754,10 @@ export function applyWorktreeHierarchy(
       const parentSess = sessionFromPaneKey(parentPane)
       if (parentSess) addParentEdge(sid, bareSessionId(parentSess.id))
     }
+    const preambleCoordId = preambleCoordIdById.get(sid)
+    if (preambleCoordId && sessionById.has(preambleCoordId)) {
+      addParentEdge(sid, preambleCoordId)
+    }
 
     const parsed = parsedPromptById.get(sid)
     const stateStartedAt =
@@ -1739,8 +1841,12 @@ export function applyWorktreeHierarchy(
     const parentPane = ps?.parentPaneKey || null
     const parentSess = parentPane ? sessionFromPaneKey(parentPane) : undefined
     const runParentSess = liveRunParentBySession.get(sid)
+    const preambleCoordId = preambleCoordIdById.get(sid)
+    const preambleCoordSess = preambleCoordId ? sessionById.get(preambleCoordId) : undefined
     const hasLiveParent = Boolean(
-      (parentPane && (livePaneKeys.has(parentPane) || psByPane.has(parentPane) || parentSess)) || runParentSess
+      (parentPane && (livePaneKeys.has(parentPane) || psByPane.has(parentPane) || parentSess)) ||
+        runParentSess ||
+        preambleCoordSess
     )
     const isSupervisedWorker = supervisedWorkerIds.has(sid)
     const botName = resolvedBotById.get(sid)
@@ -1804,12 +1910,30 @@ export function applyWorktreeHierarchy(
       .map((pid) => sessionById.get(pid))
       .find((cand): cand is LiveSession => Boolean(cand && bareSessionId(cand.id) !== sid))
 
+    const hasUnrepliedUpstream = Boolean(inDeleg && (!outReply || inDeleg.ts > outReply.ts))
+    // When a previously completed worker is later re-activated directly by a human turn (working with no active
+    // dispatch, no live parentPaneKey, no preamble/inter-agent prompt, and no unreplied upstream delegation),
+    // do NOT re-attach it to a stale past coordinator via historical `outReply`.
+    const isReopenedHumanTurnAfterClosedDispatch =
+      s.rawState === 'working' &&
+      !activeWorkerRunIdsBySession.has(sid) &&
+      !parentSess &&
+      !preambleCoordSess &&
+      !parsed &&
+      !launchTarget &&
+      !hasUnrepliedUpstream
+
     const resolvedParentSession =
       validPromptRequester ??
       launchTarget ??
-      (hasLiveParent ? (parentSess ?? runParentSess) : undefined) ??
+      (hasLiveParent ? (parentSess ?? preambleCoordSess ?? runParentSess) : undefined) ??
       fallbackParentFromGraph ??
-      (!isBotChat && (parsed || isSupervisedWorker || Boolean(outReply)) ? (inDeleg?.from ?? outReply?.to) : undefined)
+      (!isBotChat && !isReopenedHumanTurnAfterClosedDispatch ? historicalRunParentBySession.get(sid) : undefined) ??
+      (!isBotChat &&
+      !isReopenedHumanTurnAfterClosedDispatch &&
+      (parsed || isSupervisedWorker || Boolean(outReply))
+        ? (inDeleg?.from ?? outReply?.to)
+        : undefined)
     const parentSession =
       resolvedParentSession && bareSessionId(resolvedParentSession.id) !== sid ? resolvedParentSession : undefined
     const parentSessionId = parentSession?.id
@@ -1975,6 +2099,14 @@ function resolveSessionDbPath(): string | null {
   return null
 }
 
+/** Encodes a local filesystem path into a strict read-only SQLite URI (`?mode=ro`), including `#` and `?`. */
+export function toReadOnlySqliteFileUri(dbPath: string): string {
+  const normalized = dbPath.replace(/\\/g, '/')
+  const encoded = encodeURI(normalized).replace(/#/g, '%23').replace(/\?/g, '%3F')
+  const prefix = encoded.startsWith('/') ? 'file:' : 'file:/'
+  return `${prefix}${encoded}?mode=ro`
+}
+
 /**
  * Read-only lookup of unresolved `kind='question'` elicitation prompts for currently waiting/blocked sessions.
  * Only runs when at least one session is actively waiting on user input (usually 0-2 sessions).
@@ -1989,7 +2121,7 @@ async function readPendingQuestionsForSessions(
   const bareIds = [...new Set(sessionIds.map((id) => bareSessionId(id)).filter(Boolean))]
   if (bareIds.length === 0) return result
 
-  const uri = `file:${encodeURI(dbPath)}?mode=ro`
+  const uri = toReadOnlySqliteFileUri(dbPath)
   const script = [
     'import json, sqlite3, sys',
     'uri = sys.argv[1]',
@@ -2054,6 +2186,8 @@ export interface TaskStepsLookupEntry {
   latestUserPromptPos?: TaskStepTurnPosition | null
   turnOutcome?: string | null
   turnState?: string | null
+  /** True when the session's latest prompt in agent-session-domain.db was triggered by an Orca automation. */
+  latestPromptIsAutomation?: boolean
 }
 
 function normalizeTaskStepStatus(raw: unknown): TaskStepStatus {
@@ -2241,7 +2375,7 @@ async function readTaskStepsForSessions(
   const bareIds = [...new Set(sessionIds.map((id) => bareSessionId(id)).filter(Boolean))]
   if (bareIds.length === 0) return result
 
-  const uri = `file:${encodeURI(dbPath)}?mode=ro`
+  const uri = toReadOnlySqliteFileUri(dbPath)
   const script = [
     'import json, sqlite3, sys',
     'uri = sys.argv[1]',
@@ -2250,6 +2384,7 @@ async function readTaskStepsForSessions(
     'steps_out = {}',
     'turns_out = {}',
     'prompts_out = {}',
+    'auto_latest_out = []',
     'CHUNK = 400',
     'for i in range(0, len(ids), CHUNK):',
     '    chunk = ids[i:i+CHUNK]',
@@ -2346,7 +2481,33 @@ async function readTaskStepsForSessions(
     '        """',
     '        for sid, p_seq, p_ord, p_rowid in con.execute(prompt_sql, chunk_step_sids):',
     '            prompts_out[sid] = [p_seq, p_ord, p_rowid]',
-    'print(json.dumps({"steps": steps_out, "turns": turns_out, "prompts": prompts_out}, ensure_ascii=False))'
+    '    auto_sql = f"""',
+    '        WITH ranked_latest AS (',
+    '            SELECT',
+    '                ji.session_id,',
+    '                CASE',
+    '                    WHEN json_extract(ji.payload_json, \'$.body.origin\') = \'automation-run\'',
+    '                      OR json_extract(ji.payload_json, \'$.body.automationRun\') IS NOT NULL',
+    '                    THEN 1 ELSE 0',
+    '                END AS is_auto,',
+    '                ROW_NUMBER() OVER (',
+    '                    PARTITION BY ji.session_id',
+    '                    ORDER BY ji.sequence DESC, ji.sequence_index DESC, ji.ordinal DESC, ji.rowid DESC',
+    '                ) AS rn',
+    '            FROM journal_chat_state cs',
+    '            JOIN journal_items ji',
+    '              ON ji.session_id = cs.session_id',
+    '             AND ji.epoch = cs.epoch',
+    '             AND ji.hidden = 0',
+    '             AND ji.prompt = 1',
+    '             AND ji.item_id NOT LIKE \'legacy:%:step%\'',
+    '            WHERE cs.session_id IN ({ph})',
+    '        )',
+    '        SELECT session_id FROM ranked_latest WHERE rn = 1 AND is_auto = 1',
+    '    """',
+    '    for (sid,) in con.execute(auto_sql, chunk):',
+    '        auto_latest_out.append(sid)',
+    'print(json.dumps({"steps": steps_out, "turns": turns_out, "prompts": prompts_out, "autoLatest": auto_latest_out}, ensure_ascii=False))'
   ].join('\n')
 
   return new Promise((resolve) => {
@@ -2364,11 +2525,13 @@ async function readTaskStepsForSessions(
             steps?: Record<string, [string | null, string | null, number | null, number | null, number | null, string]>
             turns?: Record<string, [string | null, number | null, number | null, number | null, string | null, string | null]>
             prompts?: Record<string, [number | null, number | null, number | null]>
+            autoLatest?: string[]
           }
           const stepsMap = parsed?.steps ?? {}
           const turnsMap = parsed?.turns ?? {}
           const promptsMap = parsed?.prompts ?? {}
-          const allSids = new Set<string>([...Object.keys(stepsMap), ...Object.keys(turnsMap)])
+          const autoLatestSet = new Set<string>(Array.isArray(parsed?.autoLatest) ? parsed.autoLatest : [])
+          const allSids = new Set<string>([...Object.keys(stepsMap), ...Object.keys(turnsMap), ...autoLatestSet])
           for (const sid of allSids) {
             const tuple = stepsMap[sid]
             const turnTuple = turnsMap[sid]
@@ -2391,6 +2554,7 @@ async function readTaskStepsForSessions(
                 : null
             const turnOutcome = Array.isArray(turnTuple) ? (turnTuple[4] ?? null) : null
             const turnState = Array.isArray(turnTuple) ? (turnTuple[5] ?? null) : null
+            const latestPromptIsAutomation = autoLatestSet.has(sid)
 
             const steps =
               rawSteps.length > 0 &&
@@ -2406,7 +2570,7 @@ async function readTaskStepsForSessions(
                 ? rawSteps
                 : []
 
-            if (steps.length > 0 || turnOutcome || turnState) {
+            if (steps.length > 0 || turnOutcome || turnState || latestPromptIsAutomation) {
               result.set(sid, {
                 steps,
                 turnItemId: stepTurnItemId,
@@ -2416,7 +2580,8 @@ async function readTaskStepsForSessions(
                 latestTurnPos,
                 latestUserPromptPos,
                 turnOutcome,
-                turnState
+                turnState,
+                ...(latestPromptIsAutomation ? { latestPromptIsAutomation: true } : {})
               })
             }
           }
@@ -2544,6 +2709,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
     { updatedAt: number; rawState: RawAgentState; entry: TaskStepsLookupEntry | null }
   >()
   const botMetaCache = new Map<string, BotChatsMeta>()
+  const stickyRunCoordByRunId = new Map<string, string>()
   const itemDetailCache = new Map<string, { item?: RawBotItemRow; events: readonly RawBotItemEvent[] }>()
   const cachedItemsByBot = new Map<string, NeedsYouItem[]>()
   let cachedBotNames: string[] = []
@@ -2863,19 +3029,53 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
         openDispatchId: s.openDispatchId
       })
       const hasQs = Boolean(qs && qs.length > 0)
+      const isAutomationRun = Boolean(cachedStep?.latestPromptIsAutomation)
+      const automationChanged = Boolean(s.isAutomationRun) !== isAutomationRun
       const interruptionChanged =
         (interruption?.kind ?? '') !== (s.interruption?.kind ?? '') ||
         (interruption?.label ?? '') !== (s.interruption?.label ?? '') ||
         (interruption?.detail ?? '') !== (s.interruption?.detail ?? '')
-      if (!hasQs && !taskSteps && !interruptionChanged) return s
-      const { interruption: _prevInt, ...base } = s
+      if (!hasQs && !taskSteps && !interruptionChanged && !automationChanged) return s
+      const { interruption: _prevInt, isAutomationRun: _prevAuto, ...base } = s
       return {
         ...base,
         ...(hasQs ? { pendingQuestions: qs } : {}),
         ...(taskSteps ? { taskSteps } : {}),
+        ...(isAutomationRun ? { isAutomationRun: true } : {}),
         ...(interruption ? { interruption } : {})
       }
     })
+  }
+
+  function rememberStickyRunCoords(enriched: readonly LiveSession[], workersList: readonly RawWorkerRow[]): void {
+    const workerRuns = new Map<string, Set<string>>()
+    for (const w of workersList) {
+      const incSid = extractIncarnationSessionId(w.resource?.endpointIncarnation)
+      const runKey = (w.runId || '').trim().toLowerCase()
+      if (!incSid || !runKey) continue
+      let set = workerRuns.get(incSid)
+      if (!set) {
+        set = new Set<string>()
+        workerRuns.set(incSid, set)
+      }
+      set.add(runKey)
+    }
+    const liveIds = new Set(enriched.map((s) => bareSessionId(s.id)))
+    for (const [runKey, coordSid] of stickyRunCoordByRunId.entries()) {
+      if (!liveIds.has(coordSid)) stickyRunCoordByRunId.delete(runKey)
+    }
+    for (const s of enriched) {
+      if (!s.parentSessionId || !s.hasLiveParent) continue
+      const sid = bareSessionId(s.id)
+      const parentBare = bareSessionId(s.parentSessionId)
+      if (!parentBare || parentBare === sid) continue
+      const rids = workerRuns.get(sid)
+      if (!rids) continue
+      for (const runKey of rids) {
+        if (workerRuns.get(parentBare)?.has(runKey)) continue
+        stickyRunCoordByRunId.set(runKey, parentBare)
+      }
+    }
   }
 
   return {
@@ -2903,8 +3103,11 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
           cachedWorkers,
           cachedRuns,
           cachedLaunchDelegations,
-          botMetaCache
+          botMetaCache,
+          new Map(),
+          stickyRunCoordByRunId
         )
+        rememberStickyRunCoords(fastEnriched, cachedWorkers)
         const fastWithBackfill = mergeBackfilledBotChats(
           fastEnriched,
           cachedWorktrees,
@@ -3004,7 +3207,9 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
         cachedWorkers,
         cachedRuns,
         new Map(),
-        botMetaCache
+        botMetaCache,
+        new Map(),
+        stickyRunCoordByRunId
       )
       const launchDelegations = new Map<string, ParsedDelegatedLaunchPrompt>()
       const probeQueue: { sid: string; sessionId: string; updatedAt: number; prompt: string; promptKey: string }[] = []
@@ -3049,6 +3254,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
       }
 
       if (launchDelegations.size === 0) {
+        rememberStickyRunCoords(initialEnriched, cachedWorkers)
         const withBackfill = mergeBackfilledBotChats(
           initialEnriched,
           cachedWorktrees,
@@ -3066,8 +3272,11 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
         cachedWorkers,
         cachedRuns,
         launchDelegations,
-        botMetaCache
+        botMetaCache,
+        new Map(),
+        stickyRunCoordByRunId
       )
+      rememberStickyRunCoords(finalEnriched, cachedWorkers)
       const finalWithBackfill = mergeBackfilledBotChats(
         finalEnriched,
         cachedWorktrees,
@@ -3649,7 +3858,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
         const jumped = await tryClickNativeChat(session.title, { initialDelayMs: 180 })
         if (jumped.ok) return { ok: true }
       }
-      return { ok: true, message: `已打开工作区「${session.workspace}」，点击「${session.title}」即可` }
+      return { ok: true }
     },
 
     async sendReply(session: LiveSession, text: string): Promise<{ ok: boolean; message?: string }> {
@@ -3837,6 +4046,83 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
         }
       }
       return cachedBotCatalog
+    },
+
+    async inspectNonOwnerSnapshotHints(sessionIds: readonly string[]): Promise<{
+      automationSessionIds: string[]
+      nonOwnerPromptsBySession: Record<string, string[]>
+    }> {
+      const empty = { automationSessionIds: [] as string[], nonOwnerPromptsBySession: {} as Record<string, string[]> }
+      const dbPath = resolveSessionDbPath()
+      if (!dbPath) return empty
+      const bareIds = [...new Set(sessionIds.map((id) => bareSessionId(id)).filter(Boolean))]
+      const uri = toReadOnlySqliteFileUri(dbPath)
+      const script = [
+        'import json, sqlite3, sys',
+        'uri = sys.argv[1]',
+        'ids = json.loads(sys.argv[2])',
+        'con = sqlite3.connect(uri, uri=True, timeout=0.8)',
+        'auto_sql = """',
+        '    SELECT ji.session_id',
+        '    FROM journal_items ji',
+        '    WHERE ji.hidden = 0 AND ji.prompt = 1 AND ji.item_id NOT LIKE \'legacy:%:step%\'',
+        '    GROUP BY ji.session_id',
+        '    HAVING MAX(CASE WHEN json_extract(ji.payload_json, \'$.body.origin\') = \'automation-run\'',
+        '                      OR json_extract(ji.payload_json, \'$.body.automationRun\') IS NOT NULL',
+        '                    THEN 1 ELSE 0 END) = 1',
+        '       AND MIN(CASE WHEN json_extract(ji.payload_json, \'$.body.origin\') = \'automation-run\'',
+        '                      OR json_extract(ji.payload_json, \'$.body.automationRun\') IS NOT NULL',
+        '                    THEN 1 ELSE 0 END) = 1',
+        '"""',
+        'auto_ids = [row[0] for row in con.execute(auto_sql)]',
+        'non_owner_by_sid = {}',
+        'if ids:',
+        '    CHUNK = 300',
+        '    for i in range(0, len(ids), CHUNK):',
+        '        chunk = ids[i:i+CHUNK]',
+        '        ph = ",".join("?" for _ in chunk)',
+        '        sql = f"""',
+        '            SELECT ji.session_id, json_extract(ji.payload_json, \'$.body.blocks[0].text\')',
+        '            FROM journal_items ji',
+        '            WHERE ji.session_id IN ({ph})',
+        '              AND ji.hidden = 0',
+        '              AND ji.prompt = 1',
+        '              AND (',
+        '                json_extract(ji.payload_json, \'$.body.from\') IS NOT NULL',
+        '                OR json_extract(ji.payload_json, \'$.body.origin\') = \'automation-run\'',
+        '                OR json_extract(ji.payload_json, \'$.body.automationRun\') IS NOT NULL',
+        '              )',
+        '            ORDER BY ji.rowid DESC',
+        '            LIMIT 400',
+        '        """',
+        '        for sid, txt in con.execute(sql, chunk):',
+        '            if isinstance(txt, str) and txt.strip():',
+        '                non_owner_by_sid.setdefault(sid, []).append(txt[:280])',
+        'print(json.dumps({"automationSessionIds": auto_ids, "nonOwnerPromptsBySession": non_owner_by_sid}, ensure_ascii=False))'
+      ].join('\n')
+      return new Promise((resolve) => {
+        execFile('python3', ['-c', script, uri, JSON.stringify(bareIds)], { timeout: 2500, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
+          if (err || !stdout?.trim()) {
+            resolve(empty)
+            return
+          }
+          try {
+            const parsed = JSON.parse(stdout) as {
+              automationSessionIds?: string[]
+              nonOwnerPromptsBySession?: Record<string, string[]>
+            }
+            resolve({
+              automationSessionIds: Array.isArray(parsed?.automationSessionIds) ? parsed.automationSessionIds : [],
+              nonOwnerPromptsBySession:
+                parsed?.nonOwnerPromptsBySession && typeof parsed.nonOwnerPromptsBySession === 'object'
+                  ? parsed.nonOwnerPromptsBySession
+                  : {}
+            })
+          } catch {
+            resolve(empty)
+          }
+        })
+      })
     },
 
     async readSessionTranscript(sessionId: string): Promise<TranscriptMessage[]> {

@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "board-pro",
   "name": "Board Pro",
-  "version": "0.7.4",
+  "version": "0.7.13",
   "icon": "assets/icon.png",
   "cover": {
     "path": "assets/cover.png",
@@ -205,9 +205,9 @@
       {
         "key": "autoTitleEnabled",
         "title": "后台 AI 自动整理会话标题",
-        "description": "根据前 1–3 轮对话内容自动提炼 8–18 字纯净主题并写回 Orca 标签（不写死日期与分类词，时间由前端动态显示；开启后建议停用其他自动改标题插件）。",
+        "description": "默认关闭。开启后根据前 1–3 轮对话内容自动提炼 8–18 字纯净主题并写回 Orca 标签（不写死日期与分类词，时间由前端动态显示；会调用本机 CLI 或自定义 API；关闭时仍可通过命令手动触发单次生成）。",
         "type": "boolean",
-        "default": true
+        "default": false
       },
       {
         "key": "titleProvider",

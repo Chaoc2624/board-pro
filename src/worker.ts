@@ -87,6 +87,7 @@ import {
   normalizeReplyHash,
   normalizeStore,
   parseHiddenWorkspaces,
+  purgeNonOwnerTurnSnapshots,
   reconcileSessions,
   reopenCardToReview,
   snoozeCard,
@@ -367,6 +368,16 @@ export default function activate(orca: OrcaWorkerApi): void {
   let focusedWorkspace: string | null = null
   let focusedWorkspaceId: string | null = null
   let focusedSessionId: string | null = null
+  let openFocusSeq = 0
+  let pendingOpenFocus: {
+    sessionId: string
+    worktreeId: string
+    workspace: string
+    fromWorkspaceId: string | null
+    fromWorkspace: string | null
+    expiresAt: number
+  } | null = null
+  const PENDING_OPEN_FOCUS_WINDOW_MS = 3000
   let lastError: string | null = null
   let refreshedAt = 0
   let lastSlowTrackAt = 0
@@ -387,6 +398,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   let consecutiveIdlePolls = 0
   let knownSessionIds = new Set<string>()
   let lastRawStateById = new Map<string, RawAgentState>()
+  const stableWorkingParentById = new Map<string, { parentSessionId: string; parentSessionTitle?: string }>()
 
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
   let pollTimer: ReturnType<typeof setTimeout> | null = null
@@ -680,14 +692,14 @@ export default function activate(orca: OrcaWorkerApi): void {
         rawProv === 'claude' || rawProv === 'codex' || rawProv === 'openai-compatible' ? rawProv : 'auto'
       const apiKey = typeof all.titleApiKey === 'string' ? all.titleApiKey.trim() : ''
       return {
-        enabled: all.autoTitleEnabled !== false,
+        enabled: all.autoTitleEnabled === true,
         provider,
         model: typeof all.titleModel === 'string' ? all.titleModel.trim() : '',
         apiBaseUrl: typeof all.titleApiBaseUrl === 'string' ? all.titleApiBaseUrl.trim() : '',
         apiKey
       }
     } catch {
-      return { enabled: true, provider: 'auto', model: '', apiBaseUrl: '', apiKey: '' }
+      return { enabled: false, provider: 'auto', model: '', apiBaseUrl: '', apiKey: '' }
     }
   }
 
@@ -697,7 +709,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       const bare = bareSessionId(s.id)
       const ledgerRec = bare ? ledger.records[bare] : undefined
       const resolved = resolveHomeChatDisplayTitle(
-        { prompt: s.prompt, lastAssistantMessage: s.lastAssistantMessage },
+        {
+          prompt: s.prompt,
+          lastAssistantMessage: s.lastAssistantMessage,
+          isAutomationRun: s.isAutomationRun,
+          promptMailType: s.promptMailType,
+          isDispatchedWorkerPrompt: s.isDispatchedWorkerPrompt
+        },
         ledgerRec
       )
       if (resolved.title === s.title) return s
@@ -726,7 +744,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       ? computeHomeChatTurnFingerprint({
           prompt: session.prompt,
           lastAssistantMessage: session.lastAssistantMessage,
-          existingFingerprint: ledgerRec?.turnFingerprint
+          existingFingerprint: ledgerRec?.turnFingerprint,
+          isAutomationRun: session.isAutomationRun,
+          promptMailType: session.promptMailType,
+          isDispatchedWorkerPrompt: session.isDispatchedWorkerPrompt
         })
       : null
     const upgradeOpts = session.isHomeChat
@@ -742,7 +763,19 @@ export default function activate(orca: OrcaWorkerApi): void {
     const messages = await cli.readSessionTranscript(session.id)
     const ctx = buildTitleContextFromTranscript(
       messages,
-      session.isHomeChat ? { isHomeChat: true, currentPrompt: session.prompt } : undefined
+      session.isHomeChat
+        ? {
+            isHomeChat: true,
+            currentPrompt: session.prompt,
+            isAutomationRun: session.isAutomationRun,
+            promptMailType: session.promptMailType,
+            isDispatchedWorkerPrompt: session.isDispatchedWorkerPrompt
+          }
+        : {
+            isAutomationRun: session.isAutomationRun,
+            promptMailType: session.promptMailType,
+            isDispatchedWorkerPrompt: session.isDispatchedWorkerPrompt
+          }
     )
     if (!ctx.ready && !force) {
       return { ok: false, message: '对话内容还不够明确，等待后续 1-2 轮再生成标题' }
@@ -890,7 +923,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         notifyOnReviewReady: all.notifyOnReviewReady === true,
         seedExistingDoneOnFirstRun: all.seedExistingDoneOnFirstRun !== false,
         hiddenWorkspaces: parseHiddenWorkspaces(all.hiddenWorkspaces),
-        autoTitleEnabled: all.autoTitleEnabled !== false,
+        autoTitleEnabled: all.autoTitleEnabled === true,
         titleProvider,
         titleModel: typeof all.titleModel === 'string' ? all.titleModel.trim() : ''
       }
@@ -903,7 +936,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         notifyOnReviewReady: false,
         seedExistingDoneOnFirstRun: true,
         hiddenWorkspaces: [],
-        autoTitleEnabled: true,
+        autoTitleEnabled: false,
         titleProvider: 'auto',
         titleModel: ''
       }
@@ -930,8 +963,48 @@ export default function activate(orca: OrcaWorkerApi): void {
   function reconcileFocusedSession(
     nextWorkspace: string | null,
     nextWorkspaceId: string | null,
-    terminals: readonly { id: string; title?: string }[] = []
+    terminals: readonly { id: string; title?: string }[] = [],
+    source: 'poll' | 'event' = 'poll'
   ): void {
+    const now = Date.now()
+    if (pendingOpenFocus) {
+      if (now >= pendingOpenFocus.expiresAt) {
+        pendingOpenFocus = null
+      } else {
+        const pendingMatchesNext = sessionMatchesWorkspace(
+          { worktreeId: pendingOpenFocus.worktreeId, workspace: pendingOpenFocus.workspace },
+          nextWorkspaceId,
+          nextWorkspace
+        )
+        if (pendingMatchesNext) {
+          focusedWorkspace = nextWorkspace || pendingOpenFocus.workspace
+          focusedWorkspaceId = nextWorkspaceId || pendingOpenFocus.worktreeId
+          focusedSessionId = pendingOpenFocus.sessionId
+          pendingOpenFocus = null
+          return
+        }
+        if (source === 'poll') {
+          // Ignore lagging poll focus while an explicit `card.open` switch is still converging.
+          return
+        }
+        const isStaleOriginWorkspace =
+          Boolean(pendingOpenFocus.fromWorkspaceId || pendingOpenFocus.fromWorkspace) &&
+          sessionMatchesWorkspace(
+            {
+              worktreeId: pendingOpenFocus.fromWorkspaceId || '',
+              workspace: pendingOpenFocus.fromWorkspace || ''
+            },
+            nextWorkspaceId,
+            nextWorkspace
+          )
+        if (isStaleOriginWorkspace) {
+          return
+        }
+        // User explicitly switched to a different workspace outside the pending click: honor Orca's live event.
+        pendingOpenFocus = null
+      }
+    }
+
     focusedWorkspace = nextWorkspace
     focusedWorkspaceId = nextWorkspaceId
 
@@ -975,6 +1048,49 @@ export default function activate(orca: OrcaWorkerApi): void {
         return true
       }
       return false
+    })
+  }
+
+  function stabilizeWorkingParents(sessions: LiveSession[]): LiveSession[] {
+    const byId = new Map<string, LiveSession>()
+    for (const s of sessions) byId.set(s.id, s)
+    for (const sid of [...stableWorkingParentById.keys()]) {
+      const live = byId.get(sid)
+      const entry = stableWorkingParentById.get(sid)
+      if (!live || live.rawState !== 'working' || !entry || !byId.has(entry.parentSessionId)) {
+        stableWorkingParentById.delete(sid)
+      }
+    }
+    return sessions.map((s) => {
+      if (s.rawState !== 'working') return s
+      const existing = stableWorkingParentById.get(s.id)
+      const hasStrongParent = Boolean(
+        s.parentSessionId &&
+          byId.has(s.parentSessionId) &&
+          (s.hasLiveParent || s.isAgentLaunchedDelegation || Boolean(s.promptMailType))
+      )
+      if (hasStrongParent && s.parentSessionId) {
+        stableWorkingParentById.set(s.id, {
+          parentSessionId: s.parentSessionId,
+          parentSessionTitle: s.parentSessionTitle
+        })
+        return s
+      }
+      if (existing && byId.has(existing.parentSessionId)) {
+        if (s.parentSessionId === existing.parentSessionId) return s
+        return {
+          ...s,
+          parentSessionId: existing.parentSessionId,
+          ...(existing.parentSessionTitle ? { parentSessionTitle: existing.parentSessionTitle } : {})
+        }
+      }
+      if (s.parentSessionId && byId.has(s.parentSessionId)) {
+        stableWorkingParentById.set(s.id, {
+          parentSessionId: s.parentSessionId,
+          parentSessionTitle: s.parentSessionTitle
+        })
+      }
+      return s
     })
   }
 
@@ -1462,6 +1578,38 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { migrated: false, store: marked }
   }
 
+  async function runOneTimeNonOwnerTurnSnapshotCleanup(): Promise<void> {
+    if (cachedStore.nonOwnerTurnSnapshotsCleanedV1) return
+    const candidateIds = new Set<string>()
+    for (const snap of Object.values(cachedStore.turnSnapshots ?? {})) {
+      if (snap.sessionId) candidateIds.add(snap.sessionId)
+    }
+    for (const [sid, rec] of Object.entries(cachedStore.records)) {
+      if (rec.activeTurn) candidateIds.add(sid)
+    }
+    let hints: { automationSessionIds: string[]; nonOwnerPromptsBySession: Record<string, string[]> } | undefined
+    if (cli.inspectNonOwnerSnapshotHints) {
+      try {
+        hints = await cli.inspectNonOwnerSnapshotHints([...candidateIds])
+      } catch (err) {
+        orca.log(`[turn-snapshot-cleanup] inspectNonOwnerSnapshotHints fallback: ${(err as Error).message}`)
+      }
+    }
+    const res = purgeNonOwnerTurnSnapshots(cachedStore, hints)
+    const ok = await persistReviewStoreOnly(res.store)
+    if (!ok) {
+      orca.log('[turn-snapshot-cleanup] persist failed; will retry on next startup')
+      return
+    }
+    cachedStore = res.store
+    const removedTitles = res.removedSnapshots.map((s) => `${s.id}("${s.title}")`).join(', ')
+    orca.log(
+      `[turn-snapshot-cleanup] startup cleanup removed ${res.removedSnapshots.length} non-owner turn snapshot(s)` +
+        (res.clearedActiveTurnCount > 0 ? ` and cleared ${res.clearedActiveTurnCount} polluted activeTurn(s)` : '') +
+        (removedTitles ? `: ${removedTitles}` : '')
+    )
+  }
+
   async function ensureStartupMigrationReady(): Promise<void> {
     if (startupMigrationInFlight) {
       await startupMigrationInFlight
@@ -1472,6 +1620,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!cachedStore.migratedFromLegacyV1 && (Object.keys(cachedStore.records).length === 0 || migrationRetryPending)) {
         await tryOneTimeLegacyMigration([], Date.now(), { v2Only: true })
       }
+      await runOneTimeNonOwnerTurnSnapshotCleanup()
     })()
     startupMigrationInFlight = run
     try {
@@ -1511,7 +1660,6 @@ export default function activate(orca: OrcaWorkerApi): void {
     // Snapshot fencing token BEFORE starting any lock-free CLI subprocess.
     const startRev = stateRevision
     const fullSettings = await readSettings()
-    const nextFocused = await readFocusedContext()
 
     let fetched: LiveSession[] = []
     let fetchedNeedsYou: NeedsYouItem[] = liveNeedsYouItems
@@ -1543,7 +1691,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     if (fetchFailed) {
-      reconcileFocusedSession(nextFocused.workspace, nextFocused.workspaceId, nextFocused.terminals)
+      const nextFocused = await readFocusedContext()
+      reconcileFocusedSession(nextFocused.workspace, nextFocused.workspaceId, nextFocused.terminals, 'poll')
       const snap = await buildSnapshot(cachedStore)
       latestSnapshot = snap
       const digest = snapshotSemanticDigest(snap)
@@ -1608,7 +1757,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     await ensureTitleLedgerLoaded()
-    fetched = applyHomeChatTitleOverrides(fetched, cachedTitleLedger)
+    fetched = stabilizeWorkingParents(applyHomeChatTitleOverrides(fetched, cachedTitleLedger))
 
     const reconciled = reconcileSessions(cachedStore, fetched, {
       now,
@@ -1628,7 +1777,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     const nextNeedsYouSig = [...knownNeedsYouIds].sort().join('|')
     const needsYouChanged = prevNeedsYouSig !== nextNeedsYouSig
 
-    reconcileFocusedSession(nextFocused.workspace, nextFocused.workspaceId, nextFocused.terminals)
+    const nextFocused = await readFocusedContext()
+    reconcileFocusedSession(nextFocused.workspace, nextFocused.workspaceId, nextFocused.terminals, 'poll')
     knownSessionIds = new Set(fetched.map((s) => s.id))
     lastRawStateById = new Map(fetched.map((s) => [s.id, s.rawState]))
     cachedStore = reconciled.store
@@ -1681,7 +1831,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
 
-    if ((!isTestAdapter || autoTitleEnabledInTests) && fullSettings.autoTitleEnabled !== false) {
+    if ((!isTestAdapter || autoTitleEnabledInTests) && fullSettings.autoTitleEnabled === true) {
       await ensureTitleLedgerLoaded()
       const autoTitleCandidates = new Map<string, { session: LiveSession; turnFingerprint: string | null }>()
       const considerCandidate = (s: LiveSession): void => {
@@ -1693,7 +1843,10 @@ export default function activate(orca: OrcaWorkerApi): void {
           ? computeHomeChatTurnFingerprint({
               prompt: s.prompt,
               lastAssistantMessage: s.lastAssistantMessage,
-              existingFingerprint: ledgerRec?.turnFingerprint
+              existingFingerprint: ledgerRec?.turnFingerprint,
+              isAutomationRun: s.isAutomationRun,
+              promptMailType: s.promptMailType,
+              isDispatchedWorkerPrompt: s.isDispatchedWorkerPrompt
             })
           : null
         const upgradeOpts = s.isHomeChat ? { isHomeChat: true, turnFingerprint } : undefined
@@ -2058,7 +2211,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { ok: true, message: '已撤销批量清空', snapshot }
   })
 
-  async function markOpenedFocus(session: LiveSession): Promise<BoardSnapshot> {
+  async function markOpenedFocus(session: LiveSession, reqSeq?: number): Promise<BoardSnapshot> {
+    if (reqSeq !== undefined && reqSeq !== openFocusSeq) {
+      return latestSnapshot ?? buildSnapshot(cachedStore)
+    }
+    pendingOpenFocus = null
     focusedSessionId = session.id
     focusedWorkspaceId = session.worktreeId
     focusedWorkspace = session.workspace
@@ -2076,6 +2233,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   // Keep `card.open` lock-free so slow UI focus never blocks user mutations.
   orca.panels.handle('card.open', async ({ id }): Promise<ActionResult> => {
+    const reqSeq = ++openFocusSeq
     if (refreshedAt === 0 && liveSessions.length === 0 && liveNeedsYouItems.length === 0) {
       await refreshInternal({ track: 'slow', push: false })
     }
@@ -2089,7 +2247,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       const openChatId = targetChatId || matchedSession?.id || ''
       if (openChatId) {
         const focused = await cli.focusBotChat(needsYouItem.botName, openChatId)
+        if (reqSeq !== openFocusSeq) return { ok: true }
         if (focused.ok) {
+          pendingOpenFocus = null
           activeArrivalReviewMap.delete(needsYouItem.id)
           focusedSessionId = matchedSession?.id ?? openChatId
           focusedWorkspace = needsYouItem.botName
@@ -2110,6 +2270,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         const target = listed.workspaces.find((w) => w.name === needsYouItem.botName)
         if (target) {
           await orca.host.call('workspace.open', { workspaceId: target.id })
+          if (reqSeq !== openFocusSeq) return { ok: true }
+          pendingOpenFocus = null
           activeArrivalReviewMap.delete(needsYouItem.id)
           focusedWorkspace = needsYouItem.botName
           focusedWorkspaceId = target.id
@@ -2117,7 +2279,6 @@ export default function activate(orca: OrcaWorkerApi): void {
           latestSnapshot = snapshot
           return {
             ok: true,
-            message: `已打开 ${needsYouItem.botName}，请查看事项 #${needsYouItem.number}`,
             snapshot
           }
         }
@@ -2153,11 +2314,21 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     if (!session) return { ok: false, message: '该对话已关闭或不存在' }
 
+    pendingOpenFocus = {
+      sessionId: session.id,
+      worktreeId: session.worktreeId,
+      workspace: session.workspace,
+      fromWorkspaceId: focusedWorkspaceId,
+      fromWorkspace: focusedWorkspace,
+      expiresAt: Date.now() + PENDING_OPEN_FOCUS_WINDOW_MS
+    }
+
     const buildTurnLocateOutcome = async (
       openedSession: LiveSession,
       chatTabFocused: boolean
     ): Promise<ActionResult> => {
-      const snapshot = await markOpenedFocus(openedSession)
+      if (reqSeq !== openFocusSeq) return { ok: true }
+      const snapshot = await markOpenedFocus(openedSession, reqSeq)
       if (!turnSnap) {
         return { ok: true, snapshot }
       }
@@ -2221,6 +2392,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const isRealBotChat = Boolean(session.isBotChat ?? (session.botName && !session.ownerBotName))
     if (isRealBotChat && session.botName) {
       const botFocused = await cli.focusBotChat(session.botName, session.id)
+      if (reqSeq !== openFocusSeq) return { ok: true }
       if (botFocused.ok) {
         return buildTurnLocateOutcome(session, true)
       }
@@ -2228,17 +2400,19 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     if (session.kind === 'terminal') {
       const focused = await cli.focusSession(session)
+      if (reqSeq !== openFocusSeq) return { ok: true }
       if (focused.ok) {
         if (turnSnap) {
           return buildTurnLocateOutcome(session, false)
         }
-        const snapshot = await markOpenedFocus(session)
-        return { ...focused, snapshot }
+        const snapshot = await markOpenedFocus(session, reqSeq)
+        return { ok: true, snapshot }
       }
     }
     let openedWorkspace = false
     try {
       const listed = await orca.host.call('workspace.list')
+      if (reqSeq !== openFocusSeq) return { ok: true }
       const target =
         listed.workspaces.find((w) => w.id === session.worktreeId || w.id === `folder:${session.worktreeId}`) ??
         listed.workspaces.find(
@@ -2247,6 +2421,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         listed.workspaces.find((w) => w.name === session.workspace)
       if (target) {
         await orca.host.call('workspace.open', { workspaceId: target.id })
+        if (reqSeq !== openFocusSeq) return { ok: true }
         openedWorkspace = true
       }
     } catch (err) {
@@ -2258,11 +2433,13 @@ export default function activate(orca: OrcaWorkerApi): void {
         (t, i, arr): t is string => Boolean(t && t.trim()) && arr.indexOf(t) === i
       )
       for (let i = 0; i < candidateTitles.length; i += 1) {
+        if (reqSeq !== openFocusSeq) return { ok: true }
         const candidate = candidateTitles[i]
         const tabFocus = await cli.focusNativeChatTab(
           candidate,
           openedWorkspace && i === 0 ? { initialDelayMs: 180 } : undefined
         )
+        if (reqSeq !== openFocusSeq) return { ok: true }
         if (tabFocus.ok) {
           return buildTurnLocateOutcome(session, true)
         }
@@ -2271,23 +2448,27 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     if (openedWorkspace) {
+      if (reqSeq !== openFocusSeq) return { ok: true }
       if (turnSnap) {
         return buildTurnLocateOutcome(session, false)
       }
-      const snapshot = await markOpenedFocus(session)
+      const snapshot = await markOpenedFocus(session, reqSeq)
       return {
         ok: true,
-        message: `已切到工作区「${session.workspace}」，点击「${session.title}」即可继续`,
         snapshot
       }
     }
     const fallback = await cli.focusSession(session)
+    if (reqSeq !== openFocusSeq) return { ok: true }
     if (fallback.ok) {
       if (turnSnap) {
         return buildTurnLocateOutcome(session, false)
       }
-      const snapshot = await markOpenedFocus(session)
-      return { ...fallback, snapshot }
+      const snapshot = await markOpenedFocus(session, reqSeq)
+      return { ok: true, snapshot }
+    }
+    if (reqSeq === openFocusSeq) {
+      pendingOpenFocus = null
     }
     return fallback
   })
@@ -2946,7 +3127,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     reconcileFocusedSession(
       ev.context?.displayName || null,
       ev.context?.workspaceId || null,
-      Array.isArray(ev.context?.terminals) ? ev.context.terminals : []
+      Array.isArray(ev.context?.terminals) ? ev.context.terminals : [],
+      'event'
     )
     if (refreshedAt > 0 && latestSnapshot) {
       void buildSnapshot(cachedStore).then((snap) => {

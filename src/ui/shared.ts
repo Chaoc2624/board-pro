@@ -143,10 +143,10 @@ const WORKING_DOT_PULSE_PERIOD_MS: Record<WorkingDurationTier, number> = {
 }
 
 const WORKING_SHEEN_PERIOD_MS: Record<WorkingDurationTier, number> = {
-  normal: 1800,
-  warm: 2800,
-  warn: 4200,
-  critical: 6500
+  normal: 5400,
+  warm: 8400,
+  warn: 12600,
+  critical: 19500
 }
 
 /** Classifies a working card's elapsed runtime into 4 heat tiers for the status dot, timer, and subtask sheen. */

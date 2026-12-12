@@ -442,6 +442,24 @@ test('Snooze, batch clearNonBlocking + Undo, and (sessionId, replyHash) detail c
   assert.equal(unsnz.ok, true)
   assert.equal(unsnz.snapshot?.counts.review, 3)
 
+  // Snooze -> direct complete transitions snoozed card straight into Done (and clears snooze)
+  const snz2 = await worker.request('card.snooze', { id: 's-rev2', mode: '2h' })
+  assert.equal(snz2.ok, true)
+  assert.equal(snz2.snapshot?.counts.snoozed, 1)
+  assert.equal(snz2.snapshot?.counts.done, 0)
+  const doneFromSnooze = await worker.request('card.complete', { id: 's-rev2' })
+  assert.equal(doneFromSnooze.ok, true)
+  assert.equal(doneFromSnooze.snapshot?.counts.snoozed, 0)
+  assert.equal(doneFromSnooze.snapshot?.counts.done, 1)
+  const completedCard = doneFromSnooze.snapshot?.cards.find((c) => c.id === 's-rev2')
+  assert.equal(completedCard?.bucket, 'done')
+  assert.equal(completedCard?.snooze, null)
+
+  // Reopen back to review so subsequent clearNonBlocking assertions remain unchanged
+  const reopened = await worker.request('card.reopen', { id: 's-rev2' })
+  assert.equal(reopened.ok, true)
+  assert.equal(reopened.snapshot?.counts.review, 3)
+
   // Batch clearNonBlocking skips s-wait and returns batchId for Undo
   const cleared = await worker.request('board.clearNonBlocking', { sessionIds: ['s-wait', 's-rev1', 's-rev2'] })
   assert.equal(cleared.ok, true)
@@ -1070,7 +1088,7 @@ test('title.retitle allows force-retitling human-taken-over worker, updates snap
         agent: 'antigravity',
         rawState: 'working',
         worktreeId: 'wt-child',
-        workspace: 'triage-v040-needs-you-icon',
+        workspace: 'feat-needs-you-icon',
         repo: 'acme-board',
         paneKey: 'p-hw-1',
         title: '1211｜修复｜应该都变成一个在这个插件窗口底部',
@@ -1459,8 +1477,7 @@ test('item.answer validates structured custom "其他" answers, blocks blank cus
 test('home chat auto-generates AI title with skeleton, never calls renameSessionTitle, and invalidates cleanly on new task turns', async () => {
   const now = Date.now()
   const homeId = 'eeee0001-0000-4000-8000-000000000002'
-  const mailPrompt1 =
-    '──── From: plugin:board-pro (handoff) ──── Subject: 回复任务 #42 针对任务 #42「修复队列消费超时告警」的拍板回复：复测 3 节点并结单'
+  const ownerPrompt1 = '帮我排查并修复队列消费超时告警，复测 3 个节点并验证重试配置'
   const sessionsRef: { list: LiveSession[] } = {
     list: [
       {
@@ -1477,7 +1494,7 @@ test('home chat auto-generates AI title with skeleton, never calls renameSession
         botName: 'Echo',
         activityTitle: 'Home',
         title: '主聊天',
-        prompt: mailPrompt1,
+        prompt: ownerPrompt1,
         lastAssistantMessage: '',
         updatedAt: now - 16_000,
         stateStartedAt: now - 16_000
@@ -1488,7 +1505,7 @@ test('home chat auto-generates AI title with skeleton, never calls renameSession
   let transcriptRef = [
     { role: 'user' as const, text: '把趋势分析模块接入 acme-board 看板' },
     { role: 'assistant' as const, text: '早期任务：趋势分析接入 acme-board 已完成。' },
-    { role: 'user' as const, text: mailPrompt1 },
+    { role: 'user' as const, text: ownerPrompt1 },
     { role: 'assistant' as const, text: '正在复测 3 个节点的队列消费并验证重试配置。' }
   ]
 
@@ -2452,4 +2469,325 @@ test('card.open triggers Find-in-chat locate ONLY for historical turn snapshot c
   assert.ok((unfocusedRes.locateFallback?.copyText || '').length >= 15)
   assert.deepEqual(worker2.refusals, [])
   await worker2.deactivate()
+})
+
+test('startup one-time cleanup purges existing non-owner turn snapshots, logs removed count, and does not repeat on second boot', async () => {
+  const now = 1_797_090_000_000
+  const ownerSnapId = 'turn:echo-home:p:34:1vd8fg3'
+  const workerEscSnapId = 'turn:demo-coord-1:p:62:1xne982'
+  const autoSnapId = 'turn:demo-auto-1:a:160:1atkyck'
+
+  let hintsCalls = 0
+  const cli = makeMockCli({ list: [] })
+  cli.inspectNonOwnerSnapshotHints = async () => {
+    hintsCalls += 1
+    return {
+      automationSessionIds: ['demo-auto-1'],
+      nonOwnerPromptsBySession: {}
+    }
+  }
+  workerModule.__setCliAdapterForTests(cli)
+  workerModule.__setStartupBootInTestsForTests(true)
+
+  const host = mockHost({
+    storage: {
+      'triage-store-v2': {
+        version: 2,
+        bootstrapped: true,
+        migratedFromLegacyV1: true,
+        records: {},
+        turnSnapshots: {
+          [ownerSnapId]: {
+            id: ownerSnapId,
+            sessionId: 'echo-home',
+            turnFingerprint: 'p:34:1vd8fg3',
+            title: '关闭开关后是否仍受影响',
+            promptPreview: '如果不关闭开关，它不是已经生效了吗？我的配置还会有这个问题吗',
+            replyPreview: '会的，即使切到备用模式依然会冲突。',
+            replyHash: 'hash-owner',
+            completedAt: now - 60_000,
+            workspace: 'Echo',
+            repo: 'Bots',
+            worktreeId: 'folder:echo',
+            agent: 'antigravity',
+            isBotChat: true,
+            botName: 'Echo'
+          },
+          [workerEscSnapId]: {
+            id: workerEscSnapId,
+            sessionId: 'demo-coord-1',
+            turnFingerprint: 'p:62:1xne982',
+            title: 'Worker stopped without …',
+            promptPreview: 'Worker stopped without reporting Worker structworker',
+            replyPreview: '示例问题查清楚了。',
+            replyHash: 'hash-esc',
+            completedAt: now - 120_000,
+            workspace: 'Atlas',
+            repo: 'Bots',
+            worktreeId: 'folder:atlas',
+            agent: 'claude',
+            isBotChat: true,
+            botName: 'Atlas'
+          },
+          [autoSnapId]: {
+            id: autoSnapId,
+            sessionId: 'demo-auto-1',
+            turnFingerprint: 'a:160:1atkyck',
+            title: 'Nova',
+            replyPreview: '每日服务健康巡检异常报告',
+            replyHash: 'hash-auto',
+            completedAt: now - 180_000,
+            workspace: 'Nova',
+            repo: 'Bots',
+            worktreeId: 'folder:nova',
+            agent: 'antigravity',
+            isBotChat: true,
+            botName: 'Nova'
+          }
+        }
+      }
+    }
+  })
+
+  try {
+    const worker = await mountWorker(workerModule, { host })
+    await new Promise((r) => setTimeout(r, 80))
+
+    const rawPersisted = host.data().storage['triage-store-v2']
+    const persisted = rawPersisted as {
+      nonOwnerTurnSnapshotsCleanedV1?: boolean
+      turnSnapshots?: Record<string, unknown>
+    }
+    assert.equal(persisted.nonOwnerTurnSnapshotsCleanedV1, true)
+    assert.deepEqual(Object.keys(persisted.turnSnapshots ?? {}), [ownerSnapId])
+    assert.equal(hintsCalls, 1)
+    assert.ok(
+      worker.logs.some((line) => line.includes('[turn-snapshot-cleanup] startup cleanup removed 2 non-owner turn snapshot(s)')),
+      `expected cleanup count log, got: ${JSON.stringify(worker.logs)}`
+    )
+    await worker.deactivate()
+
+    // Second startup with already-cleaned store must be a no-op (does not re-run DB hints query or re-log).
+    const host2 = mockHost({ storage: { 'triage-store-v2': JSON.parse(JSON.stringify(rawPersisted)) } })
+    const worker2 = await mountWorker(workerModule, { host: host2 })
+    await new Promise((r) => setTimeout(r, 60))
+    assert.equal(hintsCalls, 1)
+    assert.equal(worker2.logs.some((line) => line.includes('[turn-snapshot-cleanup]')), false)
+    await worker2.deactivate()
+  } finally {
+    workerModule.__setStartupBootInTestsForTests(false)
+  }
+})
+
+test('autoTitleEnabled defaults to false (opt-in) while manual title.retitle still works', async () => {
+  const now = Date.now()
+  let generatorCalls = 0
+  let renamedTo: string | null = null
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'optin-title-1',
+        kind: 'chat',
+        agent: 'claude',
+        rawState: 'done',
+        worktreeId: 'wt-1',
+        workspace: 'demo',
+        repo: 'acme-app',
+        paneKey: 'p-1',
+        title: '1211 | 探索 | 排查缓存失效',
+        prompt: '帮我排查并修复订单列表缓存失效导致的数据延迟',
+        lastAssistantMessage: '已定位缓存失效键并修复。',
+        updatedAt: now
+      }
+    ]
+  }
+  const baseCli = makeMockCli(sessionsRef)
+  workerModule.__setCliAdapterForTests({
+    ...baseCli,
+    async readSessionTranscript() {
+      return [
+        { role: 'user', text: '帮我排查并修复订单列表缓存失效导致的数据延迟' },
+        { role: 'assistant', text: '已定位缓存失效键并修复。' }
+      ]
+    },
+    async renameSessionTitle(_s, title) {
+      renamedTo = title
+      return true
+    }
+  })
+  workerModule.__setAutoTitleInTestsForTests(true)
+  workerModule.__setTitleGeneratorForTests(async () => {
+    generatorCalls += 1
+    return '修复订单列表缓存失效延迟'
+  })
+
+  try {
+    // Default settings (autoTitleEnabled not explicitly set) MUST disable background auto-titling.
+    const host = mockHost({ settings: { seedExistingDoneOnFirstRun: false } })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.request('board.get', { refresh: true })
+    await new Promise((r) => setTimeout(r, 40))
+
+    assert.equal(generatorCalls, 0)
+    assert.equal(renamedTo, null)
+
+    // Manual trigger (`title.retitle` / `retitle-active`) MUST still work when background auto-titling is off.
+    const manual = await worker.request('title.retitle', { sessionId: 'optin-title-1', force: true })
+    assert.equal(manual.ok, true)
+    assert.equal(generatorCalls, 1)
+    assert.equal(renamedTo, '修复订单列表缓存失效延迟')
+
+    assert.deepEqual(worker.refusals, [])
+    await worker.deactivate()
+
+    // Explicit opt-in (`autoTitleEnabled: true`) enables background auto-titling on poll.
+    generatorCalls = 0
+    renamedTo = null
+    sessionsRef.list = [{ ...sessionsRef.list[0], id: 'optin-title-2', title: '1211 | 探索 | 排查连接池泄漏' }]
+    const optInHost = mockHost({ settings: { seedExistingDoneOnFirstRun: false, autoTitleEnabled: true } })
+    const optInWorker = await mountWorker(workerModule, { host: optInHost })
+    await optInWorker.request('board.get', { refresh: true })
+    await new Promise((r) => setTimeout(r, 50))
+    assert.equal(generatorCalls, 1)
+    assert.equal(renamedTo, '修复订单列表缓存失效延迟')
+    assert.deepEqual(optInWorker.refusals, [])
+    await optInWorker.deactivate()
+  } finally {
+    workerModule.__setAutoTitleInTestsForTests(false)
+    workerModule.__setTitleGeneratorForTests(null)
+  }
+})
+
+test('card.open suppresses success workspace toast, prevents stale poll or slow prior click from bouncing focus, and keeps working parent grouping stable', async () => {
+  const now = Date.now()
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'parent-1',
+        kind: 'chat',
+        agent: 'claude',
+        rawState: 'done',
+        activeChildCount: 2,
+        worktreeId: 'folder:bot',
+        workspace: 'BotCoord',
+        repo: 'Bots',
+        paneKey: 'p-coord',
+        isBotChat: true,
+        botName: 'BotCoord',
+        title: '主协调任务',
+        lastAssistantMessage: '',
+        updatedAt: now - 30_000
+      },
+      {
+        id: 'child-a',
+        kind: 'chat',
+        agent: 'antigravity',
+        rawState: 'working',
+        hasLiveParent: true,
+        parentSessionId: 'parent-1',
+        parentSessionTitle: 'BotCoord',
+        worktreeId: 'wt-a',
+        workspace: 'worker-a',
+        repo: 'board-pro',
+        paneKey: 'p-a',
+        title: '子任务 A',
+        lastAssistantMessage: '',
+        updatedAt: now - 10_000
+      },
+      {
+        id: 'child-b',
+        kind: 'chat',
+        agent: 'antigravity',
+        rawState: 'working',
+        hasLiveParent: true,
+        parentSessionId: 'parent-1',
+        parentSessionTitle: 'BotCoord',
+        worktreeId: 'wt-b',
+        workspace: 'worker-b',
+        repo: 'board-pro',
+        paneKey: 'p-b',
+        title: '子任务 B',
+        lastAssistantMessage: '',
+        updatedAt: now - 5_000
+      }
+    ]
+  }
+
+  const slowTabGateA: { release: (() => void) | null } = { release: null }
+  const cli = makeMockCli(sessionsRef)
+  cli.focusNativeChatTab = async (title) => {
+    if (title === '子任务 A') {
+      await new Promise<void>((resolve) => {
+        slowTabGateA.release = resolve
+      })
+      return { ok: false, error: 'element is stale' }
+    }
+    return { ok: false, error: 'element is stale' }
+  }
+  workerModule.__setCliAdapterForTests(cli)
+
+  let hostFocusedWs = { workspaceId: 'wt-a', branch: 'a', displayName: 'worker-a', terminals: [] as { id: string; title?: string }[] }
+  const host = mockHost({
+    settings: { seedExistingDoneOnFirstRun: false },
+    results: {
+      'workspace.readContext': () => hostFocusedWs,
+      'workspace.list': {
+        workspaces: [
+          { id: 'folder:bot', kind: 'folder', name: 'BotCoord', project: 'Bots', path: '/tmp/bot', hostId: 'local' },
+          { id: 'wt-a', kind: 'worktree', name: 'worker-a', project: 'board-pro', path: '/tmp/a', branch: 'a', hostId: 'local' },
+          { id: 'wt-b', kind: 'worktree', name: 'worker-b', project: 'board-pro', path: '/tmp/b', branch: 'b', hostId: 'local' }
+        ],
+        truncated: false
+      },
+      'workspace.open': { opened: true }
+    }
+  })
+
+  const worker = await mountWorker(workerModule, { host })
+  const initSnap = await worker.request('board.get', { refresh: true })
+  assert.equal(initSnap.focusedSessionId, 'child-a')
+
+  // 1. Start slow card.open(child-a), then immediately click card.open(child-b) before A finishes.
+  const openAPromise = worker.request('card.open', { id: 'child-a' })
+  await new Promise((r) => setTimeout(r, 15))
+  const openBRes = await worker.request('card.open', { id: 'child-b' })
+  assert.equal(openBRes.ok, true)
+  // Success must NOT return any "已切到工作区…" toast message.
+  assert.equal(openBRes.message, undefined)
+  assert.equal(openBRes.snapshot?.focusedSessionId, 'child-b')
+
+  // 2. Now the slow prior click A finally resolves: it MUST NOT overwrite focus back to child-a!
+  slowTabGateA.release?.()
+  const openARes = await openAPromise
+  assert.equal(openARes.ok, true)
+  assert.equal(openARes.message, undefined)
+  const snapAfterStaleA = await worker.request('board.get', {})
+  assert.equal(snapAfterStaleA.focusedSessionId, 'child-b')
+
+  // 3. Even while Orca's workspace.readContext still lags on old wt-a during an in-flight switch to child-b,
+  // a refresh poll MUST NOT bounce focus back to child-a, and parent grouping stays unchanged.
+  const holdBGate: { release: (() => void) | null } = { release: null }
+  cli.focusNativeChatTab = async () => {
+    await new Promise<void>((resolve) => {
+      holdBGate.release = resolve
+    })
+    return { ok: false, error: 'stale' }
+  }
+  hostFocusedWs = { workspaceId: 'wt-a', branch: 'a', displayName: 'worker-a', terminals: [] }
+  const openB2Promise = worker.request('card.open', { id: 'child-b' })
+  await new Promise((r) => setTimeout(r, 15))
+  const pollDuringOpen = await worker.request('board.get', { refresh: true })
+  assert.equal(pollDuringOpen.focusedSessionId, 'child-b')
+  assert.equal(pollDuringOpen.cards.find((c) => c.id === 'child-a')?.parentSessionId, 'parent-1')
+  assert.equal(pollDuringOpen.cards.find((c) => c.id === 'child-b')?.parentSessionId, 'parent-1')
+
+  holdBGate.release?.()
+  await openB2Promise
+
+  // 4. Failed open (missing session) returns concise error message.
+  const missingRes = await worker.request('card.open', { id: 'non-existent-id' })
+  assert.equal(missingRes.ok, false)
+  assert.ok(Boolean(missingRes.message))
+
+  await worker.deactivate()
 })

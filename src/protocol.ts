@@ -161,6 +161,8 @@ export interface LiveSession {
   openDispatchId?: string
   /** True when backfilled from `orca bot chats` (tab closed/evicted, absent from `orca agent list`). */
   isBackfilledBotChat?: boolean
+  /** True when this session's current turn was triggered by an Orca automation (`origin === 'automation-run'`). */
+  isAutomationRun?: boolean
 }
 
 export interface ReviewCard {

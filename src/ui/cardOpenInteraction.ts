@@ -28,6 +28,8 @@ export const CARD_OPEN_INTERACTIVE_SELECTOR = [
   '[data-rs-slider]',
   '.btn-row',
   '.btn-grid',
+  '.card-head-actions',
+  '.card-footer-actions',
   '.split-btn',
   '.rs-panel',
   '.reply-box',
@@ -243,4 +245,49 @@ export function renderNeedsYouCardFooter(cardId: string, opts: { busy: boolean }
                 <button class="btn" type="button" data-action="open-reply" data-id="${esc(cardId)}" ${opts.busy ? 'disabled' : ''}>自定义回复</button>
               </div>
             </div>`
+}
+
+export function renderDoneReopenIconButton(cardId: string, opts: { busy: boolean }): string {
+  const idAttr = esc(cardId)
+  const disabledAttr = opts.busy ? 'disabled' : ''
+  return `<button class="icon-btn card-head-icon-btn card-reopen-btn" type="button" data-action="reopen" data-id="${idAttr}" title="移回待审" aria-label="移回待审" ${disabledAttr}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5.4 3.4 2.4 6.4l3 3M2.8 6.4h6.4a3.2 3.2 0 1 1 0 6.4H6.8" /></svg></button>`
+}
+
+export function renderDoneArchiveIconButton(cardId: string, opts: { busy: boolean }): string {
+  const idAttr = esc(cardId)
+  const disabledAttr = opts.busy ? 'disabled' : ''
+  return `<button class="icon-btn card-head-icon-btn card-archive-btn" type="button" data-action="archive" data-id="${idAttr}" title="归档" aria-label="归档" ${disabledAttr}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.2 3.5h11.6v2.6H2.2zM3.4 6.1v6.2a1 1 0 0 0 1 1h7.2a1 1 0 0 0 1-1V6.1M6.4 8.9h3.2" /></svg></button>`
+}
+
+export function renderDoneHeaderActions(
+  card: Pick<ReviewCard, 'id' | 'isTurnSnapshot'>,
+  opts: { busy: boolean }
+): string {
+  const reopenHtml = card.isTurnSnapshot ? '' : renderDoneReopenIconButton(card.id, opts)
+  const archiveHtml = renderDoneArchiveIconButton(card.id, opts)
+  return `<div class="card-head-actions">${reopenHtml}${archiveHtml}</div>`
+}
+
+export interface DoneCardFooterOptions {
+  busy: boolean
+  resumeButtonHtml?: string
+}
+
+export function renderDoneCardFooter(
+  card: Pick<ReviewCard, 'id' | 'isTurnSnapshot' | 'interruption'>,
+  opts: DoneCardFooterOptions
+): string {
+  if (card.isTurnSnapshot || !card.interruption || !opts.resumeButtonHtml) return ''
+  return `<div class="card-footer-compact"><div class="card-footer-actions">${opts.resumeButtonHtml}</div></div>`
+}
+
+export function renderSnoozedCardActionRow(card: Pick<ReviewCard, 'id'>, opts: { busy: boolean }): string {
+  const idAttr = esc(card.id)
+  const disabledAttr = opts.busy ? 'disabled' : ''
+  return `<div class="btn-row">
+        <div class="btn-grid cols-2">
+          <button class="btn" type="button" data-action="unsnooze" data-id="${idAttr}" ${disabledAttr}>唤醒</button>
+          <button class="btn" type="button" data-action="complete" data-id="${idAttr}" ${disabledAttr}>标记为已完成</button>
+        </div>
+      </div>`
 }

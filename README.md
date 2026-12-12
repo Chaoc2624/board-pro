@@ -15,7 +15,7 @@
    - **Four triage buckets**: **Review / Working / Snoozed / Done** with workspace filtering, keyword search, Compact/Standard density switch, and one-click batch clear (auto-skipping decision items) with 60-second Undo.
    - **Inline `Needs You` decisions**: answer structured Bot questions directly from the sidebar (including custom free-text replies) without switching tabs.
    - **Interrupted session model-switch resume**: resume interrupted or quota-exhausted chats by switching Agent, model, or reasoning effort from the split **Continue ▾** control.
-   - **Background semantic AI titles**: extracts crisp, date-free topic titles from early conversation turns and renders relative timestamps dynamically in the UI.
+   - **Optional AI semantic titles (off by default)**: when enabled in Settings (or triggered manually via `retitle-active`), extracts crisp, date-free topic titles from early conversation turns and renders relative timestamps dynamically in the UI.
 2. **Command Room (Full-Width Hub)**
    - Live **Bot Topology Overview** showing each Bot, its supervised child workers, active progress, and pending decisions.
    - **Project Office Map** grouping active and idle workspaces by repository.
@@ -45,7 +45,7 @@ Or search for **Board Pro** in **Orca → Settings → Plugins**.
 
 Default shortcut: `Cmd+Alt+R` (macOS) / `Ctrl+Alt+R` (Windows/Linux) to toggle the right sidebar.
 
-### Permissions Explained
+### Permissions, Local Data & External Tool Disclosure
 
 Board Pro runs as a `trusted-worker` plugin and requests the following capabilities:
 
@@ -57,10 +57,31 @@ Board Pro runs as a `trusted-worker` plugin and requests the following capabilit
 | `agent:launch` | Dispatch todo items to an agent and resume interrupted sessions with a chosen Agent/model. |
 | `history:read` | Backfill past session metadata (titles, timestamps, counts—never raw conversations) for the daily worklog. |
 | `workspace:read` | Read project/workspace names, branches, and focus state for filtering, office grouping, and active-card highlighting. |
-| `workspace:write` | Focus target sessions/workspaces, open the full-width Hub editor (`.board-pro/BoardPro`, added to `.git/info/exclude`), and write back cleaned session titles. |
+| `workspace:write` | Focus target sessions/workspaces, open the full-width Hub editor (`.board-pro/BoardPro`, added to `.git/info/exclude`, strictly user-triggered), and write back cleaned session titles when AI titling is enabled or manually triggered. |
 | `notifications:show` | Optional desktop notifications (disabled by default) when new items enter Review or need a decision. |
 
-> **Local CLI & read-only data note**: To read multi-chat Bot metadata, structured `Needs You` items, and first-run read-only migration from earlier local/upstream installs (`local.triage-inbox` or `ahang008.review-board`), the worker invokes the local `orca` CLI and performs read-only lookups against Orca's local user-data directory. It never modifies other plugins' directories and collects zero telemetry.
+In addition to Orca Host APIs, Board Pro performs the following local data lookups, UI automation, CLI calls, and optional external requests—**collecting zero telemetry**:
+
+1. **Read-only local SQLite queries (`python3` + `sqlite3` with `?mode=ro`)**
+   - Until public Orca Host APIs expose these fields, the worker spawns `python3` to run strictly read-only (`?mode=ro`, parameterized `?` bindings) queries against Orca's local `agent-session-domain.db` (`journal_items` and `journal_chat_state` tables) to read:
+     - unresolved `kind='question'` elicitation prompts (`Needs You` pending questions);
+     - latest task step tool calls, turn anchors/outcomes, and owner prompt positions (for live progress steps and multi-turn snapshot cards);
+     - non-owner system/automation prompt classification (used to keep automated/system turns out of owner turn-snapshot cards and clean up legacy misclassified snapshot cards on startup).
+2. **UI automation via `orca computer` (user-triggered only; may prompt for macOS Accessibility permission)**
+   - **Chat tab focusing**: when you click a chat card, Board Pro runs `orca computer get-app-state` and `orca computer click` targeting `com.stablyai.orca` to focus the corresponding native Orca chat tab or sidebar row (until a public Host API exists).
+   - **In-chat turn locator (macOS-only)**: when you click a historical turn-snapshot card, Board Pro runs `orca computer` (`list-windows`, `get-app-state`, `click`, `hotkey`, `set-value`, `paste-text`, `type-text`, `press-key`) against the Orca window to open Orca's native "Find in chat" bar (`Cmd+F`), verify Accessibility focus is inside the Find-in-chat input before entering text, and step to the matching turn. Both flows run strictly on user clicks (never in background polls).
+3. **Local `orca` CLI orchestration & session commands**
+   - **Read/sync**: `orca agent list`, `orca worktree ps`, `orca bot list`, `orca bot chats` (including 14-day unclosed offline Bot chat backfill), `orca bot item list` / `show`, `orca orchestration inbox` / `worker-list` / `run-list`, `orca terminal list`, and `orca agent read` (for on-demand reply previews, historical turn lookup, delegated-launch detection, or AI title context when enabled/triggered).
+   - **User-triggered actions**: `orca bot chats open`, `orca worktree activate`, `orca terminal switch` (focus/open sessions); `orca agent send` and `orca orchestration send` (inline reply, Needs You decision handoff, resume, and model-switch coordinator handoff); `orca agent installed`, `orca account list`, `orca agent models`, and `orca agent launch` (loading model/quota choices and launching relay chats on model-switch resume or Todo dispatch; coordinator handoffs may ask the coordinator Bot to run `orca orchestration worker-start` / `worker-stop`); `orca chat rename` and `orca terminal rename` (only when AI titling is enabled or manually triggered).
+4. **Workspace `git log` inspection**
+   - Runs read-only `git -C <repoPath> log` inside local workspace repositories to correlate recent Git commits with Daily Worklog entries.
+5. **Optional AI auto-titling (off by default — opt-in)**
+   - `autoTitleEnabled` defaults to **`false`**. No background LLM requests or automatic tab renames run unless you explicitly enable it in Settings or run the manual `retitle-active` command.
+   - When enabled or manually triggered, Board Pro either:
+     - spawns your local `claude` CLI (locked down with `--tools ""`, `--disable-slash-commands`, `--strict-mcp-config --mcp-config '{"mcpServers":{}}'`, `--no-session-persistence`, `cwd: os.tmpdir()`, prompt via stdin) or local `codex exec` CLI (`--skip-git-repo-check`, `--sandbox read-only`, `--ephemeral`, `cwd: os.tmpdir()`, prompt via stdin `-`), using your own CLI quota/billing; or
+     - sends short conversation excerpts (1–3 user/assistant snippets) to the user-configured `titleApiBaseUrl` (OpenAI-compatible `/chat/completions` API) authenticated with your locally stored `titleApiKey`.
+6. **One-time read-only legacy store migration**
+   - On first launch with an empty store, performs a strictly read-only scan of earlier plugin data directories (`local.triage-inbox` or `ahang008.review-board`) under Orca's local `plugins-data` folder; never writes to or alters source directories.
 
 ### Seamless One-Time Migration
 
@@ -83,7 +104,7 @@ Licensed under the [MIT License](./LICENSE).
    - **四栏高效分流**：**待审 / 进行中 / 暂缓 / 已完成**，支持工作区筛选、关键词检索、标准/紧凑密度一键切换，以及「清空非阻塞」（自动跳过需拍板项）与 60 秒无损撤销。
    - **Needs You 原地拍板**：直接在右侧栏回答 Bot 提问（含选项与「其他」自定义输入），无需跳出当前代码视图。
    - **中断换模型续跑**：额度耗尽或中断卡片提供「继续 ▾」分体按钮，支持切换 Agent、模型与推理强度后原地续跑。
-   - **后台 AI 语义改标题**：自动根据前几轮对话提炼 8–18 字纯净主题并动态渲染相对时间，不写死日期前缀。
+   - **可选 AI 语义改标题（默认关闭）**：在设置中手动开启（或通过命令面板手动执行 `retitle-active`）后，根据前几轮对话提炼 8–18 字纯净主题并动态渲染相对时间，不写死日期前缀。
 2. **指挥室（全屏大看板）**
    - **Bot 拓扑总览**：实时展示每个 Bot 及其子 Worker 的执行状态、进度与待拍板队列。
    - **项目办公室视图**：按代码仓库聚合展示在岗与空闲工作区。
@@ -103,22 +124,43 @@ orca plugin install Chaoc2624/board-pro
 
 默认快捷键：`Cmd+Alt+R`（macOS）/ `Ctrl+Alt+R`（Windows/Linux）快速展开或收起右侧栏。
 
-### 权限说明
+### 权限、本地数据与外部调用说明
 
 Board Pro 运行在 `trusted-worker` 模式，申请的最小必要权限如下：
 
 | 权限 | 用途说明 |
 | --- | --- |
 | `storage:own` | 在插件专属存储目录中持久化审查看板状态、工作日志、待办、标题台账与视图缓存（内置 200 KiB 单键安全预算守卫）。 |
-| `settings:own` | 读取与保存插件自身配置项（密度、默认暂缓时长、工作区范围、AI 标题通道等）。 |
+| `settings:own` | 读取与保存插件自身配置项（密度、默认暂缓时长、工作区范围、可选 AI 标题通道等）。 |
 | `agent:read` | 订阅 Agent 状态变化事件（`agent.status.changed`），保持卡片与底栏计数实时同步。 |
 | `agent:launch` | 从待办看板一键派单启动 Agent，或在中断卡片换模型续跑。 |
 | `history:read` | 读取本机历史会话元数据（标题、时间、消息数，不读取隐私正文）用于按天日志回填。 |
 | `workspace:read` | 读取工作区列表、分支与当前焦点状态，用于筛选、项目分组与当前打开卡片高亮。 |
-| `workspace:write` | 跳转聚焦会话与工作区、打开全屏大看板文件（`.board-pro/BoardPro`，自动写入 `.git/info/exclude`）及回写整理后的会话标题。 |
+| `workspace:write` | 跳转聚焦会话与工作区、按用户点击打开全屏大看板文件（`.board-pro/BoardPro`，自动写入 `.git/info/exclude`），以及在用户开启或手动触发 AI 改标题时回写会话标题。 |
 | `notifications:show` | 可选系统桌面提醒（默认关闭），在有新回复进入待审或需拍板时提醒。 |
 
-> **说明**：插件完全本地运行、无任何统计上报或追踪代码；仅在本机调用 `orca` CLI 读取 Bot/编排元信息，并在首次启动空存储时只读扫描历史数据目录完成一次性无损导入。
+除上述 Host API 外，插件完全本地运行、**零统计上报与追踪**，并明确披露以下全部本地数据读取、界面自动化与外部调用行为：
+
+1. **只读查询 Orca 本地 SQLite 数据库（`python3` + `sqlite3`，严格 `?mode=ro`）**
+   - 在 Orca 提供公开 Host API 之前，Worker 会调用本机 `python3` 以只读模式（`?mode=ro`、全参数化 `?` 绑定）查询 Orca 本地用户数据目录中的 `agent-session-domain.db`（`journal_items` / `journal_chat_state` 表），用于：
+     - 读取未解决的 `kind='question'` 提问内容（待答 `Needs You` 问题）；
+     - 读取任务步骤调用记录、回合锚点与结果、以及真实用户提问位置（用于进度步骤与多回合快照分流）；
+     - 识别非主人触发的系统/定时自动化回合（用于将系统通知回合排除在旧回合快照卡外，并在启动时清理历史误收的脏卡）。
+2. **`orca computer` 界面自动化（仅用户点击触发，可能触发 macOS 辅助功能权限提示）**
+   - **点击卡片聚焦聊天标签**：用户点击普通聊天卡片时，调用 `orca computer get-app-state` 与 `orca computer click` 作用于 `com.stablyai.orca` 窗口以聚焦目标原生聊天标签或侧栏项（待公开 Host API 提供后迁移）。
+   - **旧回合快照卡对话内查找定位（仅 macOS）**：用户点击历史旧回合快照卡时，调用 `orca computer`（`list-windows`、`get-app-state`、`click`、`hotkey`、`set-value`、`paste-text`、`type-text`、`press-key`）作用于 Orca 窗口，自动呼出原生「在聊天中查找」（`Cmd+F`）、输入前严格校验辅助功能焦点位于查找输入框内，再步进高亮匹配的历史回合。上述操作均仅在用户主动点击时触发，绝不在后台轮询执行。
+3. **本机 `orca` CLI 编排与会话操作**
+   - **状态同步与只读读取**：`orca agent list`、`orca worktree ps`、`orca bot list`、`orca bot chats`（含近 14 天未关闭离线 Bot 聊天补回）、`orca bot item list` / `show`、`orca orchestration inbox` / `worker-list` / `run-list`、`orca terminal list`，以及 `orca agent read`（用于按需展开回复全文、旧回合定位、委派启动识别，及开启/触发 AI 标题时提取上下文）。
+   - **用户主动触发动作**：`orca bot chats open`、`orca worktree activate`、`orca terminal switch`（聚焦或打开目标会话/终端）；`orca agent send` 与 `orca orchestration send`（原地回复、Needs You 拍板回传、继续执行，以及换模型续跑给协调者 Bot 发送交接指令）；`orca agent installed`、`orca account list`、`orca agent models` 与 `orca agent launch`（读取模型与额度列表、换模型续跑或待办派单新开会话；交接消息可能通知协调者 Bot 调用 `orca orchestration worker-start` / `worker-stop`）；`orca chat rename` 与 `orca terminal rename`（仅在用户开启 AI 自动标题或手动触发 `retitle-active` 时写回标题）。
+4. **工作区 `git log` 提交关联**
+   - 在本机工作区仓库目录执行只读 `git -C <repoPath> log`，用于将近期 Git 提交关联到按天工作日志。
+5. **可选 AI 自动标题（默认关闭，需用户主动开启）**
+   - `autoTitleEnabled` 默认值为 **`false`**。未经用户在设置中显式开启（或手动执行 `retitle-active`），插件不会在后台调用大模型，也不会自动重命名任何标签。
+   - 用户开启或手动触发后，插件将按配置二选一执行：
+     - 调用本机 `claude` CLI（已加固：`--tools ""` 禁用内置工具、`--disable-slash-commands` 禁用斜杠命令/技能、`--strict-mcp-config --mcp-config '{"mcpServers":{}}'` 禁用所有 MCP、`--no-session-persistence`、`cwd: os.tmpdir()`、提示词走 stdin）或本机 `codex exec` CLI（`--skip-git-repo-check`、`--sandbox read-only`、`--ephemeral`、`cwd: os.tmpdir()`、提示词通过 `-` 走 stdin），消耗用户自身的 CLI 额度；或
+     - 将少量对话摘录（1–3 条问答片段）发送至用户自行配置的 `titleApiBaseUrl`（OpenAI 兼容 `/chat/completions` 接口，使用仅保存在本机插件设置中的 `titleApiKey`）。
+6. **首次启动一次性只读历史迁移**
+   - 首次在空存储启动时，以严格只读方式扫描 Orca 本地 `plugins-data` 目录下的旧插件存储（`local.triage-inbox` 或 `ahang008.review-board`）完成一次性导入，绝不写入或修改源目录。
 
 ### 平滑数据迁移
 
