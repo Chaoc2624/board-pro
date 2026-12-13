@@ -97,36 +97,51 @@ describe('ui/currentOpenGuard', () => {
       'chat:arc'
     )
 
-    // 4. Without exact session id, workspace fallback prefers active cards over archived cards.
+    // 4. Without exact session id (e.g. user opened a new blank chat before speaking), NEVER guess via workspace fallback.
     assert.equal(
       resolveCurrentBoardCardId(
         {
           cards: [reviewCard],
           archivedCards: [archivedCard],
+          focusedSessionId: null,
           focusedWorkspaceId: 'wt-1',
           focusedWorkspace: 'ws-1'
         },
         null
       ),
-      'chat:rev'
+      null
     )
 
-    // 5. If workspace only has archived cards, falls back cleanly to archived card.
+    // 5. Same for workspaces that only have archived cards or unmatched new-chat session ids.
     assert.equal(
       resolveCurrentBoardCardId(
         {
           cards: [otherWsCard],
           archivedCards: [archivedCard],
+          focusedSessionId: null,
           focusedWorkspaceId: 'wt-1',
           focusedWorkspace: 'ws-1'
         },
         null
       ),
-      'chat:arc'
+      null
+    )
+    assert.equal(
+      resolveCurrentBoardCardId(
+        {
+          cards: [reviewCard],
+          archivedCards: [archivedCard],
+          focusedSessionId: 'chat:unstarted-blank',
+          focusedWorkspaceId: 'wt-1',
+          focusedWorkspace: 'ws-1'
+        },
+        null
+      ),
+      null
     )
   })
 
-  test('isCurrentCardOpenBlocked blocks current session (including normalized prefix) and allows other cards', () => {
+  test('isCurrentCardOpenBlocked never blocks explicit card jump clicks even when focusedSessionId matches', () => {
     const snap = {
       cards: [
         makeCard({ id: 'chat:cur-1', bucket: 'working', worktreeId: 'wt-1', workspace: 'ws-1' }),
@@ -138,53 +153,57 @@ describe('ui/currentOpenGuard', () => {
       focusedWorkspace: 'ws-1'
     }
 
-    assert.equal(isCurrentCardOpenBlocked('chat:cur-1', snap, null), true)
-    assert.equal(isCurrentCardOpenBlocked('orca_session_id:cur-1', snap, null), true)
+    // Even when a card currently carries the `当前` badge, the user may have opened a new blank chat tab
+    // in the same workspace (where Orca emits no tab-switch event); explicit clicks must NEVER be deadlocked.
+    assert.equal(isCurrentCardOpenBlocked('chat:cur-1', snap, null), false)
+    assert.equal(isCurrentCardOpenBlocked('orca_session_id:cur-1', snap, null), false)
     assert.equal(isCurrentCardOpenBlocked('chat:oth-2', snap, null), false)
     assert.equal(isCurrentCardOpenBlocked('chat:arc-3', snap, null), false)
     assert.equal(isCurrentCardOpenBlocked('', snap, null), false)
     assert.equal(isCurrentCardOpenBlocked('chat:cur-1', null, null), false)
-
-    // When local focus moves to archived card, opening that archived card is blocked.
-    assert.equal(isCurrentCardOpenBlocked('chat:arc-3', snap, 'chat:arc-3'), true)
+    assert.equal(isCurrentCardOpenBlocked('chat:arc-3', snap, 'chat:arc-3'), false)
     assert.equal(isCurrentCardOpenBlocked('chat:cur-1', snap, 'chat:arc-3'), false)
   })
 
-  test('renderWorkingCardOpenAttrs removes clickable attributes for current card and preserves them otherwise', () => {
-    assert.equal(renderWorkingCardOpenAttrs('chat:cur', true), '')
+  test('renderWorkingCardOpenAttrs always keeps clickable attributes so current cards remain jumpable', () => {
+    const currentAttrs = renderWorkingCardOpenAttrs('chat:cur', true)
+    assert.ok(currentAttrs.includes('data-card-open="chat:cur"'))
+    assert.ok(currentAttrs.includes('role="button"'))
+    assert.ok(currentAttrs.includes('tabindex="0"'))
+
     const nonCurrent = renderWorkingCardOpenAttrs('chat:other', false)
     assert.ok(nonCurrent.includes('data-card-open="chat:other"'))
     assert.ok(nonCurrent.includes('role="button"'))
     assert.ok(nonCurrent.includes('tabindex="0"'))
   })
 
-  test('renderCardOpenButton renders disabled current-window button for active card and interactive button for others', () => {
-    const currentReviewBtn = renderCardOpenButton('chat:cur', '查看', {
+  test('renderCardOpenButton keeps jump buttons interactive even when isCurrent is true (only disabled when busy)', () => {
+    const currentReviewBtn = renderCardOpenButton('chat:cur', '去对话选择回答 →', {
       isCurrent: true,
       busy: false,
-      extraClass: 'btn-soft-accent'
+      extraClass: 'btn-solid-danger'
     })
-    assert.ok(currentReviewBtn.includes('disabled'))
-    assert.ok(currentReviewBtn.includes('aria-disabled="true"'))
-    assert.ok(currentReviewBtn.includes('btn-current-window'))
-    assert.equal(currentReviewBtn.includes('btn-soft-accent'), false)
-    assert.ok(currentReviewBtn.includes('>当前窗口</button>'))
+    assert.equal(currentReviewBtn.includes('disabled'), false)
+    assert.equal(currentReviewBtn.includes('aria-disabled'), false)
+    assert.equal(currentReviewBtn.includes('btn-current-window'), false)
+    assert.ok(currentReviewBtn.includes('btn-solid-danger'))
+    assert.ok(currentReviewBtn.includes('>去对话选择回答 →</button>'))
 
-    // Compact/inline layout classes are preserved while visual accent classes are replaced.
     const currentArchivedBtn = renderCardOpenButton('chat:arc', '查看', {
       isCurrent: true,
       busy: false,
       extraClass: 'btn-xs btn-ghost'
     })
-    assert.ok(currentArchivedBtn.includes('class="btn btn-xs btn-current-window"'))
-    assert.ok(currentArchivedBtn.includes('disabled aria-disabled="true"'))
+    assert.ok(currentArchivedBtn.includes('class="btn btn-xs btn-ghost"'))
+    assert.equal(currentArchivedBtn.includes('disabled'), false)
+    assert.ok(currentArchivedBtn.includes('>查看</button>'))
 
-    const currentInlineActionBtn = renderCardOpenButton('chat:parent', '打开 →', {
+    const busyCurrentBtn = renderCardOpenButton('chat:cur', '查看', {
       isCurrent: true,
-      busy: false,
-      extraClass: 'btn-xs btn-nav-chip preview-inline-btn'
+      busy: true,
+      extraClass: 'btn-xs btn-ghost'
     })
-    assert.ok(currentInlineActionBtn.includes('class="btn btn-xs preview-inline-btn btn-current-window"'))
+    assert.ok(busyCurrentBtn.includes(' disabled>'))
 
     // Non-current buttons stay clickable (unless busy) with their original class and label.
     const otherBtn = renderCardOpenButton('chat:other', '查看', {
@@ -203,46 +222,40 @@ describe('ui/currentOpenGuard', () => {
     assert.ok(busyOtherBtn.includes(' disabled>'))
   })
 
-  test('panel.ts & app.css invariants: all card.open paths guarded, non-open actions preserved, and static current styles applied', () => {
+  test('panel.ts invariants: all cards stay clickable, non-open actions preserved, and no deadlocked current-window copy', () => {
     const uiDir = path.dirname(fileURLToPath(import.meta.url))
     const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
-    const cssSrc = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
 
-    // 1. Every `orca.plugin.request('card.open', ...)` in panel.ts has a matching `isCurrentCardOpenBlocked` guard right before it.
+    // 1. All 3 card.open call sites exist (keydown, card click, action=open).
     const openReqCount = (panelSrc.match(/orca\.plugin\.request\('card\.open'/g) ?? []).length
     const guardCallCount = (panelSrc.match(/isCurrentCardOpenBlocked\(/g) ?? []).length
     assert.equal(openReqCount, 3, 'expected exactly 3 card.open call sites (keydown, card click, action=open)')
-    assert.equal(guardCallCount, 3, 'every card.open call site must be guarded by isCurrentCardOpenBlocked')
+    assert.equal(guardCallCount, 3, 'every card.open call site routes through isCurrentCardOpenBlocked')
 
-    // 2. Working card only adds `is-clickable` and `data-card-open` when `!isCurrent`.
-    assert.ok(panelSrc.includes("const classes = isCurrent ? ['card'] : ['card', 'is-clickable']"))
+    // 2. Cards always keep `is-clickable` and `renderWorkingCardOpenAttrs` (never stripped when `isCurrent`).
+    assert.equal(panelSrc.includes("const classes = isCurrent ? ['card'] : ['card', 'is-clickable']"), false)
+    assert.ok(panelSrc.includes("const classes = ['card', 'is-clickable']"))
     assert.ok(panelSrc.includes('${renderWorkingCardOpenAttrs(card.id, isCurrent)}'))
     assert.equal(panelSrc.includes('data-card-open="${esc(card.id)}"'), false)
 
-    // 3. No raw `<button ... data-action="open" ...>查看` remains outside renderCardOpenButton.
+    // 3. Pending question options & hint never lock out clicking with "已在当前窗口" copy.
+    assert.equal(panelSrc.includes('已在当前窗口，请直接在对话弹窗中点击提交'), false)
+    assert.equal(panelSrc.includes('is-current-static'), false)
+
+    // 4. No raw `<button ... data-action="open" ...>查看` remains outside renderCardOpenButton.
     assert.equal(/<button[^>]*data-action="open"[^>]*>查看/.test(panelSrc), false)
     assert.ok(panelSrc.includes('renderArchivedCardsList(filteredArchived, currentId)'))
 
-    // 4. Legitimate actions on current cards stay enabled (only disabled when `busy`, never by `isCurrent`).
+    // 5. Legitimate actions on current cards stay enabled (only disabled when `busy`, never by `isCurrent`).
     const cardOpenSrc = readFileSync(path.join(uiDir, 'cardOpenInteraction.ts'), 'utf8')
     const uiRenderSrc = `${panelSrc}\n${cardOpenSrc}`
     for (const action of ['complete', 'snooze', 'unsnooze', 'reopen', 'archive', 'unarchive', 'open-reply']) {
       const re = new RegExp(`data-action="${action}"[^>]*\\$\\{(?:busy \\? 'disabled' : ''|disabledAttr|opts\\.busy \\? 'disabled' : '')\\}`)
       assert.ok(re.test(uiRenderSrc), `expected action "${action}" to stay clickable on current card`)
     }
-
-    // 5. CSS explicitly sets default cursor for non-clickable current cards and disabled current-window buttons.
-    const currentStaticRule = cssSrc.match(/\.card\.is-current:not\(\[data-card-open\]\)\s*\{[\s\S]*?\}/)
-    assert.ok(currentStaticRule, 'expected .card.is-current:not([data-card-open]) CSS rule')
-    assert.ok(currentStaticRule[0].includes('cursor: default;'))
-    assert.equal(cssSrc.includes('.card.is-clickable.is-current:hover'), false)
-
-    const currentBtnRule = cssSrc.match(/\.btn-current-window,\s*\.btn-current-window:disabled\s*\{[\s\S]*?\}/)
-    assert.ok(currentBtnRule, 'expected .btn-current-window:disabled CSS rule')
-    assert.ok(currentBtnRule[0].includes('cursor: default;'))
   })
 
-  test('historical turn snapshot cards (`turn:*`) are never blocked from re-opening even when source chat is focused', () => {
+  test('historical turn snapshot cards (`turn:*`) and live cards are never blocked from re-opening', () => {
     const liveCard = makeCard({
       id: 'chat:echo-home',
       bucket: 'done',
@@ -264,9 +277,7 @@ describe('ui/currentOpenGuard', () => {
       focusedWorkspaceId: 'folder:echo-home',
       focusedWorkspace: 'Echo'
     }
-    // Live current-turn card is still blocked when already open.
-    assert.equal(isCurrentCardOpenBlocked('chat:echo-home', slice, 'chat:echo-home'), true)
-    // Historical turn snapshot card must stay openable so clicking it again re-locates to that old turn.
+    assert.equal(isCurrentCardOpenBlocked('chat:echo-home', slice, 'chat:echo-home'), false)
     assert.equal(isCurrentCardOpenBlocked('turn:chat:echo-home:fp-2220', slice, 'chat:echo-home'), false)
     assert.equal(
       isCurrentCardOpenBlocked('turn:chat:echo-home:fp-2220', slice, 'turn:chat:echo-home:fp-2220'),

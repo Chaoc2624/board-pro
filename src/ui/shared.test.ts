@@ -27,6 +27,7 @@ import {
   renderSmartTitleHtml,
   resolveCurrentCardId,
   resolveReviewStrobeLevel,
+  resolveSmartTitlePrefix,
   resolveWorkingAnimationPeriodMs,
   resolveWorkingDurationTier,
   stripLegacyTitlePrefix,
@@ -125,11 +126,12 @@ describe('ui/shared helpers', () => {
     assert.equal(answer, '1. 方案 B\n2. 暗场体系\n3. 配额模式')
   })
 
-  test('resolveCurrentCardId prioritizes exact session match within focused workspace', () => {
+  test('resolveCurrentCardId requires exact session match and never guesses via workspace fallback (new blank chat safety)', () => {
     const c1 = makeCard({ id: 'chat:aaa', worktreeId: 'wt-1', workspace: 'ws-1', updatedAt: 100 })
     const c2 = makeCard({ id: 'chat:bbb', worktreeId: 'wt-1', workspace: 'ws-1', updatedAt: 200, isHomeChat: true })
     const c3 = makeCard({ id: 'chat:ccc', worktreeId: 'wt-2', workspace: 'ws-2', updatedAt: 300 })
 
+    // 1. Exact session match within the focused workspace succeeds.
     assert.equal(
       resolveCurrentCardId([c1, c2, c3], {
         focusedSessionId: 'orca_session_id:aaa',
@@ -139,13 +141,43 @@ describe('ui/shared helpers', () => {
       'chat:aaa'
     )
 
-    // Without exact session id, falls back to Home Chat in the focused workspace.
+    // 2. Without focusedSessionId (e.g., user opened a new blank chat in wt-1 before sending a message),
+    //    must return null instead of guessing Home Chat or newest review card in the same workspace.
     assert.equal(
       resolveCurrentCardId([c1, c2, c3], {
+        focusedSessionId: null,
         focusedWorkspaceId: 'wt-1',
         focusedWorkspace: 'ws-1'
       }),
-      'chat:bbb'
+      null
+    )
+
+    // 3. Single card in the focused workspace also must NOT be guessed when focusedSessionId is null or unmatched.
+    assert.equal(
+      resolveCurrentCardId([c1], {
+        focusedSessionId: null,
+        focusedWorkspaceId: 'wt-1',
+        focusedWorkspace: 'ws-1'
+      }),
+      null
+    )
+    assert.equal(
+      resolveCurrentCardId([c1], {
+        focusedSessionId: 'chat:brand-new-unlisted',
+        focusedWorkspaceId: 'wt-1',
+        focusedWorkspace: 'ws-1'
+      }),
+      null
+    )
+
+    // 4. Stale session id from another workspace is ignored when focusedWorkspace moved elsewhere.
+    assert.equal(
+      resolveCurrentCardId([c1, c2, c3], {
+        focusedSessionId: 'chat:aaa',
+        focusedWorkspaceId: 'wt-2',
+        focusedWorkspace: 'ws-2'
+      }),
+      null
     )
   })
 
@@ -409,20 +441,60 @@ describe('ui/shared helpers', () => {
     assert.equal(failed?.currentStep?.title, 'B')
   })
 
-  test('renderRetitlingTitleHtml preserves left dynamic time prefix and replaces only the title text with skeleton', () => {
+  test('renderRetitlingTitleHtml preserves left dynamic time prefix for normal and Home Chat titles and replaces only title text with skeleton', () => {
     const now = new Date('2026-12-12T01:40:00').getTime()
-    const withTime = renderRetitlingTitleHtml('1211 | 探索 | 看板子任务展开优化', now - 60_000, { now })
-    assert.ok(withTime.includes('<span class="title-time">今天 '))
-    assert.ok(withTime.includes('class="title-skeleton"'))
+    const ts = now - 60_000
+    const expectedPrefix = formatDynamicTimePrefix(ts, now)
+    assert.equal(expectedPrefix, '今天 01:39')
+
+    const withTime = renderRetitlingTitleHtml('1211 | 探索 | 看板子任务展开优化', ts, { now })
+    assert.equal(
+      withTime,
+      `<span class="title-time">${expectedPrefix}</span><span class="title-skeleton" role="status" aria-label="正在提炼标题"></span>`
+    )
     assert.equal(withTime.includes('看板子任务展开优化'), false)
 
-    const withoutTime = renderRetitlingTitleHtml('子任务标题', now - 60_000, { now, skipTime: true })
+    // Bot Home Chat placeholder titles ("主聊天" / "Home" / "Home Chat" / empty) MUST keep the exact same left time prefix
+    // before, during retitling skeleton, and after AI produces a topic title (no swallowed time or horizontal jump).
+    for (const placeholder of ['主聊天', 'Home', 'Home Chat', '']) {
+      assert.equal(resolveSmartTitlePrefix(placeholder, ts, { now }), expectedPrefix)
+      const beforeRetitle = renderSmartTitleHtml(placeholder, ts, { now })
+      const duringRetitle = renderRetitlingTitleHtml(placeholder, ts, { now })
+      const afterRetitle = renderSmartTitleHtml('补跑六站周报任务', ts, { now })
+      assert.ok(beforeRetitle.startsWith(`<span class="title-time">${expectedPrefix}</span><span class="title-text">`))
+      assert.equal(
+        duringRetitle,
+        `<span class="title-time">${expectedPrefix}</span><span class="title-skeleton" role="status" aria-label="正在提炼标题"></span>`
+      )
+      assert.ok(afterRetitle.startsWith(`<span class="title-time">${expectedPrefix}</span><span class="title-text">`))
+    }
+
+    // Subtasks (skipTime: true) and missing/non-positive timestamps omit time prefix consistently in both states.
+    const withoutTime = renderRetitlingTitleHtml('子任务标题', ts, { now, skipTime: true })
     assert.equal(withoutTime.includes('title-time'), false)
     assert.ok(withoutTime.includes('class="title-skeleton"'))
+    assert.equal(renderSmartTitleHtml('子任务标题', ts, { now, skipTime: true }).includes('title-time'), false)
 
-    const homeChat = renderRetitlingTitleHtml('主聊天', now - 60_000, { now })
-    assert.equal(homeChat.includes('title-time'), false)
-    assert.ok(homeChat.includes('class="title-skeleton"'))
+    const missingTs = renderRetitlingTitleHtml('普通标题', 0, { now })
+    assert.equal(missingTs.includes('title-time'), false)
+    assert.ok(missingTs.includes('class="title-skeleton"'))
+
+    // CSS & panel.ts invariants: stable 18px line height, non-shrinking time prefix, inline skeleton across all 4 buckets.
+    const uiDir = path.dirname(fileURLToPath(import.meta.url))
+    const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
+    const cssSrc = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
+    const retitlingRule = cssSrc.match(/\.card-title\.is-retitling\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(retitlingRule.includes('min-height: 18px;'), 'expected .card-title.is-retitling to preserve 18px row height')
+    const timeRule = cssSrc.match(/\.title-time\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(timeRule.includes('flex-shrink: 0;'))
+    assert.ok(timeRule.includes('white-space: nowrap;'))
+    const skelRule = cssSrc.match(/\.title-skeleton\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(skelRule.includes('flex: 1 1 auto;'))
+    assert.ok(panelSrc.includes('renderRetitlingTitleHtml(card.title, timestampMs, opts)'))
+    assert.ok(panelSrc.includes('renderCardTitleEl(card, card.reviewSinceAt || card.updatedAt)'))
+    assert.ok(panelSrc.includes('renderCardTitleEl(card, sinceMs, { skipTime: isSubtask })'))
+    assert.ok(panelSrc.includes('renderCardTitleEl(card, card.updatedAt || card.snooze?.snoozedAt || 0)'))
+    assert.ok(panelSrc.includes('renderCardTitleEl(card, card.completedAt || card.updatedAt)'))
   })
 
   test('computeTitleTooltipPosition keeps 8px breathing gap and clamps cleanly inside 320px sidebar bounds', () => {

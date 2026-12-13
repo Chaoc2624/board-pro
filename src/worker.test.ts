@@ -612,11 +612,11 @@ test('tracks focusedWorkspaceId/focusedSessionId across workspace.changed and ca
 
   const worker = await mountWorker(workerModule, { host })
 
-  // 1. First poll establishes baseline: no false-positive recentArrivals, resolves unique session in Alpha.
+  // 1. First poll establishes baseline: no false-positive recentArrivals; does NOT guess focusedSessionId from workspace alone.
   const initSnap = await worker.request('board.get', { refresh: true })
   assert.equal(initSnap.focusedWorkspace, 'Alpha')
   assert.equal(initSnap.focusedWorkspaceId, 'wt-alpha')
-  assert.equal(initSnap.focusedSessionId, 's-1')
+  assert.equal(initSnap.focusedSessionId, null)
   assert.equal(initSnap.recentArrivals, null)
 
   // 2. Post-baseline new review card arrives: snapshot.recentArrivals & statusBar reflect +1.
@@ -649,14 +649,15 @@ test('tracks focusedWorkspaceId/focusedSessionId across workspace.changed and ca
   assert.equal(openRes.snapshot?.focusedSessionId, 's-2')
   assert.equal(openRes.snapshot?.focusedWorkspace, 'Beta')
 
-  // 4. Switching workspace via workspace.changed event updates focusedWorkspaceId and drops stale session focus.
+  // 4. Switching workspace via workspace.changed event updates focusedWorkspaceId and drops stale session focus
+  //    without guessing s-1 (user might have opened a blank chat in Alpha).
   await worker.emit('workspace.changed', {
     context: { workspaceId: 'wt-alpha', branch: 'main', displayName: 'Alpha', terminals: [] }
   })
   const afterWs = await worker.request('board.get', {})
   assert.equal(afterWs.focusedWorkspace, 'Alpha')
   assert.equal(afterWs.focusedWorkspaceId, 'wt-alpha')
-  assert.equal(afterWs.focusedSessionId, 's-1')
+  assert.equal(afterWs.focusedSessionId, null)
 
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
@@ -1362,21 +1363,29 @@ test('automatic AI titling publishes titlingSessionIds during generation and cle
 
   const host = mockHost({ settings: { seedExistingDoneOnFirstRun: false, autoTitleEnabled: true } })
   const worker = await mountWorker(workerModule, { host })
-  await worker.request('board.get', { refresh: true })
+  const beforeSnap = await worker.request('board.get', { refresh: true })
+  const beforeCard = beforeSnap.cards.find((c) => c.id === 'auto-title-1')
+  assert.ok(beforeCard && beforeCard.workingSinceAt && beforeCard.workingSinceAt > 0)
 
   // Start retitling and wait until generator is invoked -> snapshot must include titlingSessionIds
   const pendingReq = worker.request('title.retitle', { sessionId: 'auto-title-1', force: false })
   await startedPromise
   const midSnap = await worker.request('board.get', { refresh: false })
   assert.deepEqual(midSnap.titlingSessionIds, ['auto-title-1'])
+  const midCard = midSnap.cards.find((c) => c.id === 'auto-title-1')
+  assert.equal(midCard?.workingSinceAt, beforeCard.workingSinceAt)
+  assert.equal(midCard?.updatedAt, beforeCard.updatedAt)
 
-  // Complete generation -> titlingSessionIds disappears and new title is published
+  // Complete generation -> titlingSessionIds disappears, new title is published, and timestamps stay unchanged
   resolveTitle!('修复 Safari 详情页白屏与预加载异常')
   const doneRes = await pendingReq
   assert.equal(doneRes.ok, true)
   assert.equal(renamedTo, '修复 Safari 详情页白屏与预加载异常')
   assert.equal(doneRes.snapshot?.titlingSessionIds, undefined)
-  assert.equal(doneRes.snapshot?.cards.find((c) => c.id === 'auto-title-1')?.title, '修复 Safari 详情页白屏与预加载异常')
+  const doneCard = doneRes.snapshot?.cards.find((c) => c.id === 'auto-title-1')
+  assert.equal(doneCard?.title, '修复 Safari 详情页白屏与预加载异常')
+  assert.equal(doneCard?.workingSinceAt, beforeCard.workingSinceAt)
+  assert.equal(doneCard?.updatedAt, beforeCard.updatedAt)
 
   // Failure path must also clean up titlingSessionIds (never stuck in skeleton state)
   workerModule.__setTitleGeneratorForTests(async () => null)
@@ -1553,18 +1562,24 @@ test('home chat auto-generates AI title with skeleton, never calls renameSession
     await genStartedPromise
     const midSnap1 = await worker.request('board.get', { refresh: false })
     assert.deepEqual(midSnap1.titlingSessionIds, [homeId])
-    assert.equal(midSnap1.cards.find((c) => c.id === homeId)?.title, '主聊天')
+    const midHome1 = midSnap1.cards.find((c) => c.id === homeId)
+    assert.equal(midHome1?.title, '主聊天')
+    assert.equal(midHome1?.workingSinceAt, now - 16_000)
+    assert.equal(midHome1?.updatedAt, now - 16_000)
     // Must extract latest concrete task turn, NEVER old earlier turn from head!
     assert.equal(seenContexts[0]?.users.some((u) => u.includes('队列消费超时')), true)
     assert.equal(seenContexts[0]?.users.some((u) => u.includes('趋势分析')), false)
 
-    // Complete first title generation -> card updates, skeleton clears, renameSessionTitle is NEVER called!
+    // Complete first title generation -> card updates, skeleton clears, timestamps stay unchanged, renameSessionTitle is NEVER called!
     resolveGen!('修复队列消费超时告警')
     await new Promise((r) => setTimeout(r, 30))
 
     const snapAfter1 = await worker.request('board.get', { refresh: false })
     assert.equal(snapAfter1.titlingSessionIds, undefined)
-    assert.equal(snapAfter1.cards.find((c) => c.id === homeId)?.title, '修复队列消费超时告警')
+    const afterHome1 = snapAfter1.cards.find((c) => c.id === homeId)
+    assert.equal(afterHome1?.title, '修复队列消费超时告警')
+    assert.equal(afterHome1?.workingSinceAt, now - 16_000)
+    assert.equal(afterHome1?.updatedAt, now - 16_000)
     assert.equal(renameCalls.length, 0)
 
     // 2. Subsequent polls in the same turn (including streaming output & vague follow-up "/short") keep the title with ZERO re-generation!
@@ -2745,7 +2760,7 @@ test('card.open suppresses success workspace toast, prevents stale poll or slow 
 
   const worker = await mountWorker(workerModule, { host })
   const initSnap = await worker.request('board.get', { refresh: true })
-  assert.equal(initSnap.focusedSessionId, 'child-a')
+  assert.equal(initSnap.focusedSessionId, null)
 
   // 1. Start slow card.open(child-a), then immediately click card.open(child-b) before A finishes.
   const openAPromise = worker.request('card.open', { id: 'child-a' })
@@ -2788,6 +2803,144 @@ test('card.open suppresses success workspace toast, prevents stale poll or slow 
   const missingRes = await worker.request('card.open', { id: 'non-existent-id' })
   assert.equal(missingRes.ok, false)
   assert.ok(Boolean(missingRes.message))
+
+  await worker.deactivate()
+})
+
+test('new blank chat / workspace-less screen never falsely binds focusedSessionId and keeps review cards jumpable', async () => {
+  const now = Date.now()
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'rev-1',
+        kind: 'chat',
+        agent: 'antigravity',
+        rawState: 'done',
+        worktreeId: 'wt-alpha',
+        workspace: 'Alpha',
+        repo: 'repo-a',
+        paneKey: 'p-1',
+        title: '待审修复任务',
+        lastAssistantMessage: '已完成修改，请审阅。',
+        updatedAt: now - 3_000
+      }
+    ]
+  }
+  const focusedTabCalls: string[] = []
+  const cli = makeMockCli(sessionsRef)
+  cli.focusNativeChatTab = async (title) => {
+    focusedTabCalls.push(title)
+    return { ok: true }
+  }
+  workerModule.__setCliAdapterForTests(cli)
+
+  let hostCtx: { workspaceId: string; branch: string; displayName: string; terminals: { id: string; title?: string }[] } | null = {
+    workspaceId: 'wt-alpha',
+    branch: 'main',
+    displayName: 'Alpha',
+    terminals: [{ id: 'term-existing', title: 'zsh' }]
+  }
+
+  const host = mockHost({
+    settings: { seedExistingDoneOnFirstRun: false },
+    storage: {
+      'board-view-cache-v1': {
+        cards: [],
+        archivedCards: [],
+        workspaces: [],
+        focusedWorkspace: 'Alpha',
+        focusedWorkspaceId: 'wt-alpha',
+        focusedSessionId: 'rev-1',
+        recentArrivals: null,
+        settings: {
+          workspaceScope: 'all',
+          defaultDensity: 'standard',
+          defaultSnoozeMode: 'until_new_reply',
+          showLastReply: true,
+          notifyOnReviewReady: false,
+          hiddenWorkspaces: []
+        },
+        counts: { review: 0, needsDecision: 0, working: 0, snoozed: 0, done: 0 },
+        revision: 0,
+        refreshedAt: now - 60_000,
+        error: null
+      }
+    },
+    results: {
+      'workspace.readContext': () => hostCtx,
+      'workspace.list': {
+        workspaces: [
+          { id: 'wt-alpha', kind: 'worktree', name: 'Alpha', project: 'repo-a', path: '/tmp/a', branch: 'main', hostId: 'local' }
+        ],
+        truncated: false
+      },
+      'workspace.open': { opened: true }
+    }
+  })
+
+  const worker = await mountWorker(workerModule, { host })
+
+  // 1. Cold boot from persisted view cache strips stale focusedSessionId.
+  const cachedSnap = await worker.request('board.get', {})
+  assert.equal(cachedSnap.focusedSessionId, null)
+
+  // 2. Live refresh while user is on a blank new chat inside Alpha (which has 1 existing review card)
+  //    MUST NOT guess focusedSessionId = 'rev-1'.
+  const liveSnap = await worker.request('board.get', { refresh: true })
+  assert.equal(liveSnap.focusedWorkspaceId, 'wt-alpha')
+  assert.equal(liveSnap.focusedSessionId, null)
+
+  // 3. Explicit click on the review card focuses it cleanly without intrusive toast.
+  const open1 = await worker.request('card.open', { id: 'rev-1' })
+  assert.equal(open1.ok, true)
+  assert.equal(open1.message, undefined)
+  assert.equal(open1.snapshot?.focusedSessionId, 'rev-1')
+  assert.deepEqual(focusedTabCalls, ['待审修复任务'])
+
+  // 4. User opens a global blank screen (workspace.changed with context: null) -> stale focusedSessionId MUST clear.
+  hostCtx = null
+  await worker.emit('workspace.changed', { context: null })
+  const afterBlankGlobal = await worker.request('board.get', {})
+  assert.equal(afterBlankGlobal.focusedWorkspace, null)
+  assert.equal(afterBlankGlobal.focusedWorkspaceId, null)
+  assert.equal(afterBlankGlobal.focusedSessionId, null)
+
+  // 5. Re-open rev-1, then user opens a brand-new blank terminal tab in the SAME workspace -> focusedSessionId MUST clear.
+  hostCtx = {
+    workspaceId: 'wt-alpha',
+    branch: 'main',
+    displayName: 'Alpha',
+    terminals: [{ id: 'term-existing', title: 'zsh' }]
+  }
+  const open2 = await worker.request('card.open', { id: 'rev-1' })
+  assert.equal(open2.snapshot?.focusedSessionId, 'rev-1')
+  await worker.request('board.get', { refresh: true }) // seeds existing terminal set for wt-alpha
+  assert.equal((await worker.request('board.get', {})).focusedSessionId, 'rev-1')
+
+  hostCtx = {
+    workspaceId: 'wt-alpha',
+    branch: 'main',
+    displayName: 'Alpha',
+    terminals: [
+      { id: 'term-existing', title: 'zsh' },
+      { id: 'term-brand-new-blank', title: 'zsh' }
+    ]
+  }
+  await worker.emit('workspace.changed', { context: hostCtx })
+  const afterNewTerm = await worker.request('board.get', {})
+  assert.equal(afterNewTerm.focusedSessionId, null)
+
+  // 6. Re-open rev-1, then simulate user opening a blank native chat tab in the SAME workspace (zero Orca events):
+  //    clicking card.open('rev-1') again still actively re-focuses the target chat tab with zero toast.
+  const open3 = await worker.request('card.open', { id: 'rev-1' })
+  assert.equal(open3.ok, true)
+  assert.equal(open3.message, undefined)
+  assert.equal(open3.snapshot?.focusedSessionId, 'rev-1')
+
+  const open4 = await worker.request('card.open', { id: 'rev-1' })
+  assert.equal(open4.ok, true)
+  assert.equal(open4.message, undefined)
+  assert.equal(focusedTabCalls.length, 4)
 
   await worker.deactivate()
 })

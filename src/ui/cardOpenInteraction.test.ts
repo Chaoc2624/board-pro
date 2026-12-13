@@ -365,6 +365,26 @@ describe('ui/cardOpenInteraction — 待审卡片不再渲染查看按钮且剩�
     assert.ok(html.includes('>自定义回复</button>'))
   })
 
+  test('待拍板待审卡（含 pendingQuestions / needsDecision）即便 isCurrent=true 也保持跳转按钮可点击', () => {
+    const pqHtml = renderReviewCardActionRow(
+      { id: 'chat:pq-1', needsDecision: true },
+      { isCurrent: true, busy: false, hasPendingQuestions: true, hasInterruption: false }
+    )
+    assert.ok(pqHtml.includes('data-action="open"'))
+    assert.ok(pqHtml.includes('>去对话选择回答 →</button>'))
+    assert.equal(pqHtml.includes('disabled'), false)
+    assert.equal(pqHtml.includes('当前窗口'), false)
+
+    const ndHtml = renderReviewCardActionRow(
+      { id: 'chat:nd-1', needsDecision: true },
+      { isCurrent: true, busy: false, hasPendingQuestions: false, hasInterruption: false }
+    )
+    assert.ok(ndHtml.includes('data-action="open"'))
+    assert.ok(ndHtml.includes('>去处理</button>'))
+    assert.equal(ndHtml.includes('disabled'), false)
+    assert.equal(ndHtml.includes('当前窗口'), false)
+  })
+
   test('panel.ts 不变量：待审卡片（普通 / 中断 / Needs you）均复用 renderWorkingCardOpenAttrs 且不渲染查看按钮', () => {
     const uiDir = path.dirname(fileURLToPath(import.meta.url))
     const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
@@ -382,7 +402,7 @@ describe('ui/cardOpenInteraction — 待审卡片不再渲染查看按钮且剩�
     const reviewEnd = panelSrc.indexOf('function renderWorkingCard(')
     const reviewBody = panelSrc.slice(reviewStart, reviewEnd)
     assert.ok(reviewBody.includes('${renderWorkingCardOpenAttrs(card.id, isCurrent)}'))
-    assert.ok(reviewBody.includes("const classes = isCurrent ? ['card'] : ['card', 'is-clickable']"))
+    assert.ok(reviewBody.includes("const classes = ['card', 'is-clickable']"))
     assert.equal(reviewBody.includes("'查看'"), false)
     assert.equal(reviewBody.includes('renderCardOpenButton'), false)
 
@@ -412,7 +432,7 @@ describe('ui/cardOpenInteraction — 待审卡片不再渲染查看按钮且剩�
     const doneEnd = panelSrc.indexOf('function renderArchivedCardsList(')
     const doneBody = panelSrc.slice(doneStart, doneEnd)
     assert.ok(doneBody.includes('${renderWorkingCardOpenAttrs(card.id, isCurrent)}'))
-    assert.ok(doneBody.includes("const classes = isCurrent ? ['card'] : ['card', 'is-clickable']"))
+    assert.ok(doneBody.includes("const classes = ['card', 'is-clickable']"))
     assert.equal(doneBody.includes("'查看'"), false)
     assert.equal(doneBody.includes('renderCardOpenButton'), false)
     assert.equal(doneBody.includes('>完成<'), false)

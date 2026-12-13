@@ -1,4 +1,8 @@
-// Guard and rendering helpers preventing redundant `card.open` switches on the active session.
+// Helpers for resolving current-window highlight and rendering card-open controls.
+// Note: Orca's host context is workspace-granular and does not notify plugins when the user opens
+// a new blank chat tab or switches native chat tabs within the same workspace. Therefore:
+// 1. Current-card resolution requires an exact session match (never workspace-only guessing).
+// 2. Explicit clicks/jumps on a card are NEVER blocked solely because it carries the `当前` badge.
 import type { BoardSnapshot, ReviewCard } from '../protocol'
 import { cardMatchesWorkspace, esc, normalizeId, resolveCurrentCardId } from './shared'
 
@@ -72,13 +76,10 @@ export function resolveHostCurrentBoardCardId(snapshot: CurrentBoardSlice | null
   const scopedCards = hasWsFocus
     ? allCards.filter((c) => cardMatchesWorkspace(c, focus.focusedWorkspaceId, focus.focusedWorkspace))
     : allCards
-  const exactId = resolveCurrentCardId(scopedCards, {
+  return resolveCurrentCardId(scopedCards, {
     localFocusedCardId: null,
     focusedSessionId: focus.focusedSessionId
   })
-  if (exactId) return exactId
-
-  return resolveCurrentCardId(snapshot.cards, focus) ?? resolveCurrentCardId(archived, focus)
 }
 
 /**
@@ -153,46 +154,30 @@ export function resolveCurrentBoardCardId(
   const scopedCards = hasWsFocus
     ? allCards.filter((c) => cardMatchesWorkspace(c, focus.focusedWorkspaceId, focus.focusedWorkspace))
     : allCards
-  const exactId = resolveCurrentCardId(scopedCards, {
+  return resolveCurrentCardId(scopedCards, {
     localFocusedCardId: focus.localFocusedCardId,
     focusedSessionId: focus.focusedSessionId
   })
-  if (exactId) return exactId
-
-  return resolveCurrentCardId(snapshot.cards, focus) ?? resolveCurrentCardId(archived, focus)
 }
 
 export function isCurrentCardOpenBlocked(
-  targetId: string | null | undefined,
-  snapshot: CurrentBoardSlice | null | undefined,
-  localFocus: LocalFocusInput,
-  now = Date.now()
+  _targetId: string | null | undefined,
+  _snapshot: CurrentBoardSlice | null | undefined,
+  _localFocus: LocalFocusInput,
+  _now = Date.now()
 ): boolean {
-  if (!targetId) return false
-  // Historical turn snapshots can always be re-opened to scroll/locate back to that turn.
-  if (targetId.startsWith('turn:')) return false
-  const currentId = resolveCurrentBoardCardId(snapshot, localFocus, now)
-  if (!currentId) return false
-  if (targetId === currentId) return true
-  const normTarget = normalizeId(targetId)
-  return Boolean(normTarget && normTarget === normalizeId(currentId))
+  // Never intercept explicit user jump clicks: Orca does not emit tab-switch events when a user
+  // opens a blank new chat tab inside the same workspace, so `focusedSessionId` can lag on the
+  // previously viewed card. Re-focusing via `card.open` is idempotent and silent on success.
+  return false
 }
 
-export function renderWorkingCardOpenAttrs(cardId: string, isCurrent: boolean): string {
-  if (isCurrent) return ''
+export function renderWorkingCardOpenAttrs(cardId: string, _isCurrent: boolean): string {
   return ` data-card-open="${esc(cardId)}" role="button" tabindex="0"`
 }
 
 export function renderCardOpenButton(targetId: string, label: string, opts: CardOpenButtonOptions): string {
-  const { isCurrent, busy, extraClass = '', currentLabel = '当前窗口' } = opts
-  if (isCurrent) {
-    const layoutClasses = extraClass
-      .split(/\s+/)
-      .filter((c) => c === 'btn-xs' || c === 'preview-inline-btn')
-      .join(' ')
-    const cls = ['btn', layoutClasses, 'btn-current-window'].filter(Boolean).join(' ')
-    return `<button class="${cls}" type="button" data-action="open" data-id="${esc(targetId)}" disabled aria-disabled="true">${esc(currentLabel)}</button>`
-  }
+  const { busy, extraClass = '' } = opts
   const cls = ['btn', extraClass].filter(Boolean).join(' ')
   return `<button class="${cls}" type="button" data-action="open" data-id="${esc(targetId)}" ${busy ? 'disabled' : ''}>${esc(label)}</button>`
 }

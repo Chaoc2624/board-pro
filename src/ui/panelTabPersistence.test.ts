@@ -719,4 +719,40 @@ describe('ui/panelTabPersistence — the visible tab only ever follows the user'
       h.dispose()
     }
   })
+
+  test('review card in focused workspace with blank new chat (null or stale focusedSessionId) stays clickable and dispatches card.open', async () => {
+    const storage = new Map<string, unknown>()
+    // Case 1: User opened a new blank chat in wt-demo (workspace matches, focusedSessionId is null).
+    const blankChatSnap: BoardSnapshot = {
+      ...makeSnapshot({ 'demo-a': 'review' }, 1),
+      focusedWorkspaceId: 'wt-demo',
+      focusedWorkspace: 'demo-workspace',
+      focusedSessionId: null
+    }
+    await withPanel({ storage, initial: blankChatSnap }, async (h) => {
+      const cardEl1 = h.el('review-list').children.find((c) => c.dataset.cardId === 'demo-a')
+      assert.ok(cardEl1, 'review card element must render')
+      assert.equal(cardEl1.classes.has('is-current'), false, 'review card must not be marked is-current when focusedSessionId is null')
+      assert.equal(cardEl1.classes.has('is-clickable'), true, 'review card must stay is-clickable')
+      assert.equal(cardEl1.dataset.cardOpen, 'demo-a', 'review card must keep data-card-open')
+      await h.clickCard('demo-a')
+      assert.equal(h.requests.filter((r) => r === 'card.open').length, 1, 'clicking review card must send card.open')
+
+      // Case 2: User previously opened demo-a (focusedSessionId === demo-a), then opened a new blank chat tab
+      // inside the same workspace (Orca emits zero events). Clicking demo-a again MUST still dispatch card.open!
+      const sameWsStaleFocusSnap: BoardSnapshot = {
+        ...blankChatSnap,
+        focusedSessionId: 'demo-a',
+        revision: 2
+      }
+      await h.push(sameWsStaleFocusSnap)
+      const cardEl2 = h.el('review-list').children.find((c) => c.dataset.cardId === 'demo-a')
+      assert.ok(cardEl2, 'review card element must stay rendered')
+      assert.equal(cardEl2.classes.has('is-current'), true, 'exact focusedSessionId still highlights is-current')
+      assert.equal(cardEl2.classes.has('is-clickable'), true, 'current review card must still stay is-clickable')
+      assert.equal(cardEl2.dataset.cardOpen, 'demo-a', 'current review card must still keep data-card-open')
+      await h.clickCard('demo-a')
+      assert.equal(h.requests.filter((r) => r === 'card.open').length, 2, 'clicking current review card must still send card.open')
+    })
+  })
 })

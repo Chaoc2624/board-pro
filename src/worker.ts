@@ -367,6 +367,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   let lastStatusBarDigest = ''
   let focusedWorkspace: string | null = null
   let focusedWorkspaceId: string | null = null
+  let focusedWorkspaceKey: string | null = null
+  let focusedTerminalIds = new Set<string>()
+  let focusedTerminalIdsSeeded = false
   let focusedSessionId: string | null = null
   let openFocusSeq = 0
   let pendingOpenFocus: {
@@ -960,6 +963,32 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  function workspaceFocusKey(workspaceId: string | null, workspaceName: string | null): string | null {
+    const id = normalizeWorkspaceKey(workspaceId)
+    if (id) return `id:${id}`
+    const name = (workspaceName || '').trim().toLowerCase()
+    return name ? `name:${name}` : null
+  }
+
+  function setExplicitFocusWorkspace(
+    workspaceId: string | null,
+    workspaceName: string | null,
+    terminals?: readonly { id: string; title?: string }[]
+  ): void {
+    const nextWsKey = workspaceFocusKey(workspaceId, workspaceName)
+    const wsChanged = nextWsKey !== focusedWorkspaceKey
+    focusedWorkspace = workspaceName
+    focusedWorkspaceId = workspaceId
+    focusedWorkspaceKey = nextWsKey
+    if (terminals) {
+      focusedTerminalIds = new Set(terminals.map((t) => t.id).filter(Boolean))
+      focusedTerminalIdsSeeded = Boolean(nextWsKey)
+    } else if (wsChanged) {
+      focusedTerminalIds = new Set()
+      focusedTerminalIdsSeeded = false
+    }
+  }
+
   function reconcileFocusedSession(
     nextWorkspace: string | null,
     nextWorkspaceId: string | null,
@@ -977,8 +1006,11 @@ export default function activate(orca: OrcaWorkerApi): void {
           nextWorkspace
         )
         if (pendingMatchesNext) {
-          focusedWorkspace = nextWorkspace || pendingOpenFocus.workspace
-          focusedWorkspaceId = nextWorkspaceId || pendingOpenFocus.worktreeId
+          setExplicitFocusWorkspace(
+            nextWorkspaceId || pendingOpenFocus.worktreeId,
+            nextWorkspace || pendingOpenFocus.workspace,
+            terminals
+          )
           focusedSessionId = pendingOpenFocus.sessionId
           pendingOpenFocus = null
           return
@@ -1005,30 +1037,37 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
 
+    const prevWsKey = focusedWorkspaceKey
+    const prevTerminalIds = focusedTerminalIds
+    const wasSeeded = focusedTerminalIdsSeeded
+    const nextWsKey = workspaceFocusKey(nextWorkspaceId, nextWorkspace)
+    const nextTerminalIds = new Set(terminals.map((t) => t.id).filter(Boolean))
+    const sameWorkspace = Boolean(prevWsKey && nextWsKey && prevWsKey === nextWsKey)
+    const addedTerminalIds =
+      source === 'event' && sameWorkspace && wasSeeded
+        ? [...nextTerminalIds].filter((tid) => !prevTerminalIds.has(tid))
+        : []
+
     focusedWorkspace = nextWorkspace
     focusedWorkspaceId = nextWorkspaceId
+    focusedWorkspaceKey = nextWsKey
+    focusedTerminalIds = nextTerminalIds
+    focusedTerminalIdsSeeded = Boolean(nextWsKey)
+
+    // When Orca reports no focused workspace (e.g., global new/blank screen), always drop stale session focus.
+    if (!nextWorkspaceId && !nextWorkspace) {
+      focusedSessionId = null
+      return
+    }
 
     if (focusedSessionId) {
       const existing = liveSessions.find((s) => s.id === focusedSessionId)
       if (
         !existing ||
-        ((nextWorkspaceId || nextWorkspace) &&
-          !sessionMatchesWorkspace(existing, nextWorkspaceId, nextWorkspace))
+        !sessionMatchesWorkspace(existing, nextWorkspaceId, nextWorkspace) ||
+        (addedTerminalIds.length > 0 && !addedTerminalIds.includes(focusedSessionId))
       ) {
         focusedSessionId = null
-      }
-    }
-
-    if (!focusedSessionId && (nextWorkspaceId || nextWorkspace)) {
-      const wsSessions = liveSessions.filter((s) => sessionMatchesWorkspace(s, nextWorkspaceId, nextWorkspace))
-      if (wsSessions.length === 1) {
-        focusedSessionId = wsSessions[0].id
-      } else if (wsSessions.length > 1 && terminals.length === 1) {
-        const term = terminals[0]
-        const byTerm = wsSessions.find(
-          (s) => s.id === term.id || (term.title && (s.title === term.title || s.activityTitle === term.title))
-        )
-        if (byTerm) focusedSessionId = byTerm.id
       }
     }
   }
@@ -1990,11 +2029,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     // Cold worker boot: check persisted view cache first (~0.5 ms) before falling back to live CLI fetch.
     const cachedView = (await orca.storage.get(VIEW_CACHE_KEY)) as BoardSnapshot | null
     if (cachedView && Array.isArray(cachedView.cards)) {
-      latestSnapshot = cachedView
+      // Never hydrate stale `focusedSessionId` from a previous run onto cold boot.
+      const hydrated: BoardSnapshot = { ...cachedView, focusedSessionId: null }
+      latestSnapshot = hydrated
       if (!isTestAdapter) {
         enqueueCoalescedRefresh({ track: 'slow' })
       }
-      return cachedView
+      return hydrated
     }
 
     return refreshInternal({ track: 'slow', forceOrchestration: true, push: false })
@@ -2217,8 +2258,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     pendingOpenFocus = null
     focusedSessionId = session.id
-    focusedWorkspaceId = session.worktreeId
-    focusedWorkspace = session.workspace
+    setExplicitFocusWorkspace(session.worktreeId, session.workspace)
     activeArrivalReviewMap.delete(session.id)
     activeArrivalWorkingMap.delete(session.id)
     const snapshot = await buildSnapshot(cachedStore)
@@ -2252,8 +2292,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           pendingOpenFocus = null
           activeArrivalReviewMap.delete(needsYouItem.id)
           focusedSessionId = matchedSession?.id ?? openChatId
-          focusedWorkspace = needsYouItem.botName
-          focusedWorkspaceId = matchedSession?.worktreeId ?? `bot:${needsYouItem.botName}`
+          setExplicitFocusWorkspace(matchedSession?.worktreeId ?? `bot:${needsYouItem.botName}`, needsYouItem.botName)
           const snapshot = await buildSnapshot(cachedStore)
           latestSnapshot = snapshot
           const digest = snapshotSemanticDigest(snapshot)
@@ -2273,8 +2312,8 @@ export default function activate(orca: OrcaWorkerApi): void {
           if (reqSeq !== openFocusSeq) return { ok: true }
           pendingOpenFocus = null
           activeArrivalReviewMap.delete(needsYouItem.id)
-          focusedWorkspace = needsYouItem.botName
-          focusedWorkspaceId = target.id
+          focusedSessionId = matchedSession?.id ?? null
+          setExplicitFocusWorkspace(target.id, needsYouItem.botName)
           const snapshot = await buildSnapshot(cachedStore)
           latestSnapshot = snapshot
           return {
@@ -3090,8 +3129,15 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.commands.register('retitle-active', async () => {
-    if (focusedSessionId) {
-      const res = await retitleSessionById(focusedSessionId, true)
+    let targetSessionId = focusedSessionId
+    if (!targetSessionId && (focusedWorkspaceId || focusedWorkspace)) {
+      const wsSessions = liveSessions.filter((s) =>
+        sessionMatchesWorkspace(s, focusedWorkspaceId, focusedWorkspace)
+      )
+      if (wsSessions.length === 1) targetSessionId = wsSessions[0].id
+    }
+    if (targetSessionId) {
+      const res = await retitleSessionById(targetSessionId, true)
       return res.ok ? `已生成新标题：${res.title}` : res.message || '未能生成标题'
     }
     return '未检测到当前聚焦对话，请先点击任意对话标签'

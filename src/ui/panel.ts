@@ -802,7 +802,7 @@ function renderNeedsYouCard(card: ReviewCard, currentId: string | null): string 
   const showReply = openReplyCardId === card.id
   const questionSig = buildQuestionSignature(questions, card.itemVersion)
 
-  const classes = isCurrent ? ['card', 'is-danger'] : ['card', 'is-danger', 'is-clickable']
+  const classes = ['card', 'is-danger', 'is-clickable']
   if (compact) classes.push('compact')
   if (isCurrent) classes.push('is-current')
   else if (isNew) classes.push('is-new')
@@ -1050,16 +1050,13 @@ function renderCardTitleEl(
   return `<div class="card-title" data-full-title="${esc(fullTitle)}" aria-label="${esc(fullTitle)}">${renderSmartTitleHtml(card.title, timestampMs, opts)}</div>`
 }
 
-function renderPendingQuestionsBlock(card: ReviewCard, compact: boolean, isCurrent: boolean): string {
+function renderPendingQuestionsBlock(card: ReviewCard, compact: boolean, _isCurrent: boolean): string {
   const qs = card.pendingQuestions
   if (!card.needsDecision || !qs || qs.length === 0) return ''
 
   if (compact) {
     const first = qs[0]
     const extra = qs.length > 1 ? `（共 ${qs.length} 题）` : ''
-    if (isCurrent) {
-      return `<div class="pending-q-compact is-current-static">待选：${esc(compactSnippet(first.prompt, 54))}${extra}</div>`
-    }
     return `<div class="pending-q-compact" data-action="open" data-id="${esc(card.id)}" role="button" tabindex="0">待选：${esc(compactSnippet(first.prompt, 54))}${extra}</div>`
   }
 
@@ -1077,7 +1074,7 @@ function renderPendingQuestionsBlock(card: ReviewCard, compact: boolean, isCurre
                     type="button"
                     data-action="open"
                     data-id="${esc(card.id)}"
-                    ${isCurrent ? 'disabled aria-disabled="true"' : 'title="点击前往原对话窗口选择"'}
+                    title="点击前往原对话窗口选择"
                   >
                     <span class="pending-q-opt-num">${oIdx + 1}</span>
                     <span class="pending-q-opt-body">
@@ -1093,7 +1090,7 @@ function renderPendingQuestionsBlock(card: ReviewCard, compact: boolean, isCurre
               type="button"
               data-action="open"
               data-id="${esc(card.id)}"
-              ${isCurrent ? 'disabled aria-disabled="true"' : 'title="点击前往原对话窗口输入自定义回答"'}
+              title="点击前往原对话窗口输入自定义回答"
             >
               <span class="pending-q-opt-num">${normalized.presetOptions.length + 1}</span>
               <span class="pending-q-opt-body">
@@ -1120,7 +1117,7 @@ function renderPendingQuestionsBlock(card: ReviewCard, compact: boolean, isCurre
   return `
     <div class="question-stack pending-q-stack">
       ${blocks}
-      <div class="pending-q-hint">${isCurrent ? '已在当前窗口，请直接在对话弹窗中点击提交' : '对话弹窗需在原窗口点击提交，点任意项可直达'}</div>
+      <div class="pending-q-hint">对话弹窗需在原窗口点击提交，点任意项可直达</div>
     </div>`
 }
 
@@ -1158,7 +1155,7 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
   const hasPendingQuestions = Boolean(card.needsDecision && card.pendingQuestions && card.pendingQuestions.length > 0)
   const hasInterruption = Boolean(card.interruption && !card.needsDecision)
 
-  const classes = isCurrent ? ['card'] : ['card', 'is-clickable']
+  const classes = ['card', 'is-clickable']
   if (compact) classes.push('compact')
   if (isCurrent) classes.push('is-current')
   else if (card.needsDecision) classes.push('is-danger')
@@ -1232,7 +1229,7 @@ function renderWorkingCard(
     ? resolveWorkingDurationTier(sinceMs > 0 ? Math.max(0, Date.now() - sinceMs) : 0)
     : null
 
-  const classes = isCurrent ? ['card'] : ['card', 'is-clickable']
+  const classes = ['card', 'is-clickable']
   if (compact) classes.push('compact')
   if (isSubtask) classes.push('is-subtask')
   if (isCurrent) classes.push('is-current')
@@ -1314,7 +1311,7 @@ function renderSnoozedCard(card: ReviewCard, currentId: string | null): string {
   const busy = busyIds.has(card.id)
   const promptText = cleanCardPrompt(card.promptPreview)
   const previewBlock = renderReplyPreviewBlock(card, compact)
-  const classes = isCurrent ? ['card', 'is-snoozed'] : ['card', 'is-snoozed', 'is-clickable']
+  const classes = ['card', 'is-snoozed', 'is-clickable']
   if (compact) classes.push('compact')
   if (busy) classes.push('is-busy')
 
@@ -1326,7 +1323,7 @@ function renderSnoozedCard(card: ReviewCard, currentId: string | null): string {
   return `
     <article class="${classes.join(' ')}" data-card-id="${esc(card.id)}"${renderWorkingCardOpenAttrs(card.id, isCurrent)}>
       <div class="card-head">
-        ${renderCardTitleEl(card, card.updatedAt)}
+        ${renderCardTitleEl(card, card.updatedAt || card.snooze?.snoozedAt || 0)}
         <div class="card-tags">
           ${renderInterruptionBadge(card)}
           <span class="badge badge-neutral">暂缓</span>
@@ -1351,7 +1348,7 @@ function renderDoneCard(card: ReviewCard, currentId: string | null): string {
   const busy = busyIds.has(card.id)
   const promptText = cleanCardPrompt(card.promptPreview)
   const previewBlock = renderReplyPreviewBlock(card, compact)
-  const classes = isCurrent ? ['card'] : ['card', 'is-clickable']
+  const classes = ['card', 'is-clickable']
   if (compact) classes.push('compact')
   if (busy) classes.push('is-busy')
   const footerHtml = renderDoneCardFooter(card, {
@@ -2997,7 +2994,7 @@ async function boot(): Promise<void> {
       activeTab = savedTab
     }
     if (cached && Array.isArray(cached.cards)) {
-      board = cached
+      board = { ...cached, focusedSessionId: null }
       if (cached.settings.workspaceScope === 'focused' && cached.focusedWorkspace) {
         workspaceFilter = cached.focusedWorkspace
       }

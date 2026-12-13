@@ -65,17 +65,9 @@ export function resolveCurrentCardId(cards: readonly ReviewCard[], focus: FocusC
   const exactHost = matchBySession(focus.focusedSessionId)
   if (exactHost) return exactHost.id
 
-  if (!hasWsFocus) return null
-
-  const wsCards = cards.filter((c) => cardMatchesWorkspace(c, focus.focusedWorkspaceId, focus.focusedWorkspace))
-  if (wsCards.length === 0) return null
-  if (wsCards.length === 1) return wsCards[0].id
-
-  const home = wsCards.find((c) => c.isHomeChat)
-  if (home) return home.id
-
-  const sorted = [...wsCards].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
-  return sorted[0]?.id ?? null
+  // Do NOT guess a current card solely from focusedWorkspace: a newly opened blank chat
+  // (before sending its first message) shares the workspace without any session entry.
+  return null
 }
 
 export function agentLabel(agent: string): string {
@@ -230,13 +222,11 @@ export function formatDynamicTimePrefix(ms: number, now = Date.now()): string {
 
 /** Resolves the subtle dynamic frontend time prefix for a card title, or empty string when omitted. */
 export function resolveSmartTitlePrefix(
-  title: string,
+  _title: string,
   timestampMs: number,
   opts?: { skipTime?: boolean; now?: number }
 ): string {
-  const clean = stripLegacyTitlePrefix(title) || title || '未命名对话'
-  const isSpecial = /^(?:主聊天|Home)$/i.test(clean)
-  if (opts?.skipTime || isSpecial || !timestampMs || timestampMs <= 0) {
+  if (opts?.skipTime || !timestampMs || timestampMs <= 0) {
     return ''
   }
   return formatDynamicTimePrefix(timestampMs, opts?.now)
