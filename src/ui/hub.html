@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Board Pro — 大看板</title>
+    <title>Board Pro — Hub</title>
     <link rel="stylesheet" href="./app.css" />
   </head>
   <body class="mode-hub">
@@ -11,26 +11,27 @@
       <header class="hub-header">
         <div class="hub-brand">
           <h1 class="hub-title">Board Pro</h1>
-          <div class="mode-switch" role="tablist" aria-label="大看板视图">
-            <button class="mode-btn" type="button" data-hub-view="room" role="tab" aria-selected="false">
-              指挥室
+          <div class="mode-switch" role="tablist" data-i18n-aria-label="hub.navAria" aria-label="Hub views">
+            <button class="mode-btn" type="button" data-hub-view="room" role="tab" aria-selected="false" data-i18n="hub.view.room">
+              Command Room
             </button>
-            <button class="mode-btn active" type="button" data-hub-view="worklog" role="tab" aria-selected="true">
-              按天工作日志
+            <button class="mode-btn active" type="button" data-hub-view="worklog" role="tab" aria-selected="true" data-i18n="hub.view.worklog">
+              Daily Worklog
             </button>
-            <button class="mode-btn" type="button" data-hub-view="summary" role="tab" aria-selected="false">
-              AI 总结报告
+            <button class="mode-btn" type="button" data-hub-view="summary" role="tab" aria-selected="false" data-i18n="hub.view.summary">
+              AI Summary
             </button>
-            <button class="mode-btn" type="button" data-hub-view="todos" role="tab" aria-selected="false">
-              待办派单看板
+            <button class="mode-btn" type="button" data-hub-view="todos" role="tab" aria-selected="false" data-i18n="hub.view.todos">
+              Todo Kanban
             </button>
           </div>
         </div>
 
         <div class="hub-stats">
-          <span class="badge badge-warning" id="hub-stat-review">待审 <span id="hub-odo-review"></span></span>
-          <span class="badge badge-accent" id="hub-stat-working">运行 <span id="hub-odo-working"></span></span>
-          <button id="hub-refresh-btn" class="icon-btn" type="button" title="立即刷新" aria-label="立即刷新">
+          <span class="badge badge-warning" id="hub-stat-review"><span data-i18n="hub.stat.review">Pending</span> <span id="hub-odo-review"></span></span>
+          <span class="badge badge-accent" id="hub-stat-working"><span data-i18n="hub.stat.working">Active</span> <span id="hub-odo-working"></span></span>
+          <button id="hub-lang-btn" class="ghost-btn lang-btn" type="button" data-i18n="lang.toggleLabel" data-i18n-title="lang.toggleTitle" data-i18n-aria-label="lang.toggleAria" title="Switch to Chinese (简体中文)" aria-label="Switch display language to Chinese">中文</button>
+          <button id="hub-refresh-btn" class="icon-btn" type="button" data-i18n-title="common.refresh" data-i18n-aria-label="common.refresh" title="Refresh now" aria-label="Refresh now">
             <svg viewBox="0 0 16 16" aria-hidden="true">
               <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7" />
               <path d="M13.5 2.5v3h-3" />
@@ -44,15 +45,15 @@
         <section id="hub-room" class="hub-container" hidden>
           <div class="hub-toolbar">
             <div class="hub-filters">
-              <div class="mode-switch" id="room-sub-switch" role="group" aria-label="指挥室子视图">
-                <button class="mode-btn active" type="button" data-room-sub="overview">拓扑总览</button>
-                <button class="mode-btn" type="button" data-room-sub="office">项目办公室</button>
+              <div class="mode-switch" id="room-sub-switch" role="group" data-i18n-aria-label="hub.room.subSwitchAria" aria-label="Command Room subviews">
+                <button class="mode-btn active" type="button" data-room-sub="overview" data-i18n="hub.room.sub.overview">Topology</button>
+                <button class="mode-btn" type="button" data-room-sub="office" data-i18n="hub.room.sub.office">Office Map</button>
               </div>
-              <div class="mode-switch" id="room-status-filter" role="group" aria-label="状态筛选">
-                <button class="mode-btn active" type="button" data-room-filter="all">全部</button>
-                <button class="mode-btn" type="button" data-room-filter="working">执行中</button>
-                <button class="mode-btn" type="button" data-room-filter="waiting">待拍板</button>
-                <button class="mode-btn" type="button" data-room-filter="idle">空闲</button>
+              <div class="mode-switch" id="room-status-filter" role="group" data-i18n-aria-label="hub.room.filterAria" aria-label="Status filter">
+                <button class="mode-btn active" type="button" data-room-filter="all" data-i18n="hub.room.filter.all">All</button>
+                <button class="mode-btn" type="button" data-room-filter="working" data-i18n="hub.room.filter.working">Working</button>
+                <button class="mode-btn" type="button" data-room-filter="waiting" data-i18n="hub.room.filter.waiting">Needs You</button>
+                <button class="mode-btn" type="button" data-room-filter="idle" data-i18n="hub.room.filter.idle">Idle</button>
               </div>
             </div>
             <span id="room-meta-summary" class="card-time"></span>
@@ -63,25 +64,25 @@
 
         <!-- View 1: Daily / Weekly Worklog -->
         <section id="hub-worklog" class="hub-container">
-          <div id="week-strip" class="week-strip" role="group" aria-label="近 7 天工作概览"></div>
+          <div id="week-strip" class="week-strip" role="group" data-i18n-aria-label="hub.worklog.weekStripAria" aria-label="Last 7 days overview"></div>
 
           <div class="hub-toolbar">
             <div class="hub-filters">
               <div class="mode-switch" id="span-switch">
-                <button class="mode-btn active" type="button" data-span="1">单日</button>
-                <button class="mode-btn" type="button" data-span="3">近 3 天</button>
-                <button class="mode-btn" type="button" data-span="7">近 7 天</button>
+                <button class="mode-btn active" type="button" data-span="1" data-i18n="hub.worklog.span1">1 Day</button>
+                <button class="mode-btn" type="button" data-span="3" data-i18n="hub.worklog.span3">3 Days</button>
+                <button class="mode-btn" type="button" data-span="7" data-i18n="hub.worklog.span7">7 Days</button>
               </div>
-              <select id="wl-project-filter" class="select-input" style="flex:none;width:150px;" aria-label="按项目筛选">
-                <option value="__all__">全部项目</option>
+              <select id="wl-project-filter" class="select-input" style="flex:none;width:150px;" data-i18n-aria-label="hub.worklog.projectFilterAria" aria-label="Filter by project">
+                <option value="__all__" data-i18n="hub.worklog.allProjects">All Projects</option>
               </select>
-              <select id="wl-agent-filter" class="select-input" style="flex:none;width:130px;" aria-label="按 Agent 筛选">
-                <option value="__all__">全部 Agent</option>
+              <select id="wl-agent-filter" class="select-input" style="flex:none;width:130px;" data-i18n-aria-label="hub.worklog.agentFilterAria" aria-label="Filter by Agent">
+                <option value="__all__" data-i18n="hub.worklog.allAgents">All Agents</option>
               </select>
             </div>
             <div class="btn-row">
-              <button id="hub-go-summary" class="btn" type="button">生成 AI 总结</button>
-              <button id="hub-export-md" class="btn btn-solid-accent" type="button">复制 Markdown 日报</button>
+              <button id="hub-go-summary" class="btn" type="button" data-i18n="hub.worklog.goSummary">AI Summary</button>
+              <button id="hub-export-md" class="btn btn-solid-accent" type="button" data-i18n="hub.worklog.exportMd">Copy Markdown Log</button>
             </div>
           </div>
 
@@ -92,47 +93,50 @@
         <section id="hub-summary" class="hub-container" hidden>
           <div class="hub-toolbar">
             <div class="hub-filters">
-              <div class="mode-switch" id="sum-range-switch" role="group" aria-label="总结时间维度">
-                <button class="mode-btn active" type="button" data-sum-range="today">今天</button>
-                <button class="mode-btn" type="button" data-sum-range="24h">近 24 小时</button>
-                <button class="mode-btn" type="button" data-sum-range="yesterday">昨天</button>
-                <button class="mode-btn" type="button" data-sum-range="3d">近 3 天</button>
-                <button class="mode-btn" type="button" data-sum-range="7d">近 7 天</button>
+              <div class="mode-switch" id="sum-range-switch" role="group" data-i18n-aria-label="hub.summary.rangeAria" aria-label="Summary time range">
+                <button class="mode-btn active" type="button" data-sum-range="today" data-i18n="hub.summary.range.today">Today</button>
+                <button class="mode-btn" type="button" data-sum-range="24h" data-i18n="hub.summary.range.24h">Last 24h</button>
+                <button class="mode-btn" type="button" data-sum-range="yesterday" data-i18n="hub.summary.range.yesterday">Yesterday</button>
+                <button class="mode-btn" type="button" data-sum-range="3d" data-i18n="hub.summary.range.3d">Last 3d</button>
+                <button class="mode-btn" type="button" data-sum-range="7d" data-i18n="hub.summary.range.7d">Last 7d</button>
               </div>
               <input
                 id="sum-date-picker"
                 class="select-input"
                 style="flex:none;width:136px;"
                 type="date"
-                aria-label="选择指定日期"
-                title="选择指定某一天"
+                data-i18n-aria-label="hub.summary.datePickerAria"
+                data-i18n-title="hub.summary.datePickerTitle"
+                aria-label="Pick a specific date"
+                title="Choose a specific date"
               />
-              <select id="sum-project-filter" class="select-input" style="flex:none;width:145px;" aria-label="按项目筛选总结">
-                <option value="__all__">全部项目</option>
+              <select id="sum-project-filter" class="select-input" style="flex:none;width:145px;" data-i18n-aria-label="hub.summary.projectFilterAria" aria-label="Filter summary by project">
+                <option value="__all__" data-i18n="hub.worklog.allProjects">All Projects</option>
               </select>
             </div>
             <div class="btn-row">
-              <select id="sum-agent-select" class="select-input" style="flex:none;width:116px;height:28px;" aria-label="深度总结 Agent">
+              <select id="sum-agent-select" class="select-input" style="flex:none;width:116px;height:28px;" data-i18n-aria-label="hub.summary.agentSelectAria" aria-label="Deep summary Agent">
                 <option value="antigravity">Antigravity</option>
                 <option value="codex">Codex</option>
                 <option value="claude">Claude</option>
               </select>
-              <button id="sum-ai-launch-btn" class="btn" type="button" title="派本机 Agent 深度复盘并生成长文总结">派 Agent 深度总结</button>
-              <button id="sum-copy-md-btn" class="btn btn-solid-accent" type="button">复制表格 + 状态图</button>
+              <button id="sum-ai-launch-btn" class="btn" type="button" data-i18n="hub.summary.aiLaunchBtn" data-i18n-title="hub.summary.aiLaunchTitle" title="Launch a local Agent to write a deep retrospective summary">Run Agent Summary</button>
+              <button id="sum-copy-md-btn" class="btn btn-solid-accent" type="button" data-i18n="hub.summary.copyMdBtn">Copy Table + Statechart</button>
             </div>
           </div>
 
           <div id="hub-summary-body" class="day-section"></div>
         </section>
 
-        <!-- View 2: 4-Column Todo & Agent Dispatch Kanban -->
+        <!-- View 3: 4-Column Todo & Agent Dispatch Kanban -->
         <section id="hub-todos" class="hub-container" hidden>
           <form id="hub-create-todo-form" class="create-todo-panel">
             <input
               id="hub-todo-title"
               class="text-input"
               type="text"
-              placeholder="待办任务标题（必填）…"
+              data-i18n-placeholder="hub.todo.titlePlaceholder"
+              placeholder="Todo title (required)…"
               autocomplete="off"
               required
             />
@@ -140,18 +144,19 @@
               id="hub-todo-notes"
               class="text-input"
               type="text"
-              placeholder="补充说明 / 派给 Agent 时的上下文（可选）…"
+              data-i18n-placeholder="hub.todo.notesPlaceholder"
+              placeholder="Notes / context for Agent dispatch (optional)…"
               autocomplete="off"
             />
-            <select id="hub-todo-priority" class="select-input" style="flex:none;height:32px;" aria-label="优先级">
-              <option value="medium">普通优先级</option>
-              <option value="high">高优先级</option>
-              <option value="low">低优先级</option>
+            <select id="hub-todo-priority" class="select-input" style="flex:none;height:32px;" data-i18n-aria-label="hub.todo.priorityAria" aria-label="Priority">
+              <option value="medium" data-i18n="todo.priority.mediumFull">Normal Priority</option>
+              <option value="high" data-i18n="todo.priority.highFull">High Priority</option>
+              <option value="low" data-i18n="todo.priority.lowFull">Low Priority</option>
             </select>
-            <select id="hub-todo-workspace" class="select-input" style="flex:none;height:32px;" aria-label="默认工作区">
-              <option value="">不限工作区</option>
+            <select id="hub-todo-workspace" class="select-input" style="flex:none;height:32px;" data-i18n-aria-label="hub.todo.workspaceAria" aria-label="Default workspace">
+              <option value="" data-i18n="hub.todo.anyWorkspace">Any Workspace</option>
             </select>
-            <button class="btn btn-solid-accent" type="submit" style="height:32px;">+ 新建待办</button>
+            <button class="btn btn-solid-accent" type="submit" data-i18n="hub.todo.createBtn" style="height:32px;">+ Add Todo</button>
           </form>
 
           <div class="hub-toolbar">
@@ -161,11 +166,12 @@
                 class="search-input"
                 style="flex:none;width:220px;"
                 type="search"
-                placeholder="筛选待办标题、项目…"
+                data-i18n-placeholder="hub.todo.searchPlaceholder"
+                placeholder="Filter todos by title, project…"
                 autocomplete="off"
               />
-              <select id="hub-todo-project-filter" class="select-input" style="flex:none;width:150px;" aria-label="按项目筛选待办">
-                <option value="__all__">全部项目</option>
+              <select id="hub-todo-project-filter" class="select-input" style="flex:none;width:150px;" data-i18n-aria-label="hub.todo.projectFilterAria" aria-label="Filter todos by project">
+                <option value="__all__" data-i18n="hub.worklog.allProjects">All Projects</option>
               </select>
             </div>
             <span id="hub-todo-summary" class="card-time"></span>

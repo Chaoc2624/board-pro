@@ -17,6 +17,7 @@ import type {
   WorklogSummaryStateNode
 } from './protocol'
 import { compactReply } from './state'
+import { getLocale, localizeSentinelText, t, type Locale } from './i18n'
 import { JsonRecordMapSizer, STORAGE_SAFE_BUDGET_BYTES, truncateText } from './storageBudget'
 
 export interface PersistedWorklogStore {
@@ -322,7 +323,8 @@ export function recordDecisionToWorklog(
   prev: PersistedWorklogStore,
   item: NeedsYouItem,
   answer: string,
-  now: number
+  now: number,
+  locale: Locale = getLocale()
 ): { store: PersistedWorklogStore; changed: boolean } {
   const date = formatLocalDate(now)
   const entry: WorklogEntry = {
@@ -333,8 +335,8 @@ export function recordDecisionToWorklog(
     workspace: item.botName,
     agent: 'antigravity',
     ...(item.chatId ? { sessionId: item.chatId } : {}),
-    title: `拍板 #${item.number}：${item.title}`,
-    summary: compactReply(`已回复：${answer}`, 220),
+    title: t('worklog.decisionTitle', { num: item.number, title: item.title }, locale),
+    summary: compactReply(t('worklog.decisionSummary', { answer }, locale), 220),
     kind: 'decision',
     source: 'completed'
   }
@@ -344,7 +346,8 @@ export function recordDecisionToWorklog(
 export function recordTodoDoneToWorklog(
   prev: PersistedWorklogStore,
   todo: { id: string; title: string; notes: string; project?: string | null; workspaceName?: string | null; workspaceId?: string | null; linkedSessionId?: string | null; linkedAgent?: string | null },
-  now: number
+  now: number,
+  locale: Locale = getLocale()
 ): { store: PersistedWorklogStore; changed: boolean } {
   const date = formatLocalDate(now)
   const entry: WorklogEntry = {
@@ -357,7 +360,7 @@ export function recordTodoDoneToWorklog(
     agent: todo.linkedAgent || 'manual',
     ...(todo.linkedSessionId ? { sessionId: todo.linkedSessionId } : {}),
     title: todo.title,
-    summary: compactReply(todo.notes || '待办已完成', 220),
+    summary: compactReply(todo.notes || t('worklog.todoDoneSummary', undefined, locale), 220),
     kind: 'todo',
     source: 'completed'
   }
@@ -459,10 +462,12 @@ function extractMatchTokens(text: string): Set<string> {
   return tokens
 }
 
-function cleanDisplayTitle(e: WorklogEntry): string {
+function cleanDisplayTitle(e: WorklogEntry, locale: Locale = getLocale()): string {
   const title = (e.title || '').trim()
   if (/^you are working inside orca/i.test(title)) {
-    return e.branch && e.branch !== 'HEAD' ? `子任务 (${e.branch})` : `派发子任务 (${e.agent})`
+    return e.branch && e.branch !== 'HEAD'
+      ? t('worklog.subtaskBranch', { branch: e.branch }, locale)
+      : t('worklog.subtaskAgent', { agent: e.agent }, locale)
   }
   return title || e.workspace
 }
@@ -471,13 +476,16 @@ function cleanDisplayTitle(e: WorklogEntry): string {
  * Cleans system noise and attaches subtask/ephemeral-worktree entries as nested `children`
  * under their parent Bot or workspace card on the same day.
  */
-export function groupWorklogEntriesByParent(rawEntries: readonly WorklogEntry[]): WorklogEntry[] {
+export function groupWorklogEntriesByParent(
+  rawEntries: readonly WorklogEntry[],
+  locale: Locale = getLocale()
+): WorklogEntry[] {
   const cleaned = rawEntries.filter((e) => !isNoiseWorklogEntry(e))
   const byDate = new Map<string, WorklogEntry[]>()
   for (const e of cleaned) {
     const list = byDate.get(e.date) ?? []
     const { children: _drop, ...rest } = e
-    list.push({ ...rest, title: cleanDisplayTitle(e) })
+    list.push({ ...rest, title: cleanDisplayTitle(e, locale) })
     byDate.set(e.date, list)
   }
 
@@ -564,7 +572,9 @@ export function groupWorklogEntriesByParent(rawEntries: readonly WorklogEntry[])
           sub.ownerBotName ||
           SUBTASK_TITLE_RE.test(sub.title) ||
           sub.title.startsWith('子任务 (') ||
-          sub.title.startsWith('派发子任务 (')
+          sub.title.startsWith('派发子任务 (') ||
+          sub.title.startsWith('Subtask (') ||
+          sub.title.startsWith('Dispatched subtask (')
       )
       if (!target && isExplicitWorker && attachableParents.length > 0) {
         const withinWindow = attachableParents.filter((p) => Math.abs(p.at - sub.at) <= 6 * 3_600_000)
@@ -609,12 +619,13 @@ export function groupWorklogEntriesByParent(rawEntries: readonly WorklogEntry[])
 export function buildWorklogSnapshot(
   store: PersistedWorklogStore,
   now: number,
-  spanDays = 14
+  spanDays = 14,
+  locale: Locale = getLocale()
 ): WorklogSnapshot {
   const dates = recentLocalDates(now, spanDays)
   const dateSet = new Set(dates)
   const rawInWindow = Object.values(store.entries).filter((e) => dateSet.has(e.date))
-  const entries = groupWorklogEntriesByParent(rawInWindow)
+  const entries = groupWorklogEntriesByParent(rawInWindow, locale)
 
   const byDate = new Map<string, { count: number; projects: Set<string> }>()
   const projectCounts = new Map<string, number>()
@@ -650,26 +661,27 @@ export function buildWorklogSnapshot(
 
 export function renderWorklogMarkdown(
   entries: readonly WorklogEntry[],
-  options: { date?: string; spanDays?: number; project?: string; now?: number } = {}
+  options: { date?: string; spanDays?: number; project?: string; now?: number; locale?: Locale } = {}
 ): string {
+  const locale = options.locale ?? getLocale()
   const now = options.now ?? Date.now()
   const targetDates = options.date
     ? new Set([options.date])
     : new Set(recentLocalDates(now, options.spanDays ?? 1))
   const projectFilter = (options.project || '').trim()
-  const grouped = groupWorklogEntriesByParent(entries)
+  const grouped = groupWorklogEntriesByParent(entries, locale)
   const filtered = grouped
     .filter((e) => targetDates.has(e.date) && (!projectFilter || e.project === projectFilter))
     .sort((a, b) => b.at - a.at)
 
   const headerLabel = options.date
-    ? `工作日志 ${options.date}`
+    ? t('worklog.md.titleDate', { date: options.date }, locale)
     : (options.spanDays ?? 1) <= 1
-      ? `今日工作日志 (${formatLocalDate(now)})`
-      : `近 ${options.spanDays} 天工作日志`
+      ? t('worklog.md.titleToday', { date: formatLocalDate(now) }, locale)
+      : t('worklog.md.titleSpan', { days: options.spanDays ?? 1 }, locale)
 
   if (filtered.length === 0) {
-    return `# ${headerLabel}\n\n暂无工作记录。`
+    return `# ${headerLabel}\n\n${t('worklog.md.empty', undefined, locale)}`
   }
 
   const byDate = new Map<string, WorklogEntry[]>()
@@ -679,9 +691,11 @@ export function renderWorklogMarkdown(
     byDate.set(e.date, list)
   }
 
+  const openParen = locale === 'zh' ? '（' : ' ('
+  const closeParen = locale === 'zh' ? '）' : ')'
   const lines: string[] = [`# ${headerLabel}`, '']
   for (const [date, dayEntries] of [...byDate.entries()].sort((a, b) => b[0].localeCompare(a[0]))) {
-    lines.push(`## ${date}（共 ${dayEntries.length} 项）`, '')
+    lines.push(`## ${t('worklog.md.dayHeading', { date, count: dayEntries.length }, locale)}`, '')
     const byProject = new Map<string, WorklogEntry[]>()
     for (const e of dayEntries) {
       const list = byProject.get(e.project) ?? []
@@ -689,12 +703,12 @@ export function renderWorklogMarkdown(
       byProject.set(e.project, list)
     }
     for (const [proj, list] of byProject.entries()) {
-      lines.push(`### ${proj}`)
+      lines.push(`### ${localizeSentinelText(proj, locale) || proj}`)
       for (const e of list) {
         const d = new Date(e.at)
         const hhmm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
         const meta = [e.agent, e.branch].filter(Boolean).join(' · ')
-        lines.push(`- **${e.title}**（${hhmm}${meta ? ` · ${meta}` : ''}）`)
+        lines.push(`- **${e.title}**${openParen}${hhmm}${meta ? ` · ${meta}` : ''}${closeParen}`)
         if (e.summary) lines.push(`  - ${e.summary}`)
         if (e.commits && e.commits.length > 0) {
           for (const c of e.commits.slice(0, 3)) {
@@ -702,11 +716,12 @@ export function renderWorklogMarkdown(
           }
         }
         if (e.children && e.children.length > 0) {
+          const subPrefix = t('worklog.md.subtaskPrefix', undefined, locale)
           for (const child of e.children) {
             const cd = new Date(child.at)
             const chhmm = `${String(cd.getHours()).padStart(2, '0')}:${String(cd.getMinutes()).padStart(2, '0')}`
             const cmeta = [child.agent, child.branch].filter(Boolean).join(' · ')
-            lines.push(`  - 子任务：${child.title}（${chhmm}${cmeta ? ` · ${cmeta}` : ''}）`)
+            lines.push(`  - ${subPrefix}${child.title}${openParen}${chhmm}${cmeta ? ` · ${cmeta}` : ''}${closeParen}`)
           }
         }
       }
@@ -719,30 +734,31 @@ export function renderWorklogMarkdown(
 function resolveSummaryWindow(
   range: WorklogSummaryRange,
   now: number,
-  explicitDate?: string
+  explicitDate?: string,
+  locale: Locale = getLocale()
 ): { label: string; match: (e: WorklogEntry) => boolean; date?: string } {
   const today = formatLocalDate(now)
   const yesterday = formatLocalDate(now - 24 * 60 * 60 * 1000)
 
   if (range === '24h') {
     const cutoff = now - 24 * 60 * 60 * 1000
-    return { label: '最近 24 小时', match: (e) => e.at >= cutoff }
+    return { label: t('worklog.summary.win24h', undefined, locale), match: (e) => e.at >= cutoff }
   }
   if (range === 'yesterday') {
-    return { label: `昨天 (${yesterday})`, date: yesterday, match: (e) => e.date === yesterday }
+    return { label: t('worklog.summary.winYesterday', { date: yesterday }, locale), date: yesterday, match: (e) => e.date === yesterday }
   }
   if (range === '3d') {
     const dates = new Set(recentLocalDates(now, 3))
-    return { label: '近 3 天', match: (e) => dates.has(e.date) }
+    return { label: t('worklog.summary.win3d', undefined, locale), match: (e) => dates.has(e.date) }
   }
   if (range === '7d') {
     const dates = new Set(recentLocalDates(now, 7))
-    return { label: '近 7 天', match: (e) => dates.has(e.date) }
+    return { label: t('worklog.summary.win7d', undefined, locale), match: (e) => dates.has(e.date) }
   }
   if (range === 'date' && explicitDate && /^\d{4}-\d{2}-\d{2}$/.test(explicitDate)) {
-    return { label: `指定日期 (${explicitDate})`, date: explicitDate, match: (e) => e.date === explicitDate }
+    return { label: t('worklog.summary.winDate', { date: explicitDate }, locale), date: explicitDate, match: (e) => e.date === explicitDate }
   }
-  return { label: `今天 (${today})`, date: today, match: (e) => e.date === today }
+  return { label: t('worklog.summary.winToday', { date: today }, locale), date: today, match: (e) => e.date === today }
 }
 
 function escapeMdCell(raw: string): string {
@@ -758,13 +774,15 @@ export function buildWorklogSummary(
     now?: number
     liveCards?: readonly ReviewCard[]
     todos?: readonly TodoItem[]
+    locale?: Locale
   }
 ): WorklogSummaryReport {
+  const locale = options.locale ?? getLocale()
   const now = options.now ?? Date.now()
-  const win = resolveSummaryWindow(options.range, now, options.date)
+  const win = resolveSummaryWindow(options.range, now, options.date, locale)
   const projectFilter = (options.project || '').trim()
 
-  const grouped = groupWorklogEntriesByParent(rawEntries)
+  const grouped = groupWorklogEntriesByParent(rawEntries, locale)
   const matched = grouped.filter((e) => win.match(e) && (!projectFilter || e.project === projectFilter))
 
   const liveCardBySession = new Map<string, ReviewCard>()
@@ -801,29 +819,32 @@ export function buildWorklogSummary(
 
     const liveCard = e.sessionId ? liveCardBySession.get(normalizeBareId(e.sessionId)) : undefined
     let status: WorklogSummaryRow['status'] = 'done'
-    let statusLabel = '已完成'
+    let statusLabel = t('worklog.summary.status.done', undefined, locale)
 
     if (e.kind === 'decision' || liveCard?.needsDecision) {
       status = 'decision'
-      statusLabel = e.kind === 'decision' ? '已拍板' : '待拍板'
+      statusLabel =
+        e.kind === 'decision'
+          ? t('worklog.summary.status.decided', undefined, locale)
+          : t('worklog.summary.status.needsDecision', undefined, locale)
       totalDecisions += 1
       decisionStateCount += 1
     } else if (liveCard?.bucket === 'working') {
       status = 'active'
-      statusLabel = '执行中'
+      statusLabel = t('worklog.summary.status.working', undefined, locale)
       activeStateCount += 1
     } else if (liveCard?.bucket === 'review') {
       status = 'active'
-      statusLabel = '待审查'
+      statusLabel = t('worklog.summary.status.review', undefined, locale)
       activeStateCount += 1
     } else if (e.kind === 'todo') {
       status = 'todo'
-      statusLabel = '待办完成'
+      statusLabel = t('worklog.summary.status.todoDone', undefined, locale)
       totalTodosDone += 1
       doneStateCount += 1
     } else {
       status = 'done'
-      statusLabel = '已完成'
+      statusLabel = t('worklog.summary.status.done', undefined, locale)
       doneStateCount += 1
     }
 
@@ -832,7 +853,11 @@ export function buildWorklogSummary(
       project: e.project,
       workspace: e.workspace,
       title: e.title,
-      summary: e.summary || (subtaskCount > 0 ? `调度 ${subtaskCount} 个子任务协同推进` : '会话已记录'),
+      summary:
+        e.summary ||
+        (subtaskCount > 0
+          ? t('worklog.summary.rowSubtasks', { count: subtaskCount }, locale)
+          : t('worklog.summary.rowRecorded', undefined, locale)),
       status,
       statusLabel,
       agent: e.agent,
@@ -869,56 +894,78 @@ export function buildWorklogSummary(
   const intakeCount = matched.length + openTodosCount
   const activeNodeCount = activeStateCount + totalSubtasks
 
+  const intakeLabel = t('worklog.summary.node.intake', undefined, locale)
+  const activeLabel = t('worklog.summary.node.active', undefined, locale)
+  const decisionLabel = t('worklog.summary.node.decision', undefined, locale)
+  const doneLabel = t('worklog.summary.node.done', undefined, locale)
+
   const nodes: WorklogSummaryStateNode[] = [
     {
       id: 'intake',
-      label: '任务输入',
+      label: intakeLabel,
       count: intakeCount,
-      subLabel: openTodosCount > 0 ? `含 ${openTodosCount} 条待办` : '本时段全部事项',
+      subLabel:
+        openTodosCount > 0
+          ? t('worklog.summary.node.intakeSubTodos', { count: openTodosCount }, locale)
+          : t('worklog.summary.node.intakeSubAll', undefined, locale),
       tone: 'neutral'
     },
     {
       id: 'active',
-      label: '执行与子任务',
+      label: activeLabel,
       count: activeNodeCount,
-      subLabel: totalSubtasks > 0 ? `${activeStateCount} 主线 + ${totalSubtasks} 子任务` : 'Agent 协同执行',
+      subLabel:
+        totalSubtasks > 0
+          ? t('worklog.summary.node.activeSubSplit', { main: activeStateCount, sub: totalSubtasks }, locale)
+          : t('worklog.summary.node.activeSubCoop', undefined, locale),
       tone: 'accent'
     },
     {
       id: 'decision',
-      label: '人工拍板',
+      label: decisionLabel,
       count: decisionStateCount,
-      subLabel: decisionStateCount > 0 ? '决策与阻塞放行' : '无阻塞拍板',
+      subLabel:
+        decisionStateCount > 0
+          ? t('worklog.summary.node.decisionSubSome', undefined, locale)
+          : t('worklog.summary.node.decisionSubNone', undefined, locale),
       tone: 'danger'
     },
     {
       id: 'done',
-      label: '已完成归档',
+      label: doneLabel,
       count: doneStateCount,
-      subLabel: totalCommits > 0 ? `沉淀 ${totalCommits} 个提交` : '已闭环产出',
+      subLabel:
+        totalCommits > 0
+          ? t('worklog.summary.node.doneSubCommits', { count: totalCommits }, locale)
+          : t('worklog.summary.node.doneSubClosed', undefined, locale),
       tone: 'success'
     }
   ]
 
+  const transDispatch = t('worklog.summary.trans.dispatch', undefined, locale)
+  const transDecision = t('worklog.summary.trans.requestDecision', undefined, locale)
+  const transApprove = t('worklog.summary.trans.approve', undefined, locale)
+  const transComplete = t('worklog.summary.trans.complete', undefined, locale)
+
   const transitions: WorklogSummaryReport['statechart']['transitions'] = [
-    { from: 'intake', to: 'active', count: Math.max(matched.length, activeNodeCount), label: '派发执行' },
-    { from: 'active', to: 'decision', count: decisionStateCount, label: '请求拍板' },
-    { from: 'decision', to: 'active', count: totalDecisions, label: '确认放行' },
-    { from: 'active', to: 'done', count: doneStateCount, label: '验收闭环' }
+    { from: 'intake', to: 'active', count: Math.max(matched.length, activeNodeCount), label: transDispatch },
+    { from: 'active', to: 'decision', count: decisionStateCount, label: transDecision },
+    { from: 'decision', to: 'active', count: totalDecisions, label: transApprove },
+    { from: 'active', to: 'done', count: doneStateCount, label: transComplete }
   ]
 
   const mermaidLines = [
     'stateDiagram-v2',
     '  direction LR',
-    `  intake: 任务输入 (${intakeCount})`,
-    `  active: 执行与子任务 (${activeNodeCount})`,
-    `  decision: 人工拍板 (${decisionStateCount})`,
-    `  done: 已完成归档 (${doneStateCount})`,
+    `  intake: ${intakeLabel} (${intakeCount})`,
+    `  active: ${activeLabel} (${activeNodeCount})`,
+    `  decision: ${decisionLabel} (${decisionStateCount})`,
+    `  done: ${doneLabel} (${doneStateCount})`,
     `  [*] --> intake`,
-    `  intake --> active: 派发 (${matched.length})`,
-    `  active --> decision: 需拍板 (${decisionStateCount})`,
-    `  decision --> active: 拍板放行 (${totalDecisions})`,
-    `  active --> done: 闭环归档 (${doneStateCount})`,
+    `  intake --> active: ${transDispatch} (${matched.length})`,
+    `  active --> decision: ${transDecision} (${decisionStateCount})`,
+    `  decision --> active: ${transApprove} (${totalDecisions})`,
+    `  active --> done: ${transComplete} (${doneStateCount})`,
     `  done --> [*]`
   ]
   const mermaid = mermaidLines.join('\n')
@@ -928,29 +975,41 @@ export function buildWorklogSummary(
   )
 
   const mdLines: string[] = [
-    `# 工作总结 · ${win.label}`,
+    `# ${t('worklog.summary.md.title', { range: win.label }, locale)}`,
     '',
-    `- 主任务 **${matched.length}** 项 · 子任务 **${totalSubtasks}** 次 · 涉及 **${byProject.length}** 个项目 · Commits **${totalCommits}**`,
+    t(
+      'worklog.summary.md.stats',
+      {
+        entries: matched.length,
+        subtasks: totalSubtasks,
+        projects: byProject.length,
+        commits: totalCommits
+      },
+      locale
+    ),
     '',
-    '## 状态流转图 (Statechart)',
+    `## ${t('worklog.summary.md.statechart', undefined, locale)}`,
     '',
     '```mermaid',
     mermaid,
     '```',
     '',
-    '## 项目产出汇总表',
+    `## ${t('worklog.summary.md.table', undefined, locale)}`,
     '',
-    '| 项目 | 状态 | 核心事项 | Agent / 子任务 | 摘要 |',
+    t('worklog.summary.md.tableHead', undefined, locale),
     '| :--- | :--- | :--- | :--- | :--- |'
   ]
 
   if (rows.length === 0) {
-    mdLines.push('| 暂无 | - | 该时间范围内无工作记录 | - | - |')
+    mdLines.push(t('worklog.summary.md.emptyRow', undefined, locale))
   } else {
     for (const r of rows) {
-      const ag = r.subtaskCount > 0 ? `${r.agent} (+${r.subtaskCount}子任务)` : r.agent
+      const ag =
+        r.subtaskCount > 0
+          ? t('worklog.summary.md.subtaskTag', { agent: r.agent, count: r.subtaskCount }, locale)
+          : r.agent
       mdLines.push(
-        `| ${escapeMdCell(r.project)} | ${escapeMdCell(r.statusLabel)} | ${escapeMdCell(r.title)} | ${escapeMdCell(ag)} | ${escapeMdCell(r.summary)} |`
+        `| ${escapeMdCell(localizeSentinelText(r.project, locale) || r.project)} | ${escapeMdCell(r.statusLabel)} | ${escapeMdCell(r.title)} | ${escapeMdCell(ag)} | ${escapeMdCell(r.summary)} |`
       )
     }
   }
@@ -980,14 +1039,14 @@ export function buildWorklogSummary(
   }
 }
 
-export function buildAiSummaryAgentPrompt(report: WorklogSummaryReport): string {
+export function buildAiSummaryAgentPrompt(report: WorklogSummaryReport, locale: Locale = getLocale()): string {
   return [
-    `请基于以下【${report.rangeLabel}】的真实工作日志数据，为我生成一份清晰、精炼、可直接复盘的中文 AI 总结报告：`,
-    '1. 先用 3-5 句话提炼这段时间最核心的进展、关键决策与遗留风险；',
-    '2. 用 Markdown 表格按「项目 / 核心产出 / 状态 / 下一步」结构化整理；',
-    '3. 用一段简洁的 Mermaid `stateDiagram-v2` 状态流转图呈现关键事项的推进状态。',
+    t('worklog.summary.prompt.lead', { range: report.rangeLabel }, locale),
+    t('worklog.summary.prompt.step1', undefined, locale),
+    t('worklog.summary.prompt.step2', undefined, locale),
+    t('worklog.summary.prompt.step3', undefined, locale),
     '',
-    '--- 原始结构化工作日志 ---',
+    t('worklog.summary.prompt.divider', undefined, locale),
     report.markdown
   ].join('\n')
 }

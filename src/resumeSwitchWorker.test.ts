@@ -154,7 +154,7 @@ test('plain Chat card: options preselect an agent that still has quota; switchin
   assert.equal(res.route, 'relay')
   assert.equal(res.newSessionId, 'new-session-1')
   assert.equal(res.summary, 'Claude · Claude Model · high')
-  assert.ok(res.message?.includes('已在原工作区新开 Claude · Claude Model · high 会话接力'))
+  assert.ok(res.message?.includes('Started a new Claude · Claude Model · high relay chat in this workspace'))
 
   assert.equal(cli.calls.launches.length, 1)
   const args = cli.calls.launches[0]
@@ -195,7 +195,7 @@ test('failures are explicit: launch error text is returned verbatim and the card
 
   const failed = await worker.request('card.resumeWith', { id: 'chat-quota-1', agent: 'claude', model: 'claude-model', effort: 'low' })
   assert.equal(failed.ok, false)
-  assert.equal(failed.message, '切换失败：selector_not_found: path:/gone')
+  assert.equal(failed.message, 'Switch failed: selector_not_found: path:/gone')
   assert.equal(failed.snapshot, undefined)
   const snap = await worker.request('board.get', {})
   const card = snap.cards.find((c) => c.id === 'chat-quota-1')!
@@ -205,7 +205,7 @@ test('failures are explicit: launch error text is returned verbatim and the card
 
   const exhausted = await worker.request('card.resumeWith', { id: 'chat-quota-1', agent: 'antigravity', model: 'antigravity-model' })
   assert.equal(exhausted.ok, false)
-  assert.ok(exhausted.message?.includes('额度已用尽'))
+  assert.ok(/quota is exhausted/i.test(exhausted.message || ''))
   const badEffort = await worker.request('card.resumeWith', { id: 'chat-quota-1', agent: 'claude', model: 'claude-model', effort: 'ultracode' })
   assert.equal(badEffort.ok, false)
   const noAgent = await worker.request('card.resumeWith', { id: 'chat-quota-1', agent: 'nope' })
@@ -260,7 +260,7 @@ test('Worker card: switching sends a handoff to the coordinator Bot (worker-star
   const res = await worker.request('card.resumeWith', { id: 'worker-quota-1', agent: 'claude', model: 'claude-model', effort: 'high' })
   assert.equal(res.ok, true)
   assert.equal(res.route, 'handoff')
-  assert.equal(res.message, '已请 Atlas 用 Claude · Claude Model · high 续跑')
+  assert.equal(res.message, 'Asked Atlas to continue with Claude · Claude Model · high')
   assert.equal(cli.calls.launches.length, 0)
   assert.equal(cli.calls.handoffs.length, 1)
   const mail = cli.calls.handoffs[0]
@@ -288,8 +288,8 @@ test('Worker card falls back to a clearly-labelled relay chat when the Bot mail 
   const r1 = await w1.request('card.resumeWith', { id: 'worker-quota-1', agent: 'claude', model: 'claude-model', effort: 'high' })
   assert.equal(r1.ok, true)
   assert.equal(r1.route, 'relay')
-  assert.ok(r1.message?.includes('新开'))
-  assert.ok(r1.message?.includes('发给协调者 Atlas 失败'))
+  assert.ok(r1.message?.includes('Started a new'))
+  assert.ok(r1.message?.includes('Failed to notify Atlas'))
   assert.equal(failing.calls.launches.length, 1)
   await w1.deactivate()
 
@@ -299,11 +299,11 @@ test('Worker card falls back to a clearly-labelled relay chat when the Bot mail 
   await w2.request('board.get', { refresh: true })
   const o2 = await w2.request('card.resumeOptions', { id: 'worker-quota-1' })
   assert.equal(o2.route, 'relay')
-  assert.ok(o2.fallbackReason?.includes('协调者'))
+  assert.ok(/coordinator/i.test(o2.fallbackReason || ''))
   const r2 = await w2.request('card.resumeWith', { id: 'worker-quota-1', agent: 'claude', model: 'claude-model' })
   assert.equal(r2.ok, true)
   assert.equal(r2.route, 'relay')
-  assert.ok(r2.message?.includes('未能确定协调者 Bot'))
+  assert.ok(r2.message?.includes('Could not identify coordinator Bot'))
   await w2.deactivate()
 
   // 3. coordinator is not a registered Bot → relay
@@ -312,7 +312,7 @@ test('Worker card falls back to a clearly-labelled relay chat when the Bot mail 
   await w3.request('board.get', { refresh: true })
   const o3 = await w3.request('card.resumeOptions', { id: 'worker-quota-1' })
   assert.equal(o3.route, 'relay')
-  assert.ok(o3.fallbackReason?.includes('不是已登记的 Bot'))
+  assert.ok(o3.fallbackReason?.includes('is not a registered Bot'))
   await w3.deactivate()
 
   // 4. task/dispatch ids cannot be resolved → relay
@@ -350,10 +350,10 @@ test('Bot main chat: no switcher route — options and switch are refused with a
   assert.equal(snap.cards.find((c) => c.id === 'bot-quota')?.resumeSwitch, 'native')
   const opts = await worker.request('card.resumeOptions', { id: 'bot-quota' })
   assert.equal(opts.ok, false)
-  assert.ok(opts.message?.includes('原生模型选择器'))
+  assert.ok(opts.message?.includes('native chat picker'))
   const res = await worker.request('card.resumeWith', { id: 'bot-quota', agent: 'claude', model: 'claude-model' })
   assert.equal(res.ok, false)
-  assert.ok(res.message?.includes('原生模型选择器'))
+  assert.ok(res.message?.includes('native chat picker'))
   assert.equal(cli.calls.launches.length, 0)
   assert.equal(cli.calls.handoffs.length, 0)
   await worker.deactivate()

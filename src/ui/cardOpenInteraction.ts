@@ -1,5 +1,6 @@
 // Shared click/keyboard open interaction guards and review-tab card action renderers.
 import type { ReviewCard } from '../protocol'
+import { getLocale, t, type Locale } from '../i18n'
 import { renderCardOpenButton } from './currentOpenGuard'
 import { esc } from './shared'
 
@@ -189,6 +190,7 @@ export interface ReviewCardActionRowOptions {
   hasPendingQuestions: boolean
   hasInterruption: boolean
   resumeButtonHtml?: string
+  locale?: Locale
 }
 
 export function renderReviewCardActionRow(
@@ -196,13 +198,14 @@ export function renderReviewCardActionRow(
   opts: ReviewCardActionRowOptions
 ): string {
   const { isCurrent, busy, hasPendingQuestions, hasInterruption, resumeButtonHtml = '' } = opts
+  const locale = opts.locale ?? getLocale()
   const idAttr = esc(card.id)
   const disabledAttr = busy ? 'disabled' : ''
 
   if (hasPendingQuestions) {
     return `<div class="btn-row">
          <div class="btn-grid cols-1">
-           ${renderCardOpenButton(card.id, '去对话选择回答 →', { isCurrent, busy, extraClass: 'btn-solid-danger' })}
+           ${renderCardOpenButton(card.id, t('card.action.openToAnswer', undefined, locale), { isCurrent, busy, extraClass: 'btn-solid-danger' })}
          </div>
        </div>`
   }
@@ -210,58 +213,65 @@ export function renderReviewCardActionRow(
   if (card.needsDecision) {
     return `<div class="btn-row">
          <div class="btn-grid cols-2">
-           ${renderCardOpenButton(card.id, '去处理', { isCurrent, busy, extraClass: 'btn-solid-danger' })}
-           <button class="btn" type="button" data-action="open-reply" data-id="${idAttr}" ${disabledAttr}>快速回复</button>
+           ${renderCardOpenButton(card.id, t('card.action.handle', undefined, locale), { isCurrent, busy, extraClass: 'btn-solid-danger' })}
+           <button class="btn" type="button" data-action="open-reply" data-id="${idAttr}" ${disabledAttr}>${esc(t('card.action.quickReply', undefined, locale))}</button>
          </div>
        </div>`
   }
 
   if (hasInterruption) {
+    const replyLbl = esc(t('card.action.reply', undefined, locale))
     return `<div class="btn-row">
          <div class="btn-grid cols-2">
            ${resumeButtonHtml}
-           <button class="btn" type="button" data-action="complete" data-id="${idAttr}" ${disabledAttr}>✓ 完成</button>
+           <button class="btn" type="button" data-action="complete" data-id="${idAttr}" ${disabledAttr}>${esc(t('card.action.complete', undefined, locale))}</button>
          </div>
-         <button class="icon-btn" type="button" data-action="open-reply" data-id="${idAttr}" title="回复" aria-label="回复" ${disabledAttr}>
+         <button class="icon-btn" type="button" data-action="open-reply" data-id="${idAttr}" title="${replyLbl}" aria-label="${replyLbl}" ${disabledAttr}>
            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3.5h10a1 1 0 0 1 1 1v6.2a1 1 0 0 1-1 1H6.8L3.5 14v-2.3H3a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1Z" /></svg>
          </button>
        </div>`
   }
 
+  const snoozeLbl = esc(t('card.action.snooze', undefined, locale))
   return `<div class="btn-row">
          <div class="btn-grid cols-2">
-           <button class="btn btn-solid-success" type="button" data-action="complete" data-id="${idAttr}" ${disabledAttr}>✓ 完成</button>
-           <button class="btn" type="button" data-action="open-reply" data-id="${idAttr}" ${disabledAttr}>回复</button>
+           <button class="btn btn-solid-success" type="button" data-action="complete" data-id="${idAttr}" ${disabledAttr}>${esc(t('card.action.complete', undefined, locale))}</button>
+           <button class="btn" type="button" data-action="open-reply" data-id="${idAttr}" ${disabledAttr}>${esc(t('card.action.reply', undefined, locale))}</button>
          </div>
-         <button class="icon-btn" type="button" data-action="snooze" data-id="${idAttr}" title="暂缓" aria-label="暂缓" ${disabledAttr}>
+         <button class="icon-btn" type="button" data-action="snooze" data-id="${idAttr}" title="${snoozeLbl}" aria-label="${snoozeLbl}" ${disabledAttr}>
            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4v8M10 4v8" /></svg>
          </button>
        </div>`
 }
 
-export function renderNeedsYouCardFooter(cardId: string, opts: { busy: boolean }): string {
+export function renderNeedsYouCardFooter(cardId: string, opts: { busy: boolean; locale?: Locale }): string {
+  const locale = opts.locale ?? getLocale()
   return `<div class="btn-row">
               <div class="btn-grid cols-1">
-                <button class="btn" type="button" data-action="open-reply" data-id="${esc(cardId)}" ${opts.busy ? 'disabled' : ''}>自定义回复</button>
+                <button class="btn" type="button" data-action="open-reply" data-id="${esc(cardId)}" ${opts.busy ? 'disabled' : ''}>${esc(t('card.action.customReply', undefined, locale))}</button>
               </div>
             </div>`
 }
 
-export function renderDoneReopenIconButton(cardId: string, opts: { busy: boolean }): string {
+export function renderDoneReopenIconButton(cardId: string, opts: { busy: boolean; locale?: Locale }): string {
+  const locale = opts.locale ?? getLocale()
   const idAttr = esc(cardId)
   const disabledAttr = opts.busy ? 'disabled' : ''
-  return `<button class="icon-btn card-head-icon-btn card-reopen-btn" type="button" data-action="reopen" data-id="${idAttr}" title="移回待审" aria-label="移回待审" ${disabledAttr}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5.4 3.4 2.4 6.4l3 3M2.8 6.4h6.4a3.2 3.2 0 1 1 0 6.4H6.8" /></svg></button>`
+  const reopenLbl = esc(t('card.action.reopen', undefined, locale))
+  return `<button class="icon-btn card-head-icon-btn card-reopen-btn" type="button" data-action="reopen" data-id="${idAttr}" title="${reopenLbl}" aria-label="${reopenLbl}" ${disabledAttr}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5.4 3.4 2.4 6.4l3 3M2.8 6.4h6.4a3.2 3.2 0 1 1 0 6.4H6.8" /></svg></button>`
 }
 
-export function renderDoneArchiveIconButton(cardId: string, opts: { busy: boolean }): string {
+export function renderDoneArchiveIconButton(cardId: string, opts: { busy: boolean; locale?: Locale }): string {
+  const locale = opts.locale ?? getLocale()
   const idAttr = esc(cardId)
   const disabledAttr = opts.busy ? 'disabled' : ''
-  return `<button class="icon-btn card-head-icon-btn card-archive-btn" type="button" data-action="archive" data-id="${idAttr}" title="归档" aria-label="归档" ${disabledAttr}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.2 3.5h11.6v2.6H2.2zM3.4 6.1v6.2a1 1 0 0 0 1 1h7.2a1 1 0 0 0 1-1V6.1M6.4 8.9h3.2" /></svg></button>`
+  const archiveLbl = esc(t('card.action.archive', undefined, locale))
+  return `<button class="icon-btn card-head-icon-btn card-archive-btn" type="button" data-action="archive" data-id="${idAttr}" title="${archiveLbl}" aria-label="${archiveLbl}" ${disabledAttr}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.2 3.5h11.6v2.6H2.2zM3.4 6.1v6.2a1 1 0 0 0 1 1h7.2a1 1 0 0 0 1-1V6.1M6.4 8.9h3.2" /></svg></button>`
 }
 
 export function renderDoneHeaderActions(
   card: Pick<ReviewCard, 'id' | 'isTurnSnapshot'>,
-  opts: { busy: boolean }
+  opts: { busy: boolean; locale?: Locale }
 ): string {
   const reopenHtml = card.isTurnSnapshot ? '' : renderDoneReopenIconButton(card.id, opts)
   const archiveHtml = renderDoneArchiveIconButton(card.id, opts)
@@ -281,13 +291,14 @@ export function renderDoneCardFooter(
   return `<div class="card-footer-compact"><div class="card-footer-actions">${opts.resumeButtonHtml}</div></div>`
 }
 
-export function renderSnoozedCardActionRow(card: Pick<ReviewCard, 'id'>, opts: { busy: boolean }): string {
+export function renderSnoozedCardActionRow(card: Pick<ReviewCard, 'id'>, opts: { busy: boolean; locale?: Locale }): string {
+  const locale = opts.locale ?? getLocale()
   const idAttr = esc(card.id)
   const disabledAttr = opts.busy ? 'disabled' : ''
   return `<div class="btn-row">
         <div class="btn-grid cols-2">
-          <button class="btn" type="button" data-action="unsnooze" data-id="${idAttr}" ${disabledAttr}>唤醒</button>
-          <button class="btn" type="button" data-action="complete" data-id="${idAttr}" ${disabledAttr}>标记为已完成</button>
+          <button class="btn" type="button" data-action="unsnooze" data-id="${idAttr}" ${disabledAttr}>${esc(t('card.action.unsnooze', undefined, locale))}</button>
+          <button class="btn" type="button" data-action="complete" data-id="${idAttr}" ${disabledAttr}>${esc(t('card.action.markDone', undefined, locale))}</button>
         </div>
       </div>`
 }

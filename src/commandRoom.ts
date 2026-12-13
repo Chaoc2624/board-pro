@@ -9,6 +9,7 @@ import type {
   LiveSession,
   NeedsYouItem
 } from './protocol'
+import { getLocale, t, type Locale } from './i18n'
 import { compactReply } from './state'
 import { stripLegacyStampPrefix } from './titler'
 
@@ -41,7 +42,9 @@ export function buildCommandRoomSnapshot(input: {
   needsYouItems: readonly NeedsYouItem[]
   hiddenWorkspaces?: readonly string[]
   now?: number
+  locale?: Locale
 }): CommandRoomSnapshot {
+  const locale = input.locale ?? getLocale()
   const now = input.now ?? Date.now()
   const hiddenSet = new Set((input.hiddenWorkspaces ?? []).map((s) => s.trim().toLowerCase()).filter(Boolean))
   const isHidden = (name: string | undefined): boolean => {
@@ -91,7 +94,7 @@ export function buildCommandRoomSnapshot(input: {
       agent: s.agent || 'agent',
       status,
       workspace: s.workspace,
-      project: (s.repo || s.workspace || '工作区').trim(),
+      project: (s.repo || s.workspace || t('common.workspaceFallback', undefined, locale)).trim(),
       worktreeId: s.worktreeId,
       ...(s.ownerBotName ? { ownerBotName: s.ownerBotName } : {}),
       ...(status === 'waiting' && s.lastAssistantMessage ? { waitingReason: compactReply(s.lastAssistantMessage, 90) } : {}),
@@ -193,7 +196,12 @@ export function buildCommandRoomSnapshot(input: {
       ...(b.emoji ? { emoji: b.emoji } : {}),
       agent: b.agent,
       status: b.status,
-      title: b.waitingCount > 0 ? `${b.waitingCount} 项待你拍板` : b.workingCount > 0 ? `${b.workingCount} 个任务推进中` : '待命中',
+      title:
+        b.waitingCount > 0
+          ? t('room.deskWaiting', { count: b.waitingCount }, locale)
+          : b.workingCount > 0
+            ? t('room.deskWorking', { count: b.workingCount }, locale)
+            : t('room.deskStandby', undefined, locale),
       ...(b.latestSummary ? { subtitle: b.latestSummary } : {}),
       waitingCount: b.waitingCount,
       updatedAt: b.latestActivityAt,
@@ -208,7 +216,7 @@ export function buildCommandRoomSnapshot(input: {
     rooms.push({
       id: 'room:bots',
       indexLabel: '01',
-      name: 'Bots 指挥厅',
+      name: t('room.botsHall', undefined, locale),
       kind: 'bots',
       totalCount: botNodes.length,
       workingCount: botNodes.filter((b) => b.status === 'working').length,
@@ -221,7 +229,7 @@ export function buildCommandRoomSnapshot(input: {
   const allWorkers = [...botNodes.flatMap((b) => b.workers), ...standaloneWorkers]
   const byProject = new Map<string, CommandRoomWorkerNode[]>()
   for (const w of allWorkers) {
-    const proj = w.project || '工作区'
+    const proj = w.project || t('common.workspaceFallback', undefined, locale)
     const list = byProject.get(proj) ?? []
     list.push(w)
     byProject.set(proj, list)
@@ -240,7 +248,7 @@ export function buildCommandRoomSnapshot(input: {
           agent: w.agent,
           status: w.status,
           title: w.title,
-          ...(w.ownerBotName ? { subtitle: `由 ${w.ownerBotName} 派发` } : {}),
+          ...(w.ownerBotName ? { subtitle: t('room.dispatchedBy', { bot: w.ownerBotName }, locale) } : {}),
           waitingCount: w.status === 'waiting' ? 1 : 0,
           ...(w.sinceAt ? { sinceAt: w.sinceAt } : {}),
           updatedAt: w.updatedAt,

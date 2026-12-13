@@ -146,18 +146,23 @@ describe('split「继续 ▾」button', () => {
     }
   })
 
-  test('busy / resuming disables both halves and shows 继续中…', () => {
+  test('busy / resuming disables both halves and shows Resuming… / 继续中…', () => {
     const busy = renderSplitResume({ id: 'c', resumeSwitch: 'relay' }, { busy: true, resuming: false, open: false })
     assert.equal((busy.match(/disabled/g) ?? []).length, 2)
     const resuming = renderSplitResume({ id: 'c', resumeSwitch: 'relay' }, { busy: false, resuming: true, open: false })
-    assert.ok(resuming.includes('继续中…'))
+    assert.ok(resuming.includes('Resuming…'))
+    const resumingZh = renderSplitResume({ id: 'c', resumeSwitch: 'relay' }, { busy: false, resuming: true, open: false, locale: 'zh' })
+    assert.ok(resumingZh.includes('继续中…'))
   })
 
   test('native Bot quota stop shows a one-line pointer to Orca\'s own picker, other stops do not', () => {
     const hint = renderNativeSwitchHint(makeCard({ resumeSwitch: 'native' }))
-    assert.ok(hint.includes('原生模型选择器'))
-    assert.ok(hint.includes('点卡片回到原窗口'))
-    assert.equal(hint.includes('点「查看」'), false)
+    assert.ok(hint.includes('native picker'))
+    assert.ok(hint.includes('Click the card'))
+    const hintZh = renderNativeSwitchHint(makeCard({ resumeSwitch: 'native' }), 'zh')
+    assert.ok(hintZh.includes('原生模型选择器'))
+    assert.ok(hintZh.includes('点卡片回到原窗口'))
+    assert.equal(hintZh.includes('点「查看」'), false)
     assert.equal(renderNativeSwitchHint(makeCard({ resumeSwitch: 'native', interruption: { kind: 'network', label: 'x' } })), '')
     assert.equal(renderNativeSwitchHint(makeCard({ resumeSwitch: 'relay' })), '')
   })
@@ -209,7 +214,8 @@ describe('switcher state machine', () => {
     const st = applyOptions(createSwitcherState('c'), opts)
     assert.equal(st.draft.effort, null)
     assert.deepEqual(draftToRequest(st), { agent: 'antigravity', model: 'orch' })
-    assert.ok(renderSwitcher(st, NOW).includes('该模型无强度档位'))
+    assert.ok(renderSwitcher(st, NOW).includes('No effort levels for this model'))
+    assert.ok(renderSwitcher(st, NOW, 'zh').includes('该模型无强度档位'))
   })
 
   test('draftToRequest never carries fast / ultracode', () => {
@@ -226,12 +232,13 @@ describe('switcher state machine', () => {
     assert.ok(renderSwitcher(st, NOW).includes('role="alert"'))
   })
 
-  test('submitting disables confirm/cancel and shows 切换中…', () => {
+  test('submitting disables confirm/cancel and shows Switching… / 切换中…', () => {
     const st = { ...readyState(), phase: 'submitting' as const }
     assert.equal(canConfirm(st), false)
-    assert.equal(confirmLabel(st), '切换中…')
+    assert.equal(confirmLabel(st), 'Switching…')
+    assert.equal(confirmLabel(st, 'zh'), '切换中…')
     const html = renderSwitcher(st, NOW)
-    assert.ok(html.includes('切换中…'))
+    assert.ok(html.includes('Switching…'))
   })
 })
 
@@ -254,7 +261,9 @@ describe('search (native-picker style: all models and agents)', () => {
     assert.equal(lists.includes('rs-agents'), false)
     assert.ok(lists.includes('OPUS 5.5') || lists.includes('Opus 5.5'))
     const none = renderSwitcherLists(setQuery(readyState(), 'zzz'), NOW)
-    assert.ok(none.includes('没有匹配'))
+    assert.ok(none.includes('No models or Agents matching'))
+    const noneZh = renderSwitcherLists(setQuery(readyState(), 'zzz'), NOW, 'zh')
+    assert.ok(noneZh.includes('没有匹配'))
   })
 })
 
@@ -268,7 +277,7 @@ describe('switcher markup (native model picker structure)', () => {
       assert.ok(at > last, `${cls} must come after the previous section`)
       last = at
     }
-    assert.ok(html.includes('placeholder="搜索模型和 Agent…"'))
+    assert.ok(html.includes('placeholder="Search models and Agents…"'))
     assert.equal(html.includes('rs-head'), false)
     assert.equal(html.includes('rs-x'), false)
     assert.ok(html.includes('data-action="rs-cancel"'))
@@ -288,13 +297,13 @@ describe('switcher markup (native model picker structure)', () => {
     const anti = buttons.find((b) => b.includes('data-agent="antigravity"')) ?? ''
     assert.ok(anti.includes('is-dim'))
     assert.ok(anti.includes('aria-disabled="true"'))
-    assert.match(anti, /title="Antigravity · 额度已用完，\d{2}:\d{2}后重置"/)
+    assert.match(anti, /title="Antigravity · Quota exhausted, resets \d{2}:\d{2}"/)
     const claude = buttons.find((b) => b.includes('data-agent="claude"')) ?? ''
     assert.ok(claude.includes('is-selected'))
     assert.ok(claude.includes('aria-pressed="true"'))
     const dsh = buttons.find((b) => b.includes('data-agent="dsh"')) ?? ''
     assert.ok(dsh.includes('is-dim'))
-    assert.ok(dsh.includes('title="DeepSeek Harness：模型列表不可用"'))
+    assert.ok(dsh.includes('title="DeepSeek Harness: model list unavailable"'))
   })
 
   test('model rows read「模型名 · Agent 名」, only the selected row carries ✓ and aria-selected', () => {
@@ -315,7 +324,8 @@ describe('switcher markup (native model picker structure)', () => {
       assert.ok(agentIconHtml({ id, name: id }).startsWith('<svg class="rs-ico"'))
     }
     assert.ok(agentIconHtml({ id: 'omp', name: 'OMP' }).includes('>O</span>'))
-    assert.equal(agentTooltip(options().agents[1], NOW), 'Claude · 已用 34%')
+    assert.equal(agentTooltip(options().agents[1], NOW), 'Claude · 34% used')
+    assert.equal(agentTooltip(options().agents[1], NOW, 'zh'), 'Claude · 已用 34%')
   })
 
   test('effort bar: current effort text + dot slider with exactly the model\'s real efforts, ARIA slider semantics', () => {
@@ -353,38 +363,38 @@ describe('switcher markup (native model picker structure)', () => {
     const sonnet = renderSwitcher(readyState(), NOW)
     assert.equal(sonnet.includes(NATIVE_PICKER_HINT), false)
     const opus = renderSwitcher(chooseModel(readyState(), 'claude', 'claude-opus'), NOW)
-    assert.ok(opus.includes('快速 / Ultracode 请在 Orca 原生选择器开启'))
+    assert.ok(opus.includes('Enable Fast / Ultracode in Orca’s native picker'))
     assert.equal((opus.match(/rs-hint/g) ?? []).length, 1)
     for (const html of [sonnet, opus]) {
       assert.equal(/type="checkbox"|role="switch"|data-action="rs-(fast|ultracode)"/i.test(html), false)
-      assert.equal(/>\s*(快速|Ultracode)\s*</.test(html), false)
+      assert.equal(/>\s*(Fast|快速|Ultracode)\s*</.test(html), false)
     }
-    assert.equal(NATIVE_PICKER_HINT, '快速 / Ultracode 请在 Orca 原生选择器开启')
+    assert.equal(NATIVE_PICKER_HINT, 'Enable Fast / Ultracode in Orca’s native picker')
   })
 
-  test('footer note: relay says a NEW chat is launched, handoff names the Bot and model, fallback leads with the reason; primary button is 继续', () => {
-    assert.equal(routeNote(options(), 'Claude'), '将在原工作区新开 Claude 会话接力')
+  test('footer note: relay says a NEW chat is launched, handoff names the Bot and model, fallback leads with the reason; primary button is Continue', () => {
+    assert.equal(routeNote(options(), 'Claude'), 'Will start a new Claude relay chat in this workspace')
     const handoff = options({ route: 'handoff', coordinator: 'Atlas' })
-    assert.equal(routeNote(handoff, 'Claude', 'Opus 5.5'), '将请 Atlas 用 Opus 5.5 续跑')
-    const fb = options({ route: 'relay', fallbackReason: '未能确定协调者 Bot' })
-    assert.equal(routeNote(fb, 'Claude'), '未能确定协调者 Bot，将在原工作区新开 Claude 会话接力')
-    assert.equal(confirmLabel(readyState()), '继续')
-    assert.equal(confirmLabel(applyOptions(createSwitcherState('c'), handoff)), '继续')
+    assert.equal(routeNote(handoff, 'Claude', 'Opus 5.5'), 'Will ask Atlas to continue with Opus 5.5')
+    const fb = options({ route: 'relay', fallbackReason: 'Could not identify coordinator Bot' })
+    assert.equal(routeNote(fb, 'Claude'), 'Could not identify coordinator Bot; Will start a new Claude relay chat in this workspace')
+    assert.equal(confirmLabel(readyState()), 'Continue')
+    assert.equal(confirmLabel(applyOptions(createSwitcherState('c'), handoff)), 'Continue')
     const html = renderSwitcher(readyState(), NOW)
-    assert.ok(html.includes('class="rs-note">将在原工作区新开 Claude 会话接力<'))
-    assert.ok(/class="rs-btn is-primary"[^>]*>继续</.test(html))
+    assert.ok(html.includes('class="rs-note">Will start a new Claude relay chat in this workspace<'))
+    assert.ok(/class="rs-btn is-primary"[^>]*>Continue</.test(html))
   })
 
   test('exhausted current agent is called out in one plain line (no boxes) while another agent is preselected', () => {
     const html = renderSwitcher(readyState(), NOW)
-    assert.match(html, /<div class="rs-warn">Antigravity 额度已用完，\d{2}:\d{2}后重置<\/div>/)
+    assert.match(html, /<div class="rs-warn">Antigravity Quota exhausted, resets \d{2}:\d{2}<\/div>/)
     const stay = renderSwitcher(chooseAgent(readyState(), 'codex'), NOW)
     assert.ok(stay.includes('rs-warn'))
   })
 
   test('loading state disables search and shows progress; switcher text is HTML-escaped', () => {
     const loading = renderSwitcher(createSwitcherState('chat:s-1'), NOW)
-    assert.ok(loading.includes('正在读取 Agent、模型与额度…'))
+    assert.ok(loading.includes('Loading Agents, models &amp; quota…'))
     assert.ok(/<input[^>]*disabled/.test(loading))
     const evil = applyOptions(createSwitcherState('c'), options({ agents: [agent('x', '<img onerror=1>')], currentAgent: 'x', recommendedAgent: 'x' }))
     const html = renderSwitcher(evil, NOW)
@@ -398,8 +408,10 @@ describe('quota + time labels', () => {
     const exhausted = options().agents[0]
     const label = quotaLabel(exhausted, NOW)
     assert.equal(label?.tone, 'danger')
-    assert.match(label?.text ?? '', /^额度已用完，\d{2}:\d{2}后重置$/)
-    assert.equal(quotaLabel(options().agents[1], NOW)?.text, '已用 34%')
+    assert.match(label?.text ?? '', /^Quota exhausted, resets \d{2}:\d{2}$/)
+    assert.equal(quotaLabel(options().agents[1], NOW)?.text, '34% used')
+    assert.match(quotaLabel(exhausted, NOW, 'zh')?.text ?? '', /^额度已用完，\d{2}:\d{2}后重置$/)
+    assert.equal(quotaLabel(options().agents[1], NOW, 'zh')?.text, '已用 34%')
     const hot = agent('h', 'H', { quota: { status: 'ok', usedPercent: 92, sessionPercent: 92, weeklyPercent: null, resetsAt: null, exhausted: false } })
     assert.equal(quotaLabel(hot, NOW)?.tone, 'warn')
     const unknown = agent('u', 'U', { quota: { status: 'unknown', usedPercent: null, sessionPercent: null, weeklyPercent: null, resetsAt: null, exhausted: false } })
@@ -419,9 +431,9 @@ describe('in-place result', () => {
     assert.ok(strip.includes('已在原工作区新开 Claude'))
     assert.ok(strip.includes('role="status"'))
     const relay = renderHandoffLine({ handoff: { toAgent: 'claude', toAgentLabel: 'Claude', modelLabel: 'Sonnet 5.5', effort: 'high', route: 'relay', at: NOW } })
-    assert.ok(relay.includes('已转交 Claude · Sonnet 5.5 · high 新会话接力'))
+    assert.ok(relay.includes('Handed off to new Claude · Sonnet 5.5 · high chat'))
     const handoff = renderHandoffLine({ handoff: { toAgent: 'claude', toAgentLabel: 'Claude', modelLabel: 'Sonnet 5.5', route: 'handoff', coordinator: 'Atlas', at: NOW } })
-    assert.ok(handoff.includes('已请 Atlas 用 Claude · Sonnet 5.5 续跑'))
+    assert.ok(handoff.includes('Asked Atlas to continue with Claude · Sonnet 5.5'))
     assert.equal(renderHandoffLine({}), '')
   })
 

@@ -362,7 +362,7 @@ describe('ui/cardOpenInteraction — 待审卡片不再渲染查看按钮且剩�
     assert.equal(html.includes('查看对话'), false)
     assert.ok(html.includes('btn-grid cols-1'))
     assert.ok(html.includes('data-action="open-reply"'))
-    assert.ok(html.includes('>自定义回复</button>'))
+    assert.ok(html.includes('>Custom Reply</button>'))
   })
 
   test('待拍板待审卡（含 pendingQuestions / needsDecision）即便 isCurrent=true 也保持跳转按钮可点击', () => {
@@ -371,7 +371,7 @@ describe('ui/cardOpenInteraction — 待审卡片不再渲染查看按钮且剩�
       { isCurrent: true, busy: false, hasPendingQuestions: true, hasInterruption: false }
     )
     assert.ok(pqHtml.includes('data-action="open"'))
-    assert.ok(pqHtml.includes('>去对话选择回答 →</button>'))
+    assert.ok(pqHtml.includes('>Open Chat to Answer →</button>'))
     assert.equal(pqHtml.includes('disabled'), false)
     assert.equal(pqHtml.includes('当前窗口'), false)
 
@@ -380,7 +380,7 @@ describe('ui/cardOpenInteraction — 待审卡片不再渲染查看按钮且剩�
       { isCurrent: true, busy: false, hasPendingQuestions: false, hasInterruption: false }
     )
     assert.ok(ndHtml.includes('data-action="open"'))
-    assert.ok(ndHtml.includes('>去处理</button>'))
+    assert.ok(ndHtml.includes('>Open</button>'))
     assert.equal(ndHtml.includes('disabled'), false)
     assert.equal(ndHtml.includes('当前窗口'), false)
   })
@@ -411,11 +411,11 @@ describe('ui/cardOpenInteraction — 待审卡片不再渲染查看按钮且剩�
     assert.equal(openAttrCalls, 5)
 
     // 3. renderSnoozedCard 与 renderDoneCard 均复用点击卡片空白处打开、不含「查看」、不显示「当前」；待审与进行中仍保留「当前」
-    assert.ok(reviewBody.includes('>当前</span>'))
+    assert.ok(reviewBody.includes("t('card.badge.current')"))
     const workingStart = panelSrc.indexOf('function renderWorkingCard(')
     const workingEnd = panelSrc.indexOf('function renderSnoozedCard(')
     const workingBody = panelSrc.slice(workingStart, workingEnd)
-    assert.ok(workingBody.includes('>当前</span>'))
+    assert.ok(workingBody.includes("t('card.badge.current')"))
 
     const snoozedStart = panelSrc.indexOf('function renderSnoozedCard(')
     const snoozedEnd = panelSrc.indexOf('function renderDoneCard(')
@@ -424,7 +424,7 @@ describe('ui/cardOpenInteraction — 待审卡片不再渲染查看按钮且剩�
     assert.ok(snoozedBody.includes("'is-clickable'"))
     assert.equal(snoozedBody.includes("'查看'"), false)
     assert.equal(snoozedBody.includes('renderCardOpenButton'), false)
-    assert.equal(snoozedBody.includes('>当前</span>'), false)
+    assert.equal(snoozedBody.includes("card.badge.current"), false)
     assert.equal(snoozedBody.includes("'is-current'"), false)
     assert.ok(snoozedBody.includes('renderSnoozedCardActionRow(card, { busy })'))
 
@@ -436,7 +436,7 @@ describe('ui/cardOpenInteraction — 待审卡片不再渲染查看按钮且剩�
     assert.equal(doneBody.includes("'查看'"), false)
     assert.equal(doneBody.includes('renderCardOpenButton'), false)
     assert.equal(doneBody.includes('>完成<'), false)
-    assert.equal(doneBody.includes('>当前</span>'), false)
+    assert.equal(doneBody.includes("card.badge.current"), false)
     assert.equal(doneBody.includes("'is-current'"), false)
     assert.ok(doneBody.includes('renderDoneHeaderActions(card, { busy })'))
     assert.ok(doneBody.includes('renderDoneCardFooter(card,'))
@@ -460,8 +460,8 @@ describe('ui/cardOpenInteraction — 已完成与暂缓卡片按钮精简', () =
     assert.ok(archHtml.includes('class="icon-btn card-head-icon-btn card-archive-btn"'))
     assert.ok(archHtml.includes('data-action="archive"'))
     assert.ok(archHtml.includes('data-id="turn:chat-1:fp-1"'))
-    assert.ok(archHtml.includes('title="归档"'))
-    assert.ok(archHtml.includes('aria-label="归档"'))
+    assert.ok(archHtml.includes('title="Archive"'))
+    assert.ok(archHtml.includes('aria-label="Archive"'))
     assert.ok(archHtml.includes('<svg viewBox="0 0 16 16"'))
     assert.equal(archHtml.includes('>完成<'), false)
     assert.equal(archHtml.includes('>查看<'), false)
@@ -470,8 +470,8 @@ describe('ui/cardOpenInteraction — 已完成与暂缓卡片按钮精简', () =
     assert.ok(reopenHtml.includes('class="icon-btn card-head-icon-btn card-reopen-btn"'))
     assert.ok(reopenHtml.includes('data-action="reopen"'))
     assert.ok(reopenHtml.includes('data-id="chat:done-1"'))
-    assert.ok(reopenHtml.includes('title="移回待审"'))
-    assert.ok(reopenHtml.includes('aria-label="移回待审"'))
+    assert.ok(reopenHtml.includes('title="Move to Pending"'))
+    assert.ok(reopenHtml.includes('aria-label="Move to Pending"'))
     assert.ok(reopenHtml.includes('<svg viewBox="0 0 16 16"'))
 
     const busyReopen = renderDoneReopenIconButton('chat:done-1', { busy: true })
@@ -511,9 +511,9 @@ describe('ui/cardOpenInteraction — 已完成与暂缓卡片按钮精简', () =
     const html = renderSnoozedCardActionRow({ id: 'chat:snoozed-1' }, { busy: false })
     assert.ok(html.includes('btn-grid cols-2'))
     assert.ok(html.includes('data-action="unsnooze"'))
-    assert.ok(html.includes('>唤醒</button>'))
+    assert.ok(html.includes('>Wake</button>'))
     assert.ok(html.includes('data-action="complete"'))
-    assert.ok(html.includes('>标记为已完成</button>'))
+    assert.ok(html.includes('>Mark Done</button>'))
     assert.equal(html.includes('data-action="open"'), false)
     assert.equal(html.includes('>查看<'), false)
     assert.equal(html.includes('cols-3'), false)

@@ -2520,7 +2520,7 @@ describe('review state machine', () => {
         rawState: 'done',
         lastAssistantMessage: 'Error 429: rate limit exceeded'
       })?.label,
-      '配额不足'
+      'Quota limit'
     )
 
     // 2. Network / restart / timeout
@@ -2537,7 +2537,7 @@ describe('review state machine', () => {
         rawState: 'done',
         lastAssistantMessage: 'Connection reset due to server restart'
       })?.label,
-      '网络中断'
+      'Network error'
     )
 
     // 3. Cancelled / interrupted (worktree ps interrupted, DB outcome=cancellation, DB state=interrupted, stopped without reporting)
@@ -2555,7 +2555,7 @@ describe('review state machine', () => {
         turnOutcome: 'cancellation',
         lastAssistantMessage: '部分输出'
       })?.label,
-      '意外中止'
+      'Aborted'
     )
     assert.equal(
       detectSessionInterruption({
@@ -2586,7 +2586,7 @@ describe('review state machine', () => {
         rawState: 'done',
         turnOutcome: 'failure'
       })?.label,
-      '执行失败'
+      'Failed'
     )
 
     // 5. Stalled checklist steps (ONLY when no explicit success outcome and within 12h recency window)
@@ -2602,7 +2602,7 @@ describe('review state machine', () => {
       ]
     })
     assert.equal(stalled?.kind, 'stalled')
-    assert.equal(stalled?.label, '步骤中断')
+    assert.equal(stalled?.label, 'Stalled')
     assert.equal(stalled?.detail, '写入接口改动')
 
     // 5b. Explicit success outcome (`turnOutcome`/`mainAgentOutcome`/`dbTurnOutcome === 'success'`) NEVER triggers stalled even with leftover `in_progress` steps
@@ -2820,7 +2820,7 @@ describe('review state machine', () => {
     const openHit = enriched.find((s) => s.paneKey === 'pane-open')
     const closedHit = enriched.find((s) => s.paneKey === 'pane-closed')
     assert.equal(openHit?.interruption?.kind, 'quota')
-    assert.equal(openHit?.interruption?.label, '配额不足')
+    assert.equal(openHit?.interruption?.label, 'Quota limit')
     assert.equal(openHit?.openDispatchId, 'ctx_open_123')
     assert.equal(closedHit?.interruption, undefined)
     assert.equal(closedHit?.openDispatchId, undefined)

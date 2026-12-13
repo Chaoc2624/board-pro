@@ -115,10 +115,16 @@ describe('turnLocate snippet selection & fallback formatting', () => {
     assert.equal(formatTurnClockHm(ts), '22:20')
     assert.equal(
       formatTurnLocateFallback(ts, '排查同一服务被分流到不同地区'),
+      'Past task from 22:20 — press ⌘F for "排查同一服务被分流到不同地区"'
+    )
+    assert.equal(formatTurnLocateFallback(0, '关键片段'), 'Past task — press ⌘F for "关键片段"')
+    assert.equal(formatTurnLocateFallback(ts, ''), 'Past task from 22:20 — scroll up in the chat to find it')
+    assert.equal(
+      formatTurnLocateFallback(ts, '排查同一服务被分流到不同地区', 'zh'),
       '这是 22:20 的旧任务，⌘F 搜「排查同一服务被分流到不同地区」'
     )
-    assert.equal(formatTurnLocateFallback(0, '关键片段'), '这是历史旧任务，⌘F 搜「关键片段」')
-    assert.equal(formatTurnLocateFallback(ts, ''), '这是 22:20 的旧任务，请在原聊天中向上翻找')
+    assert.equal(formatTurnLocateFallback(0, '关键片段', 'zh'), '这是历史旧任务，⌘F 搜「关键片段」')
+    assert.equal(formatTurnLocateFallback(ts, '', 'zh'), '这是 22:20 的旧任务，请在原聊天中向上翻找')
   })
 })
 

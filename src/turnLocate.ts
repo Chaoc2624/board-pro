@@ -1,5 +1,6 @@
 // Pure helpers for locating a historical completed-turn snapshot inside Orca's native chat view
 // via Orca's built-in "Find in chat" (`chat.find`) bar, with safe fallback copy guidance.
+import { getLocale, t, type Locale } from './i18n'
 import type { TranscriptMessage } from './titler'
 
 export const TURN_SNIPPET_MIN_LEN = 15
@@ -397,15 +398,18 @@ export function formatTurnClockHm(epochMs: number | null | undefined): string {
  */
 export function formatTurnLocateFallback(
   completedAt: number | null | undefined,
-  query: string | null | undefined
+  query: string | null | undefined,
+  locale: Locale = getLocale()
 ): string {
   const hm = formatTurnClockHm(completedAt)
   const cleanQuery = (query || '').replace(/[\r\n]+/g, ' ').trim()
-  const prefix = hm ? `这是 ${hm} 的旧任务` : '这是历史旧任务'
+  const prefix = hm
+    ? t('turnLocate.prefixAt', { hm }, locale)
+    : t('turnLocate.prefixGeneric', undefined, locale)
   if (!cleanQuery) {
-    return `${prefix}，请在原聊天中向上翻找`
+    return t('turnLocate.scrollUp', { prefix }, locale)
   }
-  return `${prefix}，⌘F 搜「${cleanQuery}」`
+  return t('turnLocate.findQuery', { prefix, query: cleanQuery }, locale)
 }
 
 // --- Orca Accessibility Tree Parsers (pure, unit-tested) ---

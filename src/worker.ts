@@ -16,6 +16,7 @@ import type {
   ClearNonBlockingResult,
   CommandRoomSnapshot,
   DensityMode,
+  LanguageSetting,
   LiveSession,
   NeedsYouItem,
   ResumeOptionsResult,
@@ -34,6 +35,7 @@ import type {
   WorklogSnapshot,
   WorkspaceScopeSetting
 } from './protocol'
+import { LANGUAGE_STORAGE_KEY, getLocale, normalizeLocale, setLocale, t, type Locale } from './i18n'
 import { buildCommandRoomSnapshot } from './commandRoom'
 import {
   RESUME_SWITCH_STORE_KEY,
@@ -652,7 +654,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       workspaces[0]
 
     if (!target || !target.path) {
-      return { ok: false, message: '请先在 Orca 中打开至少一个工作区，再打开全屏大看板' }
+      return { ok: false, message: t('worker.err.hubNoWorkspace') }
     }
 
     try {
@@ -665,7 +667,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       await orca.host.call('editor.open', { workspaceId: target.id, path: HUB_RELATIVE_PATH })
       return { ok: true }
     } catch (err) {
-      return { ok: false, message: `打开全屏大看板失败：${(err as Error).message}` }
+      return { ok: false, message: t('worker.err.hubOpenFailed', { error: (err as Error).message }) }
     }
   }
 
@@ -736,9 +738,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     const bare = bareSessionId(sessionId)
     const session = liveSessions.find((s) => bareSessionId(s.id) === bare)
-    if (!session) return { ok: false, message: '未找到该活跃对话' }
+    if (!session) return { ok: false, message: t('worker.err.sessionNotFound') }
     if (!force && !session.isHomeChat && (session.hasLiveParent || session.isDispatchedWorkerPrompt || session.isSupervisedWorker)) {
-      return { ok: false, message: '子任务 Worker 不参与自动改标题' }
+      return { ok: false, message: t('worker.err.subtaskNoAutoTitle') }
     }
 
     await ensureTitleLedgerLoaded()
@@ -757,11 +759,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       ? { isHomeChat: true, turnFingerprint: homeTurnFingerprint }
       : undefined
     if (!force && !titleNeedsAiUpgrade(session.title, ledgerRec, upgradeOpts)) {
-      return { ok: false, message: '当前标题无需更新' }
+      return { ok: false, message: t('worker.err.titleUpToDate') }
     }
 
     if (!cli.readSessionTranscript || (!session.isHomeChat && !cli.renameSessionTitle)) {
-      return { ok: false, message: '当前运行环境不支持会话重命名' }
+      return { ok: false, message: t('worker.err.renameUnsupported') }
     }
     const messages = await cli.readSessionTranscript(session.id)
     const ctx = buildTitleContextFromTranscript(
@@ -781,10 +783,10 @@ export default function activate(orca: OrcaWorkerApi): void {
           }
     )
     if (!ctx.ready && !force) {
-      return { ok: false, message: '对话内容还不够明确，等待后续 1-2 轮再生成标题' }
+      return { ok: false, message: t('worker.err.titleNeedMoreContext') }
     }
     if (ctx.userSamples.length === 0 && !ctx.assistantSample) {
-      return { ok: false, message: '未读取到可用对话内容' }
+      return { ok: false, message: t('worker.err.noTranscript') }
     }
 
     const cfg = await readTitleConfig()
@@ -795,14 +797,14 @@ export default function activate(orca: OrcaWorkerApi): void {
         ? await injectedTitleGenerator(ctx, cfg)
         : await generateSemanticTitle(ctx, cfg)
       if (!nextTitle) {
-        return { ok: false, message: 'AI 未能生成有效标题，请检查模型通道配置' }
+        return { ok: false, message: t('worker.err.titleGenFailed') }
       }
 
       // Never call `orca chat rename` on Bot Home Chats so Orca's native Home Chat identity stays untouched.
       if (!session.isHomeChat) {
         const renamed = await cli.renameSessionTitle!(session, nextTitle)
         if (!renamed) {
-          return { ok: false, message: '写入 Orca 标题失败' }
+          return { ok: false, message: t('worker.err.titleWriteFailed') }
         }
       }
 
@@ -849,7 +851,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         : cachedStore
       activeTitlingSessionIds.delete(session.id)
       const snapshot = await commitUserMutation(nextStore)
-      return { ok: true, title: nextTitle, message: `已更新标题：${nextTitle}`, snapshot }
+      return { ok: true, title: nextTitle, message: t('worker.ok.titleUpdated', { title: nextTitle }), snapshot }
     } finally {
       if (activeTitlingSessionIds.delete(session.id)) {
         await pushTransientSnapshot()
@@ -902,13 +904,30 @@ export default function activate(orca: OrcaWorkerApi): void {
       sessions: liveSessions,
       needsYouItems: getActiveNeedsYouItems(Date.now()),
       hiddenWorkspaces: settings.hiddenWorkspaces,
-      now: Date.now()
+      now: Date.now(),
+      locale: settings.language
     })
   }
 
-  async function readSettings(): Promise<BoardSettingsView & { seedExistingDoneOnFirstRun: boolean }> {
+  let storedLanguageLoaded = false
+  let storedLanguage: Locale | null = null
+
+  async function readSettings(): Promise<BoardSettingsView & { language: Locale; seedExistingDoneOnFirstRun: boolean }> {
     try {
       const all = await orca.settings.get()
+      const rawSettingLang = typeof all.language === 'string' && all.language.trim() ? all.language : null
+      let language: LanguageSetting
+      if (rawSettingLang) {
+        language = normalizeLocale(rawSettingLang)
+      } else {
+        if (!storedLanguageLoaded) {
+          storedLanguageLoaded = true
+          const saved = await orca.storage.get(LANGUAGE_STORAGE_KEY).catch(() => undefined)
+          storedLanguage = typeof saved === 'string' && saved.trim() ? normalizeLocale(saved) : null
+        }
+        language = storedLanguage ?? 'en'
+      }
+      setLocale(language)
       const scope: WorkspaceScopeSetting = all.workspaceScope === 'focused' ? 'focused' : 'all'
       const defaultDensity: DensityMode = all.defaultDensity === 'compact' ? 'compact' : 'standard'
       const defaultSnoozeMode: SnoozeModeSetting =
@@ -919,6 +938,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       const titleProvider: TitleProviderSetting =
         rawProv === 'claude' || rawProv === 'codex' || rawProv === 'openai-compatible' ? rawProv : 'auto'
       return {
+        language,
         workspaceScope: scope,
         defaultDensity,
         defaultSnoozeMode,
@@ -931,7 +951,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         titleModel: typeof all.titleModel === 'string' ? all.titleModel.trim() : ''
       }
     } catch {
+      const fallbackLocale = getLocale()
       return {
+        language: fallbackLocale,
         workspaceScope: 'all',
         defaultDensity: 'standard',
         defaultSnoozeMode: 'until_new_reply',
@@ -1248,28 +1270,32 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   async function updateStatusBar(
-    counts: { review: number; needsDecision: number; working: number }
+    counts: { review: number; needsDecision: number; working: number },
+    locale: Locale = getLocale()
   ): Promise<void> {
     const payload =
       counts.review > 0
         ? {
             id: 'review-badge',
-            text: `待审查 ${counts.review}${counts.working > 0 ? ` / 进行中 ${counts.working}` : ''}`,
+            text:
+              counts.working > 0
+                ? t('worker.status.reviewWorking', { review: counts.review, working: counts.working }, locale)
+                : t('worker.status.reviewOnly', { review: counts.review }, locale),
             icon: 'layers' as const,
             tone: (counts.needsDecision > 0 ? 'danger' : 'warning') as 'danger' | 'warning',
             tooltip:
               counts.needsDecision > 0
-                ? `有 ${counts.needsDecision} 条需拍板、共 ${counts.review} 条等待审查，点击打开审查看板`
-                : `有 ${counts.review} 条对话等待你审查，点击打开审查看板`,
+                ? t('worker.status.tooltipDecision', { decisions: counts.needsDecision, review: counts.review }, locale)
+                : t('worker.status.tooltipReview', { review: counts.review }, locale),
             visible: true
           }
         : counts.working > 0
           ? {
               id: 'review-badge',
-              text: `进行中 ${counts.working}`,
+              text: t('worker.status.workingOnly', { working: counts.working }, locale),
               icon: 'activity' as const,
               tone: 'accent' as const,
-              tooltip: `有 ${counts.working} 条对话正在运行，点击打开审查看板`,
+              tooltip: t('worker.status.tooltipWorking', { working: counts.working }, locale),
               visible: true
             }
           : {
@@ -1277,7 +1303,7 @@ export default function activate(orca: OrcaWorkerApi): void {
               text: 'Board Pro',
               icon: 'check' as const,
               tone: 'success' as const,
-              tooltip: '当前没有待审查对话，点击打开 Board Pro',
+              tooltip: t('worker.status.tooltipIdle', undefined, locale),
               visible: true
             }
 
@@ -1318,6 +1344,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       recentArrivals: getActiveArrivalsView(),
       ...(activeTitlingSessionIds.size > 0 ? { titlingSessionIds: [...activeTitlingSessionIds].sort() } : {}),
       settings: {
+        language: fullSettings.language,
         workspaceScope: fullSettings.workspaceScope,
         defaultDensity: fullSettings.defaultDensity,
         defaultSnoozeMode: fullSettings.defaultSnoozeMode,
@@ -1418,6 +1445,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     const ALL_V2_SETTING_KEYS = [
+      'language',
       'workspaceScope',
       'defaultDensity',
       'defaultSnoozeMode',
@@ -1720,7 +1748,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       lastError = null
     } catch (err) {
       fetchFailed = true
-      lastError = (err as Error).message || '读取 Orca 会话列表失败'
+      lastError = (err as Error).message || t('worker.err.listSessions')
       orca.log(`listSessions(${effectiveTrack}) failed: ${lastError}`)
     }
 
@@ -1843,16 +1871,16 @@ export default function activate(orca: OrcaWorkerApi): void {
         const one = visibleNewItems[0]
         void orca.host
           .call('notifications.show', {
-            title: `需你拍板 #${one.number}：${one.title}`,
-            body: `${one.botName} 正在等待你的决策确认。`
+            title: t('worker.notify.decisionTitle', { num: one.number, title: one.title }),
+            body: t('worker.notify.decisionBody', { bot: one.botName })
           })
           .catch(() => undefined)
       } else if (visibleNew.length === 1 && visibleNewItems.length === 0) {
         const one = visibleNew[0]
         void orca.host
           .call('notifications.show', {
-            title: `待你审查：${one.title}`,
-            body: `工作区「${one.workspace}」已回复，等待你确认。`
+            title: t('worker.notify.reviewTitle', { title: one.title }),
+            body: t('worker.notify.reviewBody', { workspace: one.workspace })
           })
           .catch(() => undefined)
       } else if (visibleNew.length + visibleNewItems.length > 0) {
@@ -1863,8 +1891,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         ]
         void orca.host
           .call('notifications.show', {
-            title: `有 ${total} 条新事项/回复待你审查`,
-            body: titles.slice(0, 3).join('、')
+            title: t('worker.notify.batchTitle', { total }),
+            body: titles.slice(0, 3).join(getLocale() === 'zh' ? '、' : ', ')
           })
           .catch(() => undefined)
       }
@@ -2073,18 +2101,18 @@ export default function activate(orca: OrcaWorkerApi): void {
       await refreshInternal({ track: 'slow', push: false })
     }
     if (liveNeedsYouItems.some((item) => item.id === id)) {
-      return { ok: false, message: '该事项正在等你拍板，请直接在卡片内选择选项或输入自定义回复' }
+      return { ok: false, message: t('worker.err.completeNeedsYou') }
     }
     const turnSnap = cachedStore.turnSnapshots?.[id]
     if (turnSnap) {
       const nextStore = archiveCard(cachedStore, id, Date.now())
       const snapshot = await commitUserMutation(nextStore)
-      return { ok: true, message: '已归档旧回合', snapshot }
+      return { ok: true, message: t('worker.ok.archivedPastTurn'), snapshot }
     }
     const session = liveSessions.find((s) => s.id === id)
-    if (!session) return { ok: false, message: '该对话已关闭或不存在' }
+    if (!session) return { ok: false, message: t('worker.err.chatMissing') }
     if (session.rawState === 'blocked' || session.rawState === 'waiting') {
-      return { ok: false, message: '该对话正在等你拍板处理，请先点「去处理」回复或放行' }
+      return { ok: false, message: t('worker.err.completeBlocked') }
     }
     const now = Date.now()
     const nextStore = markCardDone(cachedStore, session, now)
@@ -2113,7 +2141,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
 
-    return { ok: true, message: '已确认完成', snapshot }
+    return { ok: true, message: t('worker.ok.completed'), snapshot }
   })
 
   orca.panels.handle('card.snooze', async ({ id, mode }): Promise<ActionResult> => {
@@ -2122,18 +2150,18 @@ export default function activate(orca: OrcaWorkerApi): void {
       await refreshInternal({ track: 'slow', push: false })
     }
     if (liveNeedsYouItems.some((item) => item.id === id)) {
-      return { ok: false, message: '该事项正在等你拍板，暂缓前请先完成拍板回复' }
+      return { ok: false, message: t('worker.err.snoozeNeedsYou') }
     }
     const session = liveSessions.find((s) => s.id === id)
-    if (!session) return { ok: false, message: '该对话已关闭或不存在' }
+    if (!session) return { ok: false, message: t('worker.err.chatMissing') }
     if (session.rawState === 'blocked' || session.rawState === 'waiting') {
-      return { ok: false, message: '该对话正在等你拍板，暂缓前请先处理阻塞项' }
+      return { ok: false, message: t('worker.err.snoozeBlocked') }
     }
     const settings = await readSettings()
     const effectiveMode = mode ?? settings.defaultSnoozeMode
     const nextStore = snoozeCard(cachedStore, session, effectiveMode, Date.now())
     const snapshot = await commitUserMutation(nextStore)
-    return { ok: true, message: '已移入暂缓', snapshot }
+    return { ok: true, message: t('worker.ok.snoozed'), snapshot }
   })
 
   orca.panels.handle('card.unsnooze', async ({ id }): Promise<ActionResult> => {
@@ -2142,10 +2170,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       await refreshInternal({ track: 'slow', push: false })
     }
     const session = liveSessions.find((s) => s.id === id)
-    if (!session) return { ok: false, message: '该对话已关闭或不存在' }
+    if (!session) return { ok: false, message: t('worker.err.chatMissing') }
     const nextStore = unsnoozeCard(cachedStore, session, Date.now())
     const snapshot = await commitUserMutation(nextStore)
-    return { ok: true, message: '已唤醒回待审', snapshot }
+    return { ok: true, message: t('worker.ok.unsnoozed'), snapshot }
   })
 
   orca.panels.handle('card.reopen', async ({ id }): Promise<ActionResult> => {
@@ -2154,10 +2182,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       await refreshInternal({ track: 'slow', push: false })
     }
     const session = liveSessions.find((s) => s.id === id)
-    if (!session) return { ok: false, message: '该对话已关闭或不存在' }
+    if (!session) return { ok: false, message: t('worker.err.chatMissing') }
     const nextStore = reopenCardToReview(cachedStore, session, Date.now())
     const snapshot = await commitUserMutation(nextStore)
-    return { ok: true, message: '已移回待审', snapshot }
+    return { ok: true, message: t('worker.ok.reopened'), snapshot }
   })
 
   orca.panels.handle('card.archive', async ({ id }): Promise<ActionResult> => {
@@ -2168,11 +2196,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     const turnSnap = cachedStore.turnSnapshots?.[id]
     const rec = cachedStore.records[id]
     if (!turnSnap && (!rec || rec.bucket !== 'done')) {
-      return { ok: false, message: '仅支持归档已完成的对话' }
+      return { ok: false, message: t('worker.err.archiveOnlyDone') }
     }
     const nextStore = archiveCard(cachedStore, id, Date.now())
     const snapshot = await commitUserMutation(nextStore)
-    return { ok: true, message: '已归档', snapshot }
+    return { ok: true, message: t('worker.ok.archived'), snapshot }
   })
 
   orca.panels.handle('card.unarchive', async ({ id }): Promise<ActionResult> => {
@@ -2183,11 +2211,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     const turnSnap = cachedStore.turnSnapshots?.[id]
     const rec = cachedStore.records[id]
     if (!(turnSnap && turnSnap.archivedAt) && (!rec || !rec.archivedAt)) {
-      return { ok: false, message: '该对话未处于归档状态' }
+      return { ok: false, message: t('worker.err.notArchived') }
     }
     const nextStore = unarchiveCard(cachedStore, id, Date.now())
     const snapshot = await commitUserMutation(nextStore)
-    return { ok: true, message: '已还原至已完成', snapshot }
+    return { ok: true, message: t('worker.ok.unarchived'), snapshot }
   })
 
   orca.panels.handle('board.clearNonBlocking', async ({ sessionIds }): Promise<ClearNonBlockingResult> => {
@@ -2209,8 +2237,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         skippedDecisionCount: totalSkippedDecision,
         message:
           totalSkippedDecision > 0
-            ? `已跳过 ${totalSkippedDecision} 条需拍板项，无可清空的非阻塞项`
-            : '当前没有可清空的非阻塞待审项',
+            ? t('worker.clear.skippedOnly', { skipped: totalSkippedDecision })
+            : t('worker.clear.none'),
         snapshot: latestSnapshot ?? (await buildSnapshot(cachedStore))
       }
     }
@@ -2240,16 +2268,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     await ensureStoreLoaded()
     const now = Date.now()
     if (!lastUndoEntry || lastUndoEntry.batchId !== batchId) {
-      return { ok: false, message: '没有可撤销的批量操作记录' }
+      return { ok: false, message: t('worker.undo.none') }
     }
     if (now > lastUndoEntry.expiresAt) {
       lastUndoEntry = null
-      return { ok: false, message: '撤销窗口已过期，可在「已完成」Tab 中逐条移回待审' }
+      return { ok: false, message: t('worker.undo.expired') }
     }
     const restored = undoClearCards(cachedStore, lastUndoEntry.previousRecords)
     lastUndoEntry = null
     const snapshot = await commitUserMutation(restored)
-    return { ok: true, message: '已撤销批量清空', snapshot }
+    return { ok: true, message: t('worker.undo.ok'), snapshot }
   })
 
   async function markOpenedFocus(session: LiveSession, reqSeq?: number): Promise<BoardSnapshot> {
@@ -2324,7 +2352,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       } catch (err) {
         orca.log(`workspace.open for item #${needsYouItem.number} failed: ${(err as Error).message}`)
       }
-      return { ok: false, message: `未能自动打开 ${needsYouItem.botName} 的原对话，请在左侧栏手动切换查看` }
+      return { ok: false, message: t('worker.err.openBotFailed', { bot: needsYouItem.botName }) }
     }
 
     let session = liveSessions.find((s) => s.id === id)
@@ -2351,7 +2379,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           }
       }
     }
-    if (!session) return { ok: false, message: '该对话已关闭或不存在' }
+    if (!session) return { ok: false, message: t('worker.err.chatMissing') }
 
     pendingOpenFocus = {
       sessionId: session.id,
@@ -2518,7 +2546,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       await refreshInternal({ track: 'slow', push: false })
     }
     const original = liveSessions.find((s) => s.id === id)
-    if (!original) return { ok: false, message: '该对话已关闭或不存在' }
+    if (!original) return { ok: false, message: t('worker.err.chatMissing') }
     const sent = await cli.sendReply(original, text)
     if (!sent.ok) return sent
     const now = Date.now()
@@ -2550,12 +2578,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       await refreshInternal({ track: 'slow', push: false })
     }
     const original = liveSessions.find((s) => s.id === id)
-    if (!original) return { ok: false, message: '该对话已关闭或不存在' }
+    if (!original) return { ok: false, message: t('worker.err.chatMissing') }
+    const resumePrompt = t('worker.resume.prompt')
     const sent = cli.resumeSession
       ? await cli.resumeSession(original)
-      : await cli.sendReply(original, '继续')
+      : await cli.sendReply(original, resumePrompt)
     if (!sent.ok) {
-      return { ok: false, message: sent.message || '发送继续指令失败' }
+      return { ok: false, message: sent.message || t('worker.resume.sendFailed') }
     }
     const now = Date.now()
     const nextStore = markCardWorking(cachedStore, original, now)
@@ -2567,7 +2596,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             updatedAt: now,
             stateStartedAt: now,
             interruption: undefined,
-            prompt: '继续',
+            prompt: resumePrompt,
             promptMailType: undefined,
             isAgentLaunchedDelegation: undefined,
             delegatedLaunchTargetSessionId: undefined,
@@ -2577,7 +2606,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     )
     consecutiveIdlePolls = 0
     const snapshot = await commitUserMutation(nextStore)
-    return { ok: true, message: '已发送继续指令', snapshot }
+    return { ok: true, message: t('worker.resume.sent'), snapshot }
   })
 
   interface ResumeRouteInfo {
@@ -2594,17 +2623,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     const cls = classifyResumeSwitch(session, byBare)
     if (cls.support !== 'worker') return { support: cls.support, route: 'relay' }
     if (!cls.coordinator) {
-      return { support: 'worker', route: 'relay', fallbackReason: '未能确定协调者 Bot' }
+      return { support: 'worker', route: 'relay', fallbackReason: t('worker.resume.noCoordinator') }
     }
     if (!cli.sendBotHandoff) {
-      return { support: 'worker', route: 'relay', fallbackReason: '当前环境无法向协调者发送消息' }
+      return { support: 'worker', route: 'relay', fallbackReason: t('worker.resume.noHandoffChannel') }
     }
     const bots = cli.listBots ? await cli.listBots() : []
     if (bots.length > 0 && !bots.some((b) => b.name === cls.coordinator)) {
       return {
         support: 'worker',
         route: 'relay',
-        fallbackReason: `协调者「${cls.coordinator}」不是已登记的 Bot`
+        fallbackReason: t('worker.resume.coordinatorNotBot', { name: cls.coordinator })
       }
     }
     const rows = cli.listWorkerRows ? await cli.listWorkerRows() : []
@@ -2625,7 +2654,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       })
     }
     if (!identity) {
-      return { support: 'worker', route: 'relay', fallbackReason: '未能定位该 Worker 的 task / dispatch' }
+      return { support: 'worker', route: 'relay', fallbackReason: t('worker.resume.noWorkerIdentity') }
     }
     return { support: 'worker', route: 'handoff', coordinator: cls.coordinator, identity }
   }
@@ -2645,14 +2674,14 @@ export default function activate(orca: OrcaWorkerApi): void {
       await refreshInternal({ track: 'slow', push: false })
     }
     const session = liveSessions.find((s) => s.id === id)
-    if (!session) return fail('该对话已关闭或不存在')
-    if (!cli.listResumeAgents) return fail('当前环境不支持读取 Agent 列表')
+    if (!session) return fail(t('worker.err.chatMissing'))
+    if (!cli.listResumeAgents) return fail(t('worker.resume.listUnsupported'))
     const route = await resolveResumeRoute(session)
     if (route.support === 'native') {
-      return fail('Bot 主聊天请回到原窗口，用输入框里的原生模型选择器切换 Agent / 模型')
+      return fail(t('worker.resume.nativeBotOnly'))
     }
     const listed = await cli.listResumeAgents(session.worktreeId, { refresh: refresh === true })
-    if (!listed.ok) return fail(listed.message || '读取 Agent 列表失败')
+    if (!listed.ok) return fail(listed.message || t('resume.loadFailed'))
     const agents = listed.agents.map((a) => ({ ...a, isCurrent: a.id === session.agent }))
     const recommendedAgent = pickRecommendedAgent({
       currentAgent: session.agent,
@@ -2679,14 +2708,16 @@ export default function activate(orca: OrcaWorkerApi): void {
       await refreshInternal({ track: 'slow', push: false })
     }
     const original = liveSessions.find((s) => s.id === id)
-    if (!original) return { ok: false, message: '该对话已关闭或不存在' }
-    if (!cli.listResumeAgents || !cli.launchAgentChat) return { ok: false, message: '当前环境不支持换 Agent 续跑' }
+    if (!original) return { ok: false, message: t('worker.err.chatMissing') }
+    if (!cli.listResumeAgents || !cli.launchAgentChat) {
+      return { ok: false, message: t('worker.resume.switchUnsupported') }
+    }
     const routeInfo = await resolveResumeRoute(original)
     if (routeInfo.support === 'native') {
-      return { ok: false, message: 'Bot 主聊天请回到原窗口，用输入框里的原生模型选择器切换' }
+      return { ok: false, message: t('worker.resume.nativeBotOnly') }
     }
     const listed = await cli.listResumeAgents(original.worktreeId)
-    if (!listed.ok) return { ok: false, message: listed.message || '读取 Agent 列表失败' }
+    if (!listed.ok) return { ok: false, message: listed.message || t('resume.loadFailed') }
     const checked = validateSwitchChoice({ agent, model, effort }, listed.agents)
     if (!checked.ok) return { ok: false, message: checked.message }
 
@@ -2716,7 +2747,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!sent.ok) {
         orca.log(`resumeWith handoff to ${routeInfo.coordinator} failed: ${sent.message || 'unknown'}`)
         route = 'relay'
-        handoffNote = `发给协调者 ${routeInfo.coordinator} 失败（${sent.message || '未知原因'}），已改为新开会话接力。`
+        handoffNote = t('worker.resume.handoffFailedFallback', {
+          coordinator: routeInfo.coordinator,
+          reason: sent.message || t('worker.resume.unknownReason')
+        })
       }
     } else if (routeInfo.fallbackReason) {
       handoffNote = routeInfo.fallbackReason
@@ -2747,7 +2781,10 @@ export default function activate(orca: OrcaWorkerApi): void {
         })
       )
       if (!launched.ok) {
-        return { ok: false, message: `切换失败：${launched.message || '新开会话失败'}` }
+        return {
+          ok: false,
+          message: t('worker.resume.launchFailed', { reason: launched.message || t('worker.resume.newChatFailed') })
+        }
       }
       newSessionId = launched.sessionId
     }
@@ -2770,10 +2807,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     )
     const nextStore = markCardDone(cachedStore, original, now)
     const snapshot = await commitUserMutation(nextStore)
+    const noteSuffix = handoffNote ? (getLocale() === 'zh' ? `（${handoffNote}）` : ` (${handoffNote})`) : ''
     const message =
       route === 'handoff'
-        ? `已请 ${routeInfo.coordinator} 用 ${summary} 续跑`
-        : `已在原工作区新开 ${summary} 会话接力，原会话已转交${handoffNote ? `（${handoffNote}）` : ''}`
+        ? t('worker.resume.okHandoff', { coordinator: routeInfo.coordinator || '', summary })
+        : t('worker.resume.okRelay', { summary, note: noteSuffix })
     return { ok: true, message, summary, route, ...(newSessionId ? { newSessionId } : {}), snapshot }
   })
 
@@ -2783,7 +2821,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       await refreshInternal({ track: 'slow', push: false })
     }
     const item = liveNeedsYouItems.find((entry) => entry.id === id)
-    if (!item) return { ok: false, message: '该拍板事项已处理或不存在' }
+    if (!item) return { ok: false, message: t('worker.item.missing') }
 
     const validation = validateStructuredAnswers(answers)
     if (!validation.ok) return { ok: false, message: validation.message }
@@ -2793,11 +2831,11 @@ export default function activate(orca: OrcaWorkerApi): void {
         ? serializeQuestionAnswerEntries(answers, item.questions.length || answers.length)
         : ''
     const text = (answer || '').trim() || serializedFromStructured.trim()
-    if (!text) return { ok: false, message: '请输入或选择回答内容' }
+    if (!text) return { ok: false, message: t('worker.item.emptyAnswer') }
 
     const res = await cli.answerNeedsYouItem(item, text)
     if (!res.ok) {
-      return { ok: false, message: res.message || '提交拍板回答失败' }
+      return { ok: false, message: res.message || t('worker.item.submitFailed') }
     }
 
     const now = Date.now()
@@ -2838,7 +2876,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     return {
       ok: true,
-      message: res.message || `已将拍板回复发给 ${item.botName}（#${item.number}）`,
+      message: res.message || t('worker.item.sent', { bot: item.botName, num: item.number }),
       snapshot
     }
   })
@@ -2879,7 +2917,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('worklog.openSession', async ({ entryId }): Promise<ActionResult> => {
     await ensureWorklogLoaded()
     const entry = cachedWorklog.entries[entryId]
-    if (!entry) return { ok: false, message: '该工作日志条目不存在' }
+    if (!entry) return { ok: false, message: t('worker.worklog.missing') }
 
     if (entry.sessionId) {
       const liveHit = liveSessions.find((s) => bareSessionId(s.id) === bareSessionId(entry.sessionId))
@@ -2898,7 +2936,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             agent: entry.agent.toLowerCase() as never,
             sessionId: bareSessionId(entry.sessionId)
           })
-          return { ok: true, message: `已恢复历史会话：${entry.title}` }
+          return { ok: true, message: t('worker.worklog.resumed', { title: entry.title }) }
         } catch (err) {
           orca.log(`agent.resume failed for ${entry.sessionId}: ${(err as Error).message}`)
         }
@@ -2908,16 +2946,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (entry.workspaceId) {
       try {
         await orca.host.call('workspace.open', { workspaceId: entry.workspaceId })
-        return { ok: true, message: `已打开工作区「${entry.workspace}」` }
+        return { ok: true, message: t('worker.worklog.openedWorkspace', { workspace: entry.workspace }) }
       } catch (err) {
-        return { ok: false, message: `打开工作区失败：${(err as Error).message}` }
+        return { ok: false, message: t('worker.worklog.openWorkspaceFailed', { error: (err as Error).message }) }
       }
     }
-    return { ok: false, message: '该日志条目未绑定可跳转的对话或工作区' }
+    return { ok: false, message: t('worker.worklog.noTarget') }
   })
 
   orca.panels.handle('worklog.exportMarkdown', async (input) => {
     await ensureWorklogLoaded()
+    const settings = await readSettings()
     const entries = Object.values(cachedWorklog.entries)
     return {
       ok: true,
@@ -2925,7 +2964,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         date: input?.date,
         spanDays: input?.spanDays ?? 1,
         project: input?.project,
-        now: Date.now()
+        now: Date.now(),
+        locale: settings.language
       })
     }
   })
@@ -2933,6 +2973,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('worklog.summarize', async (input) => {
     await ensureWorklogLoaded()
     await ensureTodosLoaded()
+    const settings = await readSettings()
     if (lastHistorySyncAt === 0 && !isTestAdapter) {
       await syncHistoryIntoWorklog(false)
     }
@@ -2942,20 +2983,23 @@ export default function activate(orca: OrcaWorkerApi): void {
       project: input?.project,
       now: Date.now(),
       liveCards: latestSnapshot?.cards ?? [],
-      todos: Object.values(cachedTodos.items)
+      todos: Object.values(cachedTodos.items),
+      locale: settings.language
     })
   })
 
   orca.panels.handle('worklog.aiSummarizeWithAgent', async (input) => {
     await ensureWorklogLoaded()
     await ensureTodosLoaded()
+    const settings = await readSettings()
     const report = buildWorklogSummary(Object.values(cachedWorklog.entries), {
       range: input?.range ?? 'today',
       date: input?.date,
       project: input?.project,
       now: Date.now(),
       liveCards: latestSnapshot?.cards ?? [],
-      todos: Object.values(cachedTodos.items)
+      todos: Object.values(cachedTodos.items),
+      locale: settings.language
     })
     const workspaces = await listHostWorkspaces()
     const target =
@@ -2963,22 +3007,22 @@ export default function activate(orca: OrcaWorkerApi): void {
       (focusedWorkspace ? workspaces.find((w) => w.name === focusedWorkspace) : undefined) ??
       workspaces[0]
     if (!target) {
-      return { ok: false, message: '请先在 Orca 中打开至少一个工作区，再调用本机 Agent 生成深度总结' }
+      return { ok: false, message: t('worker.aiSummary.noWorkspace') }
     }
     const agent = (input?.agent || '').trim() || 'antigravity'
     try {
       const launched = await orca.host.call('agent.launch', {
         workspaceId: target.id,
         agent,
-        prompt: buildAiSummaryAgentPrompt(report)
+        prompt: buildAiSummaryAgentPrompt(report, settings.language)
       })
       return {
         ok: true,
         terminalId: launched.terminalId,
-        message: `已派发给 ${agent} 在「${target.name}」生成【${report.rangeLabel}】深度 AI 总结`
+        message: t('worker.aiSummary.dispatched', { agent, workspace: target.name, range: report.rangeLabel })
       }
     } catch (err) {
-      return { ok: false, message: `调用 Agent 生成总结失败：${(err as Error).message}` }
+      return { ok: false, message: t('worker.aiSummary.failed', { error: (err as Error).message }) }
     }
   })
 
@@ -3005,7 +3049,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       orca.panels.post('todo.changed', snapshot)
       return { ok: true, item: created.item, snapshot }
     } catch (err) {
-      return { ok: false, message: (err as Error).message || '创建待办失败' }
+      return { ok: false, message: (err as Error).message || t('worker.todo.createFailed') }
     }
   })
 
@@ -3013,7 +3057,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     await ensureTodosLoaded()
     const now = Date.now()
     const updated = updateTodo(cachedTodos, input, now)
-    if (!updated.item) return { ok: false, message: '该待办不存在' }
+    if (!updated.item) return { ok: false, message: t('worker.todo.missing') }
     await persistTodos(updated.store)
     if (updated.completedNow) {
       await ensureWorklogLoaded()
@@ -3031,7 +3075,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('todo.delete', async ({ id }): Promise<TodoMutationResult> => {
     await ensureTodosLoaded()
     const removed = deleteTodo(cachedTodos, id)
-    if (!removed.deleted) return { ok: false, message: '该待办不存在' }
+    if (!removed.deleted) return { ok: false, message: t('worker.todo.missing') }
     await persistTodos(removed.store)
     const snapshot = await buildTodoSnapshotView()
     orca.panels.post('todo.changed', snapshot)
@@ -3041,10 +3085,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('todo.dispatch', async ({ id, workspaceId, agent }): Promise<TodoDispatchResult> => {
     await ensureTodosLoaded()
     const target = cachedTodos.items[id]
-    if (!target) return { ok: false, message: '该待办不存在' }
+    if (!target) return { ok: false, message: t('worker.todo.missing') }
     const cleanWs = (workspaceId || '').trim()
     const cleanAgent = (agent || '').trim() || 'antigravity'
-    if (!cleanWs) return { ok: false, message: '请先选择目标工作区' }
+    if (!cleanWs) return { ok: false, message: t('worker.todo.selectWorkspace') }
 
     const ws = (await listHostWorkspaces()).find((w) => w.id === cleanWs)
     try {
@@ -3075,10 +3119,10 @@ export default function activate(orca: OrcaWorkerApi): void {
         terminalId: launched.terminalId,
         item: next.item ?? undefined,
         snapshot,
-        message: `已派发给 ${cleanAgent} 在「${ws?.name || cleanWs}」执行`
+        message: t('worker.todo.dispatched', { agent: cleanAgent, workspace: ws?.name || cleanWs })
       }
     } catch (err) {
-      return { ok: false, message: `派发给 Agent 失败：${(err as Error).message}` }
+      return { ok: false, message: t('worker.todo.dispatchFailed', { error: (err as Error).message }) }
     }
   })
 
@@ -3117,15 +3161,47 @@ export default function activate(orca: OrcaWorkerApi): void {
         await orca.host.call('workspace.open', { workspaceId: input.workspaceId })
         return { ok: true }
       } catch (err) {
-        return { ok: false, message: `打开工作区失败：${(err as Error).message}` }
+        return { ok: false, message: t('worker.worklog.openWorkspaceFailed', { error: (err as Error).message }) }
       }
     }
-    return { ok: false, message: '该节点当前暂无可跳转的活动窗口' }
+    return { ok: false, message: t('worker.room.noTarget') }
   })
 
   orca.panels.handle('title.retitle', async (input) => {
-    if (!input?.sessionId) return { ok: false, message: '缺少会话 ID' }
+    if (!input?.sessionId) return { ok: false, message: t('worker.title.missingSessionId') }
     return retitleSessionById(input.sessionId, input.force !== false)
+  })
+
+  async function applyLanguageChange(nextLanguage: LanguageSetting): Promise<BoardSnapshot> {
+    const normalized = normalizeLocale(nextLanguage)
+    storedLanguageLoaded = true
+    storedLanguage = normalized
+    setLocale(normalized)
+    await orca.settings.set('language', normalized as never).catch(() => undefined)
+    await enqueuePersist(async () => {
+      await guardedStorageSet(LANGUAGE_STORAGE_KEY, normalized)
+    })
+    orca.panels.post('language.changed', { language: normalized })
+    const snap = await buildSnapshot(cachedStore)
+    latestSnapshot = snap
+    lastPublishedDigest = snapshotSemanticDigest(snap)
+    lastPersistedCacheDigest = snapshotCachePersistDigest(snap)
+    await updateStatusBar(snap.counts, normalized)
+    await persistStoreAndViewCache(null, snap)
+    orca.panels.post('board.changed', snap)
+    if (!isTestAdapter) {
+      void buildCommandRoomView()
+        .then((roomSnap) => orca.panels.post('room.changed', roomSnap))
+        .catch(() => undefined)
+    }
+    return snap
+  }
+
+  orca.panels.handle('settings.setLanguage', async ({ language }) => {
+    await ensureStoreLoaded()
+    const normalized = normalizeLocale(language)
+    const snapshot = await applyLanguageChange(normalized)
+    return { ok: true, language: normalized, snapshot }
   })
 
   orca.commands.register('retitle-active', async () => {
@@ -3138,19 +3214,23 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     if (targetSessionId) {
       const res = await retitleSessionById(targetSessionId, true)
-      return res.ok ? `已生成新标题：${res.title}` : res.message || '未能生成标题'
+      return res.ok ? t('worker.cmd.retitleOk', { title: res.title || '' }) : res.message || t('worker.cmd.retitleFail')
     }
-    return '未检测到当前聚焦对话，请先点击任意对话标签'
+    return t('worker.cmd.noFocusedChat')
   })
 
   orca.commands.register('open-hub', async () => {
     const res = await openHubInEditor()
-    return res.ok ? '已打开 Board Pro 全屏大看板' : res.message || '打开大看板失败'
+    return res.ok ? t('worker.cmd.hubOpened') : res.message || t('worker.cmd.hubFailed')
   })
 
   orca.commands.register('refresh', async () => {
     const snap = await refreshInternal({ track: 'slow', forceOrchestration: true, push: true })
-    return `待审 ${snap.counts.review}，进行中 ${snap.counts.working}，暂缓 ${snap.counts.snoozed}`
+    return t('worker.cmd.refreshSummary', {
+      review: snap.counts.review,
+      working: snap.counts.working,
+      snoozed: snap.counts.snoozed
+    })
   })
 
   const subAgent = orca.events.on('agent.status.changed', () => {
@@ -3190,17 +3270,35 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   const subSettings = orca.settings.onDidChange(() => {
-    if (refreshedAt > 0) {
-      void buildSnapshot(cachedStore).then(async (snap) => {
+    void (async () => {
+      const prevLocale = getLocale()
+      const settings = await readSettings()
+      const langChanged = settings.language !== prevLocale
+      if (langChanged) {
+        storedLanguageLoaded = true
+        storedLanguage = settings.language
+        await enqueuePersist(async () => {
+          await guardedStorageSet(LANGUAGE_STORAGE_KEY, settings.language)
+        })
+        orca.panels.post('language.changed', { language: settings.language })
+      }
+      if (refreshedAt > 0 || langChanged) {
+        const snap = await buildSnapshot(cachedStore)
         latestSnapshot = snap
+        await updateStatusBar(snap.counts, settings.language)
         const digest = snapshotSemanticDigest(snap)
         if (digest !== lastPublishedDigest) {
           lastPublishedDigest = digest
           await persistStoreAndViewCache(null, snap)
           orca.panels.post('board.changed', snap)
         }
-      })
-    }
+        if (langChanged && !isTestAdapter) {
+          void buildCommandRoomView()
+            .then((roomSnap) => orca.panels.post('room.changed', roomSnap))
+            .catch(() => undefined)
+        }
+      }
+    })()
   })
 
   if (!isTestAdapter || startupBootEnabledInTests) {

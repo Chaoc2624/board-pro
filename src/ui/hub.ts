@@ -17,6 +17,17 @@ import type {
 
 declare const orca: OrcaFrameApi
 import {
+  LANGUAGE_STORAGE_KEY,
+  applyStaticI18n,
+  getLocale,
+  localizeSentinelText,
+  normalizeLocale,
+  setLocale,
+  t,
+  toggleLocale,
+  type Locale
+} from '../i18n'
+import {
   agentLabel,
   compactSnippet,
   copyTextToClipboard,
@@ -91,6 +102,7 @@ const hubRoomBodyEl = document.getElementById('hub-room-body') as HTMLElement
 const hubWorklogSec = document.getElementById('hub-worklog') as HTMLElement
 const hubSummarySec = document.getElementById('hub-summary') as HTMLElement
 const hubTodosSec = document.getElementById('hub-todos') as HTMLElement
+const hubLangBtn = document.getElementById('hub-lang-btn') as HTMLButtonElement | null
 const hubRefreshBtn = document.getElementById('hub-refresh-btn') as HTMLButtonElement
 const hubOdoReviewHost = document.getElementById('hub-odo-review') as HTMLElement
 const hubOdoWorkingHost = document.getElementById('hub-odo-working') as HTMLElement
@@ -144,13 +156,36 @@ function pushToast(text: string, tone: ToastItem['tone'] = 'neutral', ttlMs = 32
   renderToasts()
 }
 
+let localeInitialized = false
+
+function applyLocale(next: Locale, forceRender = false): void {
+  const normalized = normalizeLocale(next)
+  const changed = !localeInitialized || getLocale() !== normalized
+  localeInitialized = true
+  setLocale(normalized)
+  applyStaticI18n(document, normalized, 'hub.docTitle')
+  if (!changed && !forceRender) return
+  renderActive()
+  renderToasts()
+  if (activeView === 'summary') {
+    void loadSummaryReport()
+  }
+  if (activeView === 'room') {
+    void orca.plugin.request('room.get', { refresh: false }).then((snap) => {
+      roomSnap = snap
+      if (activeView === 'room') renderCommandRoomView()
+    }).catch(() => undefined)
+  }
+}
+
 function renderToasts(): void {
+  const closeAria = esc(t('common.close'))
   toastDockEl.innerHTML = toasts
     .map(
-      (t) => `
-      <div class="toast toast-${t.tone}">
-        <span>${esc(t.text)}</span>
-        <button class="btn btn-xs btn-ghost" type="button" data-toast-close="${esc(t.id)}" aria-label="关闭">×</button>
+      (tItem) => `
+      <div class="toast toast-${tItem.tone}">
+        <span>${esc(tItem.text)}</span>
+        <button class="btn btn-xs btn-ghost" type="button" data-toast-close="${esc(tItem.id)}" aria-label="${closeAria}">×</button>
       </div>`
     )
     .join('')
@@ -177,11 +212,11 @@ function syncViewTabs(): void {
 // --- Command Room View (Modern reskinned Regia: Overview Topology + Project Office) ---
 function roomStatusLabel(status: CommandAgentStatus): string {
   const map: Record<CommandAgentStatus, string> = {
-    waiting: '待拍板',
-    working: '执行中',
-    idle: '空闲',
-    done: '已完成',
-    paused: '已暂停'
+    waiting: t('hub.room.status.waiting'),
+    working: t('hub.room.status.working'),
+    idle: t('hub.room.status.idle'),
+    done: t('hub.room.status.done'),
+    paused: t('hub.room.status.paused')
   }
   return map[status]
 }
@@ -201,12 +236,18 @@ function renderCommandRoomView(): void {
   })
 
   if (!roomSnap) {
-    hubRoomBodyEl.innerHTML = `<div class="empty-state"><div class="empty-title">正在连接指挥室…</div></div>`
+    hubRoomBodyEl.innerHTML = `<div class="empty-state"><div class="empty-title">${esc(t('hub.room.connecting'))}</div></div>`
     return
   }
 
-  const t = roomSnap.totals
-  roomMetaSummaryEl.textContent = `Bots ${t.bots} · 总智能体 ${t.agents} · 执行中 ${t.working} · 待拍板 ${t.waiting} · 空闲 ${t.idle}`
+  const tot = roomSnap.totals
+  roomMetaSummaryEl.textContent = t('hub.room.metaSummary', {
+    bots: tot.bots,
+    agents: tot.agents,
+    working: tot.working,
+    waiting: tot.waiting,
+    idle: tot.idle
+  })
 
   if (roomSubView === 'overview') {
     const visibleBots = roomSnap.bots.filter(
@@ -232,11 +273,11 @@ function renderCommandRoomView(): void {
                     (w) => `
                     <button class="worker-leaf-card status-${w.status}" type="button" data-room-session="${esc(w.sessionId)}" data-room-ws="${esc(w.worktreeId)}">
                       <div class="card-head">
-                        <span class="card-title" style="font-size:12px;">${esc(w.title)}</span>
+                        <span class="card-title" style="font-size:12px;">${esc(localizeSentinelText(w.title) || w.title)}</span>
                         <span class="badge ${w.status === 'waiting' ? 'badge-warning' : w.status === 'working' ? 'badge-accent' : 'badge-neutral'}">${esc(roomStatusLabel(w.status))}</span>
                       </div>
                       <div class="card-meta">
-                        <span class="card-meta-left">${esc(w.project)} / ${esc(w.workspace)} · ${esc(agentLabel(w.agent))}</span>
+                        <span class="card-meta-left">${esc(localizeSentinelText(w.project))} / ${esc(localizeSentinelText(w.workspace))} · ${esc(agentLabel(w.agent))}</span>
                         <span class="card-time">${w.status === 'working' && w.sinceAt ? esc(formatDuration(w.sinceAt)) : esc(formatRelativeTime(w.updatedAt))}</span>
                       </div>
                     </button>`
@@ -261,16 +302,16 @@ function renderCommandRoomView(): void {
                   </span>
                   <div style="min-width:0;">
                     <div class="card-title">${esc(bot.displayName)}</div>
-                    <div class="card-time">${esc(agentLabel(bot.agent))} · ${bot.chatCount} 个对话</div>
+                    <div class="card-time">${esc(agentLabel(bot.agent))} · ${esc(t('hub.room.botChats', { count: bot.chatCount }))}</div>
                   </div>
                 </div>
                 <span class="badge ${statusCls}">${esc(roomStatusLabel(bot.status))}</span>
               </div>
               ${
                 bot.waitingCount > 0
-                  ? `<div class="badge badge-warning" style="align-self:flex-start;"><i class="dot"></i>${bot.waitingCount} 项待你拍板 →</div>`
+                  ? `<div class="badge badge-warning" style="align-self:flex-start;"><i class="dot"></i>${esc(t('hub.room.botWaiting', { count: bot.waitingCount }))}</div>`
                   : bot.workingCount > 0
-                    ? `<div class="badge badge-accent" style="align-self:flex-start;"><i class="dot"></i>${bot.workingCount} 个任务推进中</div>`
+                    ? `<div class="badge badge-accent" style="align-self:flex-start;"><i class="dot"></i>${esc(t('hub.room.botWorking', { count: bot.workingCount }))}</div>`
                     : ''
               }
               ${bot.latestSummary ? `<div class="preview-text clamp">${esc(bot.latestSummary)}</div>` : ''}
@@ -285,8 +326,8 @@ function renderCommandRoomView(): void {
         ? `
           <div class="summary-section-card" style="margin-top:6px;">
             <div class="summary-section-head">
-              <span class="summary-section-title">独立工作区会话（${visibleStandalone.length}）</span>
-              <span class="card-time">你在代码仓直接发起的对话与终端</span>
+              <span class="summary-section-title">${esc(t('hub.room.standaloneTitle', { count: visibleStandalone.length }))}</span>
+              <span class="card-time">${esc(t('hub.room.standaloneDesc'))}</span>
             </div>
             <div class="room-bots-grid">
               ${visibleStandalone
@@ -295,11 +336,11 @@ function renderCommandRoomView(): void {
                   (w) => `
                   <button class="worker-leaf-card status-${w.status}" type="button" data-room-session="${esc(w.sessionId)}" data-room-ws="${esc(w.worktreeId)}">
                     <div class="card-head">
-                      <span class="card-title">${esc(w.title)}</span>
+                      <span class="card-title">${esc(localizeSentinelText(w.title) || w.title)}</span>
                       <span class="badge ${w.status === 'waiting' ? 'badge-warning' : w.status === 'working' ? 'badge-accent' : 'badge-neutral'}">${esc(roomStatusLabel(w.status))}</span>
                     </div>
                     <div class="card-meta">
-                      <span class="card-meta-left">${esc(w.project)} / ${esc(w.workspace)} · ${esc(agentLabel(w.agent))}</span>
+                      <span class="card-meta-left">${esc(localizeSentinelText(w.project))} / ${esc(localizeSentinelText(w.workspace))} · ${esc(agentLabel(w.agent))}</span>
                       <span class="card-time">${w.status === 'working' && w.sinceAt ? esc(formatDuration(w.sinceAt)) : esc(formatRelativeTime(w.updatedAt))}</span>
                     </div>
                   </button>`
@@ -312,17 +353,17 @@ function renderCommandRoomView(): void {
     hubRoomBodyEl.innerHTML = `
       <div class="room-owner-wrap">
         <div class="room-owner-pill">
-          <span class="room-owner-avatar">你</span>
-          <span class="room-owner-name">指挥中心 · Owner</span>
-          ${t.waiting > 0 ? `<span class="badge badge-warning"><i class="dot"></i>${t.waiting} 待拍板</span>` : ''}
-          ${t.working > 0 ? `<span class="badge badge-accent"><i class="dot"></i>${t.working} 执行中</span>` : '<span class="badge badge-success">全部就绪</span>'}
+          <span class="room-owner-avatar">${esc(t('hub.room.ownerAvatar'))}</span>
+          <span class="room-owner-name">${esc(t('hub.room.ownerName'))}</span>
+          ${tot.waiting > 0 ? `<span class="badge badge-warning"><i class="dot"></i>${esc(t('hub.room.ownerWaiting', { count: tot.waiting }))}</span>` : ''}
+          ${tot.working > 0 ? `<span class="badge badge-accent"><i class="dot"></i>${esc(t('hub.room.ownerWorking', { count: tot.working }))}</span>` : `<span class="badge badge-success">${esc(t('hub.room.ownerReady'))}</span>`}
         </div>
         ${visibleBots.length > 0 ? '<div class="room-trunk-line"></div><div class="room-branch-bar"></div>' : ''}
       </div>
       ${
         visibleBots.length > 0
           ? `<div class="room-bots-grid">${botsHtml}</div>`
-          : `<div class="empty-state"><div class="empty-title">当前筛选下无匹配 Bot</div></div>`
+          : `<div class="empty-state"><div class="empty-title">${esc(t('hub.room.emptyBots'))}</div></div>`
       }
       ${standaloneHtml}`
     return
@@ -365,7 +406,7 @@ function renderCommandRoomView(): void {
                 })
                 .join('')}
             </div>`
-          : `<div class="card-time" style="padding:4px 0;">工位空置，全部在休息区待命</div>`
+          : `<div class="card-time" style="padding:4px 0;">${esc(t('hub.room.officeEmptyDesks'))}</div>`
 
       const loungeHtml =
         lounge.length > 0
@@ -400,8 +441,8 @@ function renderCommandRoomView(): void {
               <span class="office-room-name">${esc(room.name)}</span>
             </div>
             <div class="card-tags">
-              ${room.waitingCount > 0 ? `<span class="badge badge-warning">${room.waitingCount} 待拍板</span>` : ''}
-              ${room.workingCount > 0 ? `<span class="badge badge-accent">${room.workingCount} 执行中</span>` : ''}
+              ${room.waitingCount > 0 ? `<span class="badge badge-warning">${esc(t('hub.room.officeWaiting', { count: room.waitingCount }))}</span>` : ''}
+              ${room.workingCount > 0 ? `<span class="badge badge-accent">${esc(t('hub.room.officeWorking', { count: room.workingCount }))}</span>` : ''}
               <span class="badge badge-neutral">${room.totalCount}</span>
             </div>
           </div>
@@ -415,7 +456,7 @@ function renderCommandRoomView(): void {
   hubRoomBodyEl.innerHTML =
     roomsHtml
       ? `<div class="office-grid">${roomsHtml}</div>`
-      : `<div class="empty-state"><div class="empty-title">当前筛选下无匹配房间或工位</div></div>`
+      : `<div class="empty-state"><div class="empty-title">${esc(t('hub.room.officeEmptyRooms'))}</div></div>`
 }
 
 // --- Worklog View ---
@@ -433,15 +474,15 @@ function collectSpanDates(anchorDate: string, daysCount: number): string[] {
 function syncWorklogFilters(): void {
   if (!worklog) return
   const projHtml = [
-    `<option value="__all__">全部项目</option>`,
-    ...worklog.projects.map((p) => `<option value="${esc(p)}">${esc(p)}</option>`)
+    `<option value="__all__">${esc(t('hub.worklog.allProjects'))}</option>`,
+    ...worklog.projects.map((p) => `<option value="${esc(p)}">${esc(localizeSentinelText(p) || p)}</option>`)
   ].join('')
   if (wlProjectSel.innerHTML !== projHtml) wlProjectSel.innerHTML = projHtml
   if (projectFilter !== '__all__' && !worklog.projects.includes(projectFilter)) projectFilter = '__all__'
   wlProjectSel.value = projectFilter
 
   const agentHtml = [
-    `<option value="__all__">全部 Agent</option>`,
+    `<option value="__all__">${esc(t('hub.worklog.allAgents'))}</option>`,
     ...worklog.agents.map((a) => `<option value="${esc(a)}">${esc(agentLabel(a))}</option>`)
   ].join('')
   if (wlAgentSel.innerHTML !== agentHtml) wlAgentSel.innerHTML = agentHtml
@@ -456,7 +497,7 @@ function renderWorklogView(): void {
 
   if (!worklog) {
     weekStripEl.innerHTML = ''
-    hubWorklogBodyEl.innerHTML = `<div class="empty-state"><div class="empty-title">正在汇总近 14 天工作记录…</div></div>`
+    hubWorklogBodyEl.innerHTML = `<div class="empty-state"><div class="empty-title">${esc(t('hub.worklog.loading'))}</div></div>`
     return
   }
 
@@ -473,7 +514,7 @@ function renderWorklogView(): void {
         <button class="week-day${isActive ? ' active' : ''}" type="button" data-select-date="${esc(d.date)}">
           <div class="week-day-top">
             <span>${esc(top)}</span>
-            <span>${d.count} 条</span>
+            <span>${esc(t('panel.worklog.countItems', { count: d.count }))}</span>
           </div>
           <div class="week-day-num">${esc(num)}</div>
           <div class="week-day-bar"><i style="width:${d.count > 0 ? Math.max(12, pct) : 0}%"></i></div>
@@ -496,8 +537,8 @@ function renderWorklogView(): void {
   if (filtered.length === 0) {
     hubWorklogBodyEl.innerHTML = `
       <div class="empty-state">
-        <div class="empty-title">该筛选范围内暂无工作日志</div>
-        <div class="empty-desc">尝试切换上方日历日期、放宽至「近 7 天」，或继续在 Orca 中使用 Agent 协作，系统会自动归档。</div>
+        <div class="empty-title">${esc(t('hub.worklog.emptyTitle'))}</div>
+        <div class="empty-desc">${esc(t('hub.worklog.emptyDesc'))}</div>
       </div>`
     return
   }
@@ -516,14 +557,14 @@ function renderWorklogView(): void {
         .map((e) => {
           const kindBadge =
             e.kind === 'decision'
-              ? `<span class="badge badge-danger">拍板决策</span>`
+              ? `<span class="badge badge-danger">${esc(t('hub.worklog.kindDecision'))}</span>`
               : e.kind === 'todo'
-                ? `<span class="badge badge-success">待办完成</span>`
+                ? `<span class="badge badge-success">${esc(t('hub.worklog.kindTodo'))}</span>`
                 : `<span class="badge badge-accent">${esc(agentLabel(e.agent))}</span>`
 
           const metaParts: string[] = []
-          if (e.branch) metaParts.push(`分支 ${e.branch}`)
-          if (e.messageCount) metaParts.push(`${e.messageCount} 轮消息`)
+          if (e.branch) metaParts.push(t('hub.worklog.branch', { branch: e.branch }))
+          if (e.messageCount) metaParts.push(t('hub.worklog.messages', { count: e.messageCount }))
           if (e.totalTokens) metaParts.push(`${Math.round(e.totalTokens / 1000)}k tokens`)
 
           const commitsHtml = (e.commits || [])
@@ -536,13 +577,14 @@ function renderWorklogView(): void {
           const autoExpand = agentFilter !== '__all__' && e.agent !== agentFilter && children.some((c) => c.agent === agentFilter)
           const subExpanded = autoExpand || expandedWlChildrenIds.has(e.id)
           const subAgents = [...new Set(children.map((c) => agentLabel(c.agent)))].slice(0, 3).join(' / ')
+          const subAgentsPart = subAgents ? (getLocale() === 'zh' ? `（${subAgents}）` : ` (${subAgents})`) : ''
           const subBlockHtml =
             children.length > 0
               ? `
                 <div class="wl-sub-block">
                   <button class="wl-sub-toggle" type="button" data-wl-toggle-children="${esc(e.id)}">
-                    <span>↳ 含 ${children.length} 条子任务执行${subAgents ? `（${esc(subAgents)}）` : ''}</span>
-                    <span>${subExpanded ? '收起 ▴' : '展开 ▾'}</span>
+                    <span>${esc(t('hub.worklog.subtasksSummary', { count: children.length, agents: subAgentsPart }))}</span>
+                    <span>${esc(subExpanded ? t('panel.worklog.collapse') : t('panel.worklog.expand'))}</span>
                   </button>
                   ${
                     subExpanded
@@ -551,8 +593,8 @@ function renderWorklogView(): void {
                             .map((ch, idx) => {
                               const glyph = idx === children.length - 1 ? '└' : '├'
                               const chMeta: string[] = [formatClock(ch.at), agentLabel(ch.agent)]
-                              if (ch.branch && ch.branch !== 'HEAD') chMeta.push(`分支 ${ch.branch}`)
-                              if (ch.messageCount) chMeta.push(`${ch.messageCount} 轮`)
+                              if (ch.branch && ch.branch !== 'HEAD') chMeta.push(t('hub.worklog.branch', { branch: ch.branch }))
+                              if (ch.messageCount) chMeta.push(t('hub.worklog.messagesShort', { count: ch.messageCount }))
                               if (ch.totalTokens) chMeta.push(`${Math.round(ch.totalTokens / 1000)}k tokens`)
                               return `
                                 <div class="wl-sub-item">
@@ -560,7 +602,7 @@ function renderWorklogView(): void {
                                   <div class="wl-sub-body">
                                     <div class="wl-sub-head">
                                       <span>${esc(chMeta.join(' · '))}</span>
-                                      <button class="btn btn-xs btn-ghost" style="height:20px;padding:0 6px;" type="button" data-wl-open="${esc(ch.id)}">打开会话</button>
+                                      <button class="btn btn-xs btn-ghost" style="height:20px;padding:0 6px;" type="button" data-wl-open="${esc(ch.id)}">${esc(t('hub.worklog.openChild'))}</button>
                                     </div>
                                     <div class="wl-sub-title">${esc(ch.title)}</div>
                                   </div>
@@ -585,9 +627,9 @@ function renderWorklogView(): void {
                       <span class="proj-pill">${esc(formatWorklogOrigin(e))}</span>
                       ${kindBadge}
                     </div>
-                    <button class="btn btn-xs" type="button" data-wl-open="${esc(e.id)}">打开 / 恢复会话</button>
+                    <button class="btn btn-xs" type="button" data-wl-open="${esc(e.id)}">${esc(t('hub.worklog.openResume'))}</button>
                   </div>
-                  <div class="card-title wrap" style="font-size:13.5px;">${esc(stripLegacyTitlePrefix(e.title) || e.title)}</div>
+                  <div class="card-title wrap" style="font-size:13.5px;">${esc(localizeSentinelText(stripLegacyTitlePrefix(e.title) || e.title))}</div>
                   ${e.summary ? `<div class="preview-text">${esc(e.summary)}</div>` : ''}
                   ${commitsHtml}
                   ${metaParts.length > 0 ? `<div class="card-time">${esc(metaParts.join(' · '))}</div>` : ''}
@@ -602,7 +644,7 @@ function renderWorklogView(): void {
         <div class="day-section">
           <div class="day-section-head">
             <span class="day-section-title">${esc(formatDayHeading(date))}</span>
-            <span class="card-time">${list.length} 条记录 · 涉及 ${uniqueProjects.length} 个项目</span>
+            <span class="card-time">${esc(t('hub.worklog.dayMeta', { count: list.length, projects: uniqueProjects.length }))}</span>
           </div>
           <div class="timeline-list">${rowsHtml}</div>
         </div>`
@@ -614,7 +656,7 @@ function renderWorklogView(): void {
 function syncTodoSelects(): void {
   if (!todos) return
   const wsHtml = [
-    `<option value="">不限工作区</option>`,
+    `<option value="">${esc(t('hub.todo.anyWorkspace'))}</option>`,
     ...todos.workspaces.map((w) => `<option value="${esc(w.id)}">${esc(w.project)} / ${esc(w.name)}</option>`)
   ].join('')
   if (todoWorkspaceSel.innerHTML !== wsHtml) {
@@ -625,7 +667,7 @@ function syncTodoSelects(): void {
 
   const projects = [...new Set(todos.items.map((i) => i.project).filter((p): p is string => Boolean(p)))].sort()
   const projHtml = [
-    `<option value="__all__">全部项目</option>`,
+    `<option value="__all__">${esc(t('hub.worklog.allProjects'))}</option>`,
     ...projects.map((p) => `<option value="${esc(p)}">${esc(p)}</option>`)
   ].join('')
   if (todoProjectSel.innerHTML !== projHtml) todoProjectSel.innerHTML = projHtml
@@ -652,7 +694,7 @@ function renderKanbanCard(item: TodoItem, snap: TodoSnapshot): string {
         <select class="select-input" style="width:100%;flex:none;" data-k-ws="${esc(item.id)}">
           ${
             wsList.length === 0
-              ? '<option value="">无可用工作区</option>'
+              ? `<option value="">${esc(t('panel.todo.noWorkspaces'))}</option>`
               : wsList
                   .map(
                     (w) =>
@@ -671,7 +713,7 @@ function renderKanbanCard(item: TodoItem, snap: TodoSnapshot): string {
               .join('')}
           </select>
           <button class="btn btn-xs btn-solid-accent" type="button" data-k-action="dispatch-run" data-id="${esc(item.id)}" ${busy ? 'disabled' : ''}>
-            ${busy ? '派发中…' : '启动 Agent'}
+            ${esc(busy ? t('panel.todo.dispatching') : t('hub.todo.launchAgent'))}
           </button>
         </div>
       </div>`
@@ -679,10 +721,10 @@ function renderKanbanCard(item: TodoItem, snap: TodoSnapshot): string {
 
   const isHigh = item.priority === 'high'
   const prioBadge = isHigh
-    ? `<button class="badge badge-danger" type="button" data-k-action="cycle-prio" data-id="${esc(item.id)}" data-priority="medium" title="点击取消高优"><i class="dot"></i>高优</button>`
+    ? `<button class="badge badge-danger" type="button" data-k-action="cycle-prio" data-id="${esc(item.id)}" data-priority="medium" title="${esc(t('panel.todo.prioHighClearTitle'))}"><i class="dot"></i>${esc(todoPriorityLabel('high'))}</button>`
     : item.priority === 'low'
-      ? `<button class="badge badge-neutral" type="button" data-k-action="cycle-prio" data-id="${esc(item.id)}" data-priority="high" title="点击标为高优">低优</button>`
-      : `<button class="icon-btn" style="width:20px;height:20px;" type="button" data-k-action="cycle-prio" data-id="${esc(item.id)}" data-priority="high" title="标为高优" aria-label="标为高优"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m8 2.4 1.7 3.4 3.8.5-2.75 2.7.65 3.8L8 11l-3.4 1.8.65-3.8L2.5 6.3l3.8-.5z" /></svg></button>`
+      ? `<button class="badge badge-neutral" type="button" data-k-action="cycle-prio" data-id="${esc(item.id)}" data-priority="high" title="${esc(t('panel.todo.prioHighSetTitle'))}">${esc(todoPriorityLabel('low'))}</button>`
+      : `<button class="icon-btn" style="width:20px;height:20px;" type="button" data-k-action="cycle-prio" data-id="${esc(item.id)}" data-priority="high" title="${esc(t('panel.todo.prioHighSetTitle'))}" aria-label="${esc(t('panel.todo.prioHighSetTitle'))}"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m8 2.4 1.7 3.4 3.8.5-2.75 2.7.65 3.8L8 11l-3.4 1.8.65-3.8L2.5 6.3l3.8-.5z" /></svg></button>`
 
   const locLabel = [item.project, item.workspaceName].filter(Boolean).join(' / ')
   const createdLabel = formatTodoDate(item.createdAt)
@@ -696,30 +738,30 @@ function renderKanbanCard(item: TodoItem, snap: TodoSnapshot): string {
       </div>
       ${item.notes ? `<div class="preview-text clamp">${esc(compactSnippet(item.notes, 110))}</div>` : ''}
       <div class="card-meta">
-        <span class="card-meta-left">${esc(locLabel || '未绑定工作区')}${item.linkedAgent ? ` · ${esc(agentLabel(item.linkedAgent))}` : ''}</span>
-        ${createdLabel ? `<span class="card-time" title="添加于 ${esc(createdFull)}">${esc(createdLabel)}</span>` : ''}
+        <span class="card-meta-left">${esc(locLabel || t('panel.todo.unbindWorkspace'))}${item.linkedAgent ? ` · ${esc(agentLabel(item.linkedAgent))}` : ''}</span>
+        ${createdLabel ? `<span class="card-time" title="${esc(t('panel.todo.addedAt', { time: createdFull }))}">${esc(createdLabel)}</span>` : ''}
       </div>
       ${dispatchPanel}
       <div class="btn-row" style="justify-content: space-between;">
         <div class="btn-row">
           ${
             prevStatus
-              ? `<button class="btn btn-xs" type="button" data-k-action="move" data-id="${esc(item.id)}" data-status="${prevStatus}" title="移到${todoStatusLabel(prevStatus)}" ${busy ? 'disabled' : ''}>←</button>`
+              ? `<button class="btn btn-xs" type="button" data-k-action="move" data-id="${esc(item.id)}" data-status="${prevStatus}" title="${esc(t('hub.todo.moveToTitle', { status: todoStatusLabel(prevStatus) }))}" ${busy ? 'disabled' : ''}>←</button>`
               : ''
           }
           ${
             nextStatus
-              ? `<button class="btn btn-xs" type="button" data-k-action="move" data-id="${esc(item.id)}" data-status="${nextStatus}" title="移到${todoStatusLabel(nextStatus)}" ${busy ? 'disabled' : ''}>→ ${esc(todoStatusLabel(nextStatus))}</button>`
+              ? `<button class="btn btn-xs" type="button" data-k-action="move" data-id="${esc(item.id)}" data-status="${nextStatus}" title="${esc(t('hub.todo.moveToTitle', { status: todoStatusLabel(nextStatus) }))}" ${busy ? 'disabled' : ''}>→ ${esc(todoStatusLabel(nextStatus))}</button>`
               : ''
           }
         </div>
         <div class="btn-row">
           ${
             item.status !== 'done'
-              ? `<button class="btn btn-xs" type="button" data-k-action="dispatch-toggle" data-id="${esc(item.id)}" ${busy ? 'disabled' : ''}>${showDispatch ? '收起' : '派 Agent'}</button>`
+              ? `<button class="btn btn-xs" type="button" data-k-action="dispatch-toggle" data-id="${esc(item.id)}" ${busy ? 'disabled' : ''}>${esc(showDispatch ? t('hub.todo.collapseShort') : t('hub.todo.dispatchShort'))}</button>`
               : ''
           }
-          <button class="icon-btn" type="button" data-k-action="delete" data-id="${esc(item.id)}" title="删除" aria-label="删除">
+          <button class="icon-btn" type="button" data-k-action="delete" data-id="${esc(item.id)}" title="${esc(t('common.delete'))}" aria-label="${esc(t('common.delete'))}">
             <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5" /></svg>
           </button>
         </div>
@@ -729,7 +771,7 @@ function renderKanbanCard(item: TodoItem, snap: TodoSnapshot): string {
 
 function renderTodoKanban(): void {
   if (!todos) {
-    kanbanGridEl.innerHTML = `<div class="empty-state"><div class="empty-title">正在加载待办看板…</div></div>`
+    kanbanGridEl.innerHTML = `<div class="empty-state"><div class="empty-title">${esc(t('hub.todo.loading'))}</div></div>`
     return
   }
 
@@ -745,7 +787,11 @@ function renderTodoKanban(): void {
       .includes(q)
   })
 
-  todoSummaryEl.textContent = `共 ${filtered.length} 条待办（执行中 ${filtered.filter((i) => i.status === 'doing').length}，已完成 ${filtered.filter((i) => i.status === 'done').length}）`
+  todoSummaryEl.textContent = t('hub.todo.summary', {
+    total: filtered.length,
+    doing: filtered.filter((i) => i.status === 'doing').length,
+    done: filtered.filter((i) => i.status === 'done').length
+  })
 
   kanbanGridEl.innerHTML = KANBAN_COLS.map((status) => {
     const colItems = filtered.filter((i) => i.status === status)
@@ -757,7 +803,7 @@ function renderTodoKanban(): void {
         </div>
         ${
           colItems.length === 0
-            ? `<div class="card-time" style="padding:12px 4px;text-align:center;">空</div>`
+            ? `<div class="card-time" style="padding:12px 4px;text-align:center;">${esc(t('common.empty'))}</div>`
             : colItems.map((it) => renderKanbanCard(it, todos!)).join('')
         }
       </div>`
@@ -773,8 +819,8 @@ function syncSummaryFilters(): void {
 
   const projects = worklog?.projects || []
   const projHtml = [
-    `<option value="__all__">全部项目</option>`,
-    ...projects.map((p) => `<option value="${esc(p)}">${esc(p)}</option>`)
+    `<option value="__all__">${esc(t('hub.worklog.allProjects'))}</option>`,
+    ...projects.map((p) => `<option value="${esc(p)}">${esc(localizeSentinelText(p) || p)}</option>`)
   ].join('')
   if (sumProjectSel.innerHTML !== projHtml) sumProjectSel.innerHTML = projHtml
   if (summaryProject !== '__all__' && !projects.includes(summaryProject)) summaryProject = '__all__'
@@ -795,7 +841,7 @@ async function loadSummaryReport(): Promise<void> {
   try {
     summaryReport = await orca.plugin.request('worklog.summarize', buildSummaryRequestInput())
   } catch (err) {
-    pushToast(`生成总结失败：${(err as Error).message}`, 'danger')
+    pushToast(t('hub.summary.generateFailed', { error: (err as Error).message }), 'danger')
   } finally {
     summaryLoading = false
     if (activeView === 'summary') renderSummaryView()
@@ -805,17 +851,17 @@ async function loadSummaryReport(): Promise<void> {
 function renderSummaryView(): void {
   syncSummaryFilters()
   if (summaryLoading && !summaryReport) {
-    hubSummaryBodyEl.innerHTML = `<div class="empty-state"><div class="empty-title">正在生成【${esc(summaryRange)}】工作总结…</div></div>`
+    hubSummaryBodyEl.innerHTML = `<div class="empty-state"><div class="empty-title">${esc(t('hub.summary.loading', { range: summaryRange }))}</div></div>`
     return
   }
   if (!summaryReport) {
-    hubSummaryBodyEl.innerHTML = `<div class="empty-state"><div class="empty-title">暂无总结数据</div></div>`
+    hubSummaryBodyEl.innerHTML = `<div class="empty-state"><div class="empty-title">${esc(t('hub.summary.empty'))}</div></div>`
     return
   }
 
   const r = summaryReport
   const maxNodeCount = Math.max(1, ...r.statechart.nodes.map((n) => n.count))
-  const arrowLabels = ['派发执行', '拍板放行', '验收闭环']
+  const arrowLabels = [t('hub.summary.arrowDispatch'), t('hub.summary.arrowApprove'), t('hub.summary.arrowClose')]
 
   const flowHtml = r.statechart.nodes
     .map((node, idx) => {
@@ -825,7 +871,7 @@ function renderSummaryView(): void {
         <button class="sc-node tone-${node.tone}${isSelected ? ' active' : ''}" type="button" data-sc-node="${node.id}">
           <div class="sc-node-top">
             <span>${esc(node.label)}</span>
-            <span>${isSelected ? '已筛选' : ''}</span>
+            <span>${isSelected ? esc(t('hub.summary.filtered')) : ''}</span>
           </div>
           <div class="sc-node-num">${node.count}</div>
           <div class="sc-node-sub">${esc(node.subLabel)}</div>
@@ -851,13 +897,13 @@ function renderSummaryView(): void {
   const projectChipsHtml =
     r.byProject.length > 0
       ? `<div class="proj-chip-row">
-          <button class="proj-chip${summaryProject === '__all__' ? ' active' : ''}" type="button" data-sum-proj="__all__">全部 (${r.totals.entries})</button>
+          <button class="proj-chip${summaryProject === '__all__' ? ' active' : ''}" type="button" data-sum-proj="__all__">${esc(t('hub.summary.allProjectsChip', { count: r.totals.entries }))}</button>
           ${r.byProject
             .map(
               (p) => `
                 <button class="proj-chip${summaryProject === p.project ? ' active' : ''}" type="button" data-sum-proj="${esc(p.project)}">
                   <i class="proj-dot" style="background:${projectColorVar(p.project)}"></i>
-                  <span>${esc(p.project)}</span>
+                  <span>${esc(localizeSentinelText(p.project) || p.project)}</span>
                   <span>${p.done}/${p.total}</span>
                 </button>`
             )
@@ -867,7 +913,7 @@ function renderSummaryView(): void {
 
   const tableRowsHtml =
     visibleRows.length === 0
-      ? `<tr><td colspan="6" style="text-align:center;color:var(--text-3);padding:24px;">该筛选条件下暂无事项记录</td></tr>`
+      ? `<tr><td colspan="6" style="text-align:center;color:var(--text-3);padding:24px;">${esc(t('hub.summary.emptyRows'))}</td></tr>`
       : visibleRows
           .map((row) => {
             const statusClass =
@@ -877,8 +923,8 @@ function renderSummaryView(): void {
                   ? 'badge-accent'
                   : 'badge-success'
             const statParts: string[] = [formatClock(row.at)]
-            if (row.commitCount > 0) statParts.push(`${row.commitCount} 提交`)
-            if (row.messageCount > 0) statParts.push(`${row.messageCount} 轮`)
+            if (row.commitCount > 0) statParts.push(t('hub.summary.commitsShort', { count: row.commitCount }))
+            if (row.messageCount > 0) statParts.push(t('hub.worklog.messagesShort', { count: row.messageCount }))
             if (row.totalTokens > 0) statParts.push(`${Math.round(row.totalTokens / 1000)}k tok`)
             return `
               <tr>
@@ -890,16 +936,16 @@ function renderSummaryView(): void {
                 </td>
                 <td style="white-space:nowrap;"><span class="badge ${statusClass}">${esc(row.statusLabel)}</span></td>
                 <td style="min-width:240px;">
-                  <div class="tbl-title">${esc(stripLegacyTitlePrefix(row.title) || row.title)}</div>
+                  <div class="tbl-title">${esc(localizeSentinelText(stripLegacyTitlePrefix(row.title) || row.title))}</div>
                   <div class="tbl-summary">${esc(row.summary)}</div>
                 </td>
                 <td style="white-space:nowrap;">
                   <span>${esc(agentLabel(row.agent))}</span>
-                  ${row.subtaskCount > 0 ? `<span class="badge badge-neutral" style="margin-left:4px;">+${row.subtaskCount} 子任务</span>` : ''}
+                  ${row.subtaskCount > 0 ? `<span class="badge badge-neutral" style="margin-left:4px;">${esc(t('hub.summary.subtaskBadge', { count: row.subtaskCount }))}</span>` : ''}
                 </td>
                 <td style="white-space:nowrap;color:var(--text-2);font-family:var(--mono);font-size:11px;">${esc(statParts.join(' · '))}</td>
                 <td style="white-space:nowrap;text-align:right;">
-                  <button class="btn btn-xs" type="button" data-wl-open="${esc(row.entryId)}">打开</button>
+                  <button class="btn btn-xs" type="button" data-wl-open="${esc(row.entryId)}">${esc(t('common.open'))}</button>
                 </td>
               </tr>`
           })
@@ -908,38 +954,38 @@ function renderSummaryView(): void {
   hubSummaryBodyEl.innerHTML = `
     <div class="kpi-grid">
       <div class="kpi-card">
-        <span class="kpi-label">${esc(r.rangeLabel)} · 主任务</span>
+        <span class="kpi-label">${esc(t('hub.summary.kpiMainTasks', { range: r.rangeLabel }))}</span>
         <span class="kpi-val">${r.totals.entries}</span>
-        <span class="kpi-sub">涉及 ${r.totals.projects} 个项目</span>
+        <span class="kpi-sub">${esc(t('hub.summary.kpiProjects', { count: r.totals.projects }))}</span>
       </div>
       <div class="kpi-card">
-        <span class="kpi-label">协同子任务</span>
+        <span class="kpi-label">${esc(t('hub.summary.kpiSubtasks'))}</span>
         <span class="kpi-val">${r.totals.subtasks}</span>
-        <span class="kpi-sub">自动归属至母任务卡片</span>
+        <span class="kpi-sub">${esc(t('hub.summary.kpiSubtasksSub'))}</span>
       </div>
       <div class="kpi-card">
-        <span class="kpi-label">拍板与待办闭环</span>
+        <span class="kpi-label">${esc(t('hub.summary.kpiClosed'))}</span>
         <span class="kpi-val">${r.totals.decisions + r.totals.todosDone}</span>
-        <span class="kpi-sub">${r.totals.decisions} 次拍板 · ${r.totals.todosDone} 条待办完成</span>
+        <span class="kpi-sub">${esc(t('hub.summary.kpiClosedSub', { decisions: r.totals.decisions, todos: r.totals.todosDone }))}</span>
       </div>
       <div class="kpi-card">
-        <span class="kpi-label">代码提交与消耗</span>
+        <span class="kpi-label">${esc(t('hub.summary.kpiCommits'))}</span>
         <span class="kpi-val">${r.totals.commits}</span>
-        <span class="kpi-sub">${r.totals.totalTokens > 0 ? `约 ${Math.round(r.totals.totalTokens / 1000)}k tokens` : '含 Git 提交记录'}</span>
+        <span class="kpi-sub">${esc(r.totals.totalTokens > 0 ? t('hub.summary.kpiTokens', { k: Math.round(r.totals.totalTokens / 1000) }) : t('hub.summary.kpiCommitsSub'))}</span>
       </div>
     </div>
 
     <div class="summary-section-card">
       <div class="summary-section-head">
-        <span class="summary-section-title">状态流转图 (Statechart)</span>
+        <span class="summary-section-title">${esc(t('hub.summary.statechartTitle'))}</span>
         <div class="btn-row">
           ${
             summaryStateFilter
-              ? `<button class="btn btn-xs" type="button" data-sc-clear="1">清除状态筛选</button>`
-              : `<span class="card-time">点击状态节点可联动筛选下方表格</span>`
+              ? `<button class="btn btn-xs" type="button" data-sc-clear="1">${esc(t('hub.summary.clearStateFilter'))}</button>`
+              : `<span class="card-time">${esc(t('hub.summary.statechartHint'))}</span>`
           }
           <button class="btn btn-xs btn-ghost" type="button" data-sc-mermaid-toggle="1">
-            ${showMermaidSource ? '收起 Mermaid 源码' : '查看 Mermaid 源码'}
+            ${esc(showMermaidSource ? t('hub.summary.hideMermaid') : t('hub.summary.showMermaid'))}
           </button>
         </div>
       </div>
@@ -949,19 +995,19 @@ function renderSummaryView(): void {
 
     <div class="summary-section-card">
       <div class="summary-section-head">
-        <span class="summary-section-title">工作产出汇总表（${visibleRows.length} 项）</span>
+        <span class="summary-section-title">${esc(t('hub.summary.tableTitle', { count: visibleRows.length }))}</span>
         ${projectChipsHtml}
       </div>
       <div class="table-wrap">
         <table class="summary-table">
           <thead>
             <tr>
-              <th>项目</th>
-              <th>状态</th>
-              <th>核心事项与进展</th>
-              <th>Agent / 子任务</th>
-              <th>时间 / 产出</th>
-              <th style="text-align:right;">操作</th>
+              <th>${esc(t('hub.summary.col.project'))}</th>
+              <th>${esc(t('hub.summary.col.status'))}</th>
+              <th>${esc(t('hub.summary.col.item'))}</th>
+              <th>${esc(t('hub.summary.col.agent'))}</th>
+              <th>${esc(t('hub.summary.col.output'))}</th>
+              <th style="text-align:right;">${esc(t('hub.summary.col.action'))}</th>
             </tr>
           </thead>
           <tbody>${tableRowsHtml}</tbody>
@@ -1022,8 +1068,15 @@ hubRoomBodyEl.addEventListener('click', async (ev) => {
     ...(target.dataset.roomWs ? { workspaceId: target.dataset.roomWs } : {})
   }
   const res = await orca.plugin.request('room.openTarget', payload)
-  if (!res.ok) pushToast(res.message || '打开窗口失败', 'danger')
+  if (!res.ok) pushToast(res.message || t('hub.room.openWindowFailed'), 'danger')
   else if (res.message) pushToast(res.message, 'success', 2000)
+})
+
+hubLangBtn?.addEventListener('click', () => {
+  const next = toggleLocale()
+  applyLocale(next, true)
+  void orca.storage.set(LANGUAGE_STORAGE_KEY, next).catch(() => undefined)
+  void orca.plugin.request('settings.setLanguage', { language: next }).catch(() => undefined)
 })
 
 hubGoSummaryBtn.addEventListener('click', () => {
@@ -1072,7 +1125,7 @@ sumProjectSel.addEventListener('change', () => {
 sumCopyMdBtn.addEventListener('click', async () => {
   if (!summaryReport) return
   const ok = await copyTextToClipboard(summaryReport.markdown)
-  pushToast(ok ? '已复制含表格与 Mermaid 状态图的总结报告' : '复制失败，请检查剪贴板权限', ok ? 'success' : 'warning')
+  pushToast(ok ? t('hub.summary.copiedMd') : t('common.copyFailedClipboard'), ok ? 'success' : 'warning')
 })
 
 sumAiLaunchBtn.addEventListener('click', async () => {
@@ -1082,7 +1135,11 @@ sumAiLaunchBtn.addEventListener('click', async () => {
       ...buildSummaryRequestInput(),
       agent: sumAgentSel.value || 'antigravity'
     })
-    pushToast(res.message || (res.ok ? '已启动本机 Agent 生成深度总结' : '启动失败'), res.ok ? 'success' : 'danger', 4500)
+    pushToast(
+      res.message || (res.ok ? t('hub.summary.aiLaunched') : t('hub.summary.aiLaunchFailed')),
+      res.ok ? 'success' : 'danger',
+      4500
+    )
   } finally {
     sumAiLaunchBtn.disabled = false
   }
@@ -1114,7 +1171,7 @@ hubSummaryBodyEl.addEventListener('click', async (ev) => {
   }
   if (el.dataset.wlOpen) {
     const res = await orca.plugin.request('worklog.openSession', { entryId: el.dataset.wlOpen })
-    if (!res.ok) pushToast(res.message || '打开会话失败', 'danger')
+    if (!res.ok) pushToast(res.message || t('toast.openSessionFailed'), 'danger')
     else if (res.message) pushToast(res.message, 'success', 2200)
   }
 })
@@ -1122,7 +1179,7 @@ hubSummaryBodyEl.addEventListener('click', async (ev) => {
 hubRefreshBtn.addEventListener('click', async () => {
   hubRefreshBtn.disabled = true
   try {
-    const [b, r, w, t] = await Promise.all([
+    const [b, r, w, td] = await Promise.all([
       orca.plugin.request('board.get', { refresh: false }),
       orca.plugin.request('room.get', { refresh: activeView === 'room' }),
       orca.plugin.request('worklog.get', { days: 14, refresh: true }),
@@ -1131,12 +1188,12 @@ hubRefreshBtn.addEventListener('click', async () => {
     board = b
     roomSnap = r
     worklog = w
-    todos = t
+    todos = td
     if (activeView === 'summary') await loadSummaryReport()
     renderActive()
-    pushToast('已刷新全部数据', 'success', 1800)
+    pushToast(t('hub.refreshedAll'), 'success', 1800)
   } catch (err) {
-    pushToast((err as Error).message || '刷新失败', 'danger')
+    pushToast((err as Error).message || t('common.refreshFailed'), 'danger')
   } finally {
     hubRefreshBtn.disabled = false
   }
@@ -1177,7 +1234,7 @@ hubExportMdBtn.addEventListener('click', async () => {
   })
   if (res.ok) {
     const ok = await copyTextToClipboard(res.markdown)
-    pushToast(ok ? '已复制 Markdown 工作日报到剪贴板' : '复制失败，请检查剪贴板权限', ok ? 'success' : 'warning')
+    pushToast(ok ? t('hub.worklog.copiedMd') : t('common.copyFailedClipboard'), ok ? 'success' : 'warning')
   }
 })
 
@@ -1193,7 +1250,7 @@ hubWorklogBodyEl.addEventListener('click', async (ev) => {
   const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('[data-wl-open]')
   if (!btn?.dataset.wlOpen) return
   const res = await orca.plugin.request('worklog.openSession', { entryId: btn.dataset.wlOpen })
-  if (!res.ok) pushToast(res.message || '打开会话失败', 'danger')
+  if (!res.ok) pushToast(res.message || t('toast.openSessionFailed'), 'danger')
   else if (res.message) pushToast(res.message, 'success', 2200)
 })
 
@@ -1219,9 +1276,9 @@ createTodoForm.addEventListener('submit', async (ev) => {
   if (res.ok) {
     todoTitleInput.value = ''
     todoNotesInput.value = ''
-    pushToast('已创建待办', 'success', 2000)
+    pushToast(t('toast.todoCreated'), 'success', 2000)
   } else {
-    pushToast(res.message || '创建失败', 'danger')
+    pushToast(res.message || t('toast.createFailed'), 'danger')
   }
   renderTodoKanban()
 })
@@ -1268,7 +1325,7 @@ kanbanGridEl.addEventListener('click', async (ev) => {
     try {
       const res = await orca.plugin.request('todo.update', { id, status })
       if (res.snapshot) todos = res.snapshot
-      if (res.ok && status === 'done') pushToast('已完成并自动归档至今日工作日志', 'success')
+      if (res.ok && status === 'done') pushToast(t('hub.todo.doneArchivedToast'), 'success')
     } finally {
       busyIds.delete(id)
       renderTodoKanban()
@@ -1277,18 +1334,18 @@ kanbanGridEl.addEventListener('click', async (ev) => {
     const res = await orca.plugin.request('todo.delete', { id })
     if (res.snapshot) todos = res.snapshot
     renderTodoKanban()
-    if (res.ok) pushToast('已删除待办', 'neutral', 1800)
+    if (res.ok) pushToast(t('toast.todoDeleted'), 'neutral', 1800)
   } else if (action === 'dispatch-toggle') {
     openDispatchId = openDispatchId === id ? null : id
     renderTodoKanban()
   } else if (action === 'dispatch-run') {
     const wsEl = kanbanGridEl.querySelector<HTMLSelectElement>(`[data-k-ws="${CSS.escape(id)}"]`)
     const agEl = kanbanGridEl.querySelector<HTMLSelectElement>(`[data-k-agent="${CSS.escape(id)}"]`)
-    const item = todos.items.find((t) => t.id === id)
+    const item = todos.items.find((tItem) => tItem.id === id)
     const workspaceId = wsEl?.value || item?.workspaceId || todos.workspaces[0]?.id || ''
     const agent = agEl?.value || item?.linkedAgent || todos.agents[0] || 'antigravity'
     if (!workspaceId) {
-      pushToast('请先选择目标工作区', 'warning')
+      pushToast(t('toast.selectWorkspaceFirst'), 'warning')
       return
     }
     busyIds.add(id)
@@ -1298,9 +1355,9 @@ kanbanGridEl.addEventListener('click', async (ev) => {
       if (res.snapshot) todos = res.snapshot
       if (res.ok) {
         openDispatchId = null
-        pushToast(res.message || '已启动 Agent 执行该待办', 'success')
+        pushToast(res.message || t('hub.todo.dispatchedToast'), 'success')
       } else {
-        pushToast(res.message || '派发失败', 'danger')
+        pushToast(res.message || t('toast.dispatchFailed'), 'danger')
       }
     } finally {
       busyIds.delete(id)
@@ -1322,9 +1379,13 @@ function applyTheme(scheme: 'light' | 'dark'): void {
 
 async function boot(): Promise<void> {
   try {
-    const pref = await orca.storage.get(HUB_VIEW_PREF_KEY)
+    const [savedLangRaw, pref, prefRange] = await Promise.all([
+      orca.storage.get(LANGUAGE_STORAGE_KEY).catch(() => null),
+      orca.storage.get(HUB_VIEW_PREF_KEY).catch(() => null),
+      orca.storage.get(HUB_SUMMARY_RANGE_PREF_KEY).catch(() => null)
+    ])
+    applyLocale(normalizeLocale(savedLangRaw), false)
     if (pref === 'room' || pref === 'worklog' || pref === 'summary' || pref === 'todos') activeView = pref
-    const prefRange = await orca.storage.get(HUB_SUMMARY_RANGE_PREF_KEY)
     if (
       prefRange === 'today' ||
       prefRange === '24h' ||
@@ -1336,13 +1397,23 @@ async function boot(): Promise<void> {
       summaryRange = prefRange
     }
   } catch {
-    // Default to worklog.
+    applyLocale('en', false)
   }
 
   orca.on('theme', ({ colorScheme }) => applyTheme(colorScheme))
 
+  orca.plugin.on('language.changed', ({ language }) => {
+    applyLocale(normalizeLocale(language))
+  })
+
   orca.plugin.on('board.changed', (next: BoardSnapshot) => {
     board = next
+    if (next.settings?.language) {
+      const nextLoc = normalizeLocale(next.settings.language)
+      if (nextLoc !== getLocale()) {
+        applyLocale(nextLoc)
+      }
+    }
     updateHeaderStats()
   })
 
@@ -1363,16 +1434,19 @@ async function boot(): Promise<void> {
 
   // Fetch initial data before completing document handshake so the very first frame renders real content.
   try {
-    const [b, r, w, t] = await Promise.all([
+    const [b, r, w, td] = await Promise.all([
       orca.plugin.request('board.get', { refresh: false }),
       orca.plugin.request('room.get', { refresh: false }),
       orca.plugin.request('worklog.get', { days: 14, refresh: true }),
       orca.plugin.request('todo.get', { refresh: false })
     ])
     board = b
+    if (b.settings?.language) {
+      applyLocale(normalizeLocale(b.settings.language), false)
+    }
     roomSnap = r
     worklog = w
-    todos = t
+    todos = td
     const todayCount = w.entries.filter((e) => e.date === selectedDate).length
     if (todayCount === 0 && w.entries.length > 0) {
       spanDays = 7
@@ -1381,7 +1455,7 @@ async function boot(): Promise<void> {
       summaryReport = await orca.plugin.request('worklog.summarize', buildSummaryRequestInput())
     }
   } catch (err) {
-    pushToast(`加载失败：${(err as Error).message}`, 'danger')
+    pushToast(t('hub.loadFailed', { error: (err as Error).message }), 'danger')
   }
 
   renderActive()

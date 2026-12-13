@@ -1,6 +1,7 @@
 // Shared UI helpers for Board Pro HTML frames: XSS escaping, Odometer rolling numbers,
 // time/date formatting, lightweight Markdown rendering, and current-window focus resolution.
 import type { NeedsYouQuestion, ReviewBucket, ReviewCard, TaskStepItem, TodoPriority, TodoStatus } from '../protocol'
+import { getLocale, localizeSentinelText, monthShortLabel, t, weekdayLabel, type Locale } from '../i18n'
 
 export interface FocusContext {
   focusedSessionId?: string | null
@@ -70,21 +71,24 @@ export function resolveCurrentCardId(cards: readonly ReviewCard[], focus: FocusC
   return null
 }
 
-export function agentLabel(agent: string): string {
+export function agentLabel(agent: string, locale: Locale = getLocale()): string {
   const map: Record<string, string> = {
     antigravity: 'Antigravity',
     codex: 'Codex',
     claude: 'Claude',
     opencode: 'OpenCode',
     cursor: 'Cursor',
-    manual: '手动'
+    manual: t('common.manual', undefined, locale)
   }
   return map[(agent || '').toLowerCase()] || agent || 'Agent'
 }
 
-export function cardSourceLabel(card: Pick<ReviewCard, 'isBotChat' | 'botName' | 'workspace'>): string {
+export function cardSourceLabel(
+  card: Pick<ReviewCard, 'isBotChat' | 'botName' | 'workspace'>,
+  locale: Locale = getLocale()
+): string {
   if (card.isBotChat && card.botName) return card.botName
-  return card.workspace
+  return localizeSentinelText(card.workspace, locale) || card.workspace
 }
 
 export function compactSnippet(text: string, maxLen = 84): string {
@@ -101,28 +105,30 @@ export function cleanCardPrompt(prompt: string | undefined): string {
   return stripped
 }
 
-export function formatRelativeTime(ms: number, now = Date.now()): string {
+export function formatRelativeTime(ms: number, now = Date.now(), locale: Locale = getLocale()): string {
   if (!ms || ms <= 0) return ''
   const diffSec = Math.max(0, Math.floor((now - ms) / 1000))
-  if (diffSec < 15) return '刚刚'
-  if (diffSec < 60) return `${diffSec}秒前`
+  if (diffSec < 15) return t('time.justNow', undefined, locale)
+  if (diffSec < 60) return t('time.secondsAgo', { n: diffSec }, locale)
   const min = Math.floor(diffSec / 60)
-  if (min < 60) return `${min}分钟前`
+  if (min < 60) return t('time.minutesAgo', { n: min }, locale)
   const hrs = Math.floor(min / 60)
-  if (hrs < 24) return `${hrs}小时前`
+  if (hrs < 24) return t('time.hoursAgo', { n: hrs }, locale)
   const days = Math.floor(hrs / 24)
-  return `${days}天前`
+  return t('time.daysAgo', { n: days }, locale)
 }
 
-export function formatDuration(sinceMs: number, now = Date.now()): string {
+export function formatDuration(sinceMs: number, now = Date.now(), locale: Locale = getLocale()): string {
   if (!sinceMs || sinceMs <= 0) return ''
   const diffSec = Math.max(0, Math.floor((now - sinceMs) / 1000))
-  if (diffSec < 60) return `${diffSec}秒`
+  if (diffSec < 60) return t('time.durSeconds', { n: diffSec }, locale)
   const min = Math.floor(diffSec / 60)
-  if (min < 60) return `${min}分钟`
+  if (min < 60) return t('time.durMinutes', { n: min }, locale)
   const hrs = Math.floor(min / 60)
   const remMin = min % 60
-  return remMin > 0 ? `${hrs}小时${remMin}分` : `${hrs}小时`
+  return remMin > 0
+    ? t('time.durHoursMinutes', { h: hrs, m: remMin }, locale)
+    : t('time.durHours', { h: hrs }, locale)
 }
 
 export type WorkingDurationTier = 'normal' | 'warm' | 'warn' | 'critical'
@@ -169,14 +175,14 @@ export function formatClock(ms: number): string {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
 
-export function formatTodoDate(ms: number, now = Date.now()): string {
+export function formatTodoDate(ms: number, now = Date.now(), locale: Locale = getLocale()): string {
   if (!ms || ms <= 0) return ''
   const dayStr = formatLocalDayString(ms)
   const today = formatLocalDayString(now)
   const yest = formatLocalDayString(now - 24 * 60 * 60 * 1000)
   const clock = formatClock(ms)
-  if (dayStr === today) return `今天 ${clock}`
-  if (dayStr === yest) return `昨天 ${clock}`
+  if (dayStr === today) return t('time.todayAt', { clock }, locale)
+  if (dayStr === yest) return t('time.yesterdayAt', { clock }, locale)
   const d = new Date(ms)
   const nowDate = new Date(now)
   if (d.getFullYear() === nowDate.getFullYear()) {
@@ -200,20 +206,23 @@ export function stripLegacyTitlePrefix(raw: string): string {
 
 /**
  * Dynamic frontend-only relative date+time prefix for chat titles:
- * Today -> `今天 HH:mm`, Yesterday -> `昨天 HH:mm`, 2 days ago -> `前天 HH:mm`, older -> `M/D HH:mm`.
+ * en: Today -> `Today HH:mm`, Yesterday -> `Yesterday HH:mm`, older -> `M/D HH:mm`.
+ * zh: Today -> `今天 HH:mm`, Yesterday -> `昨天 HH:mm`, 2 days ago -> `前天 HH:mm`, older -> `M/D HH:mm`.
  */
-export function formatDynamicTimePrefix(ms: number, now = Date.now()): string {
+export function formatDynamicTimePrefix(ms: number, now = Date.now(), locale: Locale = getLocale()): string {
   if (!ms || ms <= 0) return ''
   const dayStr = formatLocalDayString(ms)
   const today = formatLocalDayString(now)
   const yest = formatLocalDayString(now - 24 * 60 * 60 * 1000)
   const beforeYest = formatLocalDayString(now - 2 * 24 * 60 * 60 * 1000)
   const clock = formatClock(ms)
-  if (dayStr === today) return `今天 ${clock}`
-  if (dayStr === yest) return `昨天 ${clock}`
-  if (dayStr === beforeYest) return `前天 ${clock}`
+  if (dayStr === today) return t('time.todayAt', { clock }, locale)
+  if (dayStr === yest) return t('time.yesterdayAt', { clock }, locale)
   const d = new Date(ms)
   const nowDate = new Date(now)
+  if (dayStr === beforeYest && locale === 'zh') {
+    return t('time.dayBeforeYesterdayAt', { clock }, locale)
+  }
   if (d.getFullYear() === nowDate.getFullYear()) {
     return `${d.getMonth() + 1}/${d.getDate()} ${clock}`
   }
@@ -224,17 +233,23 @@ export function formatDynamicTimePrefix(ms: number, now = Date.now()): string {
 export function resolveSmartTitlePrefix(
   _title: string,
   timestampMs: number,
-  opts?: { skipTime?: boolean; now?: number }
+  opts?: { skipTime?: boolean; now?: number; locale?: Locale }
 ): string {
   if (opts?.skipTime || !timestampMs || timestampMs <= 0) {
     return ''
   }
-  return formatDynamicTimePrefix(timestampMs, opts?.now)
+  return formatDynamicTimePrefix(timestampMs, opts?.now, opts?.locale)
 }
 
 /** Renders a card title with a subtle dynamic frontend time prefix + clean AI/semantic topic text. */
-export function renderSmartTitleHtml(title: string, timestampMs: number, opts?: { skipTime?: boolean; now?: number }): string {
-  const clean = stripLegacyTitlePrefix(title) || title || '未命名对话'
+export function renderSmartTitleHtml(
+  title: string,
+  timestampMs: number,
+  opts?: { skipTime?: boolean; now?: number; locale?: Locale }
+): string {
+  const locale = opts?.locale ?? getLocale()
+  const rawClean = stripLegacyTitlePrefix(title) || title
+  const clean = localizeSentinelText(rawClean, locale) || t('common.untitledChat', undefined, locale)
   const prefix = resolveSmartTitlePrefix(title, timestampMs, opts)
   if (!prefix) return `<span class="title-text">${esc(clean)}</span>`
   return `<span class="title-time">${esc(prefix)}</span><span class="title-text">${esc(clean)}</span>`
@@ -244,11 +259,12 @@ export function renderSmartTitleHtml(title: string, timestampMs: number, opts?: 
 export function renderRetitlingTitleHtml(
   title: string,
   timestampMs: number,
-  opts?: { skipTime?: boolean; now?: number }
+  opts?: { skipTime?: boolean; now?: number; locale?: Locale }
 ): string {
+  const locale = opts?.locale ?? getLocale()
   const prefix = resolveSmartTitlePrefix(title, timestampMs, opts)
   const timeHtml = prefix ? `<span class="title-time">${esc(prefix)}</span>` : ''
-  return `${timeHtml}<span class="title-skeleton" role="status" aria-label="正在提炼标题"></span>`
+  return `${timeHtml}<span class="title-skeleton" role="status" aria-label="${esc(t('card.retitlingAria', undefined, locale))}"></span>`
 }
 
 export interface TaskStepsSummary {
@@ -312,28 +328,39 @@ export function summarizeTaskSteps(steps: readonly TaskStepItem[] | undefined): 
 }
 
 /** Formats a clear origin label for worklog entries so Bots always name the specific Bot and projects show workspace. */
-export function formatWorklogOrigin(entry: { project: string; workspace?: string | null }): string {
-  const proj = (entry.project || '').trim()
-  const ws = (entry.workspace || '').trim()
-  const hasWs = Boolean(ws && ws !== '未分组工作区' && ws !== '未分组项目' && ws !== proj)
-  if (proj === 'Bots') {
-    return hasWs ? `Bot · ${ws}` : 'Bots'
+export function formatWorklogOrigin(
+  entry: { project: string; workspace?: string | null },
+  locale: Locale = getLocale()
+): string {
+  const rawProj = (entry.project || '').trim()
+  const rawWs = (entry.workspace || '').trim()
+  const proj = localizeSentinelText(rawProj, locale)
+  const isUnassignedWs =
+    !rawWs ||
+    rawWs === '未分组工作区' ||
+    rawWs === '未分组项目' ||
+    rawWs === 'Ungrouped Workspace' ||
+    rawWs === 'Ungrouped Project' ||
+    rawWs === rawProj
+  const ws = isUnassignedWs ? '' : localizeSentinelText(rawWs, locale)
+  if (rawProj === 'Bots') {
+    return ws ? `Bot · ${ws}` : 'Bots'
   }
-  if (hasWs) {
+  if (ws && proj) {
     return `${proj} / ${ws}`
   }
-  return proj || ws || '独立会话'
+  return proj || ws || t('common.standaloneSession', undefined, locale)
 }
 
-/** Maps a raw tool name from Orca worktree ps into a compact Chinese execution hint. */
-export function formatExecutingToolLabel(toolName?: string): string {
-  const t = (toolName || '').toLowerCase()
-  if (!t) return '执行中'
-  if (/bash|command|terminal|shell|exec|run_/.test(t)) return '执行中 · 命令'
-  if (/edit|write|patch|apply|replace/.test(t)) return '执行中 · 改文件'
-  if (/read|grep|search|find|glob|list|view|outline/.test(t)) return '执行中 · 查代码'
-  if (/browser|web|fetch|curl|shot/.test(t)) return '执行中 · 网页'
-  return '执行中'
+/** Maps a raw tool name from Orca worktree ps into a compact localized execution hint. */
+export function formatExecutingToolLabel(toolName?: string, locale: Locale = getLocale()): string {
+  const tName = (toolName || '').toLowerCase()
+  if (!tName) return t('tool.executing', undefined, locale)
+  if (/bash|command|terminal|shell|exec|run_/.test(tName)) return t('tool.command', undefined, locale)
+  if (/edit|write|patch|apply|replace/.test(tName)) return t('tool.edit', undefined, locale)
+  if (/read|grep|search|find|glob|list|view|outline/.test(tName)) return t('tool.search', undefined, locale)
+  if (/browser|web|fetch|curl|shot/.test(tName)) return t('tool.browser', undefined, locale)
+  return t('tool.executing', undefined, locale)
 }
 
 export function formatLocalDayString(ms: number): string {
@@ -341,25 +368,36 @@ export function formatLocalDayString(ms: number): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 }
 
-const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
-
-export function formatDayHeading(dateStr: string, now = Date.now()): string {
+export function formatDayHeading(dateStr: string, now = Date.now(), locale: Locale = getLocale()): string {
   const today = formatLocalDayString(now)
   const yest = formatLocalDayString(now - 24 * 60 * 60 * 1000)
   const [y, m, d] = dateStr.split('-').map(Number)
   const dt = new Date(y, (m || 1) - 1, d || 1)
-  const wd = WEEKDAYS[dt.getDay()] || ''
-  if (dateStr === today) return `今天 · ${m}/${d} ${wd}`
-  if (dateStr === yest) return `昨天 · ${m}/${d} ${wd}`
-  return `${m}月${d}日 · ${wd}`
+  const wd = weekdayLabel(dt.getDay(), locale)
+  if (dateStr === today) return t('time.dayHeadingToday', { month: m, day: d, weekday: wd }, locale)
+  if (dateStr === yest) return t('time.dayHeadingYesterday', { month: m, day: d, weekday: wd }, locale)
+  return t(
+    'time.dayHeadingDate',
+    { month: m, monthName: monthShortLabel(m || 1, locale), day: d, weekday: wd },
+    locale
+  )
 }
 
-export function formatShortDay(dateStr: string, now = Date.now()): { top: string; num: string } {
+export function formatShortDay(
+  dateStr: string,
+  now = Date.now(),
+  locale: Locale = getLocale()
+): { top: string; num: string } {
   const today = formatLocalDayString(now)
   const yest = formatLocalDayString(now - 24 * 60 * 60 * 1000)
   const [y, m, d] = dateStr.split('-').map(Number)
   const dt = new Date(y, (m || 1) - 1, d || 1)
-  const top = dateStr === today ? '今天' : dateStr === yest ? '昨天' : WEEKDAYS[dt.getDay()] || ''
+  const top =
+    dateStr === today
+      ? t('time.today', undefined, locale)
+      : dateStr === yest
+        ? t('time.yesterdayShort', undefined, locale)
+        : weekdayLabel(dt.getDay(), locale)
   return { top, num: String(d || 1) }
 }
 
@@ -485,26 +523,31 @@ export function projectColorVar(name: string): string {
   return `var(--c${h % 6})`
 }
 
-export function todoStatusLabel(status: TodoStatus): string {
+export function todoStatusLabel(status: TodoStatus, locale: Locale = getLocale()): string {
   const map: Record<TodoStatus, string> = {
-    backlog: '待规划',
-    todo: '待执行',
-    doing: '执行中',
-    done: '已完成'
+    backlog: t('todo.status.backlog', undefined, locale),
+    todo: t('todo.status.todo', undefined, locale),
+    doing: t('todo.status.doing', undefined, locale),
+    done: t('todo.status.done', undefined, locale)
   }
   return map[status]
 }
 
-export function todoPriorityLabel(priority: TodoPriority): string {
-  const map: Record<TodoPriority, string> = { high: '高优', medium: '普通', low: '低优' }
+export function todoPriorityLabel(priority: TodoPriority, locale: Locale = getLocale()): string {
+  const map: Record<TodoPriority, string> = {
+    high: t('todo.priority.high', undefined, locale),
+    medium: t('todo.priority.medium', undefined, locale),
+    low: t('todo.priority.low', undefined, locale)
+  }
   return map[priority]
 }
 
 /** Clean single/multi-line preview text stripped of raw Markdown syntax and long link targets/paths. */
-export function compactMarkdownPreview(md: string, maxLen = 140): string {
+export function compactMarkdownPreview(md: string, maxLen = 140, locale: Locale = getLocale()): string {
+  const codeToken = ` ${t('common.codeSnippet', undefined, locale)} `
   const cleaned = (md || '')
-    .replace(/```[\s\S]*?```/g, ' [代码段] ')
-    .replace(/```[\s\S]*$/g, ' [代码段] ')
+    .replace(/```[\s\S]*?```/g, codeToken)
+    .replace(/```[\s\S]*$/g, codeToken)
     .replace(/\[([^\]]+)\]\(<[^>\n]+>\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^()\n]*(?:\([^()\n]*\)[^()\n]*)*\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^)\n]*$/g, '$1')
@@ -539,7 +582,7 @@ function isLocalPathTarget(target: string): boolean {
 }
 
 /** Sanitizes and renders inline Markdown (code spans, safe links / local path pills, bold, recommended badges). */
-export function renderInlineMarkdown(raw: string): string {
+export function renderInlineMarkdown(raw: string, locale: Locale = getLocale()): string {
   if (!raw) return ''
   const tokens: string[] = []
   const stash = (html: string): string => {
@@ -564,8 +607,9 @@ export function renderInlineMarkdown(raw: string): string {
       }
       if (isLocalPathTarget(target)) {
         const displayPath = safeDecodeTarget(target.replace(/^file:\/\//i, ''))
+        const copyTitle = t('common.copyPathTitle', { path: displayPath }, locale)
         return stash(
-          `<button type="button" class="md-file-link" data-copy-path="${esc(displayPath)}" title="点击复制路径：${esc(displayPath)}">${esc(label)}</button>`
+          `<button type="button" class="md-file-link" data-copy-path="${esc(displayPath)}" title="${esc(copyTitle)}">${esc(label)}</button>`
         )
       }
       return stash(`<span class="md-link-text">${esc(label)}</span>`)
@@ -575,16 +619,17 @@ export function renderInlineMarkdown(raw: string): string {
   // 3. Escape all remaining raw text against XSS, then apply bold & `(recommended)` badge.
   let html = esc(work)
   html = html.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+  const recText = esc(t('common.recommended', undefined, locale))
   html = html.replace(/(?:^|\s)(?:\((?:recommended|推荐)\)|（(?:recommended|推荐)）)(?=$|\s|[.,，。;；!！?？])/gi, (m) => {
     const leading = m.startsWith(' ') ? ' ' : ''
-    return `${leading}<span class="md-rec-badge">推荐</span>`
+    return `${leading}<span class="md-rec-badge">${recText}</span>`
   })
 
   return html.replace(/\u0000MDTOK(\d+)\u0000/g, (_m, idxStr: string) => tokens[Number(idxStr)] ?? '')
 }
 
 /** Lightweight sanitized Markdown -> HTML renderer supporting paragraphs, headings, quotes, ordered/unordered/nested lists, inline code, links, bold, and fenced code blocks. */
-export function renderSimpleMarkdown(md: string): string {
+export function renderSimpleMarkdown(md: string, locale: Locale = getLocale()): string {
   const normalized = (md || '').replace(/\r\n?/g, '\n').trim()
   if (!normalized) return ''
 
@@ -616,7 +661,7 @@ export function renderSimpleMarkdown(md: string): string {
     // Heading (`# `, `## `, `### `)
     const headingMatch = trimmed.match(/^#{1,3}\s+(.+)$/)
     if (headingMatch) {
-      out.push(`<div class="md-h">${renderInlineMarkdown(headingMatch[1])}</div>`)
+      out.push(`<div class="md-h">${renderInlineMarkdown(headingMatch[1], locale)}</div>`)
       i += 1
       continue
     }
@@ -628,7 +673,7 @@ export function renderSimpleMarkdown(md: string): string {
         qLines.push(lines[i].trim().replace(/^>\s?/, ''))
         i += 1
       }
-      out.push(`<blockquote class="md-quote">${qLines.map((l) => renderInlineMarkdown(l)).join('<br />')}</blockquote>`)
+      out.push(`<blockquote class="md-quote">${qLines.map((l) => renderInlineMarkdown(l, locale)).join('<br />')}</blockquote>`)
       continue
     }
 
@@ -639,7 +684,7 @@ export function renderSimpleMarkdown(md: string): string {
         const cur = lines[i]
         const m = cur.match(/^\s*\d+[.、)]\s+(.+)$/)
         if (!m) break
-        const itemLines = [renderInlineMarkdown(m[1].trim())]
+        const itemLines = [renderInlineMarkdown(m[1].trim(), locale)]
         const subItems: string[] = []
         i += 1
         while (i < lines.length) {
@@ -655,7 +700,7 @@ export function renderSimpleMarkdown(md: string): string {
           }
           const subMatch = next.match(/^\s+[-*•]\s+(.+)$/)
           if (subMatch) {
-            subItems.push(`<li>${renderInlineMarkdown(subMatch[1].trim())}</li>`)
+            subItems.push(`<li>${renderInlineMarkdown(subMatch[1].trim(), locale)}</li>`)
             i += 1
             continue
           }
@@ -663,7 +708,7 @@ export function renderSimpleMarkdown(md: string): string {
             break
           }
           if (/^\s{2,}\S/.test(next)) {
-            itemLines.push(renderInlineMarkdown(next.trim()))
+            itemLines.push(renderInlineMarkdown(next.trim(), locale))
             i += 1
             continue
           }
@@ -682,7 +727,7 @@ export function renderSimpleMarkdown(md: string): string {
       while (i < lines.length) {
         const m = lines[i].match(/^\s*[-*•]\s+(.+)$/)
         if (!m) break
-        items.push(`<li>${renderInlineMarkdown(m[1].trim())}</li>`)
+        items.push(`<li>${renderInlineMarkdown(m[1].trim(), locale)}</li>`)
         i += 1
       }
       out.push(`<ul class="md-ul">${items.join('')}</ul>`)
@@ -704,7 +749,7 @@ export function renderSimpleMarkdown(md: string): string {
       ) {
         break
       }
-      paraLines.push(renderInlineMarkdown(cur.trim()))
+      paraLines.push(renderInlineMarkdown(cur.trim(), locale))
       i += 1
     }
     if (paraLines.length > 0) {

@@ -9,6 +9,7 @@
 //            coordinator Bot (`orchestration send --from plugin:board-pro --to bot:<name> --type handoff`).
 // - Fast mode / Ultracode have NO CLI surface (`--effort ultracode` is refused, there is no --fast) — they are
 //   only ever mentioned as a hint; nothing here ever sends them.
+import { getLocale, t, type Locale } from './i18n'
 import type {
   InterruptionKind,
   LiveSession,
@@ -283,21 +284,22 @@ export type ValidatedChoice =
 /** `--effort` requires `--model` and must be one of that model's efforts; `ultracode` is never forwarded. */
 export function validateSwitchChoice(
   choice: SwitchChoice,
-  agents: readonly ResumeAgentOption[]
+  agents: readonly ResumeAgentOption[],
+  locale: Locale = getLocale()
 ): ValidatedChoice {
   const agent = agents.find((a) => a.id === choice.agent)
-  if (!agent) return { ok: false, message: `Agent「${choice.agent}」未安装或已被禁用` }
+  if (!agent) return { ok: false, message: t('worker.resume.agentMissing', { agent: choice.agent }, locale) }
   if (agent.quota.exhausted) {
-    return { ok: false, message: `${agent.name} 的额度已用尽，请换一个还有额度的 Agent` }
+    return { ok: false, message: t('worker.resume.agentExhausted', { name: agent.name }, locale) }
   }
   const modelId = (choice.model || '').trim()
   if (!modelId) return { ok: true, agent: agent.id, agentName: agent.name }
   const model = agent.models.find((m) => m.id === modelId)
-  if (!model) return { ok: false, message: `${agent.name} 没有模型「${modelId}」` }
+  if (!model) return { ok: false, message: t('worker.resume.modelMissing', { name: agent.name, model: modelId }, locale) }
   const effort = (choice.effort || '').trim()
   if (effort) {
     if (effort === 'ultracode' || !model.efforts.some((e) => e.value === effort)) {
-      return { ok: false, message: `${model.label} 不支持强度「${effort}」` }
+      return { ok: false, message: t('worker.resume.effortUnsupported', { model: model.label, effort }, locale) }
     }
   }
   return {

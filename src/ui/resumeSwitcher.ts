@@ -8,11 +8,16 @@ import type {
   ResumeSwitchPrefs,
   ReviewCard
 } from '../protocol'
+import { getLocale, t, type Locale } from '../i18n'
 import { esc } from './shared'
 
-export const NATIVE_PICKER_HINT = '快速 / Ultracode 请在 Orca 原生选择器开启'
+export const NATIVE_PICKER_HINT = t('resume.nativePickerHint', undefined, 'en')
 export const SEARCH_RESULT_LIMIT = 40
 export const SUCCESS_STRIP_TTL_MS = 6000
+
+export function nativePickerHint(locale: Locale = getLocale()): string {
+  return t('resume.nativePickerHint', undefined, locale)
+}
 
 export interface SwitcherDraft {
   agent: string
@@ -76,8 +81,14 @@ export function draftForAgent(options: ResumeOptionsResult, agentId: string): Sw
 }
 
 /** First open: preselect the worker-recommended agent (quota aware), else the card's own agent, else any usable. */
-export function applyOptions(state: SwitcherState, options: ResumeOptionsResult): SwitcherState {
-  if (!options.ok) return { ...state, phase: 'ready', options, error: options.message || '读取 Agent 列表失败' }
+export function applyOptions(
+  state: SwitcherState,
+  options: ResumeOptionsResult,
+  locale: Locale = getLocale()
+): SwitcherState {
+  if (!options.ok) {
+    return { ...state, phase: 'ready', options, error: options.message || t('resume.loadFailed', undefined, locale) }
+  }
   const target =
     (options.recommendedAgent && options.agents.find((a) => a.id === options.recommendedAgent && selectableAgent(a))) ||
     options.agents.find((a) => a.id === options.currentAgent && selectableAgent(a)) ||
@@ -177,22 +188,34 @@ export function formatResetTime(resetsAt: number | null, now: number): string {
   return resetsAt - now > 20 * 60 * 60 * 1000 ? `${d.getMonth() + 1}/${d.getDate()} ${clock}` : clock
 }
 
-export function quotaLabel(agent: ResumeAgentOption, now: number): { text: string; tone: 'danger' | 'warn' | 'neutral' } | null {
+export function quotaLabel(
+  agent: ResumeAgentOption,
+  now: number,
+  locale: Locale = getLocale()
+): { text: string; tone: 'danger' | 'warn' | 'neutral' } | null {
   const q = agent.quota
   if (q.exhausted) {
     const reset = formatResetTime(q.resetsAt, now)
-    return { text: reset ? `额度已用完，${reset}后重置` : '额度已用完', tone: 'danger' }
+    return {
+      text: reset
+        ? t('resume.quotaExhaustedWithReset', { time: reset }, locale)
+        : t('resume.quotaExhausted', undefined, locale),
+      tone: 'danger'
+    }
   }
   if (q.status === 'ok' && q.usedPercent !== null) {
-    return { text: `已用 ${q.usedPercent}%`, tone: q.usedPercent >= 85 ? 'warn' : 'neutral' }
+    return {
+      text: t('resume.quotaUsed', { percent: q.usedPercent }, locale),
+      tone: q.usedPercent >= 85 ? 'warn' : 'neutral'
+    }
   }
   return null
 }
 
 /** Hover text of an agent icon (the rail has no visible text). */
-export function agentTooltip(agent: ResumeAgentOption, now: number): string {
-  if (agent.modelsError) return `${agent.name}：模型列表不可用`
-  const q = quotaLabel(agent, now)
+export function agentTooltip(agent: ResumeAgentOption, now: number, locale: Locale = getLocale()): string {
+  if (agent.modelsError) return t('resume.modelsUnavailable', { name: agent.name }, locale)
+  const q = quotaLabel(agent, now, locale)
   return q ? `${agent.name} · ${q.text}` : agent.name
 }
 
@@ -201,20 +224,40 @@ export function modelRowText(agent: Pick<ResumeAgentOption, 'name'>, model: Pick
   return model.label.toLowerCase().includes(agent.name.toLowerCase()) ? model.label : `${model.label} · ${agent.name}`
 }
 
-export function routeNote(options: ResumeOptionsResult, agentName: string, modelLabel?: string): string {
+export function routeNote(
+  options: ResumeOptionsResult,
+  agentName: string,
+  modelLabel?: string,
+  locale: Locale = getLocale()
+): string {
   if (options.route === 'handoff' && options.coordinator) {
-    return `将请 ${options.coordinator} 用 ${modelLabel || agentName || '所选模型'} 续跑`
+    return t(
+      'resume.routeHandoff',
+      {
+        coordinator: options.coordinator,
+        target: modelLabel || agentName || t('resume.selectedModelFallback', undefined, locale)
+      },
+      locale
+    )
   }
-  const base = `将在原工作区新开 ${agentName || '所选 Agent'} 会话接力`
-  return options.fallbackReason ? `${options.fallbackReason}，${base}` : base
+  const base = t(
+    'resume.routeRelay',
+    { agent: agentName || t('resume.selectedAgentFallback', undefined, locale) },
+    locale
+  )
+  return options.fallbackReason
+    ? t('resume.routeFallbackJoin', { reason: options.fallbackReason, base }, locale)
+    : base
 }
 
 export function modelHasNativeOnlyModes(model: ResumeModelOption | undefined): boolean {
   return Boolean(model && (model.supportsFastMode || model.supportsUltracode))
 }
 
-export function confirmLabel(state: SwitcherState): string {
-  return state.phase === 'submitting' ? '切换中…' : '继续'
+export function confirmLabel(state: SwitcherState, locale: Locale = getLocale()): string {
+  return state.phase === 'submitting'
+    ? t('resume.confirmBusy', undefined, locale)
+    : t('resume.confirm', undefined, locale)
 }
 
 // ───────────────────────────── effort slider ─────────────────────────────
@@ -279,39 +322,41 @@ export function agentIconHtml(agent: Pick<ResumeAgentOption, 'id' | 'name'>): st
 
 export function renderSplitResume(
   card: Pick<ReviewCard, 'id' | 'resumeSwitch'>,
-  flags: { busy: boolean; resuming: boolean; open: boolean }
+  flags: { busy: boolean; resuming: boolean; open: boolean; locale?: Locale }
 ): string {
+  const locale = flags.locale ?? getLocale()
   const idAttr = esc(card.id)
   const disabled = flags.busy || flags.resuming ? 'disabled' : ''
   const main = `<button class="btn btn-solid-resume split-main" type="button" data-action="resume" data-id="${idAttr}" ${disabled}>${
     flags.resuming
-      ? '继续中…'
-      : `<svg class="resume-ico" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 2.2 9.6 6 3 9.8Z" /></svg>继续`
+      ? esc(t('resume.buttonBusy', undefined, locale))
+      : `<svg class="resume-ico" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 2.2 9.6 6 3 9.8Z" /></svg>${esc(t('resume.button', undefined, locale))}`
   }</button>`
   if (card.resumeSwitch !== 'relay' && card.resumeSwitch !== 'worker') {
     return main
   }
-  return `<div class="split-btn${flags.open ? ' is-open' : ''}">${main}<button class="btn btn-solid-resume split-caret" type="button" data-action="rs-toggle" data-id="${idAttr}" aria-label="换 Agent / 模型后继续" aria-expanded="${flags.open}" title="换 Agent / 模型后继续" ${disabled}><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.6 5 6.6 8 3.6" /></svg></button></div>`
+  const caretLbl = esc(t('resume.caretLabel', undefined, locale))
+  return `<div class="split-btn${flags.open ? ' is-open' : ''}">${main}<button class="btn btn-solid-resume split-caret" type="button" data-action="rs-toggle" data-id="${idAttr}" aria-label="${caretLbl}" aria-expanded="${flags.open}" title="${caretLbl}" ${disabled}><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.6 5 6.6 8 3.6" /></svg></button></div>`
 }
 
 const CHECK_SVG = '<svg class="rs-check" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8.4 3 3 6-6.6" /></svg>'
 
-function renderAgentRail(state: SwitcherState, now: number): string {
+function renderAgentRail(state: SwitcherState, now: number, locale: Locale): string {
   const options = state.options
   if (!options) return ''
   return options.agents
     .map((agent) => {
       const selected = state.draft.agent === agent.id
       const dim = !selectableAgent(agent)
-      return `<button class="rs-agent${selected ? ' is-selected' : ''}${dim ? ' is-dim' : ''}" type="button" data-action="rs-agent" data-id="${esc(state.cardId)}" data-agent="${esc(agent.id)}" aria-label="${esc(agent.name)}" aria-pressed="${selected}" ${dim ? 'aria-disabled="true"' : ''} title="${esc(agentTooltip(agent, now))}">${agentIconHtml(agent)}</button>`
+      return `<button class="rs-agent${selected ? ' is-selected' : ''}${dim ? ' is-dim' : ''}" type="button" data-action="rs-agent" data-id="${esc(state.cardId)}" data-agent="${esc(agent.id)}" aria-label="${esc(agent.name)}" aria-pressed="${selected}" ${dim ? 'aria-disabled="true"' : ''} title="${esc(agentTooltip(agent, now, locale))}">${agentIconHtml(agent)}</button>`
     })
     .join('')
 }
 
-function renderModelList(state: SwitcherState): string {
+function renderModelList(state: SwitcherState, locale: Locale): string {
   const agent = selectedAgent(state)
-  if (!agent) return '<div class="rs-empty">没有可选的 Agent</div>'
-  if (agent.models.length === 0) return '<div class="rs-empty">该 Agent 没有可选模型</div>'
+  if (!agent) return `<div class="rs-empty">${esc(t('resume.noAgents', undefined, locale))}</div>`
+  if (agent.models.length === 0) return `<div class="rs-empty">${esc(t('resume.noModels', undefined, locale))}</div>`
   return agent.models
     .map((model) => {
       const selected = state.draft.model === model.id
@@ -320,66 +365,72 @@ function renderModelList(state: SwitcherState): string {
     .join('')
 }
 
-function renderSearchResults(state: SwitcherState, now: number): string {
+function renderSearchResults(state: SwitcherState, now: number, locale: Locale): string {
   const rows = searchModels(state.options, state.query)
-  if (rows.length === 0) return `<div class="rs-empty">没有匹配「${esc(state.query.trim())}」的模型或 Agent</div>`
+  if (rows.length === 0) {
+    return `<div class="rs-empty">${esc(t('resume.noSearchMatch', { query: state.query.trim() }, locale))}</div>`
+  }
   return rows
     .map(({ agent, model }) => {
       const selected = state.draft.agent === agent.id && state.draft.model === model.id
       const dim = !selectableAgent(agent)
-      return `<button class="rs-row${selected ? ' is-selected' : ''}${dim ? ' is-dim' : ''}" type="button" data-action="rs-model" data-id="${esc(state.cardId)}" data-agent="${esc(agent.id)}" data-model="${esc(model.id)}" role="option" aria-selected="${selected}" ${dim ? 'aria-disabled="true"' : ''} title="${esc(agentTooltip(agent, now))}"><span class="rs-row-ico">${agentIconHtml(agent)}</span><span class="rs-row-text">${esc(modelRowText(agent, model))}</span>${selected ? CHECK_SVG : ''}</button>`
+      return `<button class="rs-row${selected ? ' is-selected' : ''}${dim ? ' is-dim' : ''}" type="button" data-action="rs-model" data-id="${esc(state.cardId)}" data-agent="${esc(agent.id)}" data-model="${esc(model.id)}" role="option" aria-selected="${selected}" ${dim ? 'aria-disabled="true"' : ''} title="${esc(agentTooltip(agent, now, locale))}"><span class="rs-row-ico">${agentIconHtml(agent)}</span><span class="rs-row-text">${esc(modelRowText(agent, model))}</span>${selected ? CHECK_SVG : ''}</button>`
     })
     .join('')
 }
 
 /** The list area only — re-rendered on its own so the search input keeps focus while typing. */
-export function renderSwitcherLists(state: SwitcherState, now: number): string {
-  if (state.phase === 'loading') return '<div class="rs-empty">正在读取 Agent、模型与额度…</div>'
-  if (!state.options?.ok) return `<div class="rs-empty">${esc(state.options?.message || state.error || '读取失败')}</div>`
-  if (state.query.trim()) return `<div class="rs-results" role="listbox">${renderSearchResults(state, now)}</div>`
-  return `<div class="rs-cols"><div class="rs-agents" role="toolbar" aria-label="Agent">${renderAgentRail(state, now)}</div><div class="rs-models" role="listbox" aria-label="模型">${renderModelList(state)}</div></div>`
+export function renderSwitcherLists(state: SwitcherState, now: number, locale: Locale = getLocale()): string {
+  if (state.phase === 'loading') return `<div class="rs-empty">${esc(t('resume.loading', undefined, locale))}</div>`
+  if (!state.options?.ok) {
+    return `<div class="rs-empty">${esc(state.options?.message || state.error || t('resume.readFailed', undefined, locale))}</div>`
+  }
+  if (state.query.trim()) return `<div class="rs-results" role="listbox">${renderSearchResults(state, now, locale)}</div>`
+  return `<div class="rs-cols"><div class="rs-agents" role="toolbar" aria-label="${esc(t('resume.agentRailAria', undefined, locale))}">${renderAgentRail(state, now, locale)}</div><div class="rs-models" role="listbox" aria-label="${esc(t('resume.modelListAria', undefined, locale))}">${renderModelList(state, locale)}</div></div>`
 }
 
-export function effortLabel(state: SwitcherState): string {
+export function effortLabel(state: SwitcherState, locale: Locale = getLocale()): string {
   const model = selectedModel(state)
   if (!model) return ''
-  if (model.efforts.length === 0) return '默认'
-  return model.efforts.find((e) => e.value === state.draft.effort)?.label ?? '默认'
+  const def = t('common.default', undefined, locale)
+  if (model.efforts.length === 0) return def
+  return model.efforts.find((e) => e.value === state.draft.effort)?.label ?? def
 }
 
 /** Bottom bar: effort name + native-style dot slider (only the model's real efforts). */
-export function renderEffortBar(state: SwitcherState): string {
+export function renderEffortBar(state: SwitcherState, locale: Locale = getLocale()): string {
   const model = selectedModel(state)
   if (!model) return ''
   const n = model.efforts.length
   const idx = Math.max(0, selectedEffortIndex(state))
-  const label = `<span class="rs-effort-label" data-rs-effort-label>${esc(effortLabel(state))}</span>`
+  const label = `<span class="rs-effort-label" data-rs-effort-label>${esc(effortLabel(state, locale))}</span>`
   if (n === 0) {
-    return `<div class="rs-bar">${label}<span class="rs-effort-none">该模型无强度档位</span></div>`
+    return `<div class="rs-bar">${label}<span class="rs-effort-none">${esc(t('resume.noEfforts', undefined, locale))}</span></div>`
   }
   const nm1 = Math.max(1, n - 1)
   const pips = model.efforts.map((e, k) => `<i class="rs-pip${k <= idx ? ' is-on' : ''}" style="--k:${k}" title="${esc(e.label)}"></i>`).join('')
-  return `<div class="rs-bar">${label}<div class="rs-slider" data-rs-slider="${esc(state.cardId)}" role="slider" tabindex="0" aria-label="推理强度" aria-valuemin="0" aria-valuemax="${n - 1}" aria-valuenow="${idx}" aria-valuetext="${esc(model.efforts[idx].label)}" style="--rs-i:${idx};--rs-nm1:${nm1}"><span class="rs-track"><span class="rs-fill"></span></span>${pips}<span class="rs-thumb"></span></div></div>`
+  return `<div class="rs-bar">${label}<div class="rs-slider" data-rs-slider="${esc(state.cardId)}" role="slider" tabindex="0" aria-label="${esc(t('resume.effortAria', undefined, locale))}" aria-valuemin="0" aria-valuemax="${n - 1}" aria-valuenow="${idx}" aria-valuetext="${esc(model.efforts[idx].label)}" style="--rs-i:${idx};--rs-nm1:${nm1}"><span class="rs-track"><span class="rs-fill"></span></span>${pips}<span class="rs-thumb"></span></div></div>`
 }
 
-export function renderSwitcher(state: SwitcherState, now: number): string {
+export function renderSwitcher(state: SwitcherState, now: number, locale: Locale = getLocale()): string {
   const id = esc(state.cardId)
   const options = state.options
   const agent = selectedAgent(state)
   const model = selectedModel(state)
   const showBody = state.phase !== 'loading' && options?.ok
   const current = options?.agents.find((a) => a.isCurrent)
-  const exhaustedCurrent = current && current.quota.exhausted && agent && agent.id !== current.id ? quotaLabel(current, now) : null
+  const exhaustedCurrent =
+    current && current.quota.exhausted && agent && agent.id !== current.id ? quotaLabel(current, now, locale) : null
   const submitting = state.phase === 'submitting'
-  const note = showBody && options ? routeNote(options, agent?.name || '', model?.label) : ''
+  const note = showBody && options ? routeNote(options, agent?.name || '', model?.label, locale) : ''
   return `<div class="rs-panel" data-rs-card="${id}">
-    <label class="rs-search"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.4" /><path d="m10.4 10.4 3.4 3.4" /></svg><input type="text" data-rs-search="${id}" value="${esc(state.query)}" placeholder="搜索模型和 Agent…" aria-label="搜索模型和 Agent" autocomplete="off" spellcheck="false" ${showBody ? '' : 'disabled'} /></label>
-    <div class="rs-lists" data-rs-lists="${id}">${renderSwitcherLists(state, now)}</div>
-    ${showBody ? renderEffortBar(state) : ''}
-    ${showBody && modelHasNativeOnlyModes(model) ? `<div class="rs-hint">${esc(NATIVE_PICKER_HINT)}</div>` : ''}
+    <label class="rs-search"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.4" /><path d="m10.4 10.4 3.4 3.4" /></svg><input type="text" data-rs-search="${id}" value="${esc(state.query)}" placeholder="${esc(t('resume.searchPlaceholder', undefined, locale))}" aria-label="${esc(t('resume.searchAria', undefined, locale))}" autocomplete="off" spellcheck="false" ${showBody ? '' : 'disabled'} /></label>
+    <div class="rs-lists" data-rs-lists="${id}">${renderSwitcherLists(state, now, locale)}</div>
+    ${showBody ? renderEffortBar(state, locale) : ''}
+    ${showBody && modelHasNativeOnlyModes(model) ? `<div class="rs-hint">${esc(nativePickerHint(locale))}</div>` : ''}
     ${exhaustedCurrent && current ? `<div class="rs-warn">${esc(current.name)} ${esc(exhaustedCurrent.text)}</div>` : ''}
     ${state.error ? `<div class="rs-error" role="alert">${esc(state.error)}</div>` : ''}
-    <div class="rs-foot"><span class="rs-note">${esc(note)}</span><span class="rs-btns"><button class="rs-btn" type="button" data-action="rs-cancel" data-id="${id}" ${submitting ? 'disabled' : ''}>取消</button><button class="rs-btn is-primary" type="button" data-action="rs-confirm" data-id="${id}" ${canConfirm(state) ? '' : 'disabled'}>${esc(confirmLabel(state))}</button></span></div>
+    <div class="rs-foot"><span class="rs-note">${esc(note)}</span><span class="rs-btns"><button class="rs-btn" type="button" data-action="rs-cancel" data-id="${id}" ${submitting ? 'disabled' : ''}>${esc(t('common.cancel', undefined, locale))}</button><button class="rs-btn is-primary" type="button" data-action="rs-confirm" data-id="${id}" ${canConfirm(state) ? '' : 'disabled'}>${esc(confirmLabel(state, locale))}</button></span></div>
   </div>`
 }
 
@@ -389,18 +440,23 @@ export function renderSwitchSuccessStrip(card: Pick<ReviewCard, 'id'>, success: 
 }
 
 /** Bot main chats have no plugin-callable switch: point at Orca's own picker (quota stops only). */
-export function renderNativeSwitchHint(card: Pick<ReviewCard, 'resumeSwitch' | 'interruption'>): string {
+export function renderNativeSwitchHint(
+  card: Pick<ReviewCard, 'resumeSwitch' | 'interruption'>,
+  locale: Locale = getLocale()
+): string {
   if (card.resumeSwitch !== 'native' || card.interruption?.kind !== 'quota') return ''
-  return '<div class="rs-native-hint">额度不足时点卡片回到原窗口，用输入框里的原生模型选择器切换 Agent / 模型。</div>'
+  return `<div class="rs-native-hint">${esc(t('resume.nativeSwitchHint', undefined, locale))}</div>`
 }
 
-/** Persisted handoff line shown on the card after the switch (e.g. in 已完成). */
-export function renderHandoffLine(card: Pick<ReviewCard, 'handoff'>): string {
+/** Persisted handoff line shown on the card after the switch (e.g. in Done). */
+export function renderHandoffLine(card: Pick<ReviewCard, 'handoff'>, locale: Locale = getLocale()): string {
   const h = card.handoff
   if (!h) return ''
   const target = [h.toAgentLabel, h.modelLabel, h.effort].filter(Boolean).join(' · ')
   const text =
-    h.route === 'handoff' && h.coordinator ? `已请 ${h.coordinator} 用 ${target} 续跑` : `已转交 ${target} 新会话接力`
+    h.route === 'handoff' && h.coordinator
+      ? t('resume.handoffLine', { coordinator: h.coordinator, target }, locale)
+      : t('resume.relayLine', { target }, locale)
   return `<div class="rs-handoff-line" title="${esc(text)}">↪ ${esc(text)}</div>`
 }
 

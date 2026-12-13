@@ -1,8 +1,17 @@
 // Pure state machine, option normalization, validation, and refresh focus-preservation helpers
 // for structured Needs-you / interactive question answering with inline "其他" custom text support.
 import type { NeedsYouQuestion, NeedsYouQuestionOption, QuestionAnswerEntry } from '../protocol'
+import { getLocale, t, type Locale } from '../i18n'
 
-export const OTHER_OPTION_LABEL = '其他'
+export const OTHER_OPTION_LABEL = t('question.otherLabel', undefined, 'en')
+
+export function getOtherOptionLabel(locale: Locale = getLocale()): string {
+  return t('question.otherLabel', undefined, locale)
+}
+
+export function getOtherInputPlaceholder(locale: Locale = getLocale()): string {
+  return t('question.otherPlaceholder', undefined, locale)
+}
 
 const OTHER_OPTION_RE =
   /^(?:其他|其它|other)(?:[.。…:：\s]*|(?:\s*[（(]\s*(?:自定义|custom|请说明|specify|自由输入)[^）)]*[）)]))?$/i
@@ -249,7 +258,7 @@ export function updateOtherText(
 }
 
 export const OTHER_DRAFT_SUMMARY_MAX = 24
-export const OTHER_INPUT_PLACEHOLDER = '输入其他回答…'
+export const OTHER_INPUT_PLACEHOLDER = t('question.otherPlaceholder', undefined, 'en')
 
 /** Collapses whitespace/newlines and truncates a draft so it fits a single option row. */
 export function summarizeOtherDraft(text: string | null | undefined, max = OTHER_DRAFT_SUMMARY_MAX): string {
@@ -274,12 +283,17 @@ export interface OtherRowView {
  * View-model for the in-place "其他" row. Selecting it turns the row itself into an input; deselecting keeps
  * any typed draft visible as `其他：<摘要>` and restores plain `其他` when nothing was typed.
  */
-export function buildOtherRowView(state: Pick<QuestionSelectionState, 'otherSelected' | 'otherText'>): OtherRowView {
+export function buildOtherRowView(
+  state: Pick<QuestionSelectionState, 'otherSelected' | 'otherText'>,
+  locale: Locale = getLocale()
+): OtherRowView {
   const summary = summarizeOtherDraft(state.otherText)
   const hasDraft = summary.length > 0
   return {
     mode: state.otherSelected ? 'editing' : 'collapsed',
-    label: hasDraft ? `${OTHER_OPTION_LABEL}：${summary}` : OTHER_OPTION_LABEL,
+    label: hasDraft
+      ? t('question.otherWithSummary', { summary }, locale)
+      : t('question.otherLabel', undefined, locale),
     value: state.otherText,
     hasDraft
   }
@@ -363,24 +377,30 @@ export function evaluateCardQuestions(
 export function formatCardSubmitLabel(
   evaluation: Pick<CardQuestionsEvaluation, 'answeredCount' | 'optionQuestionCount'>,
   totalQuestions: number,
-  busy: boolean
+  busy: boolean,
+  locale: Locale = getLocale()
 ): string {
-  if (busy) return '提交中…'
-  if (totalQuestions <= 1) return '确认拍板'
-  return `确认拍板（已选 ${evaluation.answeredCount}/${evaluation.optionQuestionCount} 项）`
+  if (busy) return t('question.submitBusy', undefined, locale)
+  if (totalQuestions <= 1) return t('question.submitSingle', undefined, locale)
+  return t(
+    'question.submitMulti',
+    { answered: evaluation.answeredCount, total: evaluation.optionQuestionCount },
+    locale
+  )
 }
 
-function formatEntryContent(entry: QuestionAnswerEntry): string {
+function formatEntryContent(entry: QuestionAnswerEntry, locale: Locale = getLocale()): string {
   const presetLabels = entry.selectedLabels.map((s) => s.trim()).filter(Boolean)
   const customText = entry.otherSelected ? (entry.otherText || '').trim() : ''
+  const sep = locale === 'zh' ? '；' : '; '
 
   if (presetLabels.length > 0 && customText) {
-    return [...presetLabels, `${OTHER_OPTION_LABEL}：${customText}`].join('；')
+    return [...presetLabels, t('question.otherWithSummary', { summary: customText }, locale)].join(sep)
   }
   if (customText) {
     return customText
   }
-  return presetLabels.join('；')
+  return presetLabels.join(sep)
 }
 
 /**
@@ -388,11 +408,12 @@ function formatEntryContent(entry: QuestionAnswerEntry): string {
  */
 export function serializeQuestionAnswerEntries(
   entries: readonly QuestionAnswerEntry[],
-  totalQuestions: number
+  totalQuestions: number,
+  locale: Locale = getLocale()
 ): string {
   const formatted: { questionIndex: number; text: string }[] = []
   for (const entry of entries) {
-    const text = formatEntryContent(entry)
+    const text = formatEntryContent(entry, locale)
     if (!text) continue
     formatted.push({ questionIndex: entry.questionIndex, text })
   }
@@ -415,21 +436,22 @@ export type CardQuestionAnswerPayloadResult =
 export function buildCardQuestionAnswerPayload(
   store: ReadonlyMap<string, ReadonlyMap<string, QuestionSelectionState>>,
   cardId: string,
-  questions: readonly NeedsYouQuestion[]
+  questions: readonly NeedsYouQuestion[],
+  locale: Locale = getLocale()
 ): CardQuestionAnswerPayloadResult {
   const evaluation = evaluateCardQuestions(store, cardId, questions)
   if (evaluation.blockReason === 'empty_other') {
     return {
       ok: false,
       reason: 'empty_other',
-      message: `请填写「${OTHER_OPTION_LABEL}」自定义回答内容`
+      message: t('question.errEmptyOther', undefined, locale)
     }
   }
   if (evaluation.blockReason === 'none_selected' || !evaluation.canSubmit) {
     return {
       ok: false,
       reason: 'none_selected',
-      message: '请先为问题选择选项'
+      message: t('question.errNoneSelected', undefined, locale)
     }
   }
 
@@ -449,28 +471,29 @@ export function buildCardQuestionAnswerPayload(
     })
   }
 
-  const answer = serializeQuestionAnswerEntries(answers, questions.length)
+  const answer = serializeQuestionAnswerEntries(answers, questions.length, locale)
   if (!answer) {
     return {
       ok: false,
       reason: 'none_selected',
-      message: '请先为问题选择选项'
+      message: t('question.errNoneSelected', undefined, locale)
     }
   }
   return { ok: true, answer, answers }
 }
 
 /**
- * Worker-side guard validating structured `answers` payloads so blank "其他" submissions
+ * Worker-side guard validating structured `answers` payloads so blank "Other" submissions
  * can never slip through even if called directly over RPC.
  */
 export function validateStructuredAnswers(
-  answers: readonly QuestionAnswerEntry[] | undefined
+  answers: readonly QuestionAnswerEntry[] | undefined,
+  locale: Locale = getLocale()
 ): { ok: true } | { ok: false; message: string } {
   if (!Array.isArray(answers) || answers.length === 0) return { ok: true }
   for (const entry of answers) {
     if (entry?.otherSelected && !(entry.otherText || '').trim()) {
-      return { ok: false, message: `请填写「${OTHER_OPTION_LABEL}」自定义回答内容` }
+      return { ok: false, message: t('question.errEmptyOther', undefined, locale) }
     }
   }
   return { ok: true }

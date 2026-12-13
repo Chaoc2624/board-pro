@@ -344,7 +344,7 @@ describe('ui/currentOpenGuard', () => {
     const err3 = resolveCardOpenToast({ ok: false })
     assert.deepEqual(err1, { text: '无法打开工作区 A', tone: 'danger', replaceId: 'card-open-error' })
     assert.deepEqual(err2, { text: '无法打开工作区 B', tone: 'danger', replaceId: 'card-open-error' })
-    assert.deepEqual(err3, { text: '切换会话失败', tone: 'danger', replaceId: 'card-open-error' })
+    assert.deepEqual(err3, { text: 'Failed to switch chat', tone: 'danger', replaceId: 'card-open-error' })
 
     // Static guard: legacy "已切到工作区…点击…即可继续" copy must be completely gone from worker & CLI.
     const uiDir = path.dirname(fileURLToPath(import.meta.url))

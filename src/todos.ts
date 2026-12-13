@@ -1,4 +1,5 @@
 // Pure To-do & Agent dispatch state management for Board Pro.
+import { getLocale, t, type Locale } from './i18n'
 import type { TodoItem, TodoPriority, TodoStatus } from './protocol'
 
 export interface PersistedTodoStore {
@@ -96,10 +97,11 @@ export function normalizeTodoStore(raw: unknown): PersistedTodoStore {
 export function createTodo(
   prev: PersistedTodoStore,
   input: CreateTodoInput,
-  now: number
+  now: number,
+  locale: Locale = getLocale()
 ): { store: PersistedTodoStore; item: TodoItem } {
   const title = (input.title || '').trim()
-  if (!title) throw new Error('待办标题不能为空')
+  if (!title) throw new Error(t('worker.todo.emptyTitle', undefined, locale))
   const seq = prev.seq + 1
   const id = `todo-${seq}`
   const status: TodoStatus = VALID_STATUS.has(input.status as TodoStatus) ? (input.status as TodoStatus) : 'todo'

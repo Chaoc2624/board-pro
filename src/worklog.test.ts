@@ -136,8 +136,10 @@ describe('daily worklog engine', () => {
     assert.equal(snap.entries.length, 2)
     const md = renderWorklogMarkdown(snap.entries, { date: formatLocalDate(now), now })
     assert.ok(md.includes('确认 v0.5.0 发布策略'))
-    assert.ok(md.includes('已回复：立即发布'))
+    assert.ok(md.includes('Replied: 立即发布'))
     assert.ok(md.includes('补齐 60fps 数字滚轮动效'))
+    const mdZh = renderWorklogMarkdown(snap.entries, { date: formatLocalDate(now), now, locale: 'zh' })
+    assert.ok(mdZh.includes('# 工作日志'))
   })
 
   test('filters system noise and nests ephemeral subtask/worker entries under their parent card', () => {
@@ -222,8 +224,9 @@ describe('daily worklog engine', () => {
     assert.equal(snap.entries[0].sessionId, 'chat-bot-main')
     assert.equal(snap.entries[0].children?.length, 2)
     assert.ok(snap.entries[0].children!.some((c) => c.sessionId === 'sub-codex-1'))
-    assert.ok(snap.entries[0].children!.some((c) => c.title.startsWith('派发子任务')))
+    assert.ok(snap.entries[0].children!.some((c) => c.title.startsWith('Dispatched subtask')))
     assert.ok(!snap.projects.includes('未分组项目'))
+    assert.ok(!snap.projects.includes('Ungrouped'))
 
     // Strict JSON compatibility: no explicit `undefined` values anywhere in snapshot.
     const assertNoUndefined = (val: unknown): void => {
@@ -234,7 +237,9 @@ describe('daily worklog engine', () => {
     assertNoUndefined(snap)
 
     const md = renderWorklogMarkdown(Object.values(r2.store.entries), { date: formatLocalDate(now), now })
-    assert.ok(md.includes('子任务：任务：board-pro v0.2.3'))
+    assert.ok(md.includes('Subtask: 任务：board-pro v0.2.3'))
+    const mdZh = renderWorklogMarkdown(Object.values(r2.store.entries), { date: formatLocalDate(now), now, locale: 'zh' })
+    assert.ok(mdZh.includes('子任务：任务：board-pro v0.2.3'))
   })
 
   test('buildWorklogSummary generates multi-range statechart, project table, and strict JSON output', () => {
@@ -280,7 +285,9 @@ describe('daily worklog engine', () => {
     assert.equal(rep24h.totals.commits, 1)
     assert.equal(rep24h.statechart.nodes.length, 4)
     assert.ok(rep24h.statechart.mermaid.includes('stateDiagram-v2'))
-    assert.ok(rep24h.markdown.includes('| 项目 | 状态 | 核心事项 |'))
+    assert.ok(rep24h.markdown.includes('| Project | Status | Item |'))
+    const rep24hZh = buildWorklogSummary(entries, { range: '24h', now, locale: 'zh' })
+    assert.ok(rep24hZh.markdown.includes('| 项目 | 状态 | 核心事项 |'))
 
     const rep7d = buildWorklogSummary(entries, { range: '7d', now })
     assert.equal(rep7d.totals.entries, 2)

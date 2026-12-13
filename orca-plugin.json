@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "board-pro",
   "name": "Board Pro",
-  "version": "0.7.15",
+  "version": "0.8.0",
   "icon": "assets/icon.png",
   "cover": {
     "path": "assets/cover.png",
@@ -35,7 +35,7 @@
       "theme": "dark"
     }
   ],
-  "description": "Board Pro — 四合一 Agent 指挥中心：审查看板（Needs you 原地拍板 + 前端动态时间 + 后台 AI 语义改标题）、指挥室（Bot 拓扑总览 + 项目办公室）、按天日志与 AI 总结以及待办派单看板。",
+  "description": "Board Pro — 4-in-1 Agent Command Center: Review Board (inline Needs You decisions, dynamic timestamps & background AI titling), Command Room (live Bot topology & project office map), Daily Worklog & AI Summary, and Todo Dispatch Kanban.",
   "author": {
     "name": "Chaoc2624",
     "url": "https://github.com/Chaoc2624"
@@ -78,7 +78,7 @@
     "newFiles": [
       {
         "id": "workspace-hub",
-        "title": "打开 Board Pro 大看板",
+        "title": "Open Board Pro Hub",
         "extension": ".boardpro"
       }
     ],
@@ -93,20 +93,20 @@
     "commands": [
       {
         "id": "toggle-sidebar",
-        "title": "Board Pro：打开或收起右侧栏",
+        "title": "Board Pro: Toggle Right Sidebar",
         "action": "sidebar.right.toggle"
       },
       {
         "id": "refresh",
-        "title": "Board Pro：立即刷新"
+        "title": "Board Pro: Refresh Now"
       },
       {
         "id": "open-hub",
-        "title": "Board Pro：打开全屏大看板"
+        "title": "Board Pro: Open Full-Screen Hub"
       },
       {
         "id": "retitle-active",
-        "title": "Board Pro：用 AI 重新生成当前会话标题"
+        "title": "Board Pro: Regenerate Active Chat Title with AI"
       }
     ],
     "keybindings": [
@@ -121,15 +121,30 @@
         "text": "Board Pro",
         "icon": "layers",
         "tone": "neutral",
-        "tooltip": "点击打开或收起 Board Pro",
+        "tooltip": "Click to toggle Board Pro",
         "command": "toggle-sidebar"
       }
     ],
     "settings": [
       {
+        "key": "language",
+        "title": "Language",
+        "description": "Display language for Board Pro sidebar, Hub, status bar, and notifications.",
+        "type": "string",
+        "default": "en",
+        "enum": [
+          "en",
+          "zh"
+        ],
+        "enumLabels": [
+          "English (Default)",
+          "简体中文"
+        ]
+      },
+      {
         "key": "workspaceScope",
-        "title": "默认工作区范围",
-        "description": "看板打开时默认查看全部工作区，还是只跟随当前所在的工作区。",
+        "title": "Default Workspace Scope",
+        "description": "Show all workspaces by default when opening the board, or follow only the active workspace.",
         "type": "string",
         "default": "all",
         "enum": [
@@ -137,14 +152,14 @@
           "focused"
         ],
         "enumLabels": [
-          "全部工作区",
-          "仅当前工作区"
+          "All Workspaces",
+          "Focused Workspace Only"
         ]
       },
       {
         "key": "defaultDensity",
-        "title": "默认卡片密度",
-        "description": "标准态默认展示完整回复摘要与上下文；紧凑态一屏可扫更多待审项。",
+        "title": "Default Card Density",
+        "description": "Standard shows full reply summaries and context; Compact fits more items on screen.",
         "type": "string",
         "default": "standard",
         "enum": [
@@ -152,14 +167,14 @@
           "compact"
         ],
         "enumLabels": [
-          "标准态（默认）",
-          "紧凑态"
+          "Standard (Default)",
+          "Compact"
         ]
       },
       {
         "key": "defaultSnoozeMode",
-        "title": "默认暂缓时长",
-        "description": "点击卡片「暂缓」时的默认唤醒策略，移出待审红点直到满足条件自动唤醒。",
+        "title": "Default Snooze Duration",
+        "description": "Default wake policy when clicking Snooze on a card to temporarily remove it from Pending.",
         "type": "string",
         "default": "until_new_reply",
         "enum": [
@@ -168,51 +183,51 @@
           "tomorrow_9am"
         ],
         "enumLabels": [
-          "直到有新回复（默认）",
-          "2 小时后提醒",
-          "明天 9:00 提醒"
+          "Until new reply (Default)",
+          "Remind in 2 hours",
+          "Remind tomorrow at 9:00"
         ]
       },
       {
         "key": "showLastReply",
-        "title": "显示助手最后回复摘要",
-        "description": "在「待审」卡片中直接预览助手最后一条回复要点，方便快速审查。",
+        "title": "Show Last Assistant Reply Summary",
+        "description": "Preview the assistant's latest reply directly inside Pending cards for faster review.",
         "type": "boolean",
         "default": true
       },
       {
         "key": "notifyOnReviewReady",
-        "title": "进入待审时桌面提醒",
-        "description": "当有对话回复完毕或需拍板并自动进入「待审」时，弹出系统桌面通知。",
+        "title": "Desktop Notification on Review Ready",
+        "description": "Show a system notification when a chat finishes replying or requests a decision.",
         "type": "boolean",
         "default": false
       },
       {
         "key": "seedExistingDoneOnFirstRun",
-        "title": "首次启用时将历史静默对话归为已完成",
-        "description": "避免首次打开看板时被大量历史旧对话刷屏；之后只要这些对话有新回复，仍会自动进入「待审」。",
+        "title": "Mark Historical Idle Chats as Done on First Run",
+        "description": "Prevents flooding Pending with old chats on first launch; any new reply still moves them to Pending.",
         "type": "boolean",
         "default": true
       },
       {
         "key": "hiddenWorkspaces",
-        "title": "忽略的工作区名称",
-        "description": "不想在审查看板里跟踪的工作区名称，多个名称用英文逗号或中文逗号隔开（例如：归档项目, 临时草稿）。",
+        "title": "Ignored Workspace Names",
+        "description": "Workspace names to exclude from Review Board, separated by commas (e.g., Archive, Scratch).",
         "type": "string",
         "default": "",
-        "placeholder": "例如：归档项目, 临时草稿"
+        "placeholder": "e.g., Archive, Scratch"
       },
       {
         "key": "autoTitleEnabled",
-        "title": "后台 AI 自动整理会话标题",
-        "description": "默认关闭。开启后根据前 1–3 轮对话内容自动提炼 8–18 字纯净主题并写回 Orca 标签（不写死日期与分类词，时间由前端动态显示；会调用本机 CLI 或自定义 API；关闭时仍可通过命令手动触发单次生成）。",
+        "title": "Background AI Auto-Titling",
+        "description": "Off by default. When enabled, summarizes the first 1-3 turns into a concise topic title (without hardcoded dates/tags) using local CLI or custom API; you can still retitle manually via command when off.",
         "type": "boolean",
         "default": false
       },
       {
         "key": "titleProvider",
-        "title": "AI 改标题模型通道",
-        "description": "默认优先调用本机已登录的轻量 CLI（Claude Haiku -> Codex，零 API Key），也可切换为自定义 OpenAI 兼容接口。",
+        "title": "AI Titling Provider",
+        "description": "Defaults to locally signed-in lightweight CLIs (Claude Haiku -> Codex, zero API key), or use a custom OpenAI-compatible endpoint.",
         "type": "string",
         "default": "auto",
         "enum": [
@@ -222,32 +237,32 @@
           "openai-compatible"
         ],
         "enumLabels": [
-          "自动（本机 Claude Haiku 优先，回退 Codex）",
-          "本机 Claude CLI",
-          "本机 Codex CLI",
-          "自定义 OpenAI 兼容 API"
+          "Auto (Local Claude Haiku, fallback to Codex)",
+          "Local Claude CLI",
+          "Local Codex CLI",
+          "Custom OpenAI-Compatible API"
         ]
       },
       {
         "key": "titleModel",
-        "title": "AI 改标题模型名（可选）",
-        "description": "留空使用通道默认轻量模型（如 haiku / gpt-4o-mini）；可按需指定其他模型名。",
+        "title": "AI Titling Model (Optional)",
+        "description": "Leave blank to use the provider default lightweight model (e.g., haiku / gpt-4o-mini), or specify a model name.",
         "type": "string",
         "default": "",
-        "placeholder": "例如：haiku 或 deepseek-chat"
+        "placeholder": "e.g., haiku or deepseek-chat"
       },
       {
         "key": "titleApiBaseUrl",
-        "title": "自定义 API Base URL（仅 OpenAI 兼容通道）",
-        "description": "选择自定义 OpenAI 兼容 API 时填写，例如 https://api.openai.com/v1。",
+        "title": "Custom API Base URL (OpenAI-Compatible Only)",
+        "description": "Required when using a custom OpenAI-compatible API, e.g., https://api.openai.com/v1.",
         "type": "string",
         "default": "",
         "placeholder": "https://api.openai.com/v1"
       },
       {
         "key": "titleApiKey",
-        "title": "自定义 API Key（仅 OpenAI 兼容通道）",
-        "description": "选择自定义 OpenAI 兼容 API 时填写，仅保存在本机插件配置中。",
+        "title": "Custom API Key (OpenAI-Compatible Only)",
+        "description": "Required when using a custom OpenAI-compatible API; stored locally in plugin settings.",
         "type": "string",
         "default": "",
         "placeholder": "sk-..."

@@ -4,6 +4,7 @@
 // 1. Current-card resolution requires an exact session match (never workspace-only guessing).
 // 2. Explicit clicks/jumps on a card are NEVER blocked solely because it carries the `当前` badge.
 import type { BoardSnapshot, ReviewCard } from '../protocol'
+import { getLocale, t, type Locale } from '../i18n'
 import { cardMatchesWorkspace, esc, normalizeId, resolveCurrentCardId } from './shared'
 
 type CurrentBoardSlice = Pick<
@@ -110,14 +111,17 @@ export function reconcileOptimisticFocus(
  * - Successful switch: NEVER show a workspace-switch toast (highlight + Orca window switch are the feedback).
  * - Failed switch: show a single short error toast with a fixed `replaceId` so failures never stack.
  */
-export function resolveCardOpenToast(res: {
-  ok: boolean
-  message?: string
-  locateFallback?: unknown
-}): CardOpenToastNotice | null {
+export function resolveCardOpenToast(
+  res: {
+    ok: boolean
+    message?: string
+    locateFallback?: unknown
+  },
+  locale: Locale = getLocale()
+): CardOpenToastNotice | null {
   if (res.ok) return null
   return {
-    text: (res.message || '').trim() || '切换会话失败',
+    text: (res.message || '').trim() || t('toast.openChatFailed', undefined, locale),
     tone: 'danger',
     replaceId: 'card-open-error'
   }

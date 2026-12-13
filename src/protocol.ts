@@ -6,6 +6,7 @@ export type WorkspaceScopeSetting = 'all' | 'focused'
 export type DensityMode = 'compact' | 'standard'
 export type SnoozeModeSetting = 'until_new_reply' | '2h' | 'tomorrow_9am'
 export type TitleProviderSetting = 'auto' | 'claude' | 'codex' | 'openai-compatible'
+export type LanguageSetting = 'en' | 'zh'
 
 export type TaskStepStatus = 'done' | 'in_progress' | 'pending' | 'skipped' | 'failed'
 
@@ -234,6 +235,7 @@ export interface WorkspaceOption {
 }
 
 export interface BoardSettingsView {
+  language?: LanguageSetting
   workspaceScope: WorkspaceScopeSetting
   defaultDensity: DensityMode
   defaultSnoozeMode: SnoozeModeSetting
@@ -756,11 +758,16 @@ declare module 'orca' {
       input: { sessionId: string; force?: boolean }
       output: { ok: boolean; title?: string; message?: string; snapshot?: BoardSnapshot }
     }
+    'settings.setLanguage': {
+      input: { language: LanguageSetting }
+      output: { ok: boolean; language: LanguageSetting; snapshot?: BoardSnapshot }
+    }
   }
   interface PluginPanelEvents {
     'board.changed': BoardSnapshot
     'worklog.changed': WorklogSnapshot
     'todo.changed': TodoSnapshot
     'room.changed': CommandRoomSnapshot
+    'language.changed': { language: LanguageSetting }
   }
 }

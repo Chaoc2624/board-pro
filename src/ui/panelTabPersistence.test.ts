@@ -249,10 +249,10 @@ function makeSnapshot(placement: Record<string, ReviewBucket>, revision: number,
 }
 
 const EMPTY_TITLE: Record<ReviewBucket, string> = {
-  review: '当前没有待审事项',
-  working: '暂无运行中的对话',
-  snoozed: '暂无暂缓对话',
-  done: '暂无已完成记录'
+  review: 'No items pending review',
+  working: 'No active sessions',
+  snoozed: 'No snoozed sessions',
+  done: 'No completed items'
 }
 
 // ---------------------------------------------------------------------------------------------------------------

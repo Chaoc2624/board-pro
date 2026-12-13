@@ -138,7 +138,7 @@ describe('questionAnswerState (custom "其他" answering)', () => {
     const combined = buildCardQuestionAnswerPayload(store, 'item:200', questions)
     assert.equal(combined.ok, true)
     if (combined.ok) {
-      assert.equal(combined.answer, `单元测试；类型检查；${OTHER_OPTION_LABEL}：补充暗黑模式截图`)
+      assert.equal(combined.answer, `单元测试; 类型检查; ${OTHER_OPTION_LABEL}: 补充暗黑模式截图`)
       assert.deepEqual(combined.answers[0].selectedLabels, ['单元测试', '类型检查'])
       assert.equal(combined.answers[0].otherText, '补充暗黑模式截图')
       assert.equal(combined.answers[0].multi, true)
@@ -149,7 +149,7 @@ describe('questionAnswerState (custom "其他" answering)', () => {
     const presetOnly = buildCardQuestionAnswerPayload(store, 'item:200', questions)
     assert.equal(presetOnly.ok, true)
     if (presetOnly.ok) {
-      assert.equal(presetOnly.answer, '单元测试；类型检查')
+      assert.equal(presetOnly.answer, '单元测试; 类型检查')
     }
     assert.equal(resolveQuestionSelection(store, 'item:200', questions[0], 0).otherText, '补充暗黑模式截图')
   })
@@ -182,7 +182,7 @@ describe('questionAnswerState (custom "其他" answering)', () => {
         [
           '1. 方案 B',
           '2. 先合入 main\n   等实测完再打 tag',
-          `3. 文档；${OTHER_OPTION_LABEL}：补充 360px 窄栏验收`
+          `3. 文档; ${OTHER_OPTION_LABEL}: 补充 360px 窄栏验收`
         ].join('\n')
       )
     }
@@ -321,7 +321,7 @@ describe('questionAnswerState (custom "其他" answering)', () => {
     assert.ok(panelSrc.includes("addEventListener('compositionstart'"), 'panel.ts must track IME compositionstart')
     assert.ok(panelSrc.includes("addEventListener('compositionend'"), 'panel.ts must handle IME compositionend')
     assert.ok(panelSrc.includes('ev.isComposing || isImeComposing || ev.keyCode === 229'), 'panel.ts must guard keydown against IME commit')
-    assert.ok(panelSrc.includes('OTHER_OPTION_LABEL'), 'panel.ts must render canonical OTHER_OPTION_LABEL')
+    assert.ok(panelSrc.includes('getOtherOptionLabel'), 'panel.ts must render canonical localized Other option label')
     assert.ok(panelSrc.includes('clearCardQuestionDrafts(questionDrafts'), 'panel.ts must clear drafts after successful submit')
 
     const otherInputRule = cssSrc.match(/\.option-other-input\s*\{[\s\S]*?\}/)?.[0]
@@ -370,8 +370,10 @@ describe('in-place "其他" input row (v0.6.16)', () => {
     assert.equal(buildOtherRowView({ otherSelected: false, otherText: '   \n ' }).label, OTHER_OPTION_LABEL)
     const collapsed = buildOtherRowView({ otherSelected: false, otherText: '补充截图' })
     assert.equal(collapsed.mode, 'collapsed')
-    assert.equal(collapsed.label, `${OTHER_OPTION_LABEL}：补充截图`)
+    assert.equal(collapsed.label, `${OTHER_OPTION_LABEL}: 补充截图`)
     assert.equal(collapsed.hasDraft, true)
+    const collapsedZh = buildOtherRowView({ otherSelected: false, otherText: '补充截图' }, 'zh')
+    assert.equal(collapsedZh.label, '其他：补充截图')
   })
 
   test('single-select: draft survives leaving 其他 (shown as 其他：草稿) and returning restores the exact text', () => {
@@ -383,7 +385,7 @@ describe('in-place "其他" input row (v0.6.16)', () => {
     const away = selectPresetOption(store, 'c1', single, 0, 1)
     const view = buildOtherRowView(away)
     assert.equal(view.mode, 'collapsed')
-    assert.equal(view.label, `${OTHER_OPTION_LABEL}：改到周五 再发`)
+    assert.equal(view.label, `${OTHER_OPTION_LABEL}: 改到周五 再发`)
     // Submitting while 其他 is collapsed ignores the draft entirely.
     const payload = buildCardQuestionAnswerPayload(store, 'c1', [single])
     assert.equal(payload.ok && payload.answer, '延后发布')
@@ -401,7 +403,7 @@ describe('in-place "其他" input row (v0.6.16)', () => {
     const off = toggleOtherOption(store, 'c2', multi, 0)
     assert.equal(off.otherSelected, false)
     assert.deepEqual(off.selectedIndices, [0])
-    assert.equal(buildOtherRowView(off).label, `${OTHER_OPTION_LABEL}：Whois 复查`)
+    assert.equal(buildOtherRowView(off).label, `${OTHER_OPTION_LABEL}: Whois 复查`)
     const payloadOff = buildCardQuestionAnswerPayload(store, 'c2', [multi])
     assert.equal(payloadOff.ok && payloadOff.answer, 'DNS')
 
@@ -409,7 +411,7 @@ describe('in-place "其他" input row (v0.6.16)', () => {
     assert.equal(on.otherSelected, true)
     assert.equal(on.otherText, 'Whois 复查')
     const payloadOn = buildCardQuestionAnswerPayload(store, 'c2', [multi])
-    assert.equal(payloadOn.ok && payloadOn.answer, `DNS；${OTHER_OPTION_LABEL}：Whois 复查`)
+    assert.equal(payloadOn.ok && payloadOn.answer, `DNS; ${OTHER_OPTION_LABEL}: Whois 复查`)
   })
 
   test('deselecting an empty 其他 restores the plain label (no phantom draft)', () => {
@@ -427,16 +429,19 @@ describe('in-place "其他" input row (v0.6.16)', () => {
     const evaluation = evaluateCardQuestions(store, 'c4', [single])
     assert.equal(evaluation.emptyOtherCount, 1)
     assert.equal(evaluation.canSubmit, false)
-    assert.equal(formatCardSubmitLabel(evaluation, 1, false), '确认拍板')
-    assert.ok(!formatCardSubmitLabel(evaluation, 1, false).includes('请填写'))
-    assert.equal(formatCardSubmitLabel(evaluation, 1, true), '提交中…')
+    assert.equal(formatCardSubmitLabel(evaluation, 1, false), 'Confirm Decision')
+    assert.ok(!formatCardSubmitLabel(evaluation, 1, false).includes('Please enter'))
+    assert.equal(formatCardSubmitLabel(evaluation, 1, true), 'Submitting…')
+    assert.equal(formatCardSubmitLabel(evaluation, 1, false, 'zh'), '确认拍板')
+    assert.equal(formatCardSubmitLabel(evaluation, 1, true, 'zh'), '提交中…')
 
     const multiQ = [single, multi]
     const store2: QuestionDraftStore = new Map()
     toggleOtherOption(store2, 'c5', single, 0)
     selectPresetOption(store2, 'c5', multi, 1, 0)
     const ev2 = evaluateCardQuestions(store2, 'c5', multiQ)
-    assert.equal(formatCardSubmitLabel(ev2, 2, false), '确认拍板（已选 1/2 项）')
+    assert.equal(formatCardSubmitLabel(ev2, 2, false), 'Confirm (1/2 selected)')
+    assert.equal(formatCardSubmitLabel(ev2, 2, false, 'zh'), '确认拍板（已选 1/2 项）')
 
     // Only an actual submit attempt yields the (toast) message.
     const attempt = buildCardQuestionAnswerPayload(store, 'c4', [single])
@@ -446,7 +451,7 @@ describe('in-place "其他" input row (v0.6.16)', () => {
     updateOtherText(store, 'c4', single, 0, '换个方案')
     const filled = evaluateCardQuestions(store, 'c4', [single])
     assert.equal(filled.canSubmit, true)
-    assert.equal(formatCardSubmitLabel(filled, 1, false), '确认拍板')
+    assert.equal(formatCardSubmitLabel(filled, 1, false), 'Confirm Decision')
   })
 
   test('panel.ts / app.css wiring: row turns into the input in place, no nested box, no eager red error, IME + draft preservation kept', () => {
@@ -460,7 +465,7 @@ describe('in-place "其他" input row (v0.6.16)', () => {
     assert.ok(panelSrc.includes('data-other-row='))
     const editingBlock = panelSrc.slice(panelSrc.indexOf('is-editing'), panelSrc.indexOf('is-editing') + 1800)
     assert.ok(editingBlock.includes('data-other-input='))
-    assert.ok(editingBlock.includes('OTHER_INPUT_PLACEHOLDER'))
+    assert.ok(editingBlock.includes('getOtherInputPlaceholder()'))
 
     // No nested input box / eager red hint / long error-style submit label.
     for (const gone of ['option-other-box', 'option-other-hint', 'option-other-foot', '请输入自定义回答内容', 'is-empty']) {

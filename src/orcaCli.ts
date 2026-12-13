@@ -14,6 +14,7 @@ import type {
   TaskStepItem,
   TaskStepStatus
 } from './protocol'
+import { interruptionLabel, t } from './i18n'
 import type { BotCatalogRow } from './commandRoom'
 import {
   parseModelCatalog,
@@ -172,7 +173,7 @@ function runOrcaJson(
             const parsed = JSON.parse(stdout) as { ok?: boolean; result?: unknown; error?: { message?: string } }
             if (parsed && typeof parsed === 'object') {
               if (parsed.ok === false) {
-                resolve({ ok: false, error: parsed.error?.message || stderr.trim() || 'Orca 命令执行失败' })
+                resolve({ ok: false, error: parsed.error?.message || stderr.trim() || t('cli.cmdFailed') })
                 return
               }
               resolve({ ok: true, result: parsed.result })
@@ -183,7 +184,7 @@ function runOrcaJson(
           }
         }
         if (err) {
-          resolve({ ok: false, error: stderr.trim() || err.message || '无法连接 Orca 运行时' })
+          resolve({ ok: false, error: stderr.trim() || err.message || t('cli.runtimeUnavailable') })
           return
         }
         resolve({ ok: true, result: null })
@@ -624,7 +625,7 @@ function parseSingleQuestion(raw: RawBotItemQuestion | null | undefined): NeedsY
         : null
   const isMulti = Boolean(raw.multi || raw.multiSelect)
   return {
-    prompt: prompt || '请选择处理方案：',
+    prompt: prompt || t('question.defaultPrompt'),
     options,
     ...(recommended !== null ? { recommended } : {}),
     ...(isMulti ? { multi: true } : {})
@@ -740,7 +741,7 @@ export function parseNeedsYouItem(
   const botId = (raw.owner?.botId || '').trim() || undefined
   const chatId = bareSessionId(raw.chat?.id) || undefined
   const chatTitle = (raw.chat?.title || '').trim() || undefined
-  const title = (raw.title || '').trim() || `事项 #${num || uid.slice(0, 8)}`
+  const title = (raw.title || '').trim() || t('cli.itemFallbackTitle', { id: num || uid.slice(0, 8) })
   const version = typeof raw.version === 'number' && Number.isFinite(raw.version) ? raw.version : 0
   const updatedAt =
     (typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) && raw.updatedAt > 0
@@ -1124,21 +1125,21 @@ export function detectSessionInterruption(input: DetectSessionInterruptionInput)
 
   if (hasHardSignal) {
     if (msg && QUOTA_ERROR_RE.test(msg)) {
-      return { kind: 'quota', label: '配额不足', detail: compactInterruptionDetail(msg) }
+      return { kind: 'quota', label: interruptionLabel('quota'), detail: compactInterruptionDetail(msg) }
     }
     if (msg && NETWORK_ERROR_RE.test(msg)) {
-      return { kind: 'network', label: '网络中断', detail: compactInterruptionDetail(msg) }
+      return { kind: 'network', label: interruptionLabel('network'), detail: compactInterruptionDetail(msg) }
     }
     if (isCancelledSignal) {
       return {
         kind: 'cancelled',
-        label: '意外中止',
+        label: interruptionLabel('cancelled'),
         ...(msg ? { detail: compactInterruptionDetail(msg) } : {})
       }
     }
     return {
       kind: 'failed',
-      label: '执行失败',
+      label: interruptionLabel('failed'),
       ...(msg ? { detail: compactInterruptionDetail(msg) } : {})
     }
   }
@@ -1148,16 +1149,16 @@ export function detectSessionInterruption(input: DetectSessionInterruptionInput)
     const allowMsgMatch = !isExplicitSuccess || STRONG_SYSTEM_ERROR_RE.test(msg)
     if (allowMsgMatch) {
       if (QUOTA_ERROR_RE.test(msg)) {
-        return { kind: 'quota', label: '配额不足', detail: compactInterruptionDetail(msg) }
+        return { kind: 'quota', label: interruptionLabel('quota'), detail: compactInterruptionDetail(msg) }
       }
       if (NETWORK_ERROR_RE.test(msg)) {
-        return { kind: 'network', label: '网络中断', detail: compactInterruptionDetail(msg) }
+        return { kind: 'network', label: interruptionLabel('network'), detail: compactInterruptionDetail(msg) }
       }
       if (!isExplicitSuccess && CANCELLED_ERROR_RE.test(msg)) {
-        return { kind: 'cancelled', label: '意外中止', detail: compactInterruptionDetail(msg) }
+        return { kind: 'cancelled', label: interruptionLabel('cancelled'), detail: compactInterruptionDetail(msg) }
       }
       if (!isExplicitSuccess && GENERIC_FAILURE_ERROR_RE.test(msg)) {
-        return { kind: 'failed', label: '执行失败', detail: compactInterruptionDetail(msg) }
+        return { kind: 'failed', label: interruptionLabel('failed'), detail: compactInterruptionDetail(msg) }
       }
     }
   }
@@ -1171,7 +1172,7 @@ export function detectSessionInterruption(input: DetectSessionInterruptionInput)
     if (inProgressStep) {
       return {
         kind: 'stalled',
-        label: '步骤中断',
+        label: interruptionLabel('stalled'),
         detail: compactInterruptionDetail(inProgressStep.title)
       }
     }
@@ -2731,7 +2732,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
     options?: FocusNativeChatOptions
   ): Promise<{ ok: boolean; via?: 'tab' | 'sidebar'; error?: string }> {
     const clean = title.trim()
-    if (!clean) return { ok: false, error: '对话标题为空' }
+    if (!clean) return { ok: false, error: t('cli.emptyChatTitle') }
 
     const rawQueries =
       clean.length > 14
@@ -2763,7 +2764,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
         tmpdir()
       )
       if (!snap.ok) {
-        return { ok: false, error: snap.error || '无法读取 Orca 窗口元素' }
+        return { ok: false, error: snap.error || t('cli.snapshotFailed') }
       }
       const treeText = (snap.result as { snapshot?: { treeText?: string } } | null)?.snapshot?.treeText || ''
       const hits = findChatElementsInTree(treeText, clean)
@@ -2788,7 +2789,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
         if (clicked.ok) {
           return { ok: true, via: hit.via }
         }
-        lastClickError = clicked.error || '点击目标对话标签失败'
+        lastClickError = clicked.error || t('cli.clickTabFailed')
         if (shouldFallbackToNextClickCandidate(clicked.error)) {
           retryOnNextAttempt = true
           continue
@@ -2797,7 +2798,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
       }
       if (!retryOnNextAttempt) break
     }
-    return { ok: false, error: lastClickError || '未在当前窗口找到对应对话标签' }
+    return { ok: false, error: lastClickError || t('cli.tabNotFound') }
   }
 
   async function probeLaunchDelegation(
@@ -3086,7 +3087,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
       // Fast track: 1 single subprocess (`agent list --json`, ~43 KB) overlaid with cached slow hierarchy.
       if (track === 'fast' && hasSlowBaseline) {
         const listRes = await runOrcaJson(['agent', 'list', '--json'])
-        if (!listRes.ok) throw new Error(listRes.error || '读取对话列表失败')
+        if (!listRes.ok) throw new Error(listRes.error || t('cli.listChatsFailed'))
         const { sessions, liveIds } = parseAgentListRows(listRes.result)
         for (const cachedId of launchPromptCache.keys()) {
           if (!liveIds.has(cachedId)) launchPromptCache.delete(cachedId)
@@ -3130,8 +3131,8 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
           : Promise.resolve(null),
         prefetchOrch ? runOrcaJson(['orchestration', 'run-list', '--limit', '20', '--full', '--json']) : Promise.resolve(null)
       ])
-      if (!listRes.ok) throw new Error(listRes.error || '读取对话列表失败')
-      if (!psRes.ok) throw new Error(psRes.error || '读取后台子任务状态失败')
+      if (!listRes.ok) throw new Error(listRes.error || t('cli.listChatsFailed'))
+      if (!psRes.ok) throw new Error(psRes.error || t('cli.listSubtasksFailed'))
 
       const { sessions, liveIds } = parseAgentListRows(listRes.result)
       for (const cachedId of launchPromptCache.keys()) {
@@ -3401,7 +3402,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
       answer: string
     ): Promise<{ ok: boolean; via?: 'handoff' | 'agent_send'; message?: string }> {
       const body = answer.trim()
-      if (!body) return { ok: false, message: '请输入回答内容' }
+      if (!body) return { ok: false, message: t('cli.answerEmpty') }
 
       // Empirically verified on local Orca (1.4.302): `orca bot item comment` rejects non-bot callers
       // (`Only a bot writes items, from one of its own chats`). Route the owner's decision directly to the owning
@@ -3435,7 +3436,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
         return {
           ok: true,
           via: 'handoff',
-          message: `已将拍板回复发给 ${item.botName}（#${item.number}），正在唤醒继续处理`
+          message: t('cli.answerSentHandoff', { bot: item.botName, num: item.number })
         }
       }
 
@@ -3449,29 +3450,29 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
           return {
             ok: true,
             via: 'agent_send',
-            message: `已直接将拍板回复发送到 ${item.botName} 对话（#${item.number}）`
+            message: t('cli.answerSentDirect', { bot: item.botName, num: item.number })
           }
         }
       }
 
-      return { ok: false, message: orchRes.error || `发送拍板回复给 ${item.botName} 失败` }
+      return { ok: false, message: orchRes.error || t('cli.answerFailed', { bot: item.botName }) }
     },
 
     async focusBotChat(botName: string, sessionId: string): Promise<{ ok: boolean; error?: string }> {
       const bot = botName.trim()
       const bareId = sessionId.replace(/^chat:/, '').replace(/^orca_session_id:/, '').trim()
-      if (!bot || !bareId) return { ok: false, error: '缺少 bot 名称或会话编号' }
+      if (!bot || !bareId) return { ok: false, error: t('cli.botMissingParams') }
       const res = await runOrcaJson(
         ['bot', 'chats', 'open', `--chat=${bareId}`, `--bot=${bot}`, '--focus', '--json'],
         10000,
         tmpdir()
       )
       if (!res.ok) {
-        return { ok: false, error: res.error || '打开 bot 对话失败' }
+        return { ok: false, error: res.error || t('cli.botOpenFailed') }
       }
       const focused = (res.result as { focused?: boolean } | null)?.focused
       if (focused === false) {
-        return { ok: false, error: 'bot 对话已打开但未获得焦点' }
+        return { ok: false, error: t('cli.botNotFocused') }
       }
       return { ok: true }
     },
@@ -3842,7 +3843,10 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
         if (jumped.ok) return { ok: true }
       }
       if (!session.worktreeId) {
-        return { ok: false, message: `请在左侧栏点击工作区「${session.workspace}」中的「${session.title}」` }
+        return {
+          ok: false,
+          message: t('cli.focusManualClick', { workspace: session.workspace, title: session.title })
+        }
       }
       const wtSelector = /^(?:folder:|id:|identity:|name:|path:)/.test(session.worktreeId)
         ? session.worktreeId
@@ -3851,7 +3855,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
       if (!act.ok) {
         return {
           ok: false,
-          message: `未能自动切到该标签，请在左侧栏打开「${session.workspace}」中的「${session.title}」`
+          message: t('cli.focusManualOpen', { workspace: session.workspace, title: session.title })
         }
       }
       if (session.kind === 'chat') {
@@ -3863,18 +3867,18 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
 
     async sendReply(session: LiveSession, text: string): Promise<{ ok: boolean; message?: string }> {
       const body = text.trim()
-      if (!body) return { ok: false, message: '请输入回复内容' }
+      if (!body) return { ok: false, message: t('cli.replyEmpty') }
       if (session.kind !== 'chat') {
-        return { ok: false, message: '终端类智能体请点击「去查看」后在终端中回复' }
+        return { ok: false, message: t('cli.replyTerminalHint') }
       }
       const res = await runOrcaJson(
         ['agent', 'send', '--json', '--id', formatSessionRef(session.id), `--text=${body}`],
         20000
       )
       if (!res.ok) {
-        return { ok: false, message: res.error || '发送回复失败' }
+        return { ok: false, message: res.error || t('cli.replySendFailed') }
       }
-      return { ok: true, message: '已发送回复，状态已切回进行中' }
+      return { ok: true, message: t('cli.replySentWorking') }
     },
 
     async resumeSession(session: LiveSession): Promise<{ ok: boolean; via?: 'dispatch' | 'agent_send'; message?: string }> {
@@ -3891,21 +3895,21 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
             '--type',
             'handoff',
             '--subject',
-            '继续',
-            '--body=请从当前断点继续完成剩余任务。',
+            t('worker.resume.prompt'),
+            `--body=${t('cli.resumePromptBody')}`,
             '--json'
           ],
           15000
         )
         if (res.ok) {
-          return { ok: true, via: 'dispatch', message: '已发送继续指令' }
+          return { ok: true, via: 'dispatch', message: t('worker.resume.sent') }
         }
       }
-      const sent = await this.sendReply(session, '继续')
+      const sent = await this.sendReply(session, t('worker.resume.prompt'))
       if (!sent.ok) {
-        return { ok: false, message: sent.message || '发送继续指令失败' }
+        return { ok: false, message: sent.message || t('worker.resume.sendFailed') }
       }
-      return { ok: true, via: 'agent_send', message: '已发送继续指令' }
+      return { ok: true, via: 'agent_send', message: t('worker.resume.sent') }
     },
 
 
@@ -3917,7 +3921,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
       const refresh = options?.refresh === true
       if (refresh || !resumeInstalledCache || nowMs - resumeInstalledCache.at >= RESUME_CATALOG_TTL_MS) {
         const res = await runOrcaJson(['agent', 'installed', '--json'], 10000)
-        if (!res.ok) return { ok: false, agents: [], message: res.error || '读取已安装 Agent 失败' }
+        if (!res.ok) return { ok: false, agents: [], message: res.error || t('cli.listInstalledFailed') }
         const rawAgents = ((res.result as { agents?: { id?: string; name?: string }[] } | null)?.agents ?? [])
         resumeInstalledCache = {
           at: nowMs,
@@ -3953,9 +3957,9 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
           let error: string | undefined
           if (res.ok) {
             models = parseModelCatalog((res.result as { models?: unknown } | null)?.models)
-            if (models.length === 0) error = '该 Agent 没有可选模型'
+            if (models.length === 0) error = t('cli.noModelsForAgent')
           } else {
-            error = res.error || '读取模型列表失败'
+            error = res.error || t('cli.listModelsFailed')
           }
           resumeModelsCache.set(cacheKey, { at: nowMs, models, ...(error ? { error } : {}) })
           return { id: a.id, name: a.name, isCurrent: false, quota, models, ...(error ? { modelsError: error } : {}) }
@@ -3966,7 +3970,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
 
     async launchAgentChat(args: string[]): Promise<{ ok: boolean; sessionId?: string; message?: string }> {
       const res = await runOrcaJson(args, 60000)
-      if (!res.ok) return { ok: false, message: res.error || '启动新会话失败' }
+      if (!res.ok) return { ok: false, message: res.error || t('cli.launchChatFailed') }
       const outcome = (res.result as { outcome?: { sessionId?: string } } | null)?.outcome
       return { ok: true, ...(outcome?.sessionId ? { sessionId: outcome.sessionId } : {}) }
     },
@@ -3989,7 +3993,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
         ],
         15000
       )
-      return res.ok ? { ok: true } : { ok: false, message: res.error || `发送给 ${botName} 失败` }
+      return res.ok ? { ok: true } : { ok: false, message: res.error || t('cli.handoffSendFailed', { bot: botName }) }
     },
 
     async listWorkerRows(): Promise<WorkerListRow[]> {
@@ -4001,7 +4005,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
     async readLatestReply(sessionId: string): Promise<{ ok: boolean; text: string; error?: string }> {
       const res = await runOrcaJson(['agent', 'read', '--json', '--id', formatSessionRef(sessionId), '--limit', '100'])
       if (!res.ok) {
-        return { ok: false, text: '', error: res.error || '读取对话记录失败' }
+        return { ok: false, text: '', error: res.error || t('cli.readTranscriptFailed') }
       }
       const entries =
         ((res.result as { entries?: { kind?: string; role?: string; text?: string }[] } | null)?.entries ?? [])
@@ -4014,13 +4018,13 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
           if (full.length > maxChars) {
             return {
               ok: true,
-              text: `${full.slice(0, maxChars).trimEnd()}\n\n...（完整回复较长，请点击「去查看」回到原对话阅读全文）`
+              text: `${full.slice(0, maxChars).trimEnd()}\n\n${t('cli.replyTruncatedNotice')}`
             }
           }
           return { ok: true, text: full }
         }
       }
-      return { ok: true, text: '暂未读到助手正文回复。' }
+      return { ok: true, text: t('cli.replyNoAssistantBody') }
     },
 
     async listBots(): Promise<BotCatalogRow[]> {

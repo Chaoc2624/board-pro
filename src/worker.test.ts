@@ -641,7 +641,7 @@ test('tracks focusedWorkspaceId/focusedSessionId across workspace.changed and ca
   assert.deepEqual(snapWithWorking.recentArrivals?.workingIds, ['s-2'])
   const statusCalls = host.callsOf('statusBar.update')
   const lastStatusText = (statusCalls[statusCalls.length - 1] as { text?: string } | undefined)?.text || ''
-  assert.equal(lastStatusText, '待审查 1 / 进行中 1')
+  assert.equal(lastStatusText, 'Pending 1 / Working 1')
 
   // 3. Opening s-2 via card.open immediately updates focusedSessionId to s-2 and clears its arrival highlight.
   const openRes = await worker.request('card.open', { id: 's-2' })
@@ -1278,10 +1278,10 @@ test('card.resume resumes normal interrupted sessions via sendReply and wakes op
   assert.equal(normalCard?.interruption?.kind, 'quota')
   assert.equal(workerCard?.interruption?.kind, 'network')
 
-  // 1. Resume normal interrupted session -> falls back to sendReply('继续') and optimistically enters working without interruption.
+  // 1. Resume normal interrupted session -> falls back to sendReply('Continue') and optimistically enters working without interruption.
   const resNormal = await worker.request('card.resume', { id: 'normal-int-1' })
   assert.equal(resNormal.ok, true)
-  assert.equal(resNormal.message, '已发送继续指令')
+  assert.equal(resNormal.message, 'Continue command sent')
   assert.deepEqual(baseCli.sentReplies, [{ id: 'normal-int-1', text: '继续' }])
   const normalWorking = resNormal.snapshot?.cards.find((c) => c.id === 'normal-int-1')
   assert.equal(normalWorking?.bucket, 'working')
@@ -1290,7 +1290,7 @@ test('card.resume resumes normal interrupted sessions via sendReply and wakes op
   // 2. Resume open-dispatch worker -> prefers dispatch handoff and optimistically enters working without interruption.
   const resWorker = await worker.request('card.resume', { id: 'worker-int-2' })
   assert.equal(resWorker.ok, true)
-  assert.equal(resWorker.message, '已发送继续指令')
+  assert.equal(resWorker.message, 'Continue command sent')
   assert.deepEqual(resumedViaDispatch, [{ id: 'worker-int-2', openDispatchId: 'ctx_worker_999' }])
   const workerWorking = resWorker.snapshot?.cards.find((c) => c.id === 'worker-int-2')
   assert.equal(workerWorking?.bucket, 'working')
@@ -1303,8 +1303,8 @@ test('card.resume resumes normal interrupted sessions via sendReply and wakes op
   await worker2.request('board.get', { refresh: true })
   const resFallback = await worker2.request('card.resume', { id: 'worker-int-2' })
   assert.equal(resFallback.ok, true)
-  assert.equal(resFallback.message, '已发送继续指令')
-  assert.deepEqual(fallbackCli.sentReplies, [{ id: 'worker-int-2', text: '继续' }])
+  assert.equal(resFallback.message, 'Continue command sent')
+  assert.deepEqual(fallbackCli.sentReplies, [{ id: 'worker-int-2', text: 'Continue' }])
 
   assert.deepEqual(worker.refusals, [])
   assert.deepEqual(worker2.refusals, [])
@@ -1470,7 +1470,7 @@ test('item.answer validates structured custom "其他" answers, blocks blank cus
       id: 'item:167',
       number: 167,
       botName: 'Echo',
-      answer: '1. 我自己先手动备份再覆写\n2. DNS 检查；其他：顺便测一下 MX 解析'
+      answer: '1. 我自己先手动备份再覆写\n2. DNS 检查; Other: 顺便测一下 MX 解析'
     }
   ])
   // Optimistic anti-bounce removes item from review immediately and keeps it hidden across same-version polls.
@@ -2431,7 +2431,7 @@ test('card.open triggers Find-in-chat locate ONLY for historical turn snapshot c
     assert.equal(degraded.ok, true)
     assert.ok(degraded.locateFallback, `expected locateFallback for reason=${reason}`)
     assert.equal(degraded.locateFallback.reason, reason)
-    assert.ok(degraded.locateFallback.message.startsWith('这是 22:20 的旧任务，⌘F 搜「'))
+    assert.ok(degraded.locateFallback.message.startsWith('Past task from 22:20 — press ⌘F for "'))
     assert.equal(degraded.locateFallback.copyText, locateCalls[locateCalls.length - 1].query)
   }
 
@@ -2480,7 +2480,7 @@ test('card.open triggers Find-in-chat locate ONLY for historical turn snapshot c
   assert.equal(unfocusedRes.ok, true)
   assert.equal(locateCalls2.length, 0, 'must NOT trigger hotkey/typing when target chat tab was not focused')
   assert.equal(unfocusedRes.locateFallback?.reason, 'chat_not_focused')
-  assert.ok(unfocusedRes.locateFallback?.message.startsWith('这是 22:20 的旧任务，⌘F 搜「'))
+  assert.ok(unfocusedRes.locateFallback?.message.startsWith('Past task from 22:20 — press ⌘F for "'))
   assert.ok((unfocusedRes.locateFallback?.copyText || '').length >= 15)
   assert.deepEqual(worker2.refusals, [])
   await worker2.deactivate()

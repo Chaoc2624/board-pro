@@ -97,7 +97,9 @@ describe('ui/shared helpers', () => {
     assert.ok(html.includes('<strong>TanStack Start</strong>'))
     assert.ok(html.includes('<ol class="md-ol">'))
     assert.ok(html.includes('<ul class="md-ul md-sub-ul">'))
-    assert.ok(html.includes('<span class="md-rec-badge">推荐</span>'))
+    assert.ok(html.includes('<span class="md-rec-badge">Recommended</span>'))
+    const htmlZh = renderSimpleMarkdown(sample, 'zh')
+    assert.ok(htmlZh.includes('<span class="md-rec-badge">推荐</span>'))
     // Local file link renders readable label button with copy-path attribute, never dumping raw 150-char path into visible text!
     assert.ok(html.includes('class="md-file-link"'))
     assert.ok(html.includes('>调研报告</button>'))
@@ -183,33 +185,45 @@ describe('ui/shared helpers', () => {
 
   test('formatting helpers handle relative time, duration, day headings, agent labels and project colors', () => {
     const now = Date.UTC(2026, 11, 11, 12, 0, 0)
-    assert.equal(formatRelativeTime(now - 5_000, now), '刚刚')
-    assert.equal(formatRelativeTime(now - 180_000, now), '3分钟前')
-    assert.equal(formatDuration(now - 90 * 60_000, now), '1小时30分')
-    assert.ok(formatDayHeading('2026-12-11', now).startsWith('今天'))
-    assert.ok(formatDayHeading('2026-12-10', now).startsWith('昨天'))
-    assert.ok(formatTodoDate(now - 60_000, now).startsWith('今天 '))
-    assert.ok(formatTodoDate(now - 24 * 60 * 60 * 1000, now).startsWith('昨天 '))
+    // Default English
+    assert.equal(formatRelativeTime(now - 5_000, now), 'just now')
+    assert.equal(formatRelativeTime(now - 180_000, now), '3m ago')
+    assert.equal(formatDuration(now - 90 * 60_000, now), '1h 30m')
+    assert.ok(formatDayHeading('2026-12-11', now).startsWith('Today'))
+    assert.ok(formatDayHeading('2026-12-10', now).startsWith('Yesterday'))
+    assert.ok(formatTodoDate(now - 60_000, now).startsWith('Today '))
+    assert.ok(formatTodoDate(now - 24 * 60 * 60 * 1000, now).startsWith('Yesterday '))
     assert.match(formatTodoDate(Date.UTC(2026, 11, 5, 4, 30, 0), now), /^12\/5 \d{2}:\d{2}$/)
     assert.equal(agentLabel('antigravity'), 'Antigravity')
     assert.match(projectColorVar('board-pro'), /^var\(--c[0-5]\)$/)
     assert.equal(cleanCardPrompt('You are working inside Orca, a multi-agent IDE.'), '')
     assert.equal(cleanCardPrompt('──── From: BOT (status) ────\n检查构建结果'), '检查构建结果')
 
-    // Dynamic frontend time prefix: Today / Yesterday / Day before yesterday / M/D HH:mm + legacy prefix strip
-    assert.ok(formatDynamicTimePrefix(now - 60_000, now).startsWith('今天 '))
-    assert.ok(formatDynamicTimePrefix(now - 24 * 60 * 60 * 1000, now).startsWith('昨天 '))
-    assert.ok(formatDynamicTimePrefix(now - 2 * 24 * 60 * 60 * 1000, now).startsWith('前天 '))
+    // Dynamic frontend time prefix (en default + zh)
+    assert.ok(formatDynamicTimePrefix(now - 60_000, now).startsWith('Today '))
+    assert.ok(formatDynamicTimePrefix(now - 24 * 60 * 60 * 1000, now).startsWith('Yesterday '))
+    assert.match(formatDynamicTimePrefix(now - 2 * 24 * 60 * 60 * 1000, now), /^\d{1,2}\/\d{1,2} \d{2}:\d{2}$/)
     assert.match(formatDynamicTimePrefix(now - 5 * 24 * 60 * 60 * 1000, now), /^\d{1,2}\/\d{1,2} \d{2}:\d{2}$/)
     assert.equal(stripLegacyTitlePrefix('1211 | 探索 | /plan你看这个'), '/plan你看这个')
     const smart = renderSmartTitleHtml('1211 | 探索 | 数据分析工作台集成', now - 60_000, { now })
-    assert.ok(smart.includes('class="title-time">今天 '))
+    assert.ok(smart.includes('class="title-time">Today '))
     assert.ok(smart.includes('class="title-text">数据分析工作台集成</span>'))
     assert.equal(formatWorklogOrigin({ project: 'Bots', workspace: '工程助手' }), 'Bot · 工程助手')
     assert.equal(formatWorklogOrigin({ project: 'acme-board', workspace: 'feat-analytics' }), 'acme-board / feat-analytics')
-    assert.equal(formatExecutingToolLabel('run_command'), '执行中 · 命令')
-    assert.equal(formatExecutingToolLabel('edit_file'), '执行中 · 改文件')
-    assert.equal(formatExecutingToolLabel('read_file'), '执行中 · 查代码')
+    assert.equal(formatExecutingToolLabel('run_command'), 'Running · Shell')
+    assert.equal(formatExecutingToolLabel('edit_file'), 'Running · Editing')
+    assert.equal(formatExecutingToolLabel('read_file'), 'Running · Reading')
+
+    // Explicit Chinese locale regression checks
+    assert.equal(formatRelativeTime(now - 5_000, now, 'zh'), '刚刚')
+    assert.equal(formatRelativeTime(now - 180_000, now, 'zh'), '3分钟前')
+    assert.equal(formatDuration(now - 90 * 60_000, now, 'zh'), '1小时30分')
+    assert.ok(formatDayHeading('2026-12-11', now, 'zh').startsWith('今天'))
+    assert.ok(formatDynamicTimePrefix(now - 60_000, now, 'zh').startsWith('今天 '))
+    assert.ok(formatDynamicTimePrefix(now - 2 * 24 * 60 * 60 * 1000, now, 'zh').startsWith('前天 '))
+    assert.equal(formatExecutingToolLabel('run_command', 'zh'), '执行中 · 命令')
+    assert.equal(formatExecutingToolLabel('edit_file', 'zh'), '执行中 · 改文件')
+    assert.equal(formatExecutingToolLabel('read_file', 'zh'), '执行中 · 查代码')
   })
 
   test('resolveReviewStrobeLevel classifies 0 items as none, normal completed items as green-slow, action-required/interrupted items as red-fast, with red-fast priority in mixed queues', () => {
@@ -445,12 +459,13 @@ describe('ui/shared helpers', () => {
     const now = new Date('2026-12-12T01:40:00').getTime()
     const ts = now - 60_000
     const expectedPrefix = formatDynamicTimePrefix(ts, now)
-    assert.equal(expectedPrefix, '今天 01:39')
+    assert.equal(expectedPrefix, 'Today 01:39')
+    assert.equal(formatDynamicTimePrefix(ts, now, 'zh'), '今天 01:39')
 
     const withTime = renderRetitlingTitleHtml('1211 | 探索 | 看板子任务展开优化', ts, { now })
     assert.equal(
       withTime,
-      `<span class="title-time">${expectedPrefix}</span><span class="title-skeleton" role="status" aria-label="正在提炼标题"></span>`
+      `<span class="title-time">${expectedPrefix}</span><span class="title-skeleton" role="status" aria-label="Generating title"></span>`
     )
     assert.equal(withTime.includes('看板子任务展开优化'), false)
 
@@ -464,7 +479,7 @@ describe('ui/shared helpers', () => {
       assert.ok(beforeRetitle.startsWith(`<span class="title-time">${expectedPrefix}</span><span class="title-text">`))
       assert.equal(
         duringRetitle,
-        `<span class="title-time">${expectedPrefix}</span><span class="title-skeleton" role="status" aria-label="正在提炼标题"></span>`
+        `<span class="title-time">${expectedPrefix}</span><span class="title-skeleton" role="status" aria-label="Generating title"></span>`
       )
       assert.ok(afterRetitle.startsWith(`<span class="title-time">${expectedPrefix}</span><span class="title-text">`))
     }
@@ -830,13 +845,13 @@ describe('ui/shared helpers', () => {
     const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
     const cssSrc = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
 
-    // The split 继续 ▾ button markup lives in resumeSwitcher.ts; panel.ts renders it for every interrupted card.
+    // The split Continue ▾ button markup lives in resumeSwitcher.ts; panel.ts renders it for every interrupted card.
     const switcherSrc = readFileSync(path.join(uiDir, 'resumeSwitcher.ts'), 'utf8')
     assert.ok(switcherSrc.includes('data-action="resume"'))
-    assert.ok(switcherSrc.includes('继续中…'))
+    assert.ok(switcherSrc.includes("'resume.buttonBusy'"))
     assert.ok(panelSrc.includes('renderSplitResume('))
     assert.ok(panelSrc.includes("'card.resume'"))
-    assert.ok(panelSrc.includes('⚠ ${esc(info.label)}'))
+    assert.ok(panelSrc.includes('⚠ ${esc(label)}'))
 
     const interruptedRule = cssSrc.match(/\.card\.is-interrupted\s*\{[\s\S]*?\}/)
     assert.ok(interruptedRule, 'expected .card.is-interrupted CSS rule')
@@ -942,7 +957,7 @@ describe('ui/shared helpers', () => {
     const renderBlock = panelSrc.match(/function renderToasts\(\): void \{[\s\S]*?\n\}/)?.[0]
     assert.ok(renderBlock, 'expected renderToasts() in panel.ts')
     assert.ok(renderBlock.includes('<span class="toast-dot" aria-hidden="true"></span>'))
-    assert.ok(renderBlock.includes('<span class="toast-text">${esc(t.text)}</span>'))
+    assert.ok(renderBlock.includes('<span class="toast-text">${esc(tItem.text)}</span>'))
     assert.ok(renderBlock.includes('data-toast-action='))
     assert.ok(renderBlock.includes('data-toast-close='))
   })
@@ -977,7 +992,7 @@ describe('ui/shared helpers', () => {
     const workingCardSrc = panelSrc.slice(workingCardStart, workingCardEnd)
 
     // Running badge embeds live duration inside a dedicated span so updating textContent never wipes the pulsing dot.
-    assert.ok(workingCardSrc.includes('<span class="badge badge-running" title="正在运行"><i class="dot"></i><span class="live-duration" data-live-since="${sinceMs}"></span></span>'))
+    assert.ok(workingCardSrc.includes('<span class="badge badge-running" title="${esc(t(\'card.runningTitle\'))}"><i class="dot"></i><span class="live-duration" data-live-since="${sinceMs}"></span></span>'))
     // Second row only renders `.card-time` when card is NOT actively running (e.g. waiting on subtasks).
     assert.ok(workingCardSrc.includes('const showMetaDuration = !isActuallyRunning && sinceMs > 0'))
     assert.ok(workingCardSrc.includes('${showMetaDuration ? `<span class="card-time" data-live-since="${sinceMs}"></span>` : \'\'}'))
@@ -986,7 +1001,7 @@ describe('ui/shared helpers', () => {
     const timerEnd = panelSrc.indexOf('function renderReviewView(')
     const timerSrc = panelSrc.slice(timerStart, timerEnd)
     assert.equal(timerSrc.includes('已运行 '), false, 'must not prepend redundant 已运行 prefix')
-    assert.ok(timerSrc.includes('正在运行 · 已耗时'))
+    assert.ok(timerSrc.includes("'card.runningElapsedTitle'"))
 
     const badgeRule = cssSrc.match(/\.badge-running\s*\{[\s\S]*?\}/)?.[0] ?? ''
     assert.ok(badgeRule.includes('font-variant-numeric: tabular-nums;'))

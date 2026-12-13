@@ -105,8 +105,20 @@ import {
   toggleTaskStepsOverride
 } from './taskStepsState'
 import {
-  OTHER_INPUT_PLACEHOLDER,
-  OTHER_OPTION_LABEL,
+  LANGUAGE_STORAGE_KEY,
+  applyStaticI18n,
+  getLocale,
+  interruptionLabel,
+  localizeSentinelText,
+  normalizeLocale,
+  setLocale,
+  t,
+  toggleLocale,
+  type Locale
+} from '../i18n'
+import {
+  getOtherInputPlaceholder,
+  getOtherOptionLabel,
   buildCardQuestionAnswerPayload,
   buildOtherRowView,
   buildQuestionSignature,
@@ -188,6 +200,7 @@ let toastSeq = 0
 
 // --- DOM References ---
 const densityBtn = document.getElementById('density-btn') as HTMLButtonElement
+const langBtn = document.getElementById('lang-btn') as HTMLButtonElement | null
 const openHubBtn = document.getElementById('open-hub-btn') as HTMLButtonElement
 const refreshBtn = document.getElementById('refresh-btn') as HTMLButtonElement
 const viewReview = document.getElementById('view-review') as HTMLElement
@@ -259,23 +272,41 @@ function pushToast(
   return id
 }
 
+let localeInitialized = false
+
+function applyLocale(next: Locale, forceRender = false): void {
+  const normalized = normalizeLocale(next)
+  const changed = !localeInitialized || getLocale() !== normalized
+  localeInitialized = true
+  setLocale(normalized)
+  applyStaticI18n(document, normalized)
+  if (!changed && !forceRender) return
+  lastReviewSubbarHtml = ''
+  lastListSubbarHtml = ''
+  lastListTailHtml = ''
+  lastStaticListHtml = ''
+  renderActiveMode()
+  renderToasts()
+}
+
 function renderToasts(): void {
   if (toasts.length === 0) {
     toastDockEl.innerHTML = ''
     return
   }
+  const closeAria = esc(t('common.close'))
   toastDockEl.innerHTML = toasts
     .map(
-      (t) => `
-      <div class="toast toast-${t.tone}" data-toast-id="${esc(t.id)}">
+      (tItem) => `
+      <div class="toast toast-${tItem.tone}" data-toast-id="${esc(tItem.id)}">
         <span class="toast-dot" aria-hidden="true"></span>
-        <span class="toast-text">${esc(t.text)}</span>
+        <span class="toast-text">${esc(tItem.text)}</span>
         ${
-          t.actionLabel
-            ? `<button class="btn btn-xs btn-solid-accent toast-action" type="button" data-toast-action="${esc(t.id)}">${esc(t.actionLabel)}</button>`
+          tItem.actionLabel
+            ? `<button class="btn btn-xs btn-solid-accent toast-action" type="button" data-toast-action="${esc(tItem.id)}">${esc(tItem.actionLabel)}</button>`
             : ''
         }
-        <button class="btn btn-xs btn-ghost toast-close" type="button" data-toast-close="${esc(t.id)}" aria-label="关闭">×</button>
+        <button class="btn btn-xs btn-ghost toast-close" type="button" data-toast-close="${esc(tItem.id)}" aria-label="${closeAria}">×</button>
       </div>`
     )
     .join('')
@@ -327,11 +358,12 @@ function syncWorkspaceSelect(): void {
     workspaceFilter = '__all__'
   }
   const html = [
-    `<option value="__all__">全部工作区</option>`,
+    `<option value="__all__">${esc(t('panel.allWorkspaces'))}</option>`,
     ...opts.map((w) => {
       const count = w.reviewCount + w.workingCount
       const suffix = count > 0 ? ` (${count})` : ''
-      return `<option value="${esc(w.name)}">${esc(w.name)}${suffix}</option>`
+      const displayName = localizeSentinelText(w.name) || w.name
+      return `<option value="${esc(w.name)}">${esc(displayName)}${suffix}</option>`
     })
   ].join('')
   if (workspaceSelect.innerHTML !== html) {
@@ -374,7 +406,7 @@ function updateTabOdometers(filtered: ReviewCard[]): void {
 
 function syncHeaderControls(): void {
   const d = getDensity()
-  densityBtn.textContent = d === 'compact' ? '紧凑' : '标准'
+  densityBtn.textContent = d === 'compact' ? t('panel.density.compact') : t('panel.density.standard')
   densityBtn.hidden = activeMode !== 'review'
 
   document.querySelectorAll<HTMLButtonElement>('.mode-btn').forEach((btn) => {
@@ -407,16 +439,16 @@ function renderReplyComposer(cardId: string, placeholder: string, submitAction: 
         ${busy ? 'disabled' : ''}
       >${esc(draft)}</textarea>
       <div class="reply-footer">
-        <span>⌘/Ctrl + Enter 发送</span>
+        <span>${esc(t('card.replyShortcut'))}</span>
         <div class="btn-row">
-          <button class="btn btn-xs btn-ghost" type="button" data-action="close-reply" data-id="${esc(cardId)}">取消</button>
+          <button class="btn btn-xs btn-ghost" type="button" data-action="close-reply" data-id="${esc(cardId)}">${esc(t('common.cancel'))}</button>
           <button
             class="btn btn-xs btn-solid-accent"
             type="button"
             data-action="${esc(submitAction)}"
             data-id="${esc(cardId)}"
             ${busy ? 'disabled' : ''}
-          >${busy ? '发送中…' : esc(submitLabel)}</button>
+          >${busy ? esc(t('card.replySending')) : esc(submitLabel)}</button>
         </div>
       </div>
     </div>`
@@ -732,9 +764,12 @@ function renderOtherOptionRow(
   const detailHtml = normalized.otherDetail
     ? `<span class="option-choice-detail">${renderInlineMarkdown(normalized.otherDetail)}</span>`
     : ''
-  const recBadge = normalized.recommendedIsOther ? '<span class="md-rec-badge">推荐</span>' : ''
+  const recBadge = normalized.recommendedIsOther
+    ? `<span class="md-rec-badge">${esc(t('common.recommended'))}</span>`
+    : ''
 
   if (view.mode === 'editing') {
+    const toggleAria = isMulti ? t('question.otherToggleMultiAria') : t('question.otherToggleSingleAria')
     return `
       <div class="option-choice option-choice-other is-selected is-editing${recClass}${multiClass}" data-other-row="${esc(cardId)}" data-q-idx="${qIdx}">
         <button
@@ -742,7 +777,7 @@ function renderOtherOptionRow(
           type="button"
           role="${role}"
           aria-checked="true"
-          aria-label="${esc(`${OTHER_OPTION_LABEL}（点击${isMulti ? '取消选择' : '聚焦输入'}）`)}"
+          aria-label="${esc(toggleAria)}"
           data-action="select-item-other"
           data-id="${esc(cardId)}"
           data-q-idx="${qIdx}"
@@ -754,9 +789,9 @@ function renderOtherOptionRow(
             rows="1"
             data-other-input="${esc(cardId)}"
             data-q-idx="${qIdx}"
-            placeholder="${esc(OTHER_INPUT_PLACEHOLDER)}"
-            title="⌘/Ctrl+Enter 提交"
-            aria-label="${esc(`第 ${qIdx + 1} 题「${OTHER_OPTION_LABEL}」自定义回答`)}"
+            placeholder="${esc(getOtherInputPlaceholder())}"
+            title="${esc(t('question.otherInputTitle'))}"
+            aria-label="${esc(t('question.otherInputAria', { num: qIdx + 1 }))}"
             ${busy ? 'disabled' : ''}
           >${esc(view.value)}</textarea>
           ${detailHtml}
@@ -822,7 +857,7 @@ function renderNeedsYouCard(card: ReviewCard, currentId: string | null): string 
            needsCtxToggle
              ? `<div class="preview-actions">
                   <button class="btn btn-xs btn-ghost" type="button" data-action="toggle-ctx" data-id="${esc(card.id)}">
-                    ${ctxExpanded ? '收起背景' : '展开背景'}
+                    ${esc(ctxExpanded ? t('card.contextCollapse') : t('card.contextExpand'))}
                   </button>
                 </div>`
              : ''
@@ -863,7 +898,7 @@ function renderNeedsYouCard(card: ReviewCard, currentId: string | null): string 
                         <span class="option-choice-label">${renderInlineMarkdown(opt.label)}</span>
                         ${opt.detail ? `<span class="option-choice-detail">${renderInlineMarkdown(opt.detail)}</span>` : ''}
                       </span>
-                      ${isRec ? '<span class="md-rec-badge">推荐</span>' : ''}
+                      ${isRec ? `<span class="md-rec-badge">${esc(t('common.recommended'))}</span>` : ''}
                     </button>`
                 })
                 .join('')}
@@ -871,7 +906,7 @@ function renderNeedsYouCard(card: ReviewCard, currentId: string | null): string 
             </div>`
           : ''
 
-        const multiBadge = isMulti ? '<span class="question-multi-tag">可多选</span>' : ''
+        const multiBadge = isMulti ? `<span class="question-multi-tag">${esc(t('card.multiSelectTag'))}</span>` : ''
         const headHtml =
           questions.length > 1
             ? `<div class="question-block-head">
@@ -914,14 +949,14 @@ function renderNeedsYouCard(card: ReviewCard, currentId: string | null): string 
       <div class="card-head">
         <div class="card-title wrap" aria-label="${esc(card.title)}">${esc(card.title)}</div>
         <div class="card-tags">
-          <span class="badge badge-danger"><i class="dot"></i>需你拍板</span>
+          <span class="badge badge-danger"><i class="dot"></i>${esc(t('card.badge.needsYou'))}</span>
           ${card.itemNumber ? `<span class="badge badge-neutral">#${card.itemNumber}</span>` : ''}
-          ${isCurrent ? `<span class="badge badge-success"><i class="dot"></i>当前</span>` : ''}
-          ${isNew ? `<span class="badge badge-warning">新</span>` : ''}
+          ${isCurrent ? `<span class="badge badge-success"><i class="dot"></i>${esc(t('card.badge.current'))}</span>` : ''}
+          ${isNew ? `<span class="badge badge-warning">${esc(t('card.badge.new'))}</span>` : ''}
         </div>
       </div>
       <div class="card-meta">
-        <span class="card-meta-left">${esc(card.botName || card.workspace)}</span>
+        <span class="card-meta-left">${esc(card.botName || localizeSentinelText(card.workspace) || card.workspace)}</span>
         <span class="card-time">${esc(formatRelativeTime(card.updatedAt))}</span>
       </div>
       ${renderTaskStepsBlock(card)}
@@ -929,7 +964,7 @@ function renderNeedsYouCard(card: ReviewCard, currentId: string | null): string 
       ${questionsHtml}
       ${
         showReply
-          ? renderReplyComposer(card.id, '输入你的拍板决定或补充要求…', 'submit-item-answer', '提交拍板')
+          ? renderReplyComposer(card.id, t('card.decisionPlaceholder'), 'submit-item-answer', t('card.decisionSubmit'))
           : renderNeedsYouCardFooter(card.id, { busy })
       }
     </article>`
@@ -945,13 +980,13 @@ function renderReplyPreviewBlock(card: ReviewCard, compact: boolean): string {
   const detailEntry = detailCache.get(card.id)
   if (isExpanded) {
     const content = detailEntry?.loading
-      ? `<div class="preview-text">正在加载完整回复…</div>`
+      ? `<div class="preview-text">${esc(t('card.replyLoading'))}</div>`
       : `<div class="preview-full md-body">${renderSimpleMarkdown(detailEntry?.text || card.replyPreview)}</div>`
     return `
       <div class="preview-box">
         ${content}
         <div class="preview-actions">
-          <button class="btn btn-xs btn-ghost" type="button" data-action="toggle-detail" data-id="${esc(card.id)}">收起</button>
+          <button class="btn btn-xs btn-ghost" type="button" data-action="toggle-detail" data-id="${esc(card.id)}">${esc(t('card.replyCollapse'))}</button>
         </div>
       </div>`
   }
@@ -959,7 +994,7 @@ function renderReplyPreviewBlock(card: ReviewCard, compact: boolean): string {
     <div class="preview-box">
       <div class="preview-text clamp">${esc(card.replyPreview)}</div>
       <div class="preview-actions">
-        <button class="btn btn-xs btn-ghost" type="button" data-action="toggle-detail" data-id="${esc(card.id)}">展开全文</button>
+        <button class="btn btn-xs btn-ghost" type="button" data-action="toggle-detail" data-id="${esc(card.id)}">${esc(t('card.replyExpand'))}</button>
       </div>
     </div>`
 }
@@ -1021,7 +1056,7 @@ function renderTaskStepsBlock(card: ReviewCard): string {
       >
         <span class="task-steps-head">
           <svg class="task-steps-ico" viewBox="0 0 14 14" aria-hidden="true"><path d="M2.2 4.2h1.6M5.5 4.2h6.3M2.2 7h1.6M5.5 7h6.3M2.2 9.8h1.6M5.5 9.8h6.3" /></svg>
-          <span class="task-steps-count">任务 <span class="task-steps-num">${summary.done}/${summary.total}</span></span>
+          <span class="task-steps-count">${esc(t('card.taskStepsLabel'))} <span class="task-steps-num">${summary.done}/${summary.total}</span></span>
         </span>
         ${currentTitleHtml}
         <span class="task-steps-right">
@@ -1044,9 +1079,10 @@ function renderCardTitleEl(
   opts?: { skipTime?: boolean }
 ): string {
   if (isCardRetitling(card.id)) {
-    return `<div class="card-title is-retitling" aria-label="正在提炼标题">${renderRetitlingTitleHtml(card.title, timestampMs, opts)}</div>`
+    return `<div class="card-title is-retitling" aria-label="${esc(t('card.retitlingAria'))}">${renderRetitlingTitleHtml(card.title, timestampMs, opts)}</div>`
   }
-  const fullTitle = stripLegacyTitlePrefix(card.title) || card.title || '未命名对话'
+  const rawTitle = stripLegacyTitlePrefix(card.title) || card.title
+  const fullTitle = localizeSentinelText(rawTitle) || t('common.untitledChat')
   return `<div class="card-title" data-full-title="${esc(fullTitle)}" aria-label="${esc(fullTitle)}">${renderSmartTitleHtml(card.title, timestampMs, opts)}</div>`
 }
 
@@ -1056,9 +1092,13 @@ function renderPendingQuestionsBlock(card: ReviewCard, compact: boolean, _isCurr
 
   if (compact) {
     const first = qs[0]
-    const extra = qs.length > 1 ? `（共 ${qs.length} 题）` : ''
-    return `<div class="pending-q-compact" data-action="open" data-id="${esc(card.id)}" role="button" tabindex="0">待选：${esc(compactSnippet(first.prompt, 54))}${extra}</div>`
+    const extra = qs.length > 1 ? t('card.pendingQ.compactExtra', { count: qs.length }) : ''
+    return `<div class="pending-q-compact" data-action="open" data-id="${esc(card.id)}" role="button" tabindex="0">${esc(t('card.pendingQ.compactPrefix'))}${esc(compactSnippet(first.prompt, 54))}${esc(extra)}</div>`
   }
+
+  const optTitle = esc(t('card.pendingQ.optTitle'))
+  const otherTitle = esc(t('card.pendingQ.otherTitle'))
+  const recBadge = `<span class="md-rec-badge">${esc(t('common.recommended'))}</span>`
 
   const blocks = qs
     .map((q, qIdx) => {
@@ -1074,14 +1114,14 @@ function renderPendingQuestionsBlock(card: ReviewCard, compact: boolean, _isCurr
                     type="button"
                     data-action="open"
                     data-id="${esc(card.id)}"
-                    title="点击前往原对话窗口选择"
+                    title="${optTitle}"
                   >
                     <span class="pending-q-opt-num">${oIdx + 1}</span>
                     <span class="pending-q-opt-body">
                       <span class="pending-q-opt-label">${renderInlineMarkdown(opt.label)}</span>
                       ${opt.detail ? `<span class="pending-q-opt-detail">${renderInlineMarkdown(opt.detail)}</span>` : ''}
                     </span>
-                    ${isRec ? '<span class="md-rec-badge">推荐</span>' : ''}
+                    ${isRec ? recBadge : ''}
                   </button>`
               })
               .join('')}
@@ -1090,14 +1130,14 @@ function renderPendingQuestionsBlock(card: ReviewCard, compact: boolean, _isCurr
               type="button"
               data-action="open"
               data-id="${esc(card.id)}"
-              title="点击前往原对话窗口输入自定义回答"
+              title="${otherTitle}"
             >
               <span class="pending-q-opt-num">${normalized.presetOptions.length + 1}</span>
               <span class="pending-q-opt-body">
-                <span class="pending-q-opt-label">${OTHER_OPTION_LABEL}</span>
+                <span class="pending-q-opt-label">${esc(getOtherOptionLabel())}</span>
                 ${normalized.otherDetail ? `<span class="pending-q-opt-detail">${renderInlineMarkdown(normalized.otherDetail)}</span>` : ''}
               </span>
-              ${normalized.recommendedIsOther ? '<span class="md-rec-badge">推荐</span>' : ''}
+              ${normalized.recommendedIsOther ? recBadge : ''}
             </button>
           </div>`
         : ''
@@ -1117,7 +1157,7 @@ function renderPendingQuestionsBlock(card: ReviewCard, compact: boolean, _isCurr
   return `
     <div class="question-stack pending-q-stack">
       ${blocks}
-      <div class="pending-q-hint">对话弹窗需在原窗口点击提交，点任意项可直达</div>
+      <div class="pending-q-hint">${esc(t('card.pendingQ.hint'))}</div>
     </div>`
 }
 
@@ -1126,7 +1166,8 @@ function renderInterruptionBadge(card: ReviewCard): string {
   if (!info || card.bucket === 'working') return ''
   const toneClass = info.kind === 'quota' || info.kind === 'failed' ? 'badge-danger' : 'badge-warning'
   const tipAttr = info.detail ? ` title="${esc(info.detail)}"` : ''
-  return `<span class="badge ${toneClass}"${tipAttr}>⚠ ${esc(info.label)}</span>`
+  const label = interruptionLabel(info.kind) || info.label
+  return `<span class="badge ${toneClass}"${tipAttr}>⚠ ${esc(label)}</span>`
 }
 
 function renderResumeButton(card: ReviewCard, busy: boolean): string {
@@ -1182,10 +1223,10 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
       <div class="card-head">
         ${renderCardTitleEl(card, card.reviewSinceAt || card.updatedAt)}
         <div class="card-tags">
-          ${isTurnSnap ? `<span class="badge badge-neutral">旧回合</span>` : ''}
-          ${card.needsDecision ? `<span class="badge badge-danger"><i class="dot"></i>待你拍板</span>` : renderInterruptionBadge(card)}
-          ${isCurrent ? `<span class="badge badge-success"><i class="dot"></i>当前</span>` : ''}
-          ${isNew ? `<span class="badge badge-warning">新</span>` : ''}
+          ${isTurnSnap ? `<span class="badge badge-neutral">${esc(t('card.badge.pastTurn'))}</span>` : ''}
+          ${card.needsDecision ? `<span class="badge badge-danger"><i class="dot"></i>${esc(t('card.badge.needsDecision'))}</span>` : renderInterruptionBadge(card)}
+          ${isCurrent ? `<span class="badge badge-success"><i class="dot"></i>${esc(t('card.badge.current'))}</span>` : ''}
+          ${isNew ? `<span class="badge badge-warning">${esc(t('card.badge.new'))}</span>` : ''}
         </div>
       </div>
       <div class="card-meta">
@@ -1193,7 +1234,7 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
         <span class="card-time">${esc(formatRelativeTime(card.reviewSinceAt || card.updatedAt))}</span>
       </div>
       ${renderTaskStepsBlock(card)}
-      ${!compact && !hasPendingQuestions && promptText ? `<div class="card-prompt">问：${esc(compactSnippet(promptText, 76))}</div>` : ''}
+      ${!compact && !hasPendingQuestions && promptText ? `<div class="card-prompt">${esc(t('card.promptPrefix'))}${esc(compactSnippet(promptText, 76))}</div>` : ''}
       ${pendingQuestionsBlock}
       ${previewBlock}
       ${renderHandoffLine(card)}
@@ -1202,7 +1243,7 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
         switchSuccess.has(card.id)
           ? renderSwitchSuccessStrip(card, switchSuccess.get(card.id)!)
           : showReply && !hasPendingQuestions
-            ? renderReplyComposer(card.id, '直接向该对话发送追问或指令…', 'submit-reply', '发送')
+            ? renderReplyComposer(card.id, t('card.replyPlaceholder'), 'submit-reply', t('card.replySend'))
             : hasInterruption
               ? withResumeSwitcher(card, actionsHtml)
               : actionsHtml
@@ -1240,15 +1281,15 @@ function renderWorkingCard(
   if (busy) classes.push('is-busy')
 
   const livePhaseTag = isWaitingOnly
-    ? `<span class="badge badge-warning"><i class="dot"></i>等 ${Math.max(1, card.activeChildCount)} 子任务</span>`
+    ? `<span class="badge badge-warning"><i class="dot"></i>${esc(t('card.badge.waitingChildren', { count: Math.max(1, card.activeChildCount) }))}</span>`
     : sinceMs > 0
-      ? `<span class="badge badge-running" title="正在运行"><i class="dot"></i><span class="live-duration" data-live-since="${sinceMs}"></span></span>`
-      : `<span class="badge badge-running"><i class="dot"></i>运行中</span>`
+      ? `<span class="badge badge-running" title="${esc(t('card.runningTitle'))}"><i class="dot"></i><span class="live-duration" data-live-since="${sinceMs}"></span></span>`
+      : `<span class="badge badge-running"><i class="dot"></i>${esc(t('card.badge.running'))}</span>`
 
   const statusTag = isSubtask
-    ? `<span class="badge badge-neutral">子任务</span>${livePhaseTag}`
+    ? `<span class="badge badge-neutral">${esc(t('card.badge.subtask'))}</span>${livePhaseTag}`
     : card.delegatedReviewerName && !isActuallyRunning
-      ? `<span class="badge badge-neutral">交上游审</span>`
+      ? `<span class="badge badge-neutral">${esc(t('card.badge.inUpstreamReview'))}</span>`
       : livePhaseTag
 
   const showMetaDuration = !isActuallyRunning && sinceMs > 0
@@ -1259,26 +1300,28 @@ function renderWorkingCard(
     const isCollapsed = collapsedWorkingParentIds.has(card.id)
     const countSuffix = workingChildCount > 1 ? ` (${workingChildCount})` : ''
     const chevron = renderChevronSvg(!isCollapsed)
-    const label = isCollapsed ? '展开子任务' : '收起子任务'
-    navBtnHtml = `<button class="btn btn-xs btn-nav-chip" type="button" data-action="toggle-working-children" data-id="${esc(card.id)}" aria-expanded="${!isCollapsed}" aria-label="${label}"><span>子任务${countSuffix}</span>${chevron}</button>`
-    navInlineBtnHtml = `<button class="btn btn-xs btn-nav-chip preview-inline-btn" type="button" data-action="toggle-working-children" data-id="${esc(card.id)}" aria-expanded="${!isCollapsed}" aria-label="${label}"><span>子任务${countSuffix}</span>${chevron}</button>`
+    const label = esc(isCollapsed ? t('card.subtasksExpandAria') : t('card.subtasksCollapseAria'))
+    const chipLabel = esc(t('card.subtasksChip'))
+    navBtnHtml = `<button class="btn btn-xs btn-nav-chip" type="button" data-action="toggle-working-children" data-id="${esc(card.id)}" aria-expanded="${!isCollapsed}" aria-label="${label}"><span>${chipLabel}${countSuffix}</span>${chevron}</button>`
+    navInlineBtnHtml = `<button class="btn btn-xs btn-nav-chip preview-inline-btn" type="button" data-action="toggle-working-children" data-id="${esc(card.id)}" aria-expanded="${!isCollapsed}" aria-label="${label}"><span>${chipLabel}${countSuffix}</span>${chevron}</button>`
   }
 
+  const taskPrefix = esc(t('card.taskPrefix'))
   let promptAndNavHtml = ''
   if (promptText) {
     if (compact) {
       promptAndNavHtml = navBtnHtml
-        ? `<div class="card-prompt-row"><div class="card-prompt">任务：${esc(compactSnippet(promptText, 84))}</div>${navBtnHtml}</div>`
-        : `<div class="card-prompt">任务：${esc(compactSnippet(promptText, 84))}</div>`
+        ? `<div class="card-prompt-row"><div class="card-prompt">${taskPrefix}${esc(compactSnippet(promptText, 84))}</div>${navBtnHtml}</div>`
+        : `<div class="card-prompt">${taskPrefix}${esc(compactSnippet(promptText, 84))}</div>`
     } else if (navInlineBtnHtml) {
       promptAndNavHtml = `
         <div class="preview-box has-inline-action">
           <div class="preview-float-wrap">
-            <div class="preview-float-text">${navInlineBtnHtml}任务：${esc(compactSnippet(promptText, 180))}</div>
+            <div class="preview-float-text">${navInlineBtnHtml}${taskPrefix}${esc(compactSnippet(promptText, 180))}</div>
           </div>
         </div>`
     } else {
-      promptAndNavHtml = `<div class="preview-box"><div class="preview-text clamp-3">任务：${esc(compactSnippet(promptText, 180))}</div></div>`
+      promptAndNavHtml = `<div class="preview-box"><div class="preview-text clamp-3">${taskPrefix}${esc(compactSnippet(promptText, 180))}</div></div>`
     }
   } else if (navBtnHtml) {
     promptAndNavHtml = `<div class="btn-row" style="justify-content: flex-end;">${navBtnHtml}</div>`
@@ -1289,7 +1332,7 @@ function renderWorkingCard(
       <div class="card-head">
         ${renderCardTitleEl(card, sinceMs, { skipTime: isSubtask })}
         <div class="card-tags">
-          ${isCurrent ? `<span class="badge badge-success"><i class="dot"></i>当前</span>` : ''}
+          ${isCurrent ? `<span class="badge badge-success"><i class="dot"></i>${esc(t('card.badge.current'))}</span>` : ''}
           ${statusTag}
         </div>
       </div>
@@ -1317,8 +1360,8 @@ function renderSnoozedCard(card: ReviewCard, currentId: string | null): string {
 
   const snoozeDesc =
     card.snooze?.mode === 'until_time' && card.snooze.untilAt
-      ? `将于 ${formatClock(card.snooze.untilAt)} 唤醒`
-      : '有新回复时自动唤醒'
+      ? t('card.snoozeUntilTime', { clock: formatClock(card.snooze.untilAt) })
+      : t('card.snoozeUntilReply')
 
   return `
     <article class="${classes.join(' ')}" data-card-id="${esc(card.id)}"${renderWorkingCardOpenAttrs(card.id, isCurrent)}>
@@ -1326,7 +1369,7 @@ function renderSnoozedCard(card: ReviewCard, currentId: string | null): string {
         ${renderCardTitleEl(card, card.updatedAt || card.snooze?.snoozedAt || 0)}
         <div class="card-tags">
           ${renderInterruptionBadge(card)}
-          <span class="badge badge-neutral">暂缓</span>
+          <span class="badge badge-neutral">${esc(t('card.badge.snoozed'))}</span>
         </div>
       </div>
       <div class="card-meta">
@@ -1334,7 +1377,7 @@ function renderSnoozedCard(card: ReviewCard, currentId: string | null): string {
         <span class="card-time">${esc(snoozeDesc)}</span>
       </div>
       ${renderTaskStepsBlock(card)}
-      ${!compact && promptText ? `<div class="card-prompt">问：${esc(compactSnippet(promptText, 76))}</div>` : ''}
+      ${!compact && promptText ? `<div class="card-prompt">${esc(t('card.promptPrefix'))}${esc(compactSnippet(promptText, 76))}</div>` : ''}
       ${previewBlock}
       ${renderHandoffLine(card)}
       ${renderSnoozedCardActionRow(card, { busy })}
@@ -1361,7 +1404,7 @@ function renderDoneCard(card: ReviewCard, currentId: string | null): string {
       <div class="card-head">
         ${renderCardTitleEl(card, card.completedAt || card.updatedAt)}
         <div class="card-tags">
-          ${isTurnSnap ? `<span class="badge badge-neutral">旧回合</span>` : ''}
+          ${isTurnSnap ? `<span class="badge badge-neutral">${esc(t('card.badge.pastTurn'))}</span>` : ''}
           ${renderInterruptionBadge(card)}
           ${renderDoneHeaderActions(card, { busy })}
         </div>
@@ -1371,7 +1414,7 @@ function renderDoneCard(card: ReviewCard, currentId: string | null): string {
         <span class="card-time">${esc(formatRelativeTime(card.completedAt || card.updatedAt))}</span>
       </div>
       ${renderTaskStepsBlock(card)}
-      ${!compact && promptText ? `<div class="card-prompt">问：${esc(compactSnippet(promptText, 76))}</div>` : ''}
+      ${!compact && promptText ? `<div class="card-prompt">${esc(t('card.promptPrefix'))}${esc(compactSnippet(promptText, 76))}</div>` : ''}
       ${previewBlock}
       ${renderHandoffLine(card)}
       ${actionRow}
@@ -1382,9 +1425,9 @@ function renderArchivedCardsList(archivedCards: readonly ReviewCard[], currentId
   if (archivedCards.length === 0) {
     return `
       <div class="empty-state">
-        <div class="empty-title">暂无已归档对话</div>
-        <div class="empty-desc">在已完成卡片上点击「归档」，可将旧对话收纳到这里；随时可还原。</div>
-        <button class="btn btn-xs" type="button" data-action="toggle-archived" style="margin-top:8px;">返回已完成</button>
+        <div class="empty-title">${esc(t('panel.review.archivedEmptyTitle'))}</div>
+        <div class="empty-desc">${esc(t('panel.review.archivedEmptyDesc'))}</div>
+        <button class="btn btn-xs" type="button" data-action="toggle-archived" style="margin-top:8px;">${esc(t('panel.review.archivedBackBtn'))}</button>
       </div>`
   }
   return `<div class="archived-list">
@@ -1393,22 +1436,23 @@ function renderArchivedCardsList(archivedCards: readonly ReviewCard[], currentId
         const isTurnSnap = Boolean(card.isTurnSnapshot)
         const isCurrent = !isTurnSnap && currentId === card.id
         const busy = busyIds.has(card.id)
-        const cleanTitle = stripLegacyTitlePrefix(card.title) || card.title || '未命名对话'
+        const rawTitle = stripLegacyTitlePrefix(card.title) || card.title
+        const cleanTitle = localizeSentinelText(rawTitle) || t('common.untitledChat')
         const timeText = formatRelativeTime(card.archivedAt || card.completedAt || card.updatedAt)
         return `
           <article class="archived-item${isCurrent ? ' is-current' : ''}" data-card-id="${esc(card.id)}">
             <div class="archived-item-head">
               <div class="archived-title" data-full-title="${esc(cleanTitle)}" aria-label="${esc(cleanTitle)}">${esc(cleanTitle)}</div>
-              ${isTurnSnap ? `<span class="badge badge-neutral">旧回合</span>` : ''}
-              ${isCurrent ? `<span class="badge badge-success"><i class="dot"></i>当前</span>` : ''}
+              ${isTurnSnap ? `<span class="badge badge-neutral">${esc(t('card.badge.pastTurn'))}</span>` : ''}
+              ${isCurrent ? `<span class="badge badge-success"><i class="dot"></i>${esc(t('card.badge.current'))}</span>` : ''}
               <span class="card-time">${esc(timeText)}</span>
             </div>
             ${renderTaskStepsBlock(card)}
             <div class="archived-item-foot">
               <span class="card-meta-left">${esc(cardSourceLabel(card))} · ${esc(agentLabel(card.agent))}</span>
               <div class="archived-item-actions">
-                <button class="btn btn-xs btn-ghost" type="button" data-action="unarchive" data-id="${esc(card.id)}" ${busy ? 'disabled' : ''}>还原</button>
-                ${renderCardOpenButton(card.id, '查看', { isCurrent, busy, extraClass: 'btn-xs btn-ghost' })}
+                <button class="btn btn-xs btn-ghost" type="button" data-action="unarchive" data-id="${esc(card.id)}" ${busy ? 'disabled' : ''}>${esc(t('panel.review.unarchive'))}</button>
+                ${renderCardOpenButton(card.id, t('common.view'), { isCurrent, busy, extraClass: 'btn-xs btn-ghost' })}
               </div>
             </div>
           </article>`
@@ -1429,18 +1473,18 @@ function refreshLiveWorkingDurations(): void {
     if (Number.isFinite(since) && since > 0) {
       const dur = formatDuration(since, now)
       const isRunningBadge = el.classList.contains('live-duration')
-      const nextText = dur || (isRunningBadge ? '运行中' : '')
+      const nextText = dur || (isRunningBadge ? t('card.badge.running') : '')
       if (el.textContent !== nextText) {
         el.textContent = nextText
       }
       if (isRunningBadge) {
         const badge = el.closest<HTMLElement>('.badge-running')
-        const nextTitle = dur ? `正在运行 · 已耗时 ${dur}` : '正在运行'
+        const nextTitle = dur ? t('card.runningElapsedTitle', { dur }) : t('card.runningTitle')
         if (badge && badge.title !== nextTitle) {
           badge.title = nextTitle
         }
       } else if (dur) {
-        const nextTitle = `已持续 ${dur}`
+        const nextTitle = t('card.elapsedTitle', { dur })
         if (el.title !== nextTitle) {
           el.title = nextTitle
         }
@@ -1463,7 +1507,7 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
     lastListSubbarHtml = ''
     lastListTailHtml = ''
     lastStaticListHtml = ''
-    reviewListEl.innerHTML = `<div class="empty-state"><div class="empty-title">正在同步工作区会话…</div></div>`
+    reviewListEl.innerHTML = `<div class="empty-state"><div class="empty-title">${esc(t('panel.review.syncing'))}</div></div>`
     return
   }
 
@@ -1485,10 +1529,10 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
   const filteredArchived = activeTab === 'done' ? getFilteredArchivedCards() : []
   if (activeTab !== 'done' && bucketCards.length === 0) {
     const emptyMap: Record<ReviewBucket, { title: string; desc: string }> = {
-      review: { title: '当前没有待审事项', desc: 'Agent 回复完毕或出现 Needs you 拍板事项时会自动置顶显示。' },
-      working: { title: '暂无运行中的对话', desc: '正在执行的任务或等待子任务收尾的对话会实时显示在这里。' },
-      snoozed: { title: '暂无暂缓对话', desc: '被暂缓的对话会在有新回复或到达提醒时间时自动回到待审。' },
-      done: { title: '暂无已完成记录', desc: '审查确认完成的对话会归档于此，也可随时移回待审。' }
+      review: { title: t('panel.review.empty.review.title'), desc: t('panel.review.empty.review.desc') },
+      working: { title: t('panel.review.empty.working.title'), desc: t('panel.review.empty.working.desc') },
+      snoozed: { title: t('panel.review.empty.snoozed.title'), desc: t('panel.review.empty.snoozed.desc') },
+      done: { title: t('panel.review.empty.done.title'), desc: t('panel.review.empty.done.desc') }
     }
     const info = emptyMap[activeTab]
     lastReviewSubbarHtml = ''
@@ -1513,10 +1557,10 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
     const clearableIds = bucketCards.filter((c) => c.kind !== 'item' && !c.needsDecision).map((c) => c.id)
     const subbar = `
       <div class="subbar">
-        <span>共 ${bucketCards.length} 条待你审查</span>
+        <span>${esc(t('panel.review.subbar.pending', { count: bucketCards.length }))}</span>
         ${
           clearableIds.length > 0
-            ? `<button class="btn btn-xs" type="button" data-action="clear-non-blocking">✓ 清空非阻塞 (${clearableIds.length})</button>`
+            ? `<button class="btn btn-xs" type="button" data-action="clear-non-blocking">${esc(t('panel.review.subbar.clearNonBlocking', { count: clearableIds.length }))}</button>`
             : ''
         }
       </div>`
@@ -1536,8 +1580,8 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
     const hasCoop = childCountByParent.size > 0 || bucketCards.some((c) => c.waitingForChildren)
     const subbar = `
       <div class="subbar">
-        <span>共 ${bucketCards.length} 条正在执行</span>
-        ${hasCoop ? '<span>含子任务协作</span>' : ''}
+        <span>${esc(t('panel.review.subbar.working', { count: bucketCards.length }))}</span>
+        ${hasCoop ? `<span>${esc(t('panel.review.subbar.withSubtasks'))}</span>` : ''}
       </div>`
 
     const visibleWorking = bucketCards.filter(
@@ -1574,7 +1618,7 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
 
   if (activeTab === 'snoozed') {
     lastReviewSubbarHtml = ''
-    const subbar = `<div class="subbar"><span>共 ${bucketCards.length} 条已暂缓</span></div>`
+    const subbar = `<div class="subbar"><span>${esc(t('panel.review.subbar.snoozed', { count: bucketCards.length }))}</span></div>`
     syncCardListDom(subbar, bucketCards, (c) => renderSnoozedCard(c, currentId))
     return
   }
@@ -1582,16 +1626,17 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
   lastReviewSubbarHtml = ''
   const archivedCount = filteredArchived.length
   const archiveIcon = `<svg class="subbar-toggle-ico" viewBox="0 0 14 14" aria-hidden="true"><path d="M2 3.2h10v2.2H2zM3 5.4v5.6a.8.8 0 0 0 .8.8h6.4a.8.8 0 0 0 .8-.8V5.4M5.6 7.8h2.8" /></svg>`
+  const archivedLbl = esc(t('panel.review.archivedToggle'))
   const archivedToggleBtn = showingArchivedDone
-    ? `<button class="subbar-toggle is-active" type="button" data-action="toggle-archived" aria-pressed="true" title="点击返回已完成列表">${archiveIcon}<span>已归档 <span class="subbar-toggle-num">${archivedCount}</span></span></button>`
-    : `<button class="subbar-toggle${archivedCount === 0 ? ' is-muted' : ''}" type="button" data-action="toggle-archived" aria-pressed="false" title="查看已归档对话">${archiveIcon}<span>已归档 <span class="subbar-toggle-num">${archivedCount}</span></span></button>`
+    ? `<button class="subbar-toggle is-active" type="button" data-action="toggle-archived" aria-pressed="true" title="${esc(t('panel.review.archivedToggleBackTitle'))}">${archiveIcon}<span>${archivedLbl} <span class="subbar-toggle-num">${archivedCount}</span></span></button>`
+    : `<button class="subbar-toggle${archivedCount === 0 ? ' is-muted' : ''}" type="button" data-action="toggle-archived" aria-pressed="false" title="${esc(t('panel.review.archivedToggleViewTitle'))}">${archiveIcon}<span>${archivedLbl} <span class="subbar-toggle-num">${archivedCount}</span></span></button>`
 
   if (showingArchivedDone) {
     lastListSubbarHtml = ''
     lastListTailHtml = ''
     const subbar = `
       <div class="subbar">
-        <span>共 ${archivedCount} 条已归档</span>
+        <span>${esc(t('panel.review.subbar.archived', { count: archivedCount }))}</span>
         ${archivedToggleBtn}
       </div>`
     const archivedHtml = subbar + renderArchivedCardsList(filteredArchived, currentId)
@@ -1604,7 +1649,7 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
 
   const subbar = `
     <div class="subbar">
-      <span>共 ${bucketCards.length} 条已完成</span>
+      <span>${esc(t('panel.review.subbar.done', { count: bucketCards.length }))}</span>
       ${archivedToggleBtn}
     </div>`
   if (bucketCards.length === 0) {
@@ -1612,13 +1657,13 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
     lastListTailHtml = ''
     const desc =
       archivedCount > 0
-        ? `当前已完成列表已清空，可在右上角点击「已归档 ${archivedCount}」查看或还原。`
-        : '审查确认完成的对话会归档于此，也可随时移回待审。'
+        ? t('panel.review.empty.doneWithArchivedDesc', { count: archivedCount })
+        : t('panel.review.empty.done.desc')
     const doneEmptyHtml =
       subbar +
       `<div class="empty-state">
-        <div class="empty-title">暂无已完成记录</div>
-        <div class="empty-desc">${desc}</div>
+        <div class="empty-title">${esc(t('panel.review.empty.done.title'))}</div>
+        <div class="empty-desc">${esc(desc)}</div>
       </div>`
     if (lastStaticListHtml !== doneEmptyHtml) {
       lastStaticListHtml = doneEmptyHtml
@@ -1629,7 +1674,7 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
   const visibleDone = bucketCards.slice(0, doneLimit)
   const hasMore = bucketCards.length > visibleDone.length
   const moreBtn = hasMore
-    ? `<button class="btn" type="button" data-action="load-more-done">加载更多（剩余 ${bucketCards.length - visibleDone.length} 条）</button>`
+    ? `<button class="btn" type="button" data-action="load-more-done">${esc(t('panel.review.loadMoreDone', { remaining: bucketCards.length - visibleDone.length }))}</button>`
     : ''
   syncCardListDom(subbar, visibleDone, (c) => renderDoneCard(c, currentId), moreBtn)
 }
@@ -1651,7 +1696,7 @@ function renderWorklogView(): void {
   })
 
   if (!worklog) {
-    worklogListEl.innerHTML = `<div class="empty-state"><div class="empty-title">正在汇总按天工作日志…</div></div>`
+    worklogListEl.innerHTML = `<div class="empty-state"><div class="empty-title">${esc(t('panel.worklog.loading'))}</div></div>`
     return
   }
 
@@ -1659,9 +1704,9 @@ function renderWorklogView(): void {
   if (entries.length === 0) {
     worklogListEl.innerHTML = `
       <div class="empty-state">
-        <div class="empty-title">该时段暂无工作记录</div>
-        <div class="empty-desc">完成审查卡片、拍板决策或完成待办后，这里会自动按天归档。</div>
-        <button class="btn btn-xs" type="button" data-action="open-hub-worklog" style="margin-top: 6px;">在全屏大看板查看历史</button>
+        <div class="empty-title">${esc(t('panel.worklog.emptyTitle'))}</div>
+        <div class="empty-desc">${esc(t('panel.worklog.emptyDesc'))}</div>
+        <button class="btn btn-xs" type="button" data-action="open-hub-worklog" style="margin-top: 6px;">${esc(t('panel.worklog.viewHistoryHub'))}</button>
       </div>`
     return
   }
@@ -1680,9 +1725,9 @@ function renderWorklogView(): void {
           const color = projectColorVar(e.project)
           const kindBadge =
             e.kind === 'decision'
-              ? `<span class="badge badge-danger">拍板</span>`
+              ? `<span class="badge badge-danger">${esc(t('panel.worklog.kindDecision'))}</span>`
               : e.kind === 'todo'
-                ? `<span class="badge badge-success">待办</span>`
+                ? `<span class="badge badge-success">${esc(t('panel.worklog.kindTodo'))}</span>`
                 : `<span class="badge badge-neutral">${esc(agentLabel(e.agent))}</span>`
           const commitsHtml = (e.commits || [])
             .slice(0, 2)
@@ -1696,8 +1741,8 @@ function renderWorklogView(): void {
               ? `
                 <div class="wl-sub-block">
                   <button class="wl-sub-toggle" type="button" data-action="wl-toggle-children" data-id="${esc(e.id)}">
-                    <span>↳ 含 ${children.length} 条子任务${subAgents ? ` · ${esc(subAgents)}` : ''}</span>
-                    <span>${subExpanded ? '收起 ▴' : '展开 ▾'}</span>
+                    <span>${esc(t('panel.worklog.subtasksSummary', { count: children.length, agents: subAgents ? ` · ${subAgents}` : '' }))}</span>
+                    <span>${esc(subExpanded ? t('panel.worklog.collapse') : t('panel.worklog.expand'))}</span>
                   </button>
                   ${
                     subExpanded
@@ -1711,7 +1756,7 @@ function renderWorklogView(): void {
                                   <div class="wl-sub-body">
                                     <div class="wl-sub-head">
                                       <span>${esc(formatClock(ch.at))} · ${esc(agentLabel(ch.agent))}${ch.branch && ch.branch !== 'HEAD' ? ` · ${esc(ch.branch)}` : ''}</span>
-                                      <button class="btn btn-xs btn-ghost" style="height:18px;padding:0 4px;" type="button" data-action="wl-open" data-id="${esc(ch.id)}">打开</button>
+                                      <button class="btn btn-xs btn-ghost" style="height:18px;padding:0 4px;" type="button" data-action="wl-open" data-id="${esc(ch.id)}">${esc(t('common.open'))}</button>
                                     </div>
                                     <div class="wl-sub-title" data-full-title="${esc(ch.title)}" aria-label="${esc(ch.title)}">${esc(ch.title)}</div>
                                   </div>
@@ -1735,12 +1780,12 @@ function renderWorklogView(): void {
                     <span class="proj-pill">${esc(formatWorklogOrigin(e))}</span>
                     ${kindBadge}
                   </div>
-                  <div class="card-title wrap">${esc(stripLegacyTitlePrefix(e.title) || e.title)}</div>
+                  <div class="card-title wrap">${esc(localizeSentinelText(stripLegacyTitlePrefix(e.title) || e.title))}</div>
                   ${e.summary ? `<div class="preview-text clamp">${esc(e.summary)}</div>` : ''}
                   ${commitsHtml}
                   ${subBlockHtml}
                   <div class="btn-row" style="justify-content: flex-end;">
-                    <button class="btn btn-xs btn-ghost" type="button" data-action="wl-open" data-id="${esc(e.id)}">打开会话 →</button>
+                    <button class="btn btn-xs btn-ghost" type="button" data-action="wl-open" data-id="${esc(e.id)}">${esc(t('panel.worklog.openSession'))}</button>
                   </div>
                 </article>
               </div>
@@ -1751,7 +1796,7 @@ function renderWorklogView(): void {
         <section class="wl-day-group">
           <div class="wl-day-sticky">
             <span>${esc(formatDayHeading(date))}</span>
-            <span class="wl-day-sticky-count">${list.length} 条</span>
+            <span class="wl-day-sticky-count">${esc(t('panel.worklog.countItems', { count: list.length }))}</span>
           </div>
           <div class="wl-group">${itemsHtml}</div>
         </section>`
@@ -1779,7 +1824,7 @@ function renderTodoCardMini(item: TodoItem, snap: TodoSnapshot): string {
         <select class="select-input" style="width:100%;flex:none;" data-dispatch-ws="${esc(item.id)}">
           ${
             wsList.length === 0
-              ? '<option value="">无可用工作区</option>'
+              ? `<option value="">${esc(t('panel.todo.noWorkspaces'))}</option>`
               : wsList
                   .map(
                     (w) =>
@@ -1798,7 +1843,7 @@ function renderTodoCardMini(item: TodoItem, snap: TodoSnapshot): string {
               .join('')}
           </select>
           <button class="btn btn-xs btn-solid-accent" type="button" data-action="todo-dispatch-run" data-id="${esc(item.id)}" ${busy ? 'disabled' : ''}>
-            ${busy ? '派发中…' : '立即派发'}
+            ${esc(busy ? t('panel.todo.dispatching') : t('panel.todo.dispatchNow'))}
           </button>
         </div>
       </div>`
@@ -1806,10 +1851,10 @@ function renderTodoCardMini(item: TodoItem, snap: TodoSnapshot): string {
 
   const isHigh = item.priority === 'high'
   const prioBadge = isHigh
-    ? `<button class="badge badge-danger" type="button" data-action="todo-cycle-prio" data-id="${esc(item.id)}" data-priority="medium" title="点击取消高优"><i class="dot"></i>高优</button>`
+    ? `<button class="badge badge-danger" type="button" data-action="todo-cycle-prio" data-id="${esc(item.id)}" data-priority="medium" title="${esc(t('panel.todo.prioHighClearTitle'))}"><i class="dot"></i>${esc(todoPriorityLabel('high'))}</button>`
     : item.priority === 'low'
-      ? `<button class="badge badge-neutral" type="button" data-action="todo-cycle-prio" data-id="${esc(item.id)}" data-priority="high" title="点击标为高优">低优</button>`
-      : `<button class="icon-btn" style="width:20px;height:20px;" type="button" data-action="todo-cycle-prio" data-id="${esc(item.id)}" data-priority="high" title="标为高优" aria-label="标为高优"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m8 2.4 1.7 3.4 3.8.5-2.75 2.7.65 3.8L8 11l-3.4 1.8.65-3.8L2.5 6.3l3.8-.5z" /></svg></button>`
+      ? `<button class="badge badge-neutral" type="button" data-action="todo-cycle-prio" data-id="${esc(item.id)}" data-priority="high" title="${esc(t('panel.todo.prioHighSetTitle'))}">${esc(todoPriorityLabel('low'))}</button>`
+      : `<button class="icon-btn" style="width:20px;height:20px;" type="button" data-action="todo-cycle-prio" data-id="${esc(item.id)}" data-priority="high" title="${esc(t('panel.todo.prioHighSetTitle'))}" aria-label="${esc(t('panel.todo.prioHighSetTitle'))}"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m8 2.4 1.7 3.4 3.8.5-2.75 2.7.65 3.8L8 11l-3.4 1.8.65-3.8L2.5 6.3l3.8-.5z" /></svg></button>`
 
   const locLabel = [item.project, item.workspaceName].filter(Boolean).join(' / ')
   const createdLabel = formatTodoDate(item.createdAt)
@@ -1825,20 +1870,20 @@ function renderTodoCardMini(item: TodoItem, snap: TodoSnapshot): string {
         </div>
       </div>
       <div class="card-meta">
-        <span class="card-meta-left">${esc(locLabel || '未绑定工作区')}${item.linkedAgent ? ` · ${esc(agentLabel(item.linkedAgent))}` : ''}</span>
-        ${createdLabel ? `<span class="card-time" title="添加于 ${esc(createdFull)}">${esc(createdLabel)}</span>` : ''}
+        <span class="card-meta-left">${esc(locLabel || t('panel.todo.unbindWorkspace'))}${item.linkedAgent ? ` · ${esc(agentLabel(item.linkedAgent))}` : ''}</span>
+        ${createdLabel ? `<span class="card-time" title="${esc(t('panel.todo.addedAt', { time: createdFull }))}">${esc(createdLabel)}</span>` : ''}
       </div>
       ${dispatchHtml}
       <div class="btn-row">
         <div class="btn-grid cols-2">
           <button class="btn btn-xs" type="button" data-action="todo-toggle-done" data-id="${esc(item.id)}" ${busy ? 'disabled' : ''}>
-            ${isDone ? '重开待办' : '✓ 标记完成'}
+            ${esc(isDone ? t('panel.todo.reopen') : t('panel.todo.markDone'))}
           </button>
           <button class="btn btn-xs" type="button" data-action="todo-dispatch-toggle" data-id="${esc(item.id)}" ${busy ? 'disabled' : ''}>
-            ${showDispatch ? '收起派单' : '派给 Agent'}
+            ${esc(showDispatch ? t('panel.todo.dispatchToggleOpen') : t('panel.todo.dispatchToggleClosed'))}
           </button>
         </div>
-        <button class="icon-btn" type="button" data-action="todo-delete" data-id="${esc(item.id)}" title="删除待办" aria-label="删除待办">
+        <button class="icon-btn" type="button" data-action="todo-delete" data-id="${esc(item.id)}" title="${esc(t('panel.todo.deleteAria'))}" aria-label="${esc(t('panel.todo.deleteAria'))}">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5" /></svg>
         </button>
       </div>
@@ -1847,32 +1892,32 @@ function renderTodoCardMini(item: TodoItem, snap: TodoSnapshot): string {
 
 function renderTodoView(): void {
   if (!todos) {
-    todoListEl.innerHTML = `<div class="empty-state"><div class="empty-title">正在加载待办清单…</div></div>`
+    todoListEl.innerHTML = `<div class="empty-state"><div class="empty-title">${esc(t('panel.todo.loading'))}</div></div>`
     return
   }
 
-  const activeItems = todos.items.filter((t) => t.status !== 'done')
-  const doneItems = todos.items.filter((t) => t.status === 'done').slice(0, 12)
+  const activeItems = todos.items.filter((tItem) => tItem.status !== 'done')
+  const doneItems = todos.items.filter((tItem) => tItem.status === 'done').slice(0, 12)
   if (todos.items.length === 0) {
     todoListEl.innerHTML = `
       <div class="empty-state">
-        <div class="empty-title">还没有待办事项</div>
-        <div class="empty-desc">在上方输入任务回车创建，或直接一键派给任意工作区的 Agent 执行。</div>
+        <div class="empty-title">${esc(t('panel.todo.emptyTitle'))}</div>
+        <div class="empty-desc">${esc(t('panel.todo.emptyDesc'))}</div>
       </div>`
     return
   }
 
   const subbar = `
     <div class="subbar">
-      <span>进行/待办 ${activeItems.length} · 已完成 ${todos.items.length - activeItems.length}</span>
-      <button class="btn btn-xs btn-ghost" type="button" data-action="open-hub-todos">4 列看板 →</button>
+      <span>${esc(t('panel.todo.subbarStats', { active: activeItems.length, done: todos.items.length - activeItems.length }))}</span>
+      <button class="btn btn-xs btn-ghost" type="button" data-action="open-hub-todos">${esc(t('panel.todo.kanbanBtn'))}</button>
     </div>`
 
   todoListEl.innerHTML =
     subbar +
     activeItems.map((it) => renderTodoCardMini(it, todos!)).join('') +
     (doneItems.length > 0
-      ? `<div class="subbar" style="margin-top:4px;"><span>最近已完成</span></div>` +
+      ? `<div class="subbar" style="margin-top:4px;"><span>${esc(t('panel.todo.recentDone'))}</span></div>` +
         doneItems.map((it) => renderTodoCardMini(it, todos!)).join('')
       : '')
 }
@@ -1896,7 +1941,7 @@ async function openHub(preferredView: 'worklog' | 'summary' | 'todos', summaryRa
   }
   const res = await orca.plugin.request('hub.open', { view: preferredView })
   if (!res.ok) {
-    pushToast(res.message || '打开全屏大看板失败', { tone: 'danger' })
+    pushToast(res.message || t('toast.openHubFailed'), { tone: 'danger' })
   }
 }
 
@@ -1970,10 +2015,10 @@ async function openCardFromPanel(
         replaceId: 'turn-locate-fallback',
         ...(copyText
           ? {
-              actionLabel: '复制关键词',
+              actionLabel: t('toast.copyKeyword'),
               onAction: () => {
                 void copyTextToClipboard(copyText).then((copied) => {
-                  pushToast(copied ? '已复制定位关键词' : '复制失败，请手动复制', {
+                  pushToast(copied ? t('toast.copiedKeyword') : t('toast.copyKeywordFailed'), {
                     tone: copied ? 'success' : 'warning',
                     ttlMs: 2200,
                     replaceId: 'turn-locate-copy'
@@ -1988,7 +2033,7 @@ async function openCardFromPanel(
   } catch (err) {
     if (seq !== openCardRequestSeq) return
     clearOptimisticFocus()
-    const toast = resolveCardOpenToast({ ok: false, message: (err as Error).message || '切换会话失败' })
+    const toast = resolveCardOpenToast({ ok: false, message: (err as Error).message || t('toast.openChatFailed') })
     if (toast) {
       pushToast(toast.text, { tone: toast.tone, replaceId: toast.replaceId, ttlMs: 3600 })
     }
@@ -2009,7 +2054,7 @@ async function runCardAction(
     const res = await fn()
     if (res.snapshot) board = res.snapshot
     if (!res.ok) {
-      pushToast(res.message || '操作失败', { tone: 'danger' })
+      pushToast(res.message || t('common.operationFailed'), { tone: 'danger' })
     } else if (res.locateFallback) {
       const fb = res.locateFallback
       const copyText = fb.copyText?.trim() || ''
@@ -2019,10 +2064,10 @@ async function runCardAction(
         replaceId: 'turn-locate-fallback',
         ...(copyText
           ? {
-              actionLabel: '复制关键词',
+              actionLabel: t('toast.copyKeyword'),
               onAction: () => {
                 void copyTextToClipboard(copyText).then((copied) => {
-                  pushToast(copied ? '已复制定位关键词' : '复制失败，请手动复制', {
+                  pushToast(copied ? t('toast.copiedKeyword') : t('toast.copyKeywordFailed'), {
                     tone: copied ? 'success' : 'warning',
                     ttlMs: 2200,
                     replaceId: 'turn-locate-copy'
@@ -2033,10 +2078,10 @@ async function runCardAction(
           : {})
       })
     } else if (successToast || res.message) {
-      pushToast(successToast || res.message || '已完成', { tone: 'success' })
+      pushToast(successToast || res.message || t('common.done'), { tone: 'success' })
     }
   } catch (err) {
-    pushToast((err as Error).message || '请求异常', { tone: 'danger' })
+    pushToast((err as Error).message || t('common.requestFailed'), { tone: 'danger' })
   } finally {
     busyIds.delete(cardId)
     renderReviewView({ forceCardId: cardId })
@@ -2052,13 +2097,13 @@ async function handleResumeCard(cardId: string): Promise<void> {
     const res = await orca.plugin.request('card.resume', { id: cardId })
     if (res.snapshot) board = res.snapshot
     if (!res.ok) {
-      pushToast(res.message || '发送继续指令失败', { tone: 'danger' })
+      pushToast(res.message || t('toast.resumeFailed'), { tone: 'danger' })
     } else {
       if (openReplyCardId === cardId) openReplyCardId = null
-      pushToast(res.message || '已发送继续指令', { tone: 'success' })
+      pushToast(res.message || t('toast.resumeSent'), { tone: 'success' })
     }
   } catch (err) {
-    pushToast((err as Error).message || '请求异常', { tone: 'danger' })
+    pushToast((err as Error).message || t('common.requestFailed'), { tone: 'danger' })
   } finally {
     busyIds.delete(cardId)
     resumingIds.delete(cardId)
@@ -2117,7 +2162,7 @@ async function toggleSwitcher(cardId: string): Promise<void> {
     opened = applySwitcherOptions(switcher, res)
   } catch (err) {
     if (!switcher || switcher.cardId !== cardId) return
-    opened = { ...switcher, phase: 'ready', error: (err as Error).message || '读取 Agent 列表失败' }
+    opened = { ...switcher, phase: 'ready', error: (err as Error).message || t('resume.loadFailed') }
   }
   switcher = opened
   renderReviewView({ forceCardId: cardId })
@@ -2143,7 +2188,7 @@ async function confirmSwitcher(cardId: string): Promise<void> {
     if (res.snapshot) board = res.snapshot
     if (res.ok) {
       switcher = null
-      const message = res.message || '已切换并续跑'
+      const message = res.message || t('resume.switchedDefault')
       if (card && reviewIndex >= 0 && activeTab === 'review') {
         switchSuccess.set(cardId, { message, at: Date.now(), card, index: reviewIndex })
         window.setTimeout(() => {
@@ -2153,10 +2198,10 @@ async function confirmSwitcher(cardId: string): Promise<void> {
       }
       pushToast(message, { tone: 'success', ttlMs: 5000 })
     } else {
-      switcher = { ...(switcher ?? state), phase: 'ready', error: res.message || '切换失败，请稍后重试' }
+      switcher = { ...(switcher ?? state), phase: 'ready', error: res.message || t('resume.switchFailedRetry') }
     }
   } catch (err) {
-    switcher = { ...(switcher ?? state), phase: 'ready', error: (err as Error).message || '请求异常' }
+    switcher = { ...(switcher ?? state), phase: 'ready', error: (err as Error).message || t('common.requestFailed') }
   } finally {
     busyIds.delete(cardId)
     renderReviewView({ forceCardId: cardId })
@@ -2171,27 +2216,27 @@ async function handleArchiveCard(cardId: string): Promise<void> {
     const res = await orca.plugin.request('card.archive', { id: cardId })
     if (res.snapshot) board = res.snapshot
     if (!res.ok) {
-      pushToast(res.message || '归档失败', { tone: 'danger' })
+      pushToast(res.message || t('toast.archiveFailed'), { tone: 'danger' })
       return
     }
-    pushToast('已归档', {
+    pushToast(t('toast.archived'), {
       tone: 'neutral',
       ttlMs: 8000,
       replaceId: 'undo-archive',
-      actionLabel: '撤销',
+      actionLabel: t('common.undo'),
       onAction: async () => {
         dismissToast('undo-archive')
         const undoRes = await orca.plugin.request('card.unarchive', { id: cardId })
         if (undoRes.snapshot) board = undoRes.snapshot
         renderReviewView()
-        pushToast(undoRes.ok ? '已撤销归档' : undoRes.message || '撤销失败', {
+        pushToast(undoRes.ok ? t('toast.unarchived') : undoRes.message || t('toast.unarchiveFailed'), {
           tone: undoRes.ok ? 'success' : 'danger',
           ttlMs: 2400
         })
       }
     })
   } catch (err) {
-    pushToast((err as Error).message || '请求异常', { tone: 'danger' })
+    pushToast((err as Error).message || t('common.requestFailed'), { tone: 'danger' })
   } finally {
     busyIds.delete(cardId)
     renderReviewView()
@@ -2235,26 +2280,29 @@ async function handleClearNonBlocking(): Promise<void> {
   renderReviewView()
 
   if (!res.ok) {
-    pushToast(res.message || '清空失败', { tone: 'danger' })
+    pushToast(res.message || t('toast.clearFailed'), { tone: 'danger' })
     return
   }
 
   const batchId = res.batchId
   const cleared = res.clearedCount ?? clearable.length
   const skipped = res.skippedDecisionCount ?? 0
-  const msg = skipped > 0 ? `已清空 ${cleared} 条（保留 ${skipped} 条拍板项）` : `已清空 ${cleared} 条非阻塞待审`
+  const msg =
+    skipped > 0
+      ? t('toast.clearedWithSkipped', { cleared, skipped })
+      : t('toast.clearedCount', { cleared })
   pushToast(msg, {
     tone: 'warning',
     ttlMs: 60_000,
     replaceId: 'undo-clear',
-    actionLabel: batchId ? '撤销' : undefined,
+    actionLabel: batchId ? t('common.undo') : undefined,
     onAction: batchId
       ? async () => {
           dismissToast('undo-clear')
           const undoRes = await orca.plugin.request('board.undoClear', { batchId })
           if (undoRes.snapshot) board = undoRes.snapshot
           renderReviewView()
-          pushToast(undoRes.ok ? '已撤销清空' : undoRes.message || '撤销失败', {
+          pushToast(undoRes.ok ? t('toast.undoClearOk') : undoRes.message || t('toast.unarchiveFailed'), {
             tone: undoRes.ok ? 'success' : 'danger'
           })
         }
@@ -2267,7 +2315,7 @@ async function loadWorklog(refresh = false): Promise<void> {
     worklog = await orca.plugin.request('worklog.get', { days: 14, refresh })
     if (activeMode === 'worklog') renderWorklogView()
   } catch (err) {
-    pushToast(`加载日志失败：${(err as Error).message}`, { tone: 'danger' })
+    pushToast(t('toast.loadWorklogFailed', { error: (err as Error).message }), { tone: 'danger' })
   }
 }
 
@@ -2276,7 +2324,7 @@ async function loadTodos(refresh = false): Promise<void> {
     todos = await orca.plugin.request('todo.get', { refresh })
     if (activeMode === 'todos') renderTodoView()
   } catch (err) {
-    pushToast(`加载待办失败：${(err as Error).message}`, { tone: 'danger' })
+    pushToast(t('toast.loadTodosFailed', { error: (err as Error).message }), { tone: 'danger' })
   }
 }
 
@@ -2297,6 +2345,13 @@ densityBtn.addEventListener('click', () => {
   renderActiveMode()
 })
 
+langBtn?.addEventListener('click', () => {
+  const next = toggleLocale()
+  applyLocale(next, true)
+  void orca.storage.set(LANGUAGE_STORAGE_KEY, next).catch(() => undefined)
+  void orca.plugin.request('settings.setLanguage', { language: next }).catch(() => undefined)
+})
+
 openHubBtn.addEventListener('click', () => {
   void openHub(activeMode === 'todos' ? 'todos' : 'worklog')
 })
@@ -2312,9 +2367,9 @@ refreshBtn.addEventListener('click', async () => {
     } else {
       await loadTodos(true)
     }
-    pushToast('已刷新', { tone: 'success', ttlMs: 1800, replaceId: 'refresh' })
+    pushToast(t('common.refreshed'), { tone: 'success', ttlMs: 1800, replaceId: 'refresh' })
   } catch (err) {
-    pushToast((err as Error).message || '刷新失败', { tone: 'danger' })
+    pushToast((err as Error).message || t('common.refreshFailed'), { tone: 'danger' })
   } finally {
     refreshBtn.disabled = false
   }
@@ -2376,9 +2431,9 @@ todoQuickForm.addEventListener('submit', async (ev) => {
     if (res.snapshot) todos = res.snapshot
     if (res.ok) {
       todoQuickInput.value = ''
-      pushToast('已创建待办', { tone: 'success', ttlMs: 2000 })
+      pushToast(t('toast.todoCreated'), { tone: 'success', ttlMs: 2000 })
     } else {
-      pushToast(res.message || '创建失败', { tone: 'danger' })
+      pushToast(res.message || t('toast.createFailed'), { tone: 'danger' })
     }
   } finally {
     todoQuickInput.disabled = false
@@ -2585,7 +2640,7 @@ reviewListEl.addEventListener('click', (ev) => {
     const targetPath = copyLink.dataset.copyPath
     const baseName = targetPath.split(/[\\/]/).filter(Boolean).pop() || targetPath
     void copyTextToClipboard(targetPath).then((ok) => {
-      pushToast(ok ? `已复制路径：${baseName}` : '复制路径失败', {
+      pushToast(ok ? t('common.copiedPath', { name: baseName }) : t('common.copyPathFailed'), {
         tone: ok ? 'success' : 'warning',
         ttlMs: 2200,
         replaceId: 'copy-path'
@@ -2700,7 +2755,7 @@ reviewListEl.addEventListener('click', (ev) => {
   } else if (action === 'archive') {
     void handleArchiveCard(id)
   } else if (action === 'unarchive') {
-    void runCardAction(id, () => orca.plugin.request('card.unarchive', { id }), '已还原至已完成')
+    void runCardAction(id, () => orca.plugin.request('card.unarchive', { id }), t('toast.restoredToDone'))
   } else if (action === 'open') {
     if (btn.disabled || btn.getAttribute('aria-disabled') === 'true' || isCurrentCardOpenBlocked(id, board, optimisticFocus)) {
       return
@@ -2723,7 +2778,7 @@ reviewListEl.addEventListener('click', (ev) => {
   } else if (action === 'submit-reply') {
     const text = (replyDrafts.get(id) || '').trim()
     if (!text) {
-      pushToast('请先输入回复内容', { tone: 'warning' })
+      pushToast(t('toast.enterReplyFirst'), { tone: 'warning' })
       return
     }
     void runCardAction(
@@ -2768,7 +2823,7 @@ reviewListEl.addEventListener('click', (ev) => {
   } else if (action === 'submit-item-answer') {
     const text = (replyDrafts.get(id) || '').trim()
     if (!text) {
-      pushToast('请先输入拍板内容', { tone: 'warning' })
+      pushToast(t('toast.enterDecisionFirst'), { tone: 'warning' })
       return
     }
     void runCardAction(
@@ -2804,7 +2859,7 @@ worklogListEl.addEventListener('click', async (ev) => {
   }
   if (btn.dataset.action === 'wl-open' && btn.dataset.id) {
     const res = await orca.plugin.request('worklog.openSession', { entryId: btn.dataset.id })
-    if (!res.ok) pushToast(res.message || '打开会话失败', { tone: 'danger' })
+    if (!res.ok) pushToast(res.message || t('toast.openSessionFailed'), { tone: 'danger' })
     else if (res.message) pushToast(res.message, { tone: 'success', ttlMs: 2200 })
   }
 })
@@ -2849,7 +2904,9 @@ todoListEl.addEventListener('click', async (ev) => {
       const nextStatus = item.status === 'done' ? 'todo' : 'done'
       const res = await orca.plugin.request('todo.update', { id, status: nextStatus })
       if (res.snapshot) todos = res.snapshot
-      if (res.ok) pushToast(nextStatus === 'done' ? '已完成并记入今日日志' : '已重新打开待办', { tone: 'success' })
+      if (res.ok) {
+        pushToast(nextStatus === 'done' ? t('toast.todoDoneLogged') : t('toast.todoReopened'), { tone: 'success' })
+      }
     } finally {
       busyIds.delete(id)
       renderTodoView()
@@ -2858,7 +2915,7 @@ todoListEl.addEventListener('click', async (ev) => {
     const res = await orca.plugin.request('todo.delete', { id })
     if (res.snapshot) todos = res.snapshot
     renderTodoView()
-    if (res.ok) pushToast('已删除待办', { tone: 'neutral', ttlMs: 2000 })
+    if (res.ok) pushToast(t('toast.todoDeleted'), { tone: 'neutral', ttlMs: 2000 })
   } else if (action === 'todo-dispatch-toggle') {
     openDispatchTodoId = openDispatchTodoId === id ? null : id
     renderTodoView()
@@ -2868,7 +2925,7 @@ todoListEl.addEventListener('click', async (ev) => {
     const workspaceId = wsEl?.value || item.workspaceId || todos.workspaces[0]?.id || ''
     const agent = agEl?.value || item.linkedAgent || todos.agents[0] || 'antigravity'
     if (!workspaceId) {
-      pushToast('请先选择目标工作区', { tone: 'warning' })
+      pushToast(t('toast.selectWorkspaceFirst'), { tone: 'warning' })
       return
     }
     busyIds.add(id)
@@ -2878,9 +2935,9 @@ todoListEl.addEventListener('click', async (ev) => {
       if (res.snapshot) todos = res.snapshot
       if (res.ok) {
         openDispatchTodoId = null
-        pushToast(res.message || '已派发给 Agent', { tone: 'success' })
+        pushToast(res.message || t('toast.todoDispatched'), { tone: 'success' })
       } else {
-        pushToast(res.message || '派发失败', { tone: 'danger' })
+        pushToast(res.message || t('toast.dispatchFailed'), { tone: 'danger' })
       }
     } finally {
       busyIds.delete(id)
@@ -2983,12 +3040,15 @@ function applyTheme(scheme: 'light' | 'dark'): void {
 }
 
 async function boot(): Promise<void> {
-  // 1. Restore the user's last manually selected tab and hydrate persisted view cache (~0.5ms).
+  // 1. Restore saved language, last manually selected tab, and persisted view cache (~0.5ms).
   try {
-    const [savedTabRaw, cached] = (await Promise.all([
+    const [savedLangRaw, savedTabRaw, cached] = (await Promise.all([
+      orca.storage.get(LANGUAGE_STORAGE_KEY).catch(() => null),
       orca.storage.get(ACTIVE_TAB_PREF_KEY).catch(() => null),
       orca.storage.get(VIEW_CACHE_KEY).catch(() => null)
-    ])) as [unknown, BoardSnapshot | null]
+    ])) as [unknown, unknown, BoardSnapshot | null]
+    const initialLocale = normalizeLocale(savedLangRaw ?? cached?.settings?.language)
+    applyLocale(initialLocale, false)
     const savedTab = normalizeSavedReviewTab(savedTabRaw)
     if (savedTab && !userPickedTabManually) {
       activeTab = savedTab
@@ -3001,14 +3061,24 @@ async function boot(): Promise<void> {
       renderActiveMode()
     }
   } catch {
-    // Ignore cache read error.
+    applyLocale('en', false)
   }
 
-  // 2. Subscribe to live worker pushes & theme changes.
+  // 2. Subscribe to live worker pushes, language updates & theme changes.
   orca.on('theme', ({ colorScheme }) => applyTheme(colorScheme))
+
+  orca.plugin.on('language.changed', ({ language }) => {
+    applyLocale(normalizeLocale(language))
+  })
 
   orca.plugin.on('board.changed', (next: BoardSnapshot) => {
     board = next
+    if (next.settings?.language) {
+      const nextLoc = normalizeLocale(next.settings.language)
+      if (nextLoc !== getLocale()) {
+        applyLocale(nextLoc)
+      }
+    }
     syncOptimisticFocusFromSnapshot(next)
     if (next.error) {
       pushToast(next.error, { tone: 'danger', replaceId: 'board-err', ttlMs: 6000 })
@@ -3050,13 +3120,16 @@ async function boot(): Promise<void> {
   try {
     const snap = await orca.plugin.request('board.get', { refresh: false })
     board = snap
+    if (snap.settings?.language) {
+      applyLocale(normalizeLocale(snap.settings.language))
+    }
     syncOptimisticFocusFromSnapshot(snap)
     if (snap.settings.workspaceScope === 'focused' && snap.focusedWorkspace && workspaceFilter === '__all__') {
       workspaceFilter = snap.focusedWorkspace
     }
     renderActiveMode()
   } catch (err) {
-    pushToast(`初始化失败：${(err as Error).message}`, { tone: 'danger' })
+    pushToast(t('panel.review.initFailed', { error: (err as Error).message }), { tone: 'danger' })
   }
 
   void orca.plugin.request('panel.visibility', { visible: !document.hidden }).catch(() => undefined)

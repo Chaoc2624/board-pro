@@ -206,7 +206,7 @@ test('validateSwitchChoice enforces model/effort against the catalog, refuses ul
   assert.equal(validateSwitchChoice({ agent: 'ghost' }, agents).ok, false)
   const full = validateSwitchChoice({ agent: 'antigravity', model: 'antigravity-m1' }, agents)
   assert.equal(full.ok, false)
-  if (!full.ok) assert.ok(full.message.includes('额度'))
+  if (!full.ok) assert.ok(/quota/i.test(full.message))
 })
 
 test('buildAgentLaunchArgs only sends --effort together with --model and never fast / ultracode flags', () => {
