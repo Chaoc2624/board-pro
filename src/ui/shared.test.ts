@@ -505,11 +505,10 @@ describe('ui/shared helpers', () => {
     assert.ok(timeRule.includes('white-space: nowrap;'))
     const skelRule = cssSrc.match(/\.title-skeleton\s*\{[\s\S]*?\}/)?.[0] ?? ''
     assert.ok(skelRule.includes('flex: 1 1 auto;'))
-    assert.ok(panelSrc.includes('renderRetitlingTitleHtml(card.title, timestampMs, opts)'))
-    assert.ok(panelSrc.includes('renderCardTitleEl(card, card.reviewSinceAt || card.updatedAt)'))
-    assert.ok(panelSrc.includes('renderCardTitleEl(card, sinceMs, { skipTime: isSubtask })'))
-    assert.ok(panelSrc.includes('renderCardTitleEl(card, card.updatedAt || card.snooze?.snoozedAt || 0)'))
-    assert.ok(panelSrc.includes('renderCardTitleEl(card, card.completedAt || card.updatedAt)'))
+    assert.ok(panelSrc.includes('renderRetitlingTitleHtml(card.title, timestampMs, titleOpts)'))
+    assert.ok(panelSrc.includes('function renderCardMetaTimeEl('))
+    assert.ok(panelSrc.includes('renderCardMetaTimeEl(sinceMs)'))
+    assert.ok(panelSrc.includes('renderCardTitleEl(card)'))
   })
 
   test('computeTitleTooltipPosition keeps 8px breathing gap and clamps cleanly inside 320px sidebar bounds', () => {
@@ -1005,5 +1004,124 @@ describe('ui/shared helpers', () => {
 
     const badgeRule = cssSrc.match(/\.badge-running\s*\{[\s\S]*?\}/)?.[0] ?? ''
     assert.ok(badgeRule.includes('font-variant-numeric: tabular-nums;'))
+  })
+
+  test('Plan A card layout, focus-ring suppression, and tree subtask badge dedup invariants', () => {
+    const uiDir = path.dirname(fileURLToPath(import.meta.url))
+    const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
+    const cssSrc = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
+
+    // 1. Mouse-click focus ring suppressed via :focus:not(:focus-visible) and restrained 1px :focus-visible token.
+    assert.ok(cssSrc.includes('--focus-ring:'))
+    assert.ok(cssSrc.includes('button:focus:not(:focus-visible)'))
+    assert.ok(cssSrc.includes(".tab-btn:focus:not(:focus-visible)"))
+    assert.ok(cssSrc.includes('.tab-btn:focus-visible'))
+    assert.ok(cssSrc.includes('.card.is-clickable:focus:not(:focus-visible)'))
+    assert.ok(cssSrc.includes('outline: 1px solid var(--focus-ring);'))
+    assert.equal(cssSrc.includes('box-shadow: 0 0 0 2px var(--accent-border)'), false, 'must not retain 2px thick focus rings')
+
+    // 2. Plan A full-width 2-line title below top meta bar without left accent bars.
+    assert.ok(cssSrc.includes('.card > .card-title {'))
+    assert.ok(cssSrc.includes('.card > .card-title .title-text {'))
+    assert.ok(cssSrc.includes('-webkit-line-clamp: 2;'))
+    assert.ok(cssSrc.includes('.card-meta-main {'))
+    const planACssStart = cssSrc.indexOf('/* Plan A: card-level full-width 2-line title')
+    const planACssEnd = cssSrc.indexOf('.card-time {', planACssStart)
+    assert.ok(planACssStart >= 0 && planACssEnd > planACssStart)
+    const planACss = cssSrc.slice(planACssStart, planACssEnd)
+    assert.equal(/border-left/.test(planACss), false, 'Plan A card layout must never add a left accent bar')
+
+    // 3. All 5 review-board card renderers place top .card-meta before full-width .card-title.
+    const checkMetaBeforeTitle = (fnName: string, nextFnName: string) => {
+      const start = panelSrc.indexOf(`function ${fnName}(`)
+      const end = panelSrc.indexOf(`function ${nextFnName}(`, start)
+      assert.ok(start >= 0 && end > start, `expected ${fnName} before ${nextFnName}`)
+      const body = panelSrc.slice(start, end)
+      const metaIdx = body.indexOf('<div class="card-meta">')
+      const titleIdx = Math.max(body.indexOf('${renderCardTitleEl(card)}'), body.indexOf('<div class="card-title'))
+      assert.ok(metaIdx >= 0 && titleIdx > metaIdx, `${fnName} must place top .card-meta before full-width .card-title`)
+    }
+    checkMetaBeforeTitle('renderNeedsYouCard', 'renderReplyPreviewBlock')
+    checkMetaBeforeTitle('renderReviewCard', 'renderWorkingCard')
+    checkMetaBeforeTitle('renderWorkingCard', 'renderSnoozedCard')
+    checkMetaBeforeTitle('renderSnoozedCard', 'renderDoneCard')
+    checkMetaBeforeTitle('renderDoneCard', 'renderArchivedCardsList')
+
+    // 4. Tree-indented subtasks (isSubtask) never render redundant [Subtask] / [子任务] neutral pill; only standalone subtasks may.
+    const workingStart = panelSrc.indexOf('function renderWorkingCard(')
+    const workingEnd = panelSrc.indexOf('function renderSnoozedCard(')
+    const workingSrc = panelSrc.slice(workingStart, workingEnd)
+    assert.ok(workingSrc.includes('const statusTag = isSubtask\n    ? livePhaseTag'))
+    assert.ok(workingSrc.includes('isStandaloneSubtask'))
+  })
+
+  test('top-left unified card timestamp & zero-layout-shift eyebrow invariants across all card buckets', () => {
+    const uiDir = path.dirname(fileURLToPath(import.meta.url))
+    const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
+    const cssSrc = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
+
+    // 1. All 6 card renderers (NeedsYou, Review, Working incl. subtasks, Snoozed, Done, Archived) place
+    //    renderCardMetaTimeEl(...) at the top-left inside .card-meta-main strictly before .card-meta-left.
+    const checkTopLeftTime = (fnName: string, nextFnName: string) => {
+      const start = panelSrc.indexOf(`function ${fnName}(`)
+      const end = panelSrc.indexOf(`function ${nextFnName}(`, start)
+      assert.ok(start >= 0 && end > start, `expected ${fnName} before ${nextFnName}`)
+      const body = panelSrc.slice(start, end)
+      const mainIdx = body.indexOf('<div class="card-meta-main">')
+      const timeIdx = body.indexOf('${renderCardMetaTimeEl(', mainIdx)
+      const leftIdx = body.indexOf('<span class="card-meta-left">', mainIdx)
+      const tagsIdx = body.indexOf('<div class="card-tags">', mainIdx)
+      assert.ok(
+        mainIdx >= 0 && timeIdx > mainIdx && leftIdx > timeIdx && tagsIdx > leftIdx,
+        `${fnName} must place top-left time before .card-meta-left inside .card-meta-main`
+      )
+    }
+    checkTopLeftTime('renderNeedsYouCard', 'renderReplyPreviewBlock')
+    checkTopLeftTime('renderReviewCard', 'renderWorkingCard')
+    checkTopLeftTime('renderWorkingCard', 'renderSnoozedCard')
+    checkTopLeftTime('renderSnoozedCard', 'renderDoneCard')
+    checkTopLeftTime('renderDoneCard', 'renderArchivedCardsList')
+    checkTopLeftTime('renderArchivedCardsList', 'syncWorkingBeamPhase')
+
+    // 2. Working subtasks never skip the top-left timestamp.
+    const workingStart = panelSrc.indexOf('function renderWorkingCard(')
+    const workingEnd = panelSrc.indexOf('function renderSnoozedCard(')
+    const workingSrc = panelSrc.slice(workingStart, workingEnd)
+    assert.equal(workingSrc.includes('skipTime'), false, 'working cards and subtasks must not skip top-left time')
+
+    // 3. Eyebrow row height is strictly locked (20px) and nowrap; inline badges are clamped to <= 18px so toggling
+    //    the Current badge produces 0px height/wrap layout shift.
+    const cardMetaRule = cssSrc.match(/\.card-meta\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(cardMetaRule.includes('flex-wrap: nowrap;'))
+    assert.ok(cardMetaRule.includes('height: 20px;'))
+    assert.ok(cardMetaRule.includes('min-height: 20px;'))
+    assert.ok(cardMetaRule.includes('max-height: 20px;'))
+
+    const archivedHeadRule = cssSrc.match(/\.archived-item-head\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(archivedHeadRule.includes('flex-wrap: nowrap;'))
+    assert.ok(archivedHeadRule.includes('height: 20px;'))
+    assert.ok(archivedHeadRule.includes('min-height: 20px;'))
+
+    const timeRule = cssSrc.match(/\.card-meta-time\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(timeRule.includes('flex-shrink: 0;'))
+    assert.ok(timeRule.includes('white-space: nowrap;'))
+    assert.ok(timeRule.includes('font-variant-numeric: tabular-nums;'))
+
+    const leftRule = cssSrc.match(/\.card-meta-left\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(leftRule.includes('flex: 1 1 auto;'))
+    assert.ok(leftRule.includes('min-width: 0;'))
+    assert.ok(leftRule.includes('overflow: hidden;'))
+    assert.ok(leftRule.includes('text-overflow: ellipsis;'))
+    assert.ok(leftRule.includes('white-space: nowrap;'))
+
+    const badgeClampRule = cssSrc.match(/\.card-meta \.badge,\s*\.archived-item-head \.badge\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(badgeClampRule.includes('height: 18px;'))
+    assert.ok(badgeClampRule.includes('line-height: 16px;'))
+    assert.ok(badgeClampRule.includes('box-sizing: border-box;'))
+
+    // 4. Running heat-tier coloring applies only to right-side elapsed timers, keeping top-left .card-meta-time neutral.
+    assert.ok(cssSrc.includes(".card.is-running-beam[data-duration-tier='warm'] .card-time:not(.card-meta-time)"))
+    assert.ok(cssSrc.includes(".card.is-running-beam[data-duration-tier='warn'] .card-time:not(.card-meta-time)"))
+    assert.ok(cssSrc.includes(".card.is-running-beam[data-duration-tier='critical'] .card-time:not(.card-meta-time)"))
   })
 })

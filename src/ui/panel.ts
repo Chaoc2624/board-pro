@@ -27,6 +27,7 @@ import {
   formatClock,
   formatDayHeading,
   formatDuration,
+  formatDynamicTimePrefix,
   formatLocalDayString,
   formatRelativeTime,
   formatTodoDate,
@@ -580,10 +581,15 @@ function syncReviewListDom(
   for (const card of bucketCards) {
     const existingEl = existingCards.get(card.id)
     if (patchMode === 'preserve_card' && card.id === focusedCardId && existingEl) {
-      const timeEl = existingEl.querySelector<HTMLElement>('.card-time')
+      const timeEl = existingEl.querySelector<HTMLElement>('.card-meta-time, .card-time')
       if (timeEl) {
-        const nextTime = formatRelativeTime(card.kind === 'item' ? card.updatedAt : card.reviewSinceAt || card.updatedAt)
+        const ts =
+          card.kind === 'item' ? card.updatedAt || card.reviewSinceAt || 0 : card.reviewSinceAt || card.updatedAt
+        const nextTime = formatDynamicTimePrefix(ts) || formatRelativeTime(ts)
         if (timeEl.textContent !== nextTime) timeEl.textContent = nextTime
+        const rel = formatRelativeTime(ts)
+        const nextTitle = rel && rel !== nextTime ? rel : ''
+        if (timeEl.title !== nextTitle) timeEl.title = nextTitle
       }
       desiredNodes.push(existingEl)
       keepSet.add(existingEl)
@@ -946,8 +952,11 @@ function renderNeedsYouCard(card: ReviewCard, currentId: string | null): string 
 
   return `
     <article class="${classes.join(' ')}" data-card-id="${esc(card.id)}" data-question-sig="${esc(questionSig)}"${renderWorkingCardOpenAttrs(card.id, isCurrent)}>
-      <div class="card-head">
-        <div class="card-title wrap" aria-label="${esc(card.title)}">${esc(card.title)}</div>
+      <div class="card-meta">
+        <div class="card-meta-main">
+          ${renderCardMetaTimeEl(card.updatedAt || card.reviewSinceAt || 0)}
+          <span class="card-meta-left">${esc(card.botName || localizeSentinelText(card.workspace) || card.workspace)}</span>
+        </div>
         <div class="card-tags">
           <span class="badge badge-danger"><i class="dot"></i>${esc(t('card.badge.needsYou'))}</span>
           ${card.itemNumber ? `<span class="badge badge-neutral">#${card.itemNumber}</span>` : ''}
@@ -955,10 +964,7 @@ function renderNeedsYouCard(card: ReviewCard, currentId: string | null): string 
           ${isNew ? `<span class="badge badge-warning">${esc(t('card.badge.new'))}</span>` : ''}
         </div>
       </div>
-      <div class="card-meta">
-        <span class="card-meta-left">${esc(card.botName || localizeSentinelText(card.workspace) || card.workspace)}</span>
-        <span class="card-time">${esc(formatRelativeTime(card.updatedAt))}</span>
-      </div>
+      <div class="card-title wrap" aria-label="${esc(card.title)}">${esc(card.title)}</div>
       ${renderTaskStepsBlock(card)}
       ${contextBlock}
       ${questionsHtml}
@@ -1073,17 +1079,27 @@ function isCardRetitling(cardId: string): boolean {
   return Boolean(ids && ids.length > 0 && ids.includes(cardId))
 }
 
+function renderCardMetaTimeEl(timestampMs: number): string {
+  if (!timestampMs || timestampMs <= 0) return ''
+  const label = formatDynamicTimePrefix(timestampMs) || formatRelativeTime(timestampMs)
+  if (!label) return ''
+  const rel = formatRelativeTime(timestampMs)
+  const titleAttr = rel && rel !== label ? ` title="${esc(rel)}"` : ''
+  return `<span class="card-time card-meta-time"${titleAttr}>${esc(label)}</span>`
+}
+
 function renderCardTitleEl(
   card: ReviewCard,
-  timestampMs: number,
-  opts?: { skipTime?: boolean }
+  timestampMs = 0,
+  opts: { skipTime?: boolean } = { skipTime: true }
 ): string {
+  const titleOpts = { ...opts, skipTime: opts.skipTime ?? true }
   if (isCardRetitling(card.id)) {
-    return `<div class="card-title is-retitling" aria-label="${esc(t('card.retitlingAria'))}">${renderRetitlingTitleHtml(card.title, timestampMs, opts)}</div>`
+    return `<div class="card-title is-retitling" aria-label="${esc(t('card.retitlingAria'))}">${renderRetitlingTitleHtml(card.title, timestampMs, titleOpts)}</div>`
   }
   const rawTitle = stripLegacyTitlePrefix(card.title) || card.title
   const fullTitle = localizeSentinelText(rawTitle) || t('common.untitledChat')
-  return `<div class="card-title" data-full-title="${esc(fullTitle)}" aria-label="${esc(fullTitle)}">${renderSmartTitleHtml(card.title, timestampMs, opts)}</div>`
+  return `<div class="card-title" data-full-title="${esc(fullTitle)}" aria-label="${esc(fullTitle)}">${renderSmartTitleHtml(card.title, timestampMs, titleOpts)}</div>`
 }
 
 function renderPendingQuestionsBlock(card: ReviewCard, compact: boolean, _isCurrent: boolean): string {
@@ -1218,10 +1234,15 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
     resumeButtonHtml: hasInterruption ? renderResumeButton(card, busy) : ''
   })
 
+  const reviewTs = card.reviewSinceAt || card.updatedAt
+
   return `
     <article class="${classes.join(' ')}" data-card-id="${esc(card.id)}" data-question-sig="${esc(buildQuestionSignature(card.pendingQuestions, 0))}"${renderWorkingCardOpenAttrs(card.id, isCurrent)}>
-      <div class="card-head">
-        ${renderCardTitleEl(card, card.reviewSinceAt || card.updatedAt)}
+      <div class="card-meta">
+        <div class="card-meta-main">
+          ${renderCardMetaTimeEl(reviewTs)}
+          <span class="card-meta-left">${esc(cardSourceLabel(card))} · ${esc(agentLabel(card.agent))}</span>
+        </div>
         <div class="card-tags">
           ${isTurnSnap ? `<span class="badge badge-neutral">${esc(t('card.badge.pastTurn'))}</span>` : ''}
           ${card.needsDecision ? `<span class="badge badge-danger"><i class="dot"></i>${esc(t('card.badge.needsDecision'))}</span>` : renderInterruptionBadge(card)}
@@ -1229,10 +1250,7 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
           ${isNew ? `<span class="badge badge-warning">${esc(t('card.badge.new'))}</span>` : ''}
         </div>
       </div>
-      <div class="card-meta">
-        <span class="card-meta-left">${esc(cardSourceLabel(card))} · ${esc(agentLabel(card.agent))}</span>
-        <span class="card-time">${esc(formatRelativeTime(card.reviewSinceAt || card.updatedAt))}</span>
-      </div>
+      ${renderCardTitleEl(card)}
       ${renderTaskStepsBlock(card)}
       ${!compact && !hasPendingQuestions && promptText ? `<div class="card-prompt">${esc(t('card.promptPrefix'))}${esc(compactSnippet(promptText, 76))}</div>` : ''}
       ${pendingQuestionsBlock}
@@ -1255,7 +1273,8 @@ function renderWorkingCard(
   card: ReviewCard,
   currentId: string | null,
   subtaskGlyph: '├' | '└' | null,
-  workingChildCount: number
+  workingChildCount: number,
+  isStandaloneSubtask = false
 ): string {
   const isCurrent = currentId === card.id
   const isNew = isRecentNew(card.id, 'working')
@@ -1287,10 +1306,12 @@ function renderWorkingCard(
       : `<span class="badge badge-running"><i class="dot"></i>${esc(t('card.badge.running'))}</span>`
 
   const statusTag = isSubtask
-    ? `<span class="badge badge-neutral">${esc(t('card.badge.subtask'))}</span>${livePhaseTag}`
-    : card.delegatedReviewerName && !isActuallyRunning
-      ? `<span class="badge badge-neutral">${esc(t('card.badge.inUpstreamReview'))}</span>`
-      : livePhaseTag
+    ? livePhaseTag
+    : isStandaloneSubtask
+      ? `<span class="badge badge-neutral">${esc(t('card.badge.subtask'))}</span>${livePhaseTag}`
+      : card.delegatedReviewerName && !isActuallyRunning
+        ? `<span class="badge badge-neutral">${esc(t('card.badge.inUpstreamReview'))}</span>`
+        : livePhaseTag
 
   const showMetaDuration = !isActuallyRunning && sinceMs > 0
 
@@ -1329,17 +1350,18 @@ function renderWorkingCard(
 
   const cardHtml = `
     <article class="${classes.join(' ')}"${durationTier ? ` data-duration-tier="${durationTier}"` : ''} data-card-id="${esc(card.id)}"${renderWorkingCardOpenAttrs(card.id, isCurrent)}>
-      <div class="card-head">
-        ${renderCardTitleEl(card, sinceMs, { skipTime: isSubtask })}
+      <div class="card-meta">
+        <div class="card-meta-main">
+          ${renderCardMetaTimeEl(sinceMs)}
+          <span class="card-meta-left">${esc(cardSourceLabel(card))} · ${esc(agentLabel(card.agent))}</span>
+        </div>
         <div class="card-tags">
+          ${showMetaDuration ? `<span class="card-time" data-live-since="${sinceMs}"></span>` : ''}
           ${isCurrent ? `<span class="badge badge-success"><i class="dot"></i>${esc(t('card.badge.current'))}</span>` : ''}
           ${statusTag}
         </div>
       </div>
-      <div class="card-meta">
-        <span class="card-meta-left">${esc(cardSourceLabel(card))} · ${esc(agentLabel(card.agent))}</span>
-        ${showMetaDuration ? `<span class="card-time" data-live-since="${sinceMs}"></span>` : ''}
-      </div>
+      ${renderCardTitleEl(card)}
       ${renderTaskStepsBlock(card)}
       ${promptAndNavHtml}
     </article>`
@@ -1363,19 +1385,22 @@ function renderSnoozedCard(card: ReviewCard, currentId: string | null): string {
       ? t('card.snoozeUntilTime', { clock: formatClock(card.snooze.untilAt) })
       : t('card.snoozeUntilReply')
 
+  const snoozeTs = card.updatedAt || card.snooze?.snoozedAt || 0
+
   return `
     <article class="${classes.join(' ')}" data-card-id="${esc(card.id)}"${renderWorkingCardOpenAttrs(card.id, isCurrent)}>
-      <div class="card-head">
-        ${renderCardTitleEl(card, card.updatedAt || card.snooze?.snoozedAt || 0)}
+      <div class="card-meta">
+        <div class="card-meta-main">
+          ${renderCardMetaTimeEl(snoozeTs)}
+          <span class="card-meta-left">${esc(cardSourceLabel(card))} · ${esc(agentLabel(card.agent))}</span>
+        </div>
         <div class="card-tags">
+          <span class="card-time">${esc(snoozeDesc)}</span>
           ${renderInterruptionBadge(card)}
           <span class="badge badge-neutral">${esc(t('card.badge.snoozed'))}</span>
         </div>
       </div>
-      <div class="card-meta">
-        <span class="card-meta-left">${esc(cardSourceLabel(card))} · ${esc(agentLabel(card.agent))}</span>
-        <span class="card-time">${esc(snoozeDesc)}</span>
-      </div>
+      ${renderCardTitleEl(card)}
       ${renderTaskStepsBlock(card)}
       ${!compact && promptText ? `<div class="card-prompt">${esc(t('card.promptPrefix'))}${esc(compactSnippet(promptText, 76))}</div>` : ''}
       ${previewBlock}
@@ -1399,20 +1424,22 @@ function renderDoneCard(card: ReviewCard, currentId: string | null): string {
     resumeButtonHtml: !isTurnSnap && card.interruption ? renderResumeButton(card, busy) : ''
   })
   const actionRow = isTurnSnap ? '' : withResumeSwitcher(card, footerHtml)
+  const doneTs = card.completedAt || card.updatedAt
+
   return `
     <article class="${classes.join(' ')}" data-card-id="${esc(card.id)}"${renderWorkingCardOpenAttrs(card.id, isCurrent)}>
-      <div class="card-head">
-        ${renderCardTitleEl(card, card.completedAt || card.updatedAt)}
+      <div class="card-meta">
+        <div class="card-meta-main">
+          ${renderCardMetaTimeEl(doneTs)}
+          <span class="card-meta-left">${esc(cardSourceLabel(card))} · ${esc(agentLabel(card.agent))}</span>
+        </div>
         <div class="card-tags">
           ${isTurnSnap ? `<span class="badge badge-neutral">${esc(t('card.badge.pastTurn'))}</span>` : ''}
           ${renderInterruptionBadge(card)}
           ${renderDoneHeaderActions(card, { busy })}
         </div>
       </div>
-      <div class="card-meta">
-        <span class="card-meta-left">${esc(cardSourceLabel(card))} · ${esc(agentLabel(card.agent))}</span>
-        <span class="card-time">${esc(formatRelativeTime(card.completedAt || card.updatedAt))}</span>
-      </div>
+      ${renderCardTitleEl(card)}
       ${renderTaskStepsBlock(card)}
       ${!compact && promptText ? `<div class="card-prompt">${esc(t('card.promptPrefix'))}${esc(compactSnippet(promptText, 76))}</div>` : ''}
       ${previewBlock}
@@ -1438,18 +1465,23 @@ function renderArchivedCardsList(archivedCards: readonly ReviewCard[], currentId
         const busy = busyIds.has(card.id)
         const rawTitle = stripLegacyTitlePrefix(card.title) || card.title
         const cleanTitle = localizeSentinelText(rawTitle) || t('common.untitledChat')
-        const timeText = formatRelativeTime(card.archivedAt || card.completedAt || card.updatedAt)
+        const archivedTs = card.archivedAt || card.completedAt || card.updatedAt
         return `
           <article class="archived-item${isCurrent ? ' is-current' : ''}" data-card-id="${esc(card.id)}">
             <div class="archived-item-head">
-              <div class="archived-title" data-full-title="${esc(cleanTitle)}" aria-label="${esc(cleanTitle)}">${esc(cleanTitle)}</div>
-              ${isTurnSnap ? `<span class="badge badge-neutral">${esc(t('card.badge.pastTurn'))}</span>` : ''}
-              ${isCurrent ? `<span class="badge badge-success"><i class="dot"></i>${esc(t('card.badge.current'))}</span>` : ''}
-              <span class="card-time">${esc(timeText)}</span>
+              <div class="card-meta-main">
+                ${renderCardMetaTimeEl(archivedTs)}
+                <span class="card-meta-left">${esc(cardSourceLabel(card))} · ${esc(agentLabel(card.agent))}</span>
+              </div>
+              <div class="card-tags">
+                ${isTurnSnap ? `<span class="badge badge-neutral">${esc(t('card.badge.pastTurn'))}</span>` : ''}
+                ${isCurrent ? `<span class="badge badge-success"><i class="dot"></i>${esc(t('card.badge.current'))}</span>` : ''}
+              </div>
             </div>
+            <div class="archived-title" data-full-title="${esc(cleanTitle)}" aria-label="${esc(cleanTitle)}">${esc(cleanTitle)}</div>
             ${renderTaskStepsBlock(card)}
             <div class="archived-item-foot">
-              <span class="card-meta-left">${esc(cardSourceLabel(card))} · ${esc(agentLabel(card.agent))}</span>
+              <span></span>
               <div class="archived-item-actions">
                 <button class="btn btn-xs btn-ghost" type="button" data-action="unarchive" data-id="${esc(card.id)}" ${busy ? 'disabled' : ''}>${esc(t('panel.review.unarchive'))}</button>
                 ${renderCardOpenButton(card.id, t('common.view'), { isCurrent, busy, extraClass: 'btn-xs btn-ghost' })}
@@ -1600,7 +1632,8 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
           const nextSameParent = Boolean(nextCard && nextCard.parentSessionId === card.parentSessionId)
           glyph = nextSameParent ? '├' : '└'
         }
-        return renderWorkingCard(card, currentId, glyph, childCountByParent.get(card.id) ?? 0)
+        const isStandaloneSubtask = Boolean(card.parentSessionId && !isChildInWorking)
+        return renderWorkingCard(card, currentId, glyph, childCountByParent.get(card.id) ?? 0, isStandaloneSubtask)
       },
       '',
       (el) => {
