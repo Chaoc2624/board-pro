@@ -1,0 +1,425 @@
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { afterEach, assert, describe, mockHost, mountWorker, test } from 'orca/testing'
+import { DEFAULT_LOCALE, setLocale } from '../i18n/index'
+import type { OrcaCliAdapter } from '../orcaCli'
+import type { LiveSession } from '../protocol'
+import { buildCards, cleanFullPromptText, emptyStore, reconcileSessions } from '../state'
+import * as workerModule from '../worker'
+import {
+  PROMPT_COLLAPSED_MAX_LINES,
+  REPLY_COLLAPSED_MAX_LINES,
+  appendInlineCollapseButton,
+  findFittingPrefix,
+  renderInlineExpandButton,
+  resolveCardInlineExpandPlan,
+  stripBackendTrailingEllipsis,
+  trimForEllipsisJoin
+} from './cardExpand'
+
+const RAW_KEY_RE = /\b(?:common|lang|time|panel|card|interruption|tool|question|resume|toast|todo|hub|room|worklog|worker|turnLocate|cli)\.[a-zA-Z0-9_.]+\b/
+
+afterEach(() => {
+  setLocale(DEFAULT_LOCALE)
+  workerModule.__setCliAdapterForTests(null)
+  workerModule.__setLegacyDataDirForTests(undefined)
+  workerModule.__setTitleGeneratorForTests(null)
+  workerModule.__setStartupBootInTestsForTests(false)
+})
+
+describe('ui/cardExpand — 问最多 3 行 + 行尾内联 ... 展开全部统一联动', () => {
+  test('折叠行数不变量：问最多 3 行、答最多 2 行', () => {
+    assert.equal(PROMPT_COLLAPSED_MAX_LINES, 3)
+    assert.equal(REPLY_COLLAPSED_MAX_LINES, 2)
+  })
+
+  test('4 种溢出组合 + 仅问无答 + 展开态决策精确无误', () => {
+    // 情况 A1：问长 + 答长 -> 回答末尾 `... 展开全部`，问保持 3 行截断
+    assert.deepEqual(
+      resolveCardInlineExpandPlan({
+        hasPrompt: true,
+        hasReply: true,
+        promptOverflows: true,
+        replyOverflows: true,
+        isExpanded: false
+      }),
+      {
+        placement: 'reply',
+        showEllipsisBeforeButton: true,
+        clampPrompt: true,
+        clampReply: true
+      }
+    )
+
+    // 情况 A2：问短 + 答长 -> 回答末尾 `... 展开全部`
+    assert.deepEqual(
+      resolveCardInlineExpandPlan({
+        hasPrompt: true,
+        hasReply: true,
+        promptOverflows: false,
+        replyOverflows: true,
+        isExpanded: false
+      }),
+      {
+        placement: 'reply',
+        showEllipsisBeforeButton: true,
+        clampPrompt: true,
+        clampReply: true
+      }
+    )
+
+    // 情况 B：问超 3 行 + 答未截断 -> 回答末尾显示 `展开全部` 但不加误导性 `...`
+    assert.deepEqual(
+      resolveCardInlineExpandPlan({
+        hasPrompt: true,
+        hasReply: true,
+        promptOverflows: true,
+        replyOverflows: false,
+        isExpanded: false
+      }),
+      {
+        placement: 'reply',
+        showEllipsisBeforeButton: false,
+        clampPrompt: true,
+        clampReply: false
+      }
+    )
+
+    // 情况 C：仅问超 3 行且无回答框 -> 问第 3 行末尾内联 `... 展开全部`
+    assert.deepEqual(
+      resolveCardInlineExpandPlan({
+        hasPrompt: true,
+        hasReply: false,
+        promptOverflows: true,
+        replyOverflows: false,
+        isExpanded: false
+      }),
+      {
+        placement: 'prompt',
+        showEllipsisBeforeButton: true,
+        clampPrompt: true,
+        clampReply: false
+      }
+    )
+
+    // 情况 D：问 <= 3 行 且 答未超 2 行 -> 不显示展开按钮，卡片干净无噪
+    assert.deepEqual(
+      resolveCardInlineExpandPlan({
+        hasPrompt: true,
+        hasReply: true,
+        promptOverflows: false,
+        replyOverflows: false,
+        isExpanded: false
+      }),
+      {
+        placement: 'none',
+        showEllipsisBeforeButton: false,
+        clampPrompt: true,
+        clampReply: false
+      }
+    )
+
+    // 情况 D2：仅短问无答 -> 不显示展开按钮
+    assert.deepEqual(
+      resolveCardInlineExpandPlan({
+        hasPrompt: true,
+        hasReply: false,
+        promptOverflows: false,
+        replyOverflows: false,
+        isExpanded: false
+      }),
+      {
+        placement: 'none',
+        showEllipsisBeforeButton: false,
+        clampPrompt: true,
+        clampReply: false
+      }
+    )
+
+    // 展开态（有答）：问与答同时解除限制，收起按钮置于回答末尾
+    assert.deepEqual(
+      resolveCardInlineExpandPlan({
+        hasPrompt: true,
+        hasReply: true,
+        promptOverflows: true,
+        replyOverflows: true,
+        isExpanded: true
+      }),
+      {
+        placement: 'reply',
+        showEllipsisBeforeButton: false,
+        clampPrompt: false,
+        clampReply: false
+      }
+    )
+
+    // 展开态（仅问无答）：问解除限制，收起按钮置于问末尾
+    assert.deepEqual(
+      resolveCardInlineExpandPlan({
+        hasPrompt: true,
+        hasReply: false,
+        promptOverflows: true,
+        replyOverflows: false,
+        isExpanded: true
+      }),
+      {
+        placement: 'prompt',
+        showEllipsisBeforeButton: false,
+        clampPrompt: false,
+        clampReply: false
+      }
+    )
+  })
+
+  test('零双省略号不变量：剥离后端尾部省略号与裁切点尾标点', () => {
+    assert.equal(stripBackendTrailingEllipsis('已完成修改并发布 v0.8.6...', true), '已完成修改并发布 v0.8.6')
+    assert.equal(stripBackendTrailingEllipsis('已完成修改并发布 v0.8.6……', true), '已完成修改并发布 v0.8.6')
+    assert.equal(stripBackendTrailingEllipsis('原文自带省略号...', false), '原文自带省略号...')
+
+    assert.equal(trimForEllipsisJoin('本机插件已...'), '本机插件已')
+    assert.equal(trimForEllipsisJoin('本机插件已…  '), '本机插件已')
+    assert.equal(trimForEllipsisJoin('已完成修改，'), '已完成修改')
+    assert.equal(trimForEllipsisJoin('Ready for review.'), 'Ready for review')
+    // 拼接 `... 展开全部` 绝不会出现 4 个点或双省略号
+    const joined = `${trimForEllipsisJoin('已完成发布 v0.8.6...') }... 展开全部`
+    assert.equal(joined, '已完成发布 v0.8.6... 展开全部')
+    assert.equal(/\.{4,}|……|\.{2,}…|…\.{2,}/.test(joined), false)
+  })
+
+  test('findFittingPrefix 二分查找：精确适配中文、英文单词边界、emoji 与极限窄栏', () => {
+    // 1. 中文长文本按宽度预算精确截断（模拟 2 行剩余预算 20 宽度单位，中文=2 英文=1）
+    const measureUnits = (s: string): number =>
+      Array.from(s).reduce((sum, ch) => sum + (/[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/.test(ch) ? 2 : 1), 0)
+
+    const zhText = '将 Board Pro 一键引用精简为单行原生风格并发布 v0.8.7 已完成真机实测与发版验收'
+    const fittedZh = findFittingPrefix(zhText, (p) => measureUnits(p) <= 32)
+    assert.ok(fittedZh.length > 0)
+    assert.ok(measureUnits(fittedZh) <= 32)
+    assert.equal(/[.…]+$/.test(fittedZh), false)
+
+    // 2. 英文短词边界：避免把单词 "verification" 截成 "verif"
+    const enText = 'Completed inline expand layout verification and published release notes'
+    const fittedEn = findFittingPrefix(enText, (p) => p.length <= 36)
+    assert.ok(fittedEn.length <= 36)
+    assert.equal(fittedEn, 'Completed inline expand layout')
+
+    // 3. Emoji 代理对安全（不产生孤立 UTF-16 代理码元）
+    const emojiText = '已完成🚀🎉🔥全部真机实测验收并发布成功'
+    const fittedEmoji = findFittingPrefix(emojiText, (p) => Array.from(p).length <= 6)
+    assert.equal(fittedEmoji, '已完成🚀🎉🔥')
+    assert.equal(/[\uD800-\uDFFF]/.test(fittedEmoji.replace(/\p{Extended_Pictographic}/gu, '')), false)
+
+    // 4. 极限窄栏（哪怕空串也超宽）不死循环，安全返回空串
+    assert.equal(findFittingPrefix('任意文本', () => false), '')
+  })
+
+  test('appendInlineCollapseButton 将收起按钮内联注入到末尾段落/列表项，代码块安全回退紧凑行', () => {
+    const btn = renderInlineExpandButton('chat:1', { expanded: true, locale: 'zh' })
+    assert.equal(
+      appendInlineCollapseButton('<p>已完成修改并发布 v0.8.7。</p>', btn),
+      `<p>已完成修改并发布 v0.8.7。${btn}</p>`
+    )
+    assert.equal(
+      appendInlineCollapseButton('<p>清单：</p><ul class="md-ul"><li>第一项</li><li>第二项</li></ul>', btn),
+      `<p>清单：</p><ul class="md-ul"><li>第一项</li><li>第二项${btn}</li></ul>`
+    )
+    assert.equal(
+      appendInlineCollapseButton('<blockquote class="md-quote">引用说明</blockquote>', btn),
+      `<blockquote class="md-quote">引用说明${btn}</blockquote>`
+    )
+    assert.equal(
+      appendInlineCollapseButton('<pre><code>const a = 1</code></pre>', btn),
+      `<pre><code>const a = 1</code></pre><div class="inline-collapse-row">${btn}</div>`
+    )
+  })
+
+  test('中英文 i18n 文案完整且零裸 key（折叠带省略号 / 折叠无省略号 / 展开收起）', () => {
+    const zhWithDots = renderInlineExpandButton('chat:1', { expanded: false, withEllipsis: true, locale: 'zh' })
+    assert.ok(zhWithDots.includes('<span class="inline-expand-ellipsis" aria-hidden="true">... </span>'))
+    assert.ok(zhWithDots.includes('>展开全部</button>'))
+    assert.ok(zhWithDots.includes('aria-expanded="false"'))
+    assert.equal(RAW_KEY_RE.test(zhWithDots), false)
+
+    const zhNoDots = renderInlineExpandButton('chat:1', { expanded: false, withEllipsis: false, locale: 'zh' })
+    assert.equal(zhNoDots.includes('inline-expand-ellipsis'), false)
+    assert.ok(zhNoDots.includes('is-no-ellipsis'))
+    assert.ok(zhNoDots.includes('>展开全部</button>'))
+
+    const zhCollapse = renderInlineExpandButton('chat:1', { expanded: true, locale: 'zh' })
+    assert.ok(zhCollapse.includes('>收起</button>'))
+    assert.ok(zhCollapse.includes('aria-expanded="true"'))
+    assert.equal(RAW_KEY_RE.test(zhCollapse), false)
+
+    const enWithDots = renderInlineExpandButton('chat:1', { expanded: false, withEllipsis: true, locale: 'en' })
+    assert.ok(enWithDots.includes('... </span>'))
+    assert.ok(enWithDots.includes('>Expand</button>'))
+    assert.equal(RAW_KEY_RE.test(enWithDots), false)
+
+    const enCollapse = renderInlineExpandButton('chat:1', { expanded: true, locale: 'en' })
+    assert.ok(enCollapse.includes('>Collapse</button>'))
+    assert.equal(RAW_KEY_RE.test(enCollapse), false)
+  })
+
+  test('后端截断标记与完整提问清理：短问答不标截断，长问答/多段准确标记且保留完整换行', () => {
+    const cleanMultiline = cleanFullPromptText(
+      '──── From: ORCA_SESSION_ID:11111111 ────\nSubject: Re: 优化卡片\n\n第一行要求：问最多 3 行。\n第二行要求：行尾内联展开。'
+    )
+    assert.equal(cleanMultiline, '第一行要求：问最多 3 行。\n第二行要求：行尾内联展开。')
+
+    const now = 1_700_000_000_000
+    const shortSession: LiveSession = {
+      id: 'chat:short',
+      kind: 'chat',
+      agent: 'antigravity',
+      rawState: 'done',
+      worktreeId: 'wt-1',
+      workspace: 'board-pro',
+      repo: 'board-pro',
+      paneKey: 'pane-1',
+      title: '简短问答',
+      prompt: '检查门禁通过了吗？',
+      lastAssistantMessage: '全部通过，0 错 0 警告。',
+      updatedAt: now
+    }
+    const longSession: LiveSession = {
+      id: 'chat:long',
+      kind: 'chat',
+      agent: 'antigravity',
+      rawState: 'done',
+      worktreeId: 'wt-1',
+      workspace: 'board-pro',
+      repo: 'board-pro',
+      paneKey: 'pane-2',
+      title: '超长问答',
+      prompt: '请优化 Board Pro 卡片体验：'.repeat(20),
+      lastAssistantMessage: '已完成修改并通过真机侧边栏实测验收。'.repeat(20),
+      updatedAt: now
+    }
+
+    const reconciled = reconcileSessions(emptyStore(), [shortSession, longSession], {
+      now,
+      seedExistingDoneOnFirstRun: false
+    })
+    const { cards } = buildCards(reconciled.store, [shortSession, longSession], [], [])
+    const shortCard = cards.find((c) => c.id === 'chat:short')!
+    const longCard = cards.find((c) => c.id === 'chat:long')!
+
+    assert.equal(shortCard.promptTruncated, undefined)
+    assert.equal(shortCard.replyTruncated, undefined)
+    assert.equal(longCard.promptTruncated, true)
+    assert.equal(longCard.replyTruncated, true)
+  })
+
+  test('worker card.detail 同时返回完整回复与完整提问（支持问答同步展开与缓存）', async () => {
+    let readCalls = 0
+    const longPrompt = '这是非常长的第一行提问说明\n这是第二行补充细节\n这是第三行验收标准\n这是第四行发版要求'
+    const longReply = '已完成全部修改。\n\n- 问最多 3 行\n- 行尾内联 `... 展开全部`'
+
+    const mockCli: OrcaCliAdapter = {
+      async listSessions() {
+        return [
+          {
+            id: 'chat:unified-1',
+            kind: 'chat',
+            agent: 'antigravity',
+            rawState: 'done',
+            worktreeId: 'wt-1',
+            workspace: 'board-pro',
+            repo: 'board-pro',
+            paneKey: 'pane-1',
+            title: '统一展开验收',
+            prompt: longPrompt,
+            lastAssistantMessage: longReply,
+            updatedAt: Date.now()
+          }
+        ]
+      },
+      async listNeedsYouItems() {
+        return []
+      },
+      async answerNeedsYouItem() {
+        return { ok: true }
+      },
+      async focusSession() {
+        return { ok: true }
+      },
+      async focusBotChat() {
+        return { ok: true }
+      },
+      async focusNativeChatTab() {
+        return { ok: true }
+      },
+      async sendReply() {
+        return { ok: true }
+      },
+      async readLatestReply() {
+        readCalls += 1
+        return { ok: true, text: longReply, prompt: longPrompt }
+      }
+    }
+
+    workerModule.__setCliAdapterForTests(mockCli)
+    workerModule.__setLegacyDataDirForTests(null)
+    workerModule.__setStartupBootInTestsForTests(false)
+
+    const host = mockHost({ settings: { seedExistingDoneOnFirstRun: false } })
+    const mounted = await mountWorker(workerModule, { host })
+    try {
+      await mounted.request('board.get', { refresh: true })
+      const first = await mounted.request('card.detail', { id: 'chat:unified-1' })
+      assert.equal(first.ok, true)
+      assert.equal(first.text, longReply)
+      assert.equal(first.prompt, longPrompt)
+      assert.equal(first.cached, false)
+      assert.equal(readCalls, 1)
+
+      const second = await mounted.request('card.detail', { id: 'chat:unified-1' })
+      assert.equal(second.ok, true)
+      assert.equal(second.text, longReply)
+      assert.equal(second.prompt, longPrompt)
+      assert.equal(second.cached, true)
+      assert.equal(readCalls, 1)
+    } finally {
+      await mounted.deactivate()
+    }
+  })
+
+  test('panel.ts 与 app.css 接线不变量：零独立底行、问最多 3 行、三类卡片统一联动、ResizeObserver 自适应', () => {
+    const uiDir = path.dirname(fileURLToPath(import.meta.url))
+    const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
+    const cssSrc = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
+
+    // 1. renderReplyPreviewBlock 不再渲染独立底行 preview-actions
+    const replyFnStart = panelSrc.indexOf('function renderReplyPreviewBlock(')
+    const replyFnEnd = panelSrc.indexOf('function renderChevronSvg(')
+    const replyFnBody = panelSrc.slice(replyFnStart, replyFnEnd)
+    assert.equal(replyFnBody.includes('preview-actions'), false, 'renderReplyPreviewBlock must not render standalone preview-actions footer row')
+    assert.ok(replyFnBody.includes('appendInlineCollapseButton('))
+    assert.ok(replyFnBody.includes('data-inline-reply="1"'))
+
+    // 2. 待审 / 暂缓 / 已完成 3 类卡片统一复用 renderCardPromptBlock
+    const promptBlockCalls = (panelSrc.match(/renderCardPromptBlock\(/g) ?? []).length
+    assert.ok(promptBlockCalls >= 4, 'renderCardPromptBlock definition + 3 card renderers (review/snoozed/done)')
+
+    // 3. toggle-detail 阻止冒泡防触发 card.open，且 ResizeObserver 自适应重排
+    assert.ok(panelSrc.includes("action === 'toggle-detail'"))
+    const toggleDetailSlice = panelSrc.slice(panelSrc.indexOf("action === 'toggle-detail'"), panelSrc.indexOf("action === 'toggle-detail'") + 120)
+    assert.ok(toggleDetailSlice.includes('ev.stopPropagation()'))
+    assert.ok(panelSrc.includes('layoutCardInlineExpands(reviewListEl)'))
+    assert.ok(panelSrc.includes('new ResizeObserver('))
+
+    // 3b. 超长展开盒自动将收起按钮移至滚动视口外紧凑行，避免滚完长文才能点收起
+    const expandSrc = readFileSync(path.join(uiDir, 'cardExpand.ts'), 'utf8')
+    assert.ok(expandSrc.includes('fullEl.scrollHeight > fullEl.clientHeight + 2'))
+    assert.ok(expandSrc.includes('inline-collapse-row'))
+
+    // 4. CSS 规则：.card-prompt.is-clamped 锁定 3 行，.inline-expand-tail nowrap 不掉行
+    const promptClampRule = cssSrc.match(/\.card-prompt\.is-clamped\s*\{[\s\S]*?\}/)?.[0] || ''
+    assert.ok(promptClampRule.includes('-webkit-line-clamp: 3;'))
+    const tailRule = cssSrc.match(/\.inline-expand-tail\s*\{[\s\S]*?\}/)?.[0] || ''
+    assert.ok(tailRule.includes('white-space: nowrap;'))
+    const btnRule = cssSrc.match(/\.inline-expand-btn\s*\{[\s\S]*?\}/)?.[0] || ''
+    assert.ok(btnRule.includes('display: inline;'))
+  })
+})

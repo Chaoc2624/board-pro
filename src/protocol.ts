@@ -196,6 +196,10 @@ export interface ReviewCard {
   title: string
   replyPreview: string
   promptPreview?: string
+  /** True when `replyPreview` was truncated from a longer or multi-block assistant reply. */
+  replyTruncated?: boolean
+  /** True when `promptPreview` was truncated from a longer or multiline user prompt. */
+  promptTruncated?: boolean
   replyHash?: string
   /** Populated when a chat session is blocked on an interactive `ask_question` tool prompt. */
   pendingQuestions?: NeedsYouQuestion[]
@@ -379,6 +383,8 @@ export interface ResumeWithResult extends ActionResult {
 export interface ReplyDetailResult {
   ok: boolean
   text: string
+  /** Full cleaned user prompt for unified question+reply expansion when available. */
+  prompt?: string
   cached?: boolean
   error?: string
 }

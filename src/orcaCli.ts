@@ -107,7 +107,7 @@ export interface OrcaCliAdapter {
   /** Sends a handoff mail to a Bot as `plugin:board-pro`. */
   sendBotHandoff?(botName: string, subject: string, body: string): Promise<{ ok: boolean; message?: string }>
   listWorkerRows?(): Promise<WorkerListRow[]>
-  readLatestReply(sessionId: string): Promise<{ ok: boolean; text: string; error?: string }>
+  readLatestReply(sessionId: string): Promise<{ ok: boolean; text: string; prompt?: string; error?: string }>
   listBots?(): Promise<BotCatalogRow[]>
   readSessionTranscript?(sessionId: string): Promise<TranscriptMessage[]>
   inspectNonOwnerSnapshotHints?(sessionIds: readonly string[]): Promise<{
@@ -4189,29 +4189,45 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
       return ((res.result as { workers?: WorkerListRow[] } | null)?.workers ?? []) as WorkerListRow[]
     },
 
-    async readLatestReply(sessionId: string): Promise<{ ok: boolean; text: string; error?: string }> {
+    async readLatestReply(sessionId: string): Promise<{ ok: boolean; text: string; prompt?: string; error?: string }> {
       const res = await runOrcaJson(['agent', 'read', '--json', '--id', formatSessionRef(sessionId), '--limit', '100'])
       if (!res.ok) {
         return { ok: false, text: '', error: res.error || t('cli.readTranscriptFailed') }
       }
       const entries =
         ((res.result as { entries?: { kind?: string; role?: string; text?: string }[] } | null)?.entries ?? [])
+      const maxChars = 4000
+      let replyIdx = -1
+      let replyText = ''
       for (let i = entries.length - 1; i >= 0; i -= 1) {
         const entry = entries[i]
         if (entry.kind === 'message' && entry.role === 'assistant' && entry.text?.trim()) {
+          replyIdx = i
           const full = entry.text.trim()
           // Stay safely below Orca's 16 KiB per-text render cap (UTF-8 Chinese chars are 3 bytes).
-          const maxChars = 4000
-          if (full.length > maxChars) {
-            return {
-              ok: true,
-              text: `${full.slice(0, maxChars).trimEnd()}\n\n${t('cli.replyTruncatedNotice')}`
-            }
-          }
-          return { ok: true, text: full }
+          replyText =
+            full.length > maxChars
+              ? `${full.slice(0, maxChars).trimEnd()}\n\n${t('cli.replyTruncatedNotice')}`
+              : full
+          break
         }
       }
-      return { ok: true, text: t('cli.replyNoAssistantBody') }
+      let promptText: string | undefined
+      const searchStart = replyIdx >= 0 ? replyIdx - 1 : entries.length - 1
+      for (let i = searchStart; i >= 0; i -= 1) {
+        const entry = entries[i]
+        if (entry.kind === 'message' && entry.role === 'user' && entry.text?.trim()) {
+          const full = entry.text.trim()
+          if (isOrcaWorkerPreamble(full)) continue
+          promptText = full.length > maxChars ? `${full.slice(0, maxChars).trimEnd()}…` : full
+          break
+        }
+      }
+      return {
+        ok: true,
+        text: replyText || t('cli.replyNoAssistantBody'),
+        ...(promptText ? { prompt: promptText } : {})
+      }
     },
 
     async listBots(): Promise<BotCatalogRow[]> {

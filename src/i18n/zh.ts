@@ -135,7 +135,7 @@ export const zh: Record<MessageKey, string> = {
   'card.contextExpand': '展开背景',
   'card.contextCollapse': '收起背景',
   'card.replyLoading': '正在加载完整回复…',
-  'card.replyExpand': '展开全文',
+  'card.replyExpand': '展开全部',
   'card.replyCollapse': '收起',
   'card.replyShortcut': '⌘/Ctrl + Enter 发送',
   'card.replySending': '发送中…',

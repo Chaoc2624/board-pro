@@ -577,6 +577,77 @@ export function cleanPromptPreview(prompt: string | null | undefined, maxLen = 1
   return normalizeMailCandidate(subjectCandidate, maxLen, true)
 }
 
+/**
+ * Cleans a user prompt for full expanded display: strips leading system hints and inter-agent mail envelopes,
+ * but preserves natural line breaks and paragraphs up to `maxChars`.
+ */
+export function cleanFullPromptText(prompt: string | null | undefined, maxChars = 4000): string {
+  const raw = stripLeadingSystemHints((prompt || '').trim())
+  if (!raw) return ''
+  let rest = raw
+  if (ENVELOPE_PREFIX_RE.test(rest)) {
+    let strippedAnyClosed = false
+    for (let i = 0; i < 3 && ENVELOPE_PREFIX_RE.test(rest); i += 1) {
+      const match = rest.match(ENVELOPE_SINGLE_LINE_RE) ?? rest.match(ENVELOPE_MULTI_LINE_RE)
+      if (match) {
+        strippedAnyClosed = true
+        rest = rest.slice(match[0].length).trimStart()
+        continue
+      }
+      const nl = rest.indexOf('\n')
+      if (nl < 0) return ''
+      rest = rest.slice(nl + 1).trimStart()
+      strippedAnyClosed = true
+    }
+    if (!strippedAnyClosed || !rest) return ''
+    const lines = rest.split(/\r?\n/)
+    let subjectCandidate = ''
+    const bodyLines: string[] = []
+    for (const line of lines) {
+      const trimmed = line.trim()
+      if (!trimmed) {
+        if (bodyLines.length > 0 && bodyLines[bodyLines.length - 1] !== '') bodyLines.push('')
+        continue
+      }
+      if (DECORATIVE_RULE_LINE_RE.test(trimmed)) continue
+      const subjMatch = trimmed.match(/^Subject\s*:\s*(.*)$/i)
+      if (subjMatch) {
+        if (!subjectCandidate) subjectCandidate = subjMatch[1].trim()
+        continue
+      }
+      if (ENVELOPE_META_LINE_RE.test(trimmed) || ENVELOPE_FOOTER_LINE_RE.test(trimmed)) continue
+      bodyLines.push(trimmed)
+    }
+    const joined = bodyLines.join('\n').trim() || subjectCandidate.trim()
+    if (!joined) return ''
+    const core = joined.replace(/^(?:(?:Re|Fwd|Fw)\s*[:：]\s*)+/i, '').trim()
+    if (!core || PURE_INTERNAL_STATUS_RE.test(core)) return ''
+    rest = joined
+  }
+  const normalized = rest.replace(/\r\n?/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
+  if (!normalized) return ''
+  if (normalized.length > maxChars) {
+    return `${normalized.slice(0, maxChars).trimEnd()}…`
+  }
+  return normalized
+}
+
+export const CARD_PROMPT_PREVIEW_MAX = 240
+export const CARD_REPLY_PREVIEW_MAX = 220
+
+function hasStructuredMultilineOverflow(raw: string | null | undefined): boolean {
+  const s = (raw || '').trim()
+  if (s.length < 40) return false
+  return /```/.test(s) || /\n\s*\n/.test(s) || /^\s*(?:[-*•]|\d+[.、)])\s+/m.test(s)
+}
+
+function isTruncatedPreviewText(preview: string, raw?: string | null): boolean {
+  if (!preview) return false
+  if (preview.endsWith('...') || preview.endsWith('…')) return true
+  if (raw && hasStructuredMultilineOverflow(raw)) return true
+  return false
+}
+
 export function parseHiddenWorkspaces(raw: unknown): string[] {
   if (typeof raw !== 'string') return []
   return raw
@@ -1102,7 +1173,7 @@ function updateActiveTurnAndCaptureSnapshot(
     Boolean(normHash) &&
     isSubstantiveTurnReply(s.lastAssistantMessage)
   const cleanSessionTitle = stripLegacyStampPrefix(s.title).trim() || (s.title || '').trim()
-  const rawPromptPreview = cleanPromptPreview(ownerPrompt, 100) || undefined
+  const rawPromptPreview = cleanPromptPreview(ownerPrompt, CARD_PROMPT_PREVIEW_MAX) || undefined
   const isPromptSubstantive = Boolean(ownerPrompt && !isVagueOpeningMessage(ownerPrompt))
 
   if (!switchedToNewSubstantiveTurn && prevTurn) {
@@ -1120,7 +1191,7 @@ function updateActiveTurnAndCaptureSnapshot(
       title: nextTitle,
       ...(nextPromptPreview ? { promptPreview: nextPromptPreview } : {}),
       replyHash: isDoneWithReply ? normHash : prevTurn.replyHash,
-      replyPreview: isDoneWithReply ? compactReply(s.lastAssistantMessage, 180) : prevTurn.replyPreview,
+      replyPreview: isDoneWithReply ? compactReply(s.lastAssistantMessage, CARD_REPLY_PREVIEW_MAX) : prevTurn.replyPreview,
       completedAt: isDoneWithReply ? (s.updatedAt > 0 ? s.updatedAt : now) : prevTurn.completedAt,
       completed: isDoneWithReply ? true : prevTurn.completed
     }
@@ -1154,7 +1225,7 @@ function updateActiveTurnAndCaptureSnapshot(
     title: nextTitle,
     ...(isPromptSubstantive && rawPromptPreview ? { promptPreview: rawPromptPreview } : {}),
     replyHash: isDoneWithReply ? normHash : '',
-    replyPreview: isDoneWithReply ? compactReply(s.lastAssistantMessage, 180) : '',
+    replyPreview: isDoneWithReply ? compactReply(s.lastAssistantMessage, CARD_REPLY_PREVIEW_MAX) : '',
     completedAt: isDoneWithReply ? (s.updatedAt > 0 ? s.updatedAt : now) : 0,
     completed: isDoneWithReply
   }
@@ -2774,7 +2845,10 @@ export function buildCards(
     const delegatedReviewerName =
       bucket === 'working' && !rec?.pendingHumanTurn ? s.delegatedReviewerName : undefined
     const normHash = normalizeReplyHash(s.lastAssistantMessage)
-    const promptPreview = cleanPromptPreview(s.prompt, 100)
+    const promptPreview = cleanPromptPreview(s.prompt, CARD_PROMPT_PREVIEW_MAX)
+    const replyPreview = compactReply(s.lastAssistantMessage, CARD_REPLY_PREVIEW_MAX)
+    const promptTruncated = isTruncatedPreviewText(promptPreview, s.prompt)
+    const replyTruncated = isTruncatedPreviewText(replyPreview, s.lastAssistantMessage)
     const parentSess = s.parentSessionId ? sessionByBareId.get(bareId(s.parentSessionId)) : undefined
     const resolvedParentId = parentSess?.id
     const resolvedParentTitle =
@@ -2835,8 +2909,10 @@ export function buildCards(
       ...(s.isHomeChat ? { isHomeChat: true } : {}),
       ...(s.botName ? { botName: s.botName } : {}),
       title: s.title || s.workspace || '未命名对话',
-      replyPreview: compactReply(s.lastAssistantMessage),
+      replyPreview,
       ...(promptPreview ? { promptPreview } : {}),
+      ...(replyTruncated ? { replyTruncated: true } : {}),
+      ...(promptTruncated ? { promptTruncated: true } : {}),
       ...(normHash ? { replyHash: normHash } : {}),
       updatedAt: s.updatedAt,
       workingSinceAt:
@@ -2909,8 +2985,10 @@ export function buildCards(
       isTurnSnapshot: true,
       sourceSessionId: snap.sessionId,
       title: snap.title || '历史回合',
-      replyPreview: compactReply(snap.replyPreview),
+      replyPreview: compactReply(snap.replyPreview, CARD_REPLY_PREVIEW_MAX),
       ...(snap.promptPreview ? { promptPreview: snap.promptPreview } : {}),
+      ...(isTruncatedPreviewText(snap.replyPreview) ? { replyTruncated: true } : {}),
+      ...(snap.promptPreview && isTruncatedPreviewText(snap.promptPreview) ? { promptTruncated: true } : {}),
       ...(snap.replyHash ? { replyHash: snap.replyHash } : {}),
       updatedAt: snap.completedAt,
       workingSinceAt: null,

@@ -82,6 +82,7 @@ import {
 import {
   archiveCard,
   buildCards,
+  cleanFullPromptText,
   clearNonBlockingCards,
   emptyStore,
   fitReviewStoreForStorage,
@@ -450,7 +451,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   let undoSeq = 0
   let lastUndoEntry: UndoEntry | null = null
-  const replyDetailCache = new Map<string, string>()
+  const replyDetailCache = new Map<string, { text: string; prompt?: string }>()
   let migrationRetryPending = false
   let startupMigrationInFlight: Promise<void> | null = null
 
@@ -2166,16 +2167,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     }, DEBOUNCE_MS)
   }
 
-  function getCachedReplyDetail(sessionId: string, replyHash: string): string | undefined {
-    if (!replyHash) return undefined
-    return replyDetailCache.get(`${sessionId}:${replyHash}`)
+  function getCachedReplyDetail(sessionId: string, cacheHash: string): { text: string; prompt?: string } | undefined {
+    if (!cacheHash) return undefined
+    return replyDetailCache.get(`${sessionId}:${cacheHash}`)
   }
 
-  function putCachedReplyDetail(sessionId: string, replyHash: string, text: string): void {
-    if (!replyHash) return
-    const key = `${sessionId}:${replyHash}`
+  function putCachedReplyDetail(sessionId: string, cacheHash: string, entry: { text: string; prompt?: string }): void {
+    if (!cacheHash) return
+    const key = `${sessionId}:${cacheHash}`
     if (replyDetailCache.has(key)) replyDetailCache.delete(key)
-    replyDetailCache.set(key, text)
+    replyDetailCache.set(key, entry)
     if (replyDetailCache.size > REPLY_DETAIL_CACHE_MAX) {
       const oldestKey = replyDetailCache.keys().next().value
       if (oldestKey) replyDetailCache.delete(oldestKey)
@@ -3124,19 +3125,33 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('card.detail', async ({ id }): Promise<ReplyDetailResult> => {
     const turnSnap = cachedStore.turnSnapshots?.[id]
     if (turnSnap) {
-      return { ok: true, text: turnSnap.replyPreview, cached: true }
+      return {
+        ok: true,
+        text: turnSnap.replyPreview,
+        ...(turnSnap.promptPreview ? { prompt: turnSnap.promptPreview } : {}),
+        cached: true
+      }
     }
     const session = liveSessions.find((s) => s.id === id)
     const replyHash = session ? normalizeReplyHash(session.lastAssistantMessage) : ''
-    const cached = getCachedReplyDetail(id, replyHash)
+    const promptKey = session?.prompt ? `p:${normalizeReplyHash(session.prompt)}` : ''
+    const cacheHash = replyHash || promptKey
+    const cached = getCachedReplyDetail(id, cacheHash)
     if (cached !== undefined) {
-      return { ok: true, text: cached, cached: true }
+      return { ok: true, text: cached.text, ...(cached.prompt ? { prompt: cached.prompt } : {}), cached: true }
     }
     const res = await cli.readLatestReply(id)
-    if (res.ok && replyHash) {
-      putCachedReplyDetail(id, replyHash, res.text)
+    const fullPrompt = cleanFullPromptText(res.prompt || session?.prompt) || undefined
+    if (res.ok && cacheHash) {
+      putCachedReplyDetail(id, cacheHash, { text: res.text, ...(fullPrompt ? { prompt: fullPrompt } : {}) })
     }
-    return { ...res, cached: false }
+    return {
+      ok: res.ok,
+      text: res.text,
+      ...(fullPrompt ? { prompt: fullPrompt } : {}),
+      ...(res.error ? { error: res.error } : {}),
+      cached: false
+    }
   })
 
   // Lock-free card quote: formats compact reference and inserts into active native chat composer (with clipboard fallback).

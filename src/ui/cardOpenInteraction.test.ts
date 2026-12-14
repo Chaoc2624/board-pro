@@ -173,10 +173,16 @@ describe('ui/cardOpenInteraction — 点击卡片空白处打开 & 防误跳', (
     const submitRow = makeChild(card, { tag: 'div', classes: ['multi-submit-row'] })
     const submitBtn = makeChild(submitRow, { tag: 'button', classes: ['btn'], dataset: { action: 'submit-item-selections' } })
 
-    // 6. 「展开全文 / 收起」「展开背景 / 收起背景」
+    // 6. 「行尾内联 ... 展开全部 / 收起」「展开背景 / 收起背景」
     const previewActions = makeChild(card, { tag: 'div', classes: ['preview-actions'] })
     const expandBtn = makeChild(previewActions, { tag: 'button', classes: ['btn', 'btn-xs', 'btn-ghost'], dataset: { action: 'toggle-detail' } })
     const ctxBtn = makeChild(previewActions, { tag: 'button', classes: ['btn', 'btn-xs', 'btn-ghost'], dataset: { action: 'toggle-ctx' } })
+    const inlineBody = makeChild(card, { tag: 'div', classes: ['preview-inline-body'] })
+    const inlineTail = makeChild(inlineBody, { tag: 'span', classes: ['inline-expand-tail'] })
+    const inlineEllipsis = makeChild(inlineTail, { tag: 'span', classes: ['inline-expand-ellipsis'] })
+    const inlineExpandBtn = makeChild(inlineTail, { tag: 'button', classes: ['inline-expand-btn'], dataset: { action: 'toggle-detail', id: 'chat:interactive-1' } })
+    const inlineCollapseBtn = makeChild(inlineBody, { tag: 'button', classes: ['inline-expand-btn', 'is-collapse'], dataset: { action: 'toggle-detail', id: 'chat:interactive-1' } })
+    const inlineCollapseRow = makeChild(card, { tag: 'div', classes: ['inline-collapse-row'] })
 
     // 7. 链接 & 路径复制 & 任务清单 & 已完成右上角双图标按钮（移回待审 / 归档）及其容器缝隙
     const extLink = makeChild(card, { tag: 'a', classes: ['md-link'], attrs: { href: 'https://example.com' } })
@@ -236,6 +242,11 @@ describe('ui/cardOpenInteraction — 点击卡片空白处打开 & 防误跳', (
       ['preview-actions gap', previewActions],
       ['toggle-detail btn', expandBtn],
       ['toggle-ctx btn', ctxBtn],
+      ['inline expand tail wrapper', inlineTail],
+      ['inline expand ellipsis span', inlineEllipsis],
+      ['inline expand btn', inlineExpandBtn],
+      ['inline collapse btn', inlineCollapseBtn],
+      ['inline collapse row', inlineCollapseRow],
       ['external link', extLink],
       ['external link inner span', extLinkText],
       ['copy-path chip', copyPath],
@@ -251,8 +262,9 @@ describe('ui/cardOpenInteraction — 点击卡片空白处打开 & 防误跳', (
       ['compact footer actions wrapper', compactFooterActions]
     ]
 
-    // 紧凑底部左侧空白区（card-footer-compact 本身）不属于交互区，点中空白处仍应触发打开
+    // 紧凑底部左侧空白区（card-footer-compact 本身）和折叠正文非按钮区不属于交互区，点中空白处仍应触发打开
     assert.equal(isCardOpenInteractiveTarget(compactFooter), false)
+    assert.equal(isCardOpenInteractiveTarget(inlineBody), false)
 
     for (const [label, el] of blockedTargets) {
       assert.equal(isCardOpenInteractiveTarget(el), true, `应拦截交互目标：${label}`)

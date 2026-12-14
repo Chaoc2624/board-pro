@@ -50,6 +50,12 @@ import {
   updateOdometerEl
 } from './shared'
 import {
+  appendInlineCollapseButton,
+  layoutCardInlineExpands,
+  renderInlineExpandButton,
+  stripBackendTrailingEllipsis
+} from './cardExpand'
+import {
   createCardPointerGestureTracker,
   renderCardQuoteButton,
   renderDoneCardFooter,
@@ -188,7 +194,7 @@ let collapsedContextIds = new Set<string>()
 let expandedWlChildrenIds = new Set<string>()
 let collapsedWorkingParentIds = new Set<string>()
 let userPickedTabManually = false
-let detailCache = new Map<string, { hash: string; text: string; loading?: boolean }>()
+let detailCache = new Map<string, { hash: string; text: string; prompt?: string; loading?: boolean }>()
 let openReplyCardId: string | null = null
 let replyDrafts = new Map<string, string>()
 let questionDrafts: QuestionDraftStore = new Map()
@@ -633,6 +639,7 @@ function syncReviewListDom(
       autoResizeTextarea(ta)
     }
   }
+  layoutCardInlineExpands(reviewListEl)
 }
 
 /**
@@ -722,6 +729,7 @@ function syncCardListDom(
   if (onCardInserted && insertedCards.length > 0) {
     for (const el of insertedCards) onCardInserted(el)
   }
+  layoutCardInlineExpands(reviewListEl)
 }
 
 function submitCardQuestionAnswers(cardId: string): void {
@@ -982,32 +990,47 @@ function renderNeedsYouCard(card: ReviewCard, currentId: string | null): string 
     </article>`
 }
 
+function renderCardPromptBlock(
+  card: ReviewCard,
+  promptText: string,
+  compact: boolean,
+  hasReplyBox: boolean
+): string {
+  if (compact || !promptText) return ''
+  const prefix = t('card.promptPrefix')
+  const isExpanded = expandedDetailIds.has(card.id)
+  if (isExpanded) {
+    const detailEntry = detailCache.get(card.id)
+    const fullPrompt = (detailEntry?.prompt || promptText).trim()
+    const collapseBtn = hasReplyBox ? '' : renderInlineExpandButton(card.id, { expanded: true })
+    return `<div class="card-prompt is-expanded"><span class="card-prompt-prefix">${esc(prefix)}</span>${esc(fullPrompt)}${collapseBtn}</div>`
+  }
+  const displayPrompt = stripBackendTrailingEllipsis(promptText, Boolean(card.promptTruncated))
+  return `<div class="card-prompt is-clamped is-inline-pending" data-inline-prompt="1" data-card-id="${esc(card.id)}" data-raw-text="${esc(displayPrompt)}" data-prefix="${esc(prefix)}" data-truncated="${card.promptTruncated ? '1' : '0'}">${esc(prefix)}${esc(displayPrompt)}</div>`
+}
+
 function renderReplyPreviewBlock(card: ReviewCard, compact: boolean): string {
   const showLastReply = board?.settings?.showLastReply !== false
   if (!showLastReply || !card.replyPreview) return ''
   if (compact) {
-    return `<div class="card-prompt">${esc(compactSnippet(card.replyPreview, 68))}</div>`
+    return `<div class="card-prompt is-single-line">${esc(compactSnippet(card.replyPreview, 68))}</div>`
   }
   const isExpanded = expandedDetailIds.has(card.id)
   const detailEntry = detailCache.get(card.id)
   if (isExpanded) {
+    const collapseBtn = renderInlineExpandButton(card.id, { expanded: true })
     const content = detailEntry?.loading
-      ? `<div class="preview-text">${esc(t('card.replyLoading'))}</div>`
-      : `<div class="preview-full md-body">${renderSimpleMarkdown(detailEntry?.text || card.replyPreview)}</div>`
+      ? `<div class="preview-text">${esc(t('card.replyLoading'))}${collapseBtn}</div>`
+      : `<div class="preview-full md-body">${appendInlineCollapseButton(renderSimpleMarkdown(detailEntry?.text || card.replyPreview), collapseBtn)}</div>`
     return `
-      <div class="preview-box">
+      <div class="preview-box is-expanded">
         ${content}
-        <div class="preview-actions">
-          <button class="btn btn-xs btn-ghost" type="button" data-action="toggle-detail" data-id="${esc(card.id)}">${esc(t('card.replyCollapse'))}</button>
-        </div>
       </div>`
   }
+  const displayReply = stripBackendTrailingEllipsis(card.replyPreview, Boolean(card.replyTruncated))
   return `
-    <div class="preview-box">
-      <div class="preview-text clamp">${esc(card.replyPreview)}</div>
-      <div class="preview-actions">
-        <button class="btn btn-xs btn-ghost" type="button" data-action="toggle-detail" data-id="${esc(card.id)}">${esc(t('card.replyExpand'))}</button>
-      </div>
+    <div class="preview-box" data-inline-reply-box="1">
+      <div class="preview-inline-body is-pending" data-inline-reply="1" data-card-id="${esc(card.id)}" data-raw-text="${esc(displayReply)}" data-truncated="${card.replyTruncated ? '1' : '0'}">${esc(displayReply)}</div>
     </div>`
 }
 
@@ -1332,7 +1355,7 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
       </div>
       ${renderCardTitleEl(card)}
       ${renderTaskStepsBlock(card)}
-      ${!compact && !hasPendingQuestions && promptText ? `<div class="card-prompt">${esc(t('card.promptPrefix'))}${esc(compactSnippet(promptText, 76))}</div>` : ''}
+      ${!hasPendingQuestions ? renderCardPromptBlock(card, promptText, compact, Boolean(previewBlock)) : ''}
       ${pendingQuestionsBlock}
       ${previewBlock}
       ${renderHandoffLine(card)}
@@ -1413,7 +1436,7 @@ function renderWorkingCard(
     if (compact) {
       promptAndNavHtml = navBtnHtml
         ? `<div class="card-prompt-row"><div class="card-prompt">${taskPrefix}${esc(compactSnippet(promptText, 84))}</div>${navBtnHtml}</div>`
-        : `<div class="card-prompt">${taskPrefix}${esc(compactSnippet(promptText, 84))}</div>`
+        : `<div class="card-prompt is-single-line">${taskPrefix}${esc(compactSnippet(promptText, 84))}</div>`
     } else if (navInlineBtnHtml) {
       promptAndNavHtml = `
         <div class="preview-box has-inline-action">
@@ -1484,7 +1507,7 @@ function renderSnoozedCard(card: ReviewCard, currentId: string | null): string {
       </div>
       ${renderCardTitleEl(card)}
       ${renderTaskStepsBlock(card)}
-      ${!compact && promptText ? `<div class="card-prompt">${esc(t('card.promptPrefix'))}${esc(compactSnippet(promptText, 76))}</div>` : ''}
+      ${renderCardPromptBlock(card, promptText, compact, Boolean(previewBlock))}
       ${previewBlock}
       ${renderHandoffLine(card)}
       ${renderSnoozedCardActionRow(card, { busy })}
@@ -1524,7 +1547,7 @@ function renderDoneCard(card: ReviewCard, currentId: string | null): string {
       </div>
       ${renderCardTitleEl(card)}
       ${renderTaskStepsBlock(card)}
-      ${!compact && promptText ? `<div class="card-prompt">${esc(t('card.promptPrefix'))}${esc(compactSnippet(promptText, 76))}</div>` : ''}
+      ${renderCardPromptBlock(card, promptText, compact, Boolean(previewBlock))}
       ${previewBlock}
       ${renderHandoffLine(card)}
       ${actionRow}
@@ -2363,26 +2386,42 @@ async function handleArchiveCard(cardId: string): Promise<void> {
 async function toggleDetail(cardId: string): Promise<void> {
   if (expandedDetailIds.has(cardId)) {
     expandedDetailIds.delete(cardId)
-    renderReviewView()
+    renderReviewView({ forceCardId: cardId })
     return
   }
   expandedDetailIds.add(cardId)
   const card = board?.cards.find((c) => c.id === cardId)
-  const hash = card?.replyHash || ''
+  const hash = card?.replyHash || (card?.promptPreview ? `p:${card.promptPreview.length}` : '')
   const cached = detailCache.get(cardId)
   if (cached && cached.hash === hash && !cached.loading) {
-    renderReviewView()
+    renderReviewView({ forceCardId: cardId })
     return
   }
-  detailCache.set(cardId, { hash, text: card?.replyPreview || '', loading: true })
-  renderReviewView()
+  const fallbackPrompt = card?.promptPreview ? cleanCardPrompt(card.promptPreview) : undefined
+  detailCache.set(cardId, {
+    hash,
+    text: card?.replyPreview || '',
+    ...(fallbackPrompt ? { prompt: fallbackPrompt } : {}),
+    loading: true
+  })
+  renderReviewView({ forceCardId: cardId })
   try {
     const res = await orca.plugin.request('card.detail', { id: cardId })
-    detailCache.set(cardId, { hash, text: res.ok && res.text ? res.text : card?.replyPreview || '' })
+    const nextText = res.ok && res.text ? res.text : card?.replyPreview || ''
+    const nextPrompt = (res.ok && res.prompt ? res.prompt : undefined) || fallbackPrompt
+    detailCache.set(cardId, {
+      hash,
+      text: nextText,
+      ...(nextPrompt ? { prompt: nextPrompt } : {})
+    })
   } catch {
-    detailCache.set(cardId, { hash, text: card?.replyPreview || '' })
+    detailCache.set(cardId, {
+      hash,
+      text: card?.replyPreview || '',
+      ...(fallbackPrompt ? { prompt: fallbackPrompt } : {})
+    })
   }
-  renderReviewView()
+  renderReviewView({ forceCardId: cardId })
 }
 
 async function handleClearNonBlocking(): Promise<void> {
@@ -2884,6 +2923,7 @@ reviewListEl.addEventListener('click', (ev) => {
     }
     void openCardFromPanel(id, () => orca.plugin.request('card.open', { id }))
   } else if (action === 'toggle-detail') {
+    ev.stopPropagation()
     void toggleDetail(id)
   } else if (action === 'toggle-ctx') {
     if (collapsedContextIds.has(id)) collapsedContextIds.delete(id)
@@ -3224,9 +3264,27 @@ async function boot(): Promise<void> {
     if (activeMode === 'todos') renderTodoView()
   })
 
+  // Keep inline `... 展开全部` truncation pixel-accurate when sidebar width or visibility changes.
+  if (typeof ResizeObserver !== 'undefined') {
+    let inlineResizeRaf = 0
+    const inlineResizeObserver = new ResizeObserver(() => {
+      if (inlineResizeRaf) return
+      inlineResizeRaf = window.requestAnimationFrame(() => {
+        inlineResizeRaf = 0
+        if (activeMode === 'review' && !document.hidden) {
+          layoutCardInlineExpands(reviewListEl)
+        }
+      })
+    })
+    inlineResizeObserver.observe(reviewListEl)
+  }
+
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && board) {
       updateTabOdometers(getFilteredCards())
+      if (activeMode === 'review') {
+        layoutCardInlineExpands(reviewListEl)
+      }
     }
     void orca.plugin.request('panel.visibility', { visible: !document.hidden, forceRefresh: !document.hidden }).catch(() => undefined)
   })
