@@ -1,0 +1,614 @@
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { assert, describe, test } from 'orca/testing'
+import type { ReviewCard } from '../protocol'
+import { en } from '../i18n/en'
+import { zh } from '../i18n/zh'
+import { createCardPointerGestureTracker, isCardOpenInteractiveTarget } from './cardOpenInteraction'
+import {
+  buildRunningHierarchy,
+  formatRunningSubbarStats,
+  isDirtyPromptTitle,
+  isWorkingGroupExpanded,
+  normalizeRunningViewMode,
+  renderFlatSubtaskEyebrow,
+  renderRunningSubbar,
+  renderSubtaskQuoteButton,
+  renderSubtaskTreeDrawer,
+  resolveParentShortTitle,
+  resolveSubtaskDisplayName,
+  resolveSubtaskSecondaryLabel,
+  RUNNING_VIEW_MODE_PREF_KEY,
+  toggleWorkingGroupExpanded
+} from './runningGrouping'
+
+const RAW_KEY_PATTERN =
+  /\b(?:common|lang|time|panel|card|interruption|tool|question|resume|toast|todo|hub|room|worklog|worker|turnLocate|cli)\.[a-zA-Z0-9_.]+\b/
+
+function makeWorkingCard(overrides: Partial<ReviewCard> = {}): ReviewCard {
+  return {
+    id: 'chat:w-1',
+    kind: 'chat',
+    agent: 'antigravity',
+    rawState: 'working',
+    bucket: 'working',
+    needsDecision: false,
+    activeChildCount: 0,
+    waitingForChildren: false,
+    worktreeId: 'wt-1',
+    workspace: 'main-app',
+    repo: 'demo-repo',
+    paneKey: 'pane-1',
+    title: '推进主线重构',
+    replyPreview: '',
+    updatedAt: 1_700_000_000_000,
+    workingSinceAt: 1_700_000_000_000,
+    reviewSinceAt: null,
+    completedAt: null,
+    ...overrides
+  }
+}
+
+interface MockNodeInit {
+  tag: string
+  classes?: string[]
+  attrs?: Record<string, string>
+  dataset?: Record<string, string>
+  parent?: MockEl | null
+}
+
+class MockEl {
+  readonly tag: string
+  readonly classes: Set<string>
+  readonly attrs: Record<string, string>
+  readonly dataset: Record<string, string>
+  parentElement: MockEl | null
+
+  constructor(init: MockNodeInit) {
+    this.tag = init.tag.toLowerCase()
+    this.classes = new Set(init.classes ?? [])
+    this.attrs = { ...(init.attrs ?? {}) }
+    this.dataset = { ...(init.dataset ?? {}) }
+    for (const [k, v] of Object.entries(this.dataset)) {
+      const attrName = 'data-' + k.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)
+      this.attrs[attrName] = v
+    }
+    this.parentElement = init.parent ?? null
+  }
+
+  private matchesSingle(rawSelector: string): boolean {
+    const sel = rawSelector.trim()
+    if (!sel) return false
+    let rest = sel
+    const notMatches: string[] = []
+    rest = rest.replace(/:not\(([^)]+)\)/g, (_m, inner: string) => {
+      notMatches.push(inner.trim())
+      return ''
+    })
+    for (const neg of notMatches) {
+      if (this.matchesSingle(neg)) return false
+    }
+    const attrMatches = [...rest.matchAll(/\[([^\]=]+)(?:="([^"]*)")?\]/g)]
+    rest = rest.replace(/\[[^\]]+\]/g, '')
+    for (const m of attrMatches) {
+      const name = m[1]
+      const expected = m[2]
+      if (!(name in this.attrs)) return false
+      if (expected !== undefined && this.attrs[name] !== expected) return false
+    }
+    const parts = rest.split('.').filter((p, idx) => idx === 0 || p.length > 0)
+    const tagPart = rest.startsWith('.') ? '' : (parts[0] ?? '')
+    const classParts = rest.startsWith('.') ? parts : parts.slice(1)
+    if (tagPart && this.tag !== tagPart.toLowerCase()) return false
+    for (const cls of classParts) {
+      if (cls && !this.classes.has(cls)) return false
+    }
+    return true
+  }
+
+  closest(selectorList: string): MockEl | null {
+    let cur: MockEl | null = this
+    while (cur) {
+      if (selectorList.split(',').some((s) => cur!.matchesSingle(s))) return cur
+      cur = cur.parentElement
+    }
+    return null
+  }
+}
+
+describe('ui/runningGrouping — 父子归组、去重、环防御与孤立兜底', () => {
+  test('归组模式按主任务收拢运行中子任务并彻底去重，Tab 主任务计数不含已归属子任务', () => {
+    const p1 = makeWorkingCard({
+      id: 'chat:parent-1',
+      title: '全站升级与多端联调',
+      workspace: 'Coordinator',
+      activeChildCount: 2,
+      waitingForChildren: true,
+      childSessionIds: ['chat:child-1a', 'chat:child-1b']
+    })
+    const c1a = makeWorkingCard({
+      id: 'chat:child-1a',
+      parentSessionId: 'chat:parent-1',
+      workspace: 'halo-web-upgrade',
+      title: '升级 Web 端路由'
+    })
+    // Prefix mismatch (`orca_session_id:` vs `chat:`) still groups cleanly via normalized ID.
+    const c1b = makeWorkingCard({
+      id: 'chat:child-1b',
+      parentSessionId: 'orca_session_id:parent-1',
+      workspace: 'halo-ios-native',
+      title: '适配 iOS 原生能力'
+    })
+    // Parent 2 links child via `childSessionIds` only (reverse-link backfill).
+    const p2 = makeWorkingCard({
+      id: 'chat:parent-2',
+      title: '后端接口性能优化',
+      childSessionIds: ['chat:child-2a']
+    })
+    const c2a = makeWorkingCard({
+      id: 'chat:child-2a',
+      workspace: 'api-cache-worker',
+      title: '优化 Redis 连接池'
+    })
+    // Standalone main task with no subtasks.
+    const p3 = makeWorkingCard({
+      id: 'chat:parent-3',
+      title: '日常巡检脚本'
+    })
+    // Orphan subtask whose parent is no longer in `working`.
+    const orphan = makeWorkingCard({
+      id: 'chat:orphan-1',
+      parentSessionId: 'chat:finished-parent',
+      parentSessionTitle: '已收尾的协调对话',
+      workspace: 'cleanup-worker',
+      title: '清理临时构建产物'
+    })
+
+    // Include a duplicate card entry to verify deduplication.
+    const summary = buildRunningHierarchy([p1, c1a, c1b, c1a, p2, c2a, p3, orphan], { locale: 'zh' })
+
+    // Top-level main count = 3 main tasks + 1 orphan subtask = 4 (excludes 3 grouped subtasks).
+    assert.equal(summary.mainCount, 4)
+    assert.equal(summary.subtaskCount, 3)
+    assert.equal(summary.totalCount, 7)
+
+    // Grouped list has ONLY the 4 top-level cards (main tasks first, orphan subtask last) — zero duplicate flat child cards!
+    assert.deepEqual(
+      summary.groups.map((g) => g.card.id),
+      ['chat:parent-1', 'chat:parent-2', 'chat:parent-3', 'chat:orphan-1']
+    )
+    assert.deepEqual(
+      summary.groups[0].children.map((c) => c.id),
+      ['chat:child-1a', 'chat:child-1b']
+    )
+    assert.deepEqual(
+      summary.groups[1].children.map((c) => c.id),
+      ['chat:child-2a']
+    )
+    assert.deepEqual(summary.groups[2].children, [])
+    assert.equal(summary.groups[3].isOrphanSubtask, true)
+    assert.deepEqual(summary.groups[3].children, [])
+
+    // Flat view includes all 7 running cards in topological order with parent attribution.
+    assert.equal(summary.flatItems.length, 7)
+    assert.deepEqual(
+      summary.flatItems.map((i) => i.card.id),
+      ['chat:parent-1', 'chat:child-1a', 'chat:child-1b', 'chat:parent-2', 'chat:child-2a', 'chat:parent-3', 'chat:orphan-1']
+    )
+    assert.equal(summary.flatItems[0].isSubtask, false)
+    assert.equal(summary.flatItems[1].isSubtask, true)
+    assert.equal(summary.flatItems[1].hasActiveParent, true)
+    assert.equal(summary.flatItems[1].parentShortTitle, '全站升级与多端联调')
+    assert.equal(summary.flatItems[6].isSubtask, true)
+    assert.equal(summary.flatItems[6].isOrphanSubtask, true)
+    assert.equal(summary.flatItems[6].parentShortTitle, '已收尾的协调对话')
+  })
+
+  test('多层嵌套收拢到根主任务且防自环/互环不丢卡', () => {
+    const root = makeWorkingCard({ id: 'chat:root', title: '根主任务' })
+    const mid = makeWorkingCard({ id: 'chat:mid', parentSessionId: 'chat:root', title: '中层协调子任务' })
+    const leaf = makeWorkingCard({ id: 'chat:leaf', parentSessionId: 'chat:mid', title: '叶子执行任务' })
+
+    const selfLoop = makeWorkingCard({ id: 'chat:self', parentSessionId: 'chat:self', title: '自环异常任务' })
+    const cycA = makeWorkingCard({ id: 'chat:cyc-a', parentSessionId: 'chat:cyc-b', title: '互环 A' })
+    const cycB = makeWorkingCard({ id: 'chat:cyc-b', parentSessionId: 'chat:cyc-a', title: '互环 B' })
+
+    const summary = buildRunningHierarchy([root, mid, leaf, selfLoop, cycA, cycB], { locale: 'zh' })
+
+    // Root holds both mid & leaf (deduplicated); selfLoop, cycA, cycB survive as top-level nodes without infinite recursion or loss.
+    const rootGroup = summary.groups.find((g) => g.card.id === 'chat:root')
+    assert.ok(rootGroup)
+    assert.deepEqual(
+      rootGroup.children.map((c) => c.id),
+      ['chat:mid', 'chat:leaf']
+    )
+    assert.equal(summary.totalCount, 6)
+    assert.equal(summary.flatItems.length, 6)
+    const leafFlat = summary.flatItems.find((i) => i.card.id === 'chat:leaf')
+    assert.equal(leafFlat?.parentShortTitle, '中层协调子任务')
+    assert.ok(summary.groups.some((g) => g.card.id === 'chat:self'))
+    assert.ok(summary.groups.some((g) => g.card.id === 'chat:cyc-a'))
+    assert.ok(summary.groups.some((g) => g.card.id === 'chat:cyc-b'))
+  })
+})
+
+describe('ui/runningGrouping — Tab 计数、顶栏统计、归组/平铺切换与筛选保底', () => {
+  test('顶栏拆分统计与中英文双语文案完全匹配规格且无裸 key', () => {
+    const splitSummary = { mainCount: 3, subtaskCount: 5 }
+    assert.equal(formatRunningSubbarStats(splitSummary, 'zh'), '3 个主任务 · 5 个子任务运行中')
+    assert.equal(formatRunningSubbarStats(splitSummary, 'en'), '3 main · 5 subtasks running')
+
+    const mainOnlySummary = { mainCount: 4, subtaskCount: 0 }
+    assert.equal(formatRunningSubbarStats(mainOnlySummary, 'zh'), '共 4 个任务运行中')
+    assert.equal(formatRunningSubbarStats(mainOnlySummary, 'en'), '4 running')
+
+    for (const locale of ['zh', 'en'] as const) {
+      const groupedBar = renderRunningSubbar(splitSummary, 'grouped', locale)
+      const flatBar = renderRunningSubbar(mainOnlySummary, 'flat', locale)
+      assert.equal(RAW_KEY_PATTERN.test(groupedBar), false)
+      assert.equal(RAW_KEY_PATTERN.test(flatBar), false)
+      assert.ok(groupedBar.includes('data-action="set-running-view" data-mode="grouped" aria-pressed="true"'))
+      assert.ok(groupedBar.includes('data-action="set-running-view" data-mode="flat" aria-pressed="false"'))
+      assert.ok(flatBar.includes('data-action="set-running-view" data-mode="flat" aria-pressed="true"'))
+      if (locale === 'zh') {
+        assert.ok(groupedBar.includes('>归组</button>'))
+        assert.ok(groupedBar.includes('>平铺</button>'))
+      } else {
+        assert.ok(groupedBar.includes('>Grouped</button>'))
+        assert.ok(groupedBar.includes('>Flat</button>'))
+      }
+    }
+
+    assert.equal(normalizeRunningViewMode('flat'), 'flat')
+    assert.equal(normalizeRunningViewMode('grouped'), 'grouped')
+    assert.equal(normalizeRunningViewMode(null), 'grouped')
+    assert.equal(normalizeRunningViewMode('unknown'), 'grouped')
+  })
+
+  test('搜索或工作区筛选仅命中子任务时，归组模式保留主卡并自动展开命中子行，平铺模式保留父归属眉标', () => {
+    const parent = makeWorkingCard({
+      id: 'chat:coord',
+      workspace: 'BotHome',
+      title: '多端协同发布'
+    })
+    const childWeb = makeWorkingCard({
+      id: 'chat:web',
+      parentSessionId: 'chat:coord',
+      workspace: 'halo-web-upgrade',
+      title: 'Web 端首屏优化'
+    })
+    const childIos = makeWorkingCard({
+      id: 'chat:ios',
+      parentSessionId: 'chat:coord',
+      workspace: 'halo-ios-native',
+      title: 'iOS 端离线同步'
+    })
+    const otherMain = makeWorkingCard({
+      id: 'chat:other',
+      workspace: 'docs-site',
+      title: '文档站点构建'
+    })
+
+    // Case 1: User searches "halo-web" -> only childWeb matches directly!
+    const subOnlySummary = buildRunningHierarchy([parent, childWeb, childIos, otherMain], {
+      isFiltered: true,
+      matchingIds: new Set(['chat:web']),
+      locale: 'zh'
+    })
+    assert.equal(subOnlySummary.mainCount, 1)
+    assert.equal(subOnlySummary.subtaskCount, 1)
+    assert.equal(subOnlySummary.groups.length, 1)
+    assert.equal(subOnlySummary.groups[0].card.id, 'chat:coord')
+    assert.deepEqual(
+      subOnlySummary.groups[0].children.map((c) => c.id),
+      ['chat:web']
+    )
+    assert.equal(subOnlySummary.groups[0].autoExpandForFilter, true)
+    assert.equal(subOnlySummary.flatItems.length, 1)
+    assert.equal(subOnlySummary.flatItems[0].card.id, 'chat:web')
+    assert.equal(subOnlySummary.flatItems[0].parentShortTitle, '多端协同发布')
+
+    // Case 2: User selects parent's workspace -> parent matches directly, children don't match workspace name.
+    const parentOnlySummary = buildRunningHierarchy([parent, childWeb, childIos, otherMain], {
+      isFiltered: true,
+      matchingIds: new Set(['chat:coord']),
+      locale: 'zh'
+    })
+    assert.equal(parentOnlySummary.mainCount, 1)
+    assert.equal(parentOnlySummary.subtaskCount, 2)
+    assert.equal(parentOnlySummary.groups[0].autoExpandForFilter, false)
+    assert.equal(parentOnlySummary.groups[0].children.length, 2)
+    assert.deepEqual(
+      parentOnlySummary.flatItems.map((i) => i.card.id),
+      ['chat:coord']
+    )
+
+    // Case 3: No match -> cleanly empty.
+    const emptySummary = buildRunningHierarchy([parent, childWeb, childIos, otherMain], {
+      isFiltered: true,
+      matchingIds: new Set(),
+      locale: 'zh'
+    })
+    assert.equal(emptySummary.mainCount, 0)
+    assert.equal(emptySummary.subtaskCount, 0)
+    assert.equal(emptySummary.groups.length, 0)
+    assert.equal(emptySummary.flatItems.length, 0)
+  })
+
+  test('默认收起与按主卡 ID 保持展开状态（不因轮询刷新被重置，支持筛选自动展开后手动收起）', () => {
+    const expandedIds = new Set<string>()
+    const filterCollapsedIds = new Set<string>()
+
+    // Default collapsed.
+    assert.equal(isWorkingGroupExpanded('chat:p1', false, expandedIds, filterCollapsedIds), false)
+
+    // Click to expand -> stays expanded across repeated queries/polls.
+    assert.equal(toggleWorkingGroupExpanded('chat:p1', false, expandedIds, filterCollapsedIds), true)
+    assert.equal(isWorkingGroupExpanded('chat:p1', false, expandedIds, filterCollapsedIds), true)
+    assert.equal(isWorkingGroupExpanded('chat:p2', false, expandedIds, filterCollapsedIds), false)
+
+    // Click again to collapse.
+    assert.equal(toggleWorkingGroupExpanded('chat:p1', false, expandedIds, filterCollapsedIds), false)
+    assert.equal(isWorkingGroupExpanded('chat:p1', false, expandedIds, filterCollapsedIds), false)
+
+    // Auto-expand when filter matches a child -> starts open, user can still collapse/re-open.
+    assert.equal(isWorkingGroupExpanded('chat:p1', true, expandedIds, filterCollapsedIds), true)
+    assert.equal(toggleWorkingGroupExpanded('chat:p1', true, expandedIds, filterCollapsedIds), false)
+    assert.equal(isWorkingGroupExpanded('chat:p1', true, expandedIds, filterCollapsedIds), false)
+    assert.equal(toggleWorkingGroupExpanded('chat:p1', true, expandedIds, filterCollapsedIds), true)
+    assert.equal(isWorkingGroupExpanded('chat:p1', true, expandedIds, filterCollapsedIds), true)
+  })
+})
+
+describe('ui/runningGrouping — 子行工作区名优先提取、树形抽屉与平铺归属眉标', () => {
+  test('优先提取干净工作区名并屏蔽脏路径 prompt，泛用分支名下回退干净短任务名', () => {
+    assert.equal(isDirtyPromptTitle('Read /Users/demo/.gemini/skills/foo/SKILL.md and execute'), true)
+    assert.equal(isDirtyPromptTitle('You are working inside Orca, a multi-agent IDE.'), true)
+    assert.equal(isDirtyPromptTitle('──── From: BOT:Alpha (handoff) ────'), true)
+    assert.equal(isDirtyPromptTitle('修复登录态刷新异常'), false)
+
+    // 1. Specific workspace name + dirty prompt title -> clean workspace name only, secondary suppressed!
+    const dirtySubtask = makeWorkingCard({
+      workspace: 'halo-web-upgrade',
+      title: 'Read /Users/demo/.gemini/skills/deploy/SKILL.md and check all routes'
+    })
+    const primary1 = resolveSubtaskDisplayName(dirtySubtask, 'zh')
+    assert.equal(primary1, 'halo-web-upgrade')
+    assert.equal(resolveSubtaskSecondaryLabel(dirtySubtask, primary1, 'zh'), '')
+
+    // 2. Specific workspace name + clean semantic title -> workspace name primary, clean subtitle secondary.
+    const cleanSubtask = makeWorkingCard({
+      workspace: 'halo-ios-native',
+      title: '完成离线缓存同步'
+    })
+    const primary2 = resolveSubtaskDisplayName(cleanSubtask, 'zh')
+    assert.equal(primary2, 'halo-ios-native')
+    assert.equal(resolveSubtaskSecondaryLabel(cleanSubtask, primary2, 'zh'), '完成离线缓存同步')
+
+    // 3. Generic workspace name (`main`) + clean short title -> prefer clean short title.
+    const genericWsCleanTitle = makeWorkingCard({
+      workspace: 'main',
+      title: '排查支付回调超时'
+    })
+    assert.equal(resolveSubtaskDisplayName(genericWsCleanTitle, 'zh'), '排查支付回调超时')
+
+    // 4. Generic workspace name (`main`) + dirty prompt title -> fall back to `main`, never leak path!
+    const genericWsDirtyTitle = makeWorkingCard({
+      workspace: 'main',
+      title: 'Open /Users/demo/project/AGENTS.md and refactor'
+    })
+    assert.equal(resolveSubtaskDisplayName(genericWsDirtyTitle, 'zh'), 'main')
+
+    // 5. Parent short title strips legacy prefixes and truncates cleanly.
+    const pShort = resolveParentShortTitle(
+      makeWorkingCard({ title: '1215｜优化｜Board Pro 进行中任务主子归组与计数拆分方案落地' }),
+      undefined,
+      'zh'
+    )
+    assert.ok(pShort.shortTitle && !pShort.shortTitle.includes('1215｜'))
+    assert.ok(pShort.shortTitle.length <= 29)
+  })
+
+  test('树形抽屉渲染紧凑子行（工作区名、步骤进度、耗时、跳转属性）与 `[❝]` 按钮状态及当前对话自动隐藏', () => {
+    const now = 1_700_000_840_000 // +14m from workingSinceAt
+    const c1 = makeWorkingCard({
+      id: 'chat:sub-1',
+      workspace: 'halo-web-upgrade',
+      title: 'Read /Users/demo/.gemini/skills/foo/SKILL.md',
+      workingSinceAt: 1_700_000_000_000,
+      taskSteps: [
+        { title: '初始化环境', status: 'done' },
+        { title: '重构路由', status: 'done' },
+        { title: '补齐单测', status: 'in_progress' },
+        { title: '验收构建', status: 'pending' }
+      ]
+    })
+    const c2 = makeWorkingCard({
+      id: 'chat:sub-2',
+      workspace: 'halo-ios-native',
+      title: '同步推送通知模块',
+      workingSinceAt: 1_700_000_600_000
+    })
+
+    const htmlZh = renderSubtaskTreeDrawer('chat:parent-1', [c1, c2], {
+      currentId: 'chat:sub-2',
+      compact: false,
+      animating: true,
+      now,
+      locale: 'zh',
+      isBusy: () => false,
+      resolveQuoteState: (cid) => (cid === 'chat:sub-1' ? 'quoting' : 'idle'),
+      isCurrentConversation: (ch) => ch.id === 'chat:sub-2'
+    })
+
+    assert.equal(RAW_KEY_PATTERN.test(htmlZh), false)
+    assert.ok(htmlZh.includes('class="subtask-drawer is-animating"'))
+    assert.ok(htmlZh.includes('data-subtask-drawer="chat:parent-1"'))
+    // c1 shows clean workspace name, step progress 2/4, 14分钟 elapsed, dirty SKILL.md suppressed, and quoting spinner!
+    assert.ok(htmlZh.includes('>halo-web-upgrade</span>'))
+    assert.equal(htmlZh.includes('SKILL.md'), false)
+    assert.ok(htmlZh.includes('>2/4</span>'))
+    assert.ok(htmlZh.includes('data-live-since="1700000000000"'))
+    assert.ok(htmlZh.includes('>14分钟</span>'))
+    assert.ok(htmlZh.includes('data-action="open" data-id="chat:sub-1" data-subtask-open="chat:sub-1"'))
+    assert.ok(htmlZh.includes('class="subtask-quote-btn is-quoting"'))
+    assert.ok(htmlZh.includes('aria-busy="true"'))
+    // c2 is current conversation -> highlighted as is-current and its `[❝]` quote button is automatically hidden!
+    assert.ok(htmlZh.includes('class="subtask-tree-row is-last is-current"'))
+    assert.ok(htmlZh.includes('>halo-ios-native</span>'))
+    assert.ok(htmlZh.includes('>同步推送通知模块</div>'))
+    assert.equal(htmlZh.includes('data-action="quote" data-quote-btn="1" data-id="chat:sub-2"'), false)
+
+    // Subtask quote button states (idle, quoting, inserted, copied) in both languages.
+    for (const locale of ['en', 'zh'] as const) {
+      for (const state of ['idle', 'quoting', 'inserted', 'copied'] as const) {
+        const btnHtml = renderSubtaskQuoteButton('chat:sub-1', { state, locale })
+        assert.equal(RAW_KEY_PATTERN.test(btnHtml), false)
+        assert.ok(btnHtml.includes('data-action="quote"'))
+        assert.ok(btnHtml.includes('data-quote-btn="1"'))
+      }
+    }
+
+    // Flat mode parent attribution eyebrow in zh and en.
+    const flatZh = renderFlatSubtaskEyebrow(
+      { isSubtask: true, isOrphanSubtask: false, parentShortTitle: '全站升级', parentFullTitle: '全站升级' },
+      'zh'
+    )
+    const flatEn = renderFlatSubtaskEyebrow(
+      { isSubtask: true, isOrphanSubtask: false, parentShortTitle: 'Site Upgrade', parentFullTitle: 'Site Upgrade' },
+      'en'
+    )
+    const orphanZh = renderFlatSubtaskEyebrow(
+      { isSubtask: true, isOrphanSubtask: true, parentShortTitle: null, parentFullTitle: null },
+      'zh'
+    )
+    const orphanEn = renderFlatSubtaskEyebrow(
+      { isSubtask: true, isOrphanSubtask: true, parentShortTitle: null, parentFullTitle: null },
+      'en'
+    )
+    assert.ok(flatZh.includes('↳ 子任务 · 全站升级'))
+    assert.ok(flatEn.includes('↳ Subtask · Site Upgrade'))
+    assert.ok(orphanZh.includes('↳ 子任务'))
+    assert.ok(orphanEn.includes('↳ Subtask'))
+    assert.equal(
+      renderFlatSubtaskEyebrow(
+        { isSubtask: false, isOrphanSubtask: false, parentShortTitle: null, parentFullTitle: null },
+        'zh'
+      ),
+      ''
+    )
+  })
+})
+
+describe('ui/runningGrouping — cardOpenInteraction 防冒泡白名单与 panel.ts 源码门禁', () => {
+  test('点击子任务展开按钮、树形抽屉、子行主区及子行 [❝] 按钮均被白名单拦截，绝不触发父卡 card.open', () => {
+    const parentCard = new MockEl({
+      tag: 'article',
+      classes: ['card', 'is-clickable'],
+      attrs: { role: 'button', tabindex: '0' },
+      dataset: { cardId: 'chat:parent-1', cardOpen: 'chat:parent-1' }
+    })
+
+    const toggleChip = new MockEl({
+      tag: 'button',
+      classes: ['btn', 'btn-xs', 'btn-nav-chip'],
+      dataset: { action: 'toggle-working-children', id: 'chat:parent-1' },
+      parent: parentCard
+    })
+    const toggleChipSpan = new MockEl({ tag: 'span', parent: toggleChip })
+    const toggleChipSvg = new MockEl({ tag: 'svg', classes: ['chevron-icon'], parent: toggleChip })
+
+    const drawer = new MockEl({
+      tag: 'div',
+      classes: ['subtask-drawer'],
+      dataset: { subtaskDrawer: 'chat:parent-1' },
+      parent: parentCard
+    })
+    const treeRow = new MockEl({
+      tag: 'div',
+      classes: ['subtask-tree-row'],
+      dataset: { subtaskRow: '1' },
+      parent: drawer
+    })
+    const treeMain = new MockEl({
+      tag: 'div',
+      classes: ['subtask-tree-main'],
+      attrs: { role: 'button', tabindex: '0' },
+      dataset: { action: 'open', id: 'chat:sub-1', subtaskOpen: 'chat:sub-1' },
+      parent: treeRow
+    })
+    const treeName = new MockEl({ tag: 'span', classes: ['subtask-name'], parent: treeMain })
+    const quoteBtn = new MockEl({
+      tag: 'button',
+      classes: ['subtask-quote-btn'],
+      dataset: { action: 'quote', quoteBtn: '1', id: 'chat:sub-1' },
+      parent: treeRow
+    })
+    const quoteSvg = new MockEl({ tag: 'svg', parent: quoteBtn })
+
+    for (const [label, el] of [
+      ['子任务展开按钮', toggleChip],
+      ['子任务展开按钮文本', toggleChipSpan],
+      ['子任务展开按钮箭头', toggleChipSvg],
+      ['树形抽屉空白区', drawer],
+      ['子行容器', treeRow],
+      ['子行主点击区', treeMain],
+      ['子行工作区名称', treeName],
+      ['子行 [❝] 引用按钮', quoteBtn],
+      ['子行 [❝] 按钮 SVG', quoteSvg]
+    ] as Array<[string, MockEl]>) {
+      assert.equal(isCardOpenInteractiveTarget(el), true, `${label} 必须命中 cardOpenInteraction 白名单`)
+      const tracker = createCardPointerGestureTracker()
+      tracker.onPointerDown({ button: 0, clientX: 40, clientY: 40, target: el })
+      assert.equal(
+        tracker.shouldOpenOnClick({ clientX: 40, clientY: 40, target: el, selection: '' }),
+        false,
+        `点击 ${label} 不得触发父卡 card.open`
+      )
+    }
+
+    // Clicking parent card's own title still opens parent card normally.
+    const parentTitle = new MockEl({ tag: 'div', classes: ['card-title'], parent: parentCard })
+    assert.equal(isCardOpenInteractiveTarget(parentTitle), false)
+  })
+
+  test('panel.ts 与 i18n 不变量：切换归组/平铺零 Toast、支持轻记忆、中英文词条 100% 完整', () => {
+    const uiDir = path.dirname(fileURLToPath(import.meta.url))
+    const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
+
+    // 1. Running view toggle persists preference silently with zero `pushToast`.
+    const toggleStart = panelSrc.indexOf("if (action === 'set-running-view')")
+    assert.ok(toggleStart >= 0, 'panel.ts must handle set-running-view action')
+    const toggleBlock = panelSrc.slice(toggleStart, panelSrc.indexOf('if (!id) return', toggleStart))
+    assert.ok(toggleBlock.includes('RUNNING_VIEW_MODE_PREF_KEY'))
+    assert.equal(toggleBlock.includes('pushToast('), false, '切换归组/平铺严禁弹底部 Toast')
+    assert.ok(panelSrc.includes(`orca.storage.get(RUNNING_VIEW_MODE_PREF_KEY)`))
+    assert.equal(RUNNING_VIEW_MODE_PREF_KEY, 'running-view-mode-v1')
+
+    // 2. Tab odometer uses `getRunningHierarchy().mainCount`.
+    assert.ok(panelSrc.includes('counts.working = getRunningHierarchy().mainCount'))
+
+    // 2b. `.card` must declare `flex-shrink: 0;` so flat `.is-subtask.is-running-beam` cards (`overflow: hidden`) never collapse inside `.scroll-pane`.
+    const cssSrc = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
+    const cardRule = cssSrc.match(/^\.card\s*\{[\s\S]*?\}/m)?.[0] ?? ''
+    assert.ok(cardRule.includes('flex-shrink: 0;'), '.card must declare flex-shrink: 0 to prevent flexbox compression on overflow:hidden subtask cards')
+
+    // 3. New i18n keys exist in both en and zh dictionaries with non-empty strings.
+    const requiredKeys = [
+      'panel.review.subbar.workingSplit',
+      'panel.review.subbar.workingMainOnly',
+      'panel.review.workingView.aria',
+      'panel.review.workingView.grouped',
+      'panel.review.workingView.flat',
+      'card.subtaskParentEyebrow',
+      'card.subtaskOrphanEyebrow',
+      'card.subtaskOpenTitle',
+      'card.subtaskDrawerAria'
+    ] as const
+    for (const k of requiredKeys) {
+      assert.ok(en[k] && en[k].trim().length > 0, `missing en key: ${k}`)
+      assert.ok(zh[k] && zh[k].trim().length > 0, `missing zh key: ${k}`)
+    }
+  })
+})

@@ -282,6 +282,30 @@ function applyBinaryTrimmedInlineExpand(
   }
 }
 
+function pinCollapseButtonIfOverflowing(container: HTMLElement, scrollEl: HTMLElement | null): void {
+  if (!scrollEl || scrollEl.clientHeight <= 0 || scrollEl.scrollHeight <= scrollEl.clientHeight + 2) {
+    return
+  }
+  const hasPinned = Array.from(container.children).some(
+    (child) => child.classList.contains('inline-collapse-row') && child.classList.contains('is-pinned')
+  )
+  if (hasPinned) {
+    container.classList.add('has-scroll-collapse')
+    return
+  }
+  const inlineCollapseBtn = scrollEl.querySelector<HTMLButtonElement>('button.inline-expand-btn.is-collapse')
+  if (!inlineCollapseBtn) return
+  const prevParent = inlineCollapseBtn.parentElement
+  const row = container.ownerDocument.createElement('div')
+  row.className = 'inline-collapse-row is-pinned'
+  row.appendChild(inlineCollapseBtn)
+  if (prevParent && prevParent !== scrollEl && prevParent.classList.contains('inline-collapse-row') && prevParent.childNodes.length === 0) {
+    prevParent.remove()
+  }
+  container.classList.add('has-scroll-collapse')
+  container.appendChild(row)
+}
+
 /**
  * Measures collapsed prompt (max 3 lines) and reply (max 2 lines) blocks on rendered cards
  * and performs exact DOM-measured binary-search inline truncation so `... 展开全部` never:
@@ -298,19 +322,15 @@ export function layoutCardInlineExpands(
   const cards = Array.from(root.querySelectorAll<HTMLElement>('article.card[data-card-id]'))
 
   for (const cardEl of cards) {
-    // Keep Collapse immediately reachable when an expanded reply overflows its 280px scroll viewport.
+    // Keep Collapse pinned outside scroll viewports (zero character overlap) for both long replies and prompt-only cards.
     const expandedBox = cardEl.querySelector<HTMLElement>('.preview-box.is-expanded')
     if (expandedBox) {
-      const fullEl = expandedBox.querySelector<HTMLElement>('.preview-full')
-      if (fullEl && fullEl.clientHeight > 0 && fullEl.scrollHeight > fullEl.clientHeight + 2) {
-        const inlineCollapseBtn = fullEl.querySelector<HTMLButtonElement>('button.inline-expand-btn.is-collapse')
-        if (inlineCollapseBtn && !expandedBox.querySelector('.inline-collapse-row')) {
-          const row = expandedBox.ownerDocument.createElement('div')
-          row.className = 'inline-collapse-row'
-          row.appendChild(inlineCollapseBtn)
-          expandedBox.appendChild(row)
-        }
-      }
+      pinCollapseButtonIfOverflowing(expandedBox, expandedBox.querySelector<HTMLElement>('.preview-full'))
+      continue
+    }
+    const expandedPromptBox = cardEl.querySelector<HTMLElement>('.card-prompt-expanded-box')
+    if (expandedPromptBox) {
+      pinCollapseButtonIfOverflowing(expandedPromptBox, expandedPromptBox.querySelector<HTMLElement>('.card-prompt.is-expanded'))
       continue
     }
 

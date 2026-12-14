@@ -1,0 +1,640 @@
+// Pure hierarchy grouping, counting, view derivation, and compact subtask tree rendering for the "Working" tab.
+import type { ReviewCard } from '../protocol'
+import { getLocale, localizeSentinelText, t, type Locale } from '../i18n/index'
+import type { CardQuoteButtonState } from './cardOpenInteraction'
+import {
+  agentLabel,
+  compactSnippet,
+  esc,
+  formatDuration,
+  normalizeId,
+  resolveWorkingDurationTier,
+  stripLegacyTitlePrefix,
+  summarizeTaskSteps
+} from './shared'
+
+export type RunningViewMode = 'grouped' | 'flat'
+
+export const RUNNING_VIEW_MODE_PREF_KEY = 'running-view-mode-v1'
+
+export interface RunningGroup {
+  /** Top-level main task card (or orphan running subtask when its parent is not in `working`). */
+  card: ReviewCard
+  /** Deduplicated running child workers belonging to this top-level task. */
+  children: ReviewCard[]
+  /** True when `card` carries parent metadata whose parent session is not currently in `working`. */
+  isOrphanSubtask: boolean
+  /** True when search/workspace filtering matched child tasks so the drawer auto-expands to keep matches visible. */
+  autoExpandForFilter: boolean
+}
+
+export interface RunningFlatItem {
+  card: ReviewCard
+  /** True when the card has an active parent card inside the `working` bucket. */
+  hasActiveParent: boolean
+  /** True for both active-parent subtasks and orphan subtasks. */
+  isSubtask: boolean
+  /** True when the card is a subtask whose parent is no longer in `working`. */
+  isOrphanSubtask: boolean
+  /** Concise parent title for the flat-mode eyebrow (`↳ 子任务 · <parentShortTitle>`). */
+  parentShortTitle: string | null
+  /** Full parent title for tooltip display. */
+  parentFullTitle: string | null
+}
+
+export interface RunningHierarchySummary {
+  /** Top-level count (main tasks + orphan subtasks; excludes grouped child workers). Used for Tab badge & subbar. */
+  mainCount: number
+  /** Count of running subtasks grouped under active main tasks. */
+  subtaskCount: number
+  /** Total visible running tasks (`mainCount + subtaskCount`). */
+  totalCount: number
+  /** Grouped view items (main tasks first, orphan subtasks after, each preserving stable order). */
+  groups: RunningGroup[]
+  /** Flat view items in topological order (parents followed by their children; filtered to direct matches when filtering). */
+  flatItems: RunningFlatItem[]
+}
+
+export interface BuildRunningHierarchyOptions {
+  /** Set of card IDs directly matching the active search/workspace filter. */
+  matchingIds?: ReadonlySet<string> | null
+  /** True when a search query or non-default workspace filter is active. */
+  isFiltered?: boolean
+  locale?: Locale
+}
+
+const SENTINEL_TITLES = new Set([
+  '未命名对话',
+  'untitled chat',
+  '主聊天',
+  'home chat',
+  '独立会话',
+  'standalone session',
+  '未命名任务',
+  'untitled task'
+])
+
+const SENTINEL_WORKSPACES = new Set([
+  '未分组工作区',
+  'ungrouped workspace',
+  '未分组项目',
+  'ungrouped project',
+  'bots',
+  '工作区',
+  'workspace'
+])
+
+const GENERIC_WORKSPACE_RE = /^(?:main|master|dev|develop|trunk|default|workspace|root)$/i
+const DIRTY_PROMPT_LEAD_RE =
+  /^(?:you are working inside orca|[-─—–━\s]*from:|(?:read|open|check|inspect|run|edit|update|view|review|load|parse|execute|follow|please read)\s+(?:\/|~\/|\.\.?\/|[a-z]:\\|[\w.-]+\/[\w.-]+))/i
+const ABS_OR_HOME_PATH_RE =
+  /(?:^|\s)(?:\/(?:Users|home|var|tmp|opt|etc|Volumes|Applications|Library)\/|~\/|[A-Za-z]:\\)/
+const SKILL_OR_SYSTEM_PATH_RE = /(?:SKILL\.md|AGENTS\.md|\.gemini\/|orca-sessions\/|worktrees?\/)/i
+
+export function normalizeRunningViewMode(raw: unknown): RunningViewMode {
+  return raw === 'flat' ? 'flat' : 'grouped'
+}
+
+export function isWorkingGroupExpanded(
+  parentId: string,
+  autoExpandForFilter: boolean,
+  expandedIds: ReadonlySet<string>,
+  filterCollapsedIds: ReadonlySet<string>
+): boolean {
+  if (autoExpandForFilter) {
+    return !filterCollapsedIds.has(parentId)
+  }
+  return expandedIds.has(parentId)
+}
+
+export function toggleWorkingGroupExpanded(
+  parentId: string,
+  autoExpandForFilter: boolean,
+  expandedIds: Set<string>,
+  filterCollapsedIds: Set<string>
+): boolean {
+  if (autoExpandForFilter) {
+    if (filterCollapsedIds.has(parentId)) {
+      filterCollapsedIds.delete(parentId)
+      return true
+    }
+    filterCollapsedIds.add(parentId)
+    return false
+  }
+  if (expandedIds.has(parentId)) {
+    expandedIds.delete(parentId)
+    return false
+  }
+  expandedIds.add(parentId)
+  return true
+}
+
+export function isDirtyPromptTitle(raw: string | undefined | null): boolean {
+  const s = (raw || '').trim()
+  if (!s) return true
+  if (SENTINEL_TITLES.has(s.toLowerCase())) return true
+  if (/[\r\n]/.test(s)) return true
+  if (DIRTY_PROMPT_LEAD_RE.test(s)) return true
+  if (ABS_OR_HOME_PATH_RE.test(s)) return true
+  if (SKILL_OR_SYSTEM_PATH_RE.test(s)) return true
+  // Long raw instruction sentences containing path-like tokens are prompt leaks rather than clean task names.
+  if (s.length > 72 && /(?:\/[\w.-]+\/|\.(?:md|ts|tsx|js|json|yaml|yml)\b)/i.test(s)) return true
+  return false
+}
+
+function isCleanWorkspaceName(raw: string | undefined | null): boolean {
+  const s = (raw || '').trim()
+  if (!s || s.length > 64) return false
+  if (SENTINEL_WORKSPACES.has(s.toLowerCase())) return false
+  if (/[\\/]/.test(s)) return false
+  return true
+}
+
+function cleanSemanticTitle(raw: string | undefined | null, locale: Locale): string {
+  const stripped = stripLegacyTitlePrefix(raw || '')
+  const localized = localizeSentinelText(stripped, locale).trim()
+  return localized
+}
+
+/**
+ * Extracts a clean, concise display name for a running subtask row.
+ * Prefers specific workspace names (e.g. `halo-web-upgrade`, `halo-ios-native`) so long raw prompt paths
+ * like `Read /Users/.../SKILL.md` never pollute the compact tree row.
+ */
+export function resolveSubtaskDisplayName(
+  card: Pick<ReviewCard, 'workspace' | 'title' | 'agent' | 'botName' | 'isBotChat'>,
+  locale: Locale = getLocale()
+): string {
+  const ws = (card.workspace || '').trim()
+  const wsClean = isCleanWorkspaceName(ws)
+  const wsSpecific = wsClean && !GENERIC_WORKSPACE_RE.test(ws)
+
+  if (wsSpecific) {
+    return compactSnippet(localizeSentinelText(ws, locale) || ws, 40)
+  }
+
+  const semanticTitle = cleanSemanticTitle(card.title, locale)
+  if (semanticTitle && !isDirtyPromptTitle(semanticTitle)) {
+    return compactSnippet(semanticTitle, 36)
+  }
+
+  if (wsClean) {
+    return compactSnippet(localizeSentinelText(ws, locale) || ws, 40)
+  }
+
+  if (card.isBotChat && card.botName?.trim()) {
+    return compactSnippet(card.botName.trim(), 36)
+  }
+
+  const fallbackAgent = agentLabel(card.agent, locale)
+  if (fallbackAgent) {
+    return fallbackAgent
+  }
+
+  return t('card.badge.subtask', undefined, locale)
+}
+
+/**
+ * Optional clean secondary subtitle for a subtask row (only shown when the card also has a clean,
+ * non-redundant semantic title; dirty path prompts are strictly suppressed).
+ */
+export function resolveSubtaskSecondaryLabel(
+  card: Pick<ReviewCard, 'workspace' | 'title' | 'agent'>,
+  primaryName: string,
+  locale: Locale = getLocale()
+): string {
+  const semanticTitle = cleanSemanticTitle(card.title, locale)
+  if (!semanticTitle || isDirtyPromptTitle(semanticTitle)) return ''
+  const normPrimary = primaryName.trim().toLowerCase()
+  const normTitle = semanticTitle.trim().toLowerCase()
+  if (normTitle === normPrimary) return ''
+  if (normTitle === agentLabel(card.agent, locale).trim().toLowerCase()) return ''
+  return compactSnippet(semanticTitle, 44)
+}
+
+/**
+ * Resolves a concise parent task title for flat-mode subtask attribution eyebrows.
+ */
+export function resolveParentShortTitle(
+  parentCard: Pick<ReviewCard, 'title' | 'workspace' | 'botName' | 'isBotChat'> | null | undefined,
+  fallbackTitle: string | undefined,
+  locale: Locale = getLocale()
+): { shortTitle: string | null; fullTitle: string | null } {
+  let full = ''
+  if (parentCard) {
+    const cleanTitle = cleanSemanticTitle(parentCard.title, locale)
+    if (cleanTitle && !isDirtyPromptTitle(cleanTitle)) {
+      full = cleanTitle
+    } else if (parentCard.isBotChat && parentCard.botName?.trim()) {
+      full = parentCard.botName.trim()
+    } else if (isCleanWorkspaceName(parentCard.workspace)) {
+      full = localizeSentinelText(parentCard.workspace, locale) || parentCard.workspace
+    } else if (cleanTitle) {
+      full = cleanTitle
+    }
+  }
+  if (!full && fallbackTitle?.trim()) {
+    const cleanFallback = cleanSemanticTitle(fallbackTitle, locale)
+    full = cleanFallback || fallbackTitle.trim()
+  }
+  if (!full) {
+    return { shortTitle: null, fullTitle: null }
+  }
+  return {
+    shortTitle: compactSnippet(full, 28),
+    fullTitle: full
+  }
+}
+
+/**
+ * Builds the canonical parent/child grouping, split counts, and grouped/flat views for `working` cards.
+ * Guarantees:
+ * - Deduplicates duplicate card IDs and duplicate child links.
+ * - Guards against self-links, mutual cycles, and multi-hop cycles (never drops cards).
+ * - Collapses multi-level chains (`root -> mid -> leaf`) under the top-level root task with zero duplicate flat cards.
+ * - Preserves orphan running subtasks as standalone top-level items so Tab counts always match visible top-level cards.
+ * - Under search/workspace filtering, retains parent groups whose children match and marks them `autoExpandForFilter`.
+ */
+export function buildRunningHierarchy(
+  allWorkingCards: readonly ReviewCard[],
+  opts: BuildRunningHierarchyOptions = {}
+): RunningHierarchySummary {
+  const locale = opts.locale ?? getLocale()
+  const uniqueCards: ReviewCard[] = []
+  const seenCardIds = new Set<string>()
+  const byId = new Map<string, ReviewCard>()
+  const byNormId = new Map<string, ReviewCard>()
+
+  for (const card of allWorkingCards) {
+    if (!card?.id || seenCardIds.has(card.id)) continue
+    seenCardIds.add(card.id)
+    uniqueCards.push(card)
+    byId.set(card.id, card)
+    const norm = normalizeId(card.id)
+    if (norm && !byNormId.has(norm)) {
+      byNormId.set(norm, card)
+    }
+  }
+
+  // 1. Resolve direct parent pointer inside `working` using `parentSessionId`, backfilled by `childSessionIds`.
+  const directParentById = new Map<string, string>()
+  for (const card of uniqueCards) {
+    if (!card.parentSessionId) continue
+    const hit = byId.get(card.parentSessionId) ?? byNormId.get(normalizeId(card.parentSessionId))
+    if (hit && hit.id !== card.id) {
+      directParentById.set(card.id, hit.id)
+    }
+  }
+  for (const parent of uniqueCards) {
+    if (!parent.childSessionIds || parent.childSessionIds.length === 0) continue
+    for (const rawChildId of parent.childSessionIds) {
+      if (!rawChildId) continue
+      const child = byId.get(rawChildId) ?? byNormId.get(normalizeId(rawChildId))
+      if (child && child.id !== parent.id && !directParentById.has(child.id)) {
+        directParentById.set(child.id, parent.id)
+      }
+    }
+  }
+
+  // 2. Walk ancestors with cycle detection to map every grouped child to its top-level root task.
+  const rootById = new Map<string, string | null>()
+  const resolveRootId = (startId: string): string | null => {
+    if (rootById.has(startId)) return rootById.get(startId) ?? null
+    const visited = new Set<string>([startId])
+    let cur = startId
+    while (true) {
+      const parentId = directParentById.get(cur)
+      if (!parentId) {
+        const result = cur === startId ? null : cur
+        rootById.set(startId, result)
+        return result
+      }
+      if (visited.has(parentId)) {
+        // Cycle detected (e.g. A -> B -> A): break cycle defensively so no card is ever dropped.
+        rootById.set(startId, null)
+        return null
+      }
+      visited.add(parentId)
+      cur = parentId
+    }
+  }
+
+  for (const card of uniqueCards) {
+    resolveRootId(card.id)
+  }
+
+  // 3. Partition into main roots, orphan subtask roots, and deduplicated children per root.
+  const childrenByRootId = new Map<string, ReviewCard[]>()
+  const childSeenByRootId = new Map<string, Set<string>>()
+  const mainRoots: ReviewCard[] = []
+  const orphanRoots: ReviewCard[] = []
+
+  for (const card of uniqueCards) {
+    const rootId = rootById.get(card.id) ?? null
+    if (rootId) {
+      let seen = childSeenByRootId.get(rootId)
+      if (!seen) {
+        seen = new Set<string>()
+        childSeenByRootId.set(rootId, seen)
+      }
+      if (!seen.has(card.id)) {
+        seen.add(card.id)
+        const list = childrenByRootId.get(rootId) ?? []
+        list.push(card)
+        childrenByRootId.set(rootId, list)
+      }
+      continue
+    }
+
+    const hasExternalParentMeta = Boolean(
+      (card.parentSessionId && card.parentSessionId.trim()) ||
+        (card.parentSessionTitle && card.parentSessionTitle.trim())
+    )
+    // If a card had a cycle broken above, treat it as non-orphan unless it has external parent metadata without an active parent.
+    const isOrphan = hasExternalParentMeta && !directParentById.has(card.id)
+    if (isOrphan) {
+      orphanRoots.push(card)
+    } else {
+      mainRoots.push(card)
+    }
+  }
+
+  const baseGroups: Array<{ card: ReviewCard; children: ReviewCard[]; isOrphanSubtask: boolean }> = [
+    ...mainRoots.map((card) => ({
+      card,
+      children: childrenByRootId.get(card.id) ?? [],
+      isOrphanSubtask: false
+    })),
+    ...orphanRoots.map((card) => ({
+      card,
+      children: childrenByRootId.get(card.id) ?? [],
+      isOrphanSubtask: true
+    }))
+  ]
+
+  // 4. Build full flat metadata lookup (direct parent attribution for every card).
+  const toFlatItem = (card: ReviewCard, isOrphanSubtask: boolean): RunningFlatItem => {
+    const rootId = rootById.get(card.id) ?? null
+    const hasActiveParent = Boolean(rootId)
+    const directParentId = hasActiveParent ? directParentById.get(card.id) ?? rootId : null
+    const parentCard = directParentId ? byId.get(directParentId) ?? null : null
+    const { shortTitle, fullTitle } =
+      hasActiveParent || isOrphanSubtask
+        ? resolveParentShortTitle(parentCard, card.parentSessionTitle, locale)
+        : { shortTitle: null, fullTitle: null }
+    return {
+      card,
+      hasActiveParent,
+      isSubtask: hasActiveParent || isOrphanSubtask,
+      isOrphanSubtask,
+      parentShortTitle: shortTitle,
+      parentFullTitle: fullTitle
+    }
+  }
+
+  const isFiltered = Boolean(opts.isFiltered && opts.matchingIds)
+  const matchingIds = opts.matchingIds ?? null
+
+  const groups: RunningGroup[] = []
+  const flatItems: RunningFlatItem[] = []
+
+  if (!isFiltered || !matchingIds) {
+    for (const g of baseGroups) {
+      groups.push({
+        card: g.card,
+        children: g.children,
+        isOrphanSubtask: g.isOrphanSubtask,
+        autoExpandForFilter: false
+      })
+      flatItems.push(toFlatItem(g.card, g.isOrphanSubtask))
+      for (const child of g.children) {
+        flatItems.push(toFlatItem(child, false))
+      }
+    }
+  } else {
+    for (const g of baseGroups) {
+      const parentMatched = matchingIds.has(g.card.id)
+      const matchedChildren = g.children.filter((ch) => matchingIds.has(ch.id))
+
+      if (parentMatched) {
+        flatItems.push(toFlatItem(g.card, g.isOrphanSubtask))
+      }
+      for (const ch of matchedChildren) {
+        flatItems.push(toFlatItem(ch, false))
+      }
+
+      if (!parentMatched && matchedChildren.length === 0) {
+        continue
+      }
+
+      if (!parentMatched && matchedChildren.length > 0) {
+        // Preserve parent card when a subtask matches search/workspace filter, and auto-expand to surface the match.
+        groups.push({
+          card: g.card,
+          children: matchedChildren,
+          isOrphanSubtask: g.isOrphanSubtask,
+          autoExpandForFilter: true
+        })
+      } else if (matchedChildren.length > 0 && matchedChildren.length < g.children.length) {
+        groups.push({
+          card: g.card,
+          children: matchedChildren,
+          isOrphanSubtask: g.isOrphanSubtask,
+          autoExpandForFilter: true
+        })
+      } else {
+        groups.push({
+          card: g.card,
+          children: g.children,
+          isOrphanSubtask: g.isOrphanSubtask,
+          autoExpandForFilter: false
+        })
+      }
+    }
+  }
+
+  const mainCount = groups.length
+  const subtaskCount = groups.reduce((acc, g) => acc + g.children.length, 0)
+
+  return {
+    mainCount,
+    subtaskCount,
+    totalCount: mainCount + subtaskCount,
+    groups,
+    flatItems
+  }
+}
+
+export function formatRunningSubbarStats(
+  summary: Pick<RunningHierarchySummary, 'mainCount' | 'subtaskCount'>,
+  locale: Locale = getLocale()
+): string {
+  if (summary.subtaskCount > 0) {
+    return t(
+      'panel.review.subbar.workingSplit',
+      { main: summary.mainCount, subtasks: summary.subtaskCount },
+      locale
+    )
+  }
+  return t('panel.review.subbar.workingMainOnly', { count: summary.mainCount }, locale)
+}
+
+export function renderRunningSubbar(
+  summary: Pick<RunningHierarchySummary, 'mainCount' | 'subtaskCount'>,
+  viewMode: RunningViewMode,
+  locale: Locale = getLocale()
+): string {
+  const statsText = formatRunningSubbarStats(summary, locale)
+  const groupedActive = viewMode === 'grouped'
+  const flatActive = viewMode === 'flat'
+  const switchAria = esc(t('panel.review.workingView.aria', undefined, locale))
+  const groupedLabel = esc(t('panel.review.workingView.grouped', undefined, locale))
+  const flatLabel = esc(t('panel.review.workingView.flat', undefined, locale))
+
+  return `
+      <div class="subbar working-subbar">
+        <span class="working-subbar-stats">${esc(statsText)}</span>
+        <div class="running-view-switch" role="group" aria-label="${switchAria}">
+          <button class="running-view-btn${groupedActive ? ' is-active' : ''}" type="button" data-action="set-running-view" data-mode="grouped" aria-pressed="${groupedActive}">${groupedLabel}</button>
+          <button class="running-view-btn${flatActive ? ' is-active' : ''}" type="button" data-action="set-running-view" data-mode="flat" aria-pressed="${flatActive}">${flatLabel}</button>
+        </div>
+      </div>`
+}
+
+export function renderFlatSubtaskEyebrow(
+  item: Pick<RunningFlatItem, 'isSubtask' | 'isOrphanSubtask' | 'parentShortTitle' | 'parentFullTitle'>,
+  locale: Locale = getLocale()
+): string {
+  if (!item.isSubtask) return ''
+  if (item.parentShortTitle) {
+    const label = t('card.subtaskParentEyebrow', { parent: item.parentShortTitle }, locale)
+    const titleAttr = item.parentFullTitle ? ` title="${esc(item.parentFullTitle)}"` : ''
+    return `<div class="subtask-parent-eyebrow"${titleAttr}>${esc(label)}</div>`
+  }
+  const orphanLabel = t('card.subtaskOrphanEyebrow', undefined, locale)
+  return `<div class="subtask-parent-eyebrow is-orphan">${esc(orphanLabel)}</div>`
+}
+
+export interface SubtaskQuoteButtonOptions {
+  state?: CardQuoteButtonState
+  busy?: boolean
+  locale?: Locale
+}
+
+/**
+ * Compact icon-first inline quote button (`[❝]`) for a subtask tree row.
+ * Reuses `card.quote` with 0ms loading feedback and zero vertical layout shift.
+ */
+export function renderSubtaskQuoteButton(cardId: string, opts: SubtaskQuoteButtonOptions = {}): string {
+  const locale = opts.locale ?? getLocale()
+  const state = opts.state ?? 'idle'
+  const idAttr = esc(cardId)
+  const disabledAttr = opts.busy || state === 'quoting' ? 'disabled' : ''
+  const classes = ['subtask-quote-btn']
+  if (state === 'quoting') classes.push('is-quoting')
+  else if (state === 'inserted') classes.push('is-quoted')
+  else if (state === 'copied') classes.push('is-copied')
+
+  if (state === 'quoting') {
+    const quotingText = t('card.action.quoting', undefined, locale)
+    return `<button class="${classes.join(' ')}" type="button" data-action="quote" data-quote-btn="1" data-id="${idAttr}" title="${esc(quotingText)}" aria-label="${esc(quotingText)}" aria-busy="true" ${disabledAttr}><svg class="quote-spin" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.5" class="quote-spin-track" /><path d="M8 2.5a5.5 5.5 0 0 1 5.5 5.5" class="quote-spin-arc" /></svg></button>`
+  }
+
+  if (state === 'inserted' || state === 'copied') {
+    const feedbackText =
+      state === 'inserted'
+        ? t('card.action.quoted', undefined, locale)
+        : t('card.action.quoteCopied', undefined, locale)
+    return `<button class="${classes.join(' ')}" type="button" data-action="quote" data-quote-btn="1" data-id="${idAttr}" title="${esc(feedbackText)}" aria-label="${esc(feedbackText)}" ${disabledAttr}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4 6.4 11.6 12.8 4.8" /></svg></button>`
+  }
+
+  const quoteLabel = t('card.action.quote', undefined, locale)
+  const quoteTitle = t('card.action.quoteTitle', undefined, locale)
+  return `<button class="${classes.join(' ')}" type="button" data-action="quote" data-quote-btn="1" data-id="${idAttr}" title="${esc(quoteTitle)}" aria-label="${esc(quoteLabel)}" ${disabledAttr}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 7.8h3.4v3.8H3.2V7.8Zm0 0c0-2.1 1.1-3.4 2.9-3.9M9.4 7.8h3.4v3.8H9.4V7.8Zm0 0c0-2.1 1.1-3.4 2.9-3.9" /></svg></button>`
+}
+
+export interface SubtaskTreeDrawerOptions {
+  currentId: string | null
+  compact: boolean
+  animating?: boolean
+  now?: number
+  locale?: Locale
+  isBusy: (cardId: string) => boolean
+  resolveQuoteState: (cardId: string) => CardQuoteButtonState
+  isCurrentConversation: (card: ReviewCard) => boolean
+}
+
+/**
+ * Renders the indented, compact tree drawer inside an expanded parent working card.
+ * Clicking a subtask row opens that child worker directly without bubbling to the parent card.
+ */
+export function renderSubtaskTreeDrawer(
+  parentId: string,
+  children: readonly ReviewCard[],
+  opts: SubtaskTreeDrawerOptions
+): string {
+  if (children.length === 0) return ''
+  const locale = opts.locale ?? getLocale()
+  const now = opts.now ?? Date.now()
+  const drawerAria = esc(t('card.subtaskDrawerAria', undefined, locale))
+
+  const rowsHtml = children
+    .map((child, idx) => {
+      const isLast = idx === children.length - 1
+      const isCurrent = opts.currentId === child.id
+      const busy = opts.isBusy(child.id)
+      const sinceMs = child.workingSinceAt || child.updatedAt || 0
+      const isWaiting =
+        child.workingPhase === 'waiting_children' || (child.waitingForChildren && child.rawState !== 'working')
+      const elapsedMs = sinceMs > 0 ? Math.max(0, now - sinceMs) : 0
+      const durationTier = !isWaiting && sinceMs > 0 ? resolveWorkingDurationTier(elapsedMs) : 'normal'
+      const durText = sinceMs > 0 ? formatDuration(sinceMs, now, locale) : ''
+      const displayName = resolveSubtaskDisplayName(child, locale)
+      const secondaryLabel = opts.compact ? '' : resolveSubtaskSecondaryLabel(child, displayName, locale)
+      const openTitle = t('card.subtaskOpenTitle', { name: displayName }, locale)
+      const stepsSummary = summarizeTaskSteps(child.taskSteps)
+      const stepsHtml = stepsSummary
+        ? `<span class="subtask-steps" title="${esc(stepsSummary.currentStep?.title || `${stepsSummary.done}/${stepsSummary.total}`)}">${stepsSummary.done}/${stepsSummary.total}</span>`
+        : ''
+      const durHtml =
+        sinceMs > 0
+          ? `<span class="subtask-dur" data-live-since="${sinceMs}" title="${esc(durText ? t('card.elapsedTitle', { dur: durText }, locale) : '')}">${esc(durText)}</span>`
+          : ''
+      const hideQuote = opts.isCurrentConversation(child)
+      const quoteBtnHtml = hideQuote
+        ? ''
+        : renderSubtaskQuoteButton(child.id, {
+            state: opts.resolveQuoteState(child.id),
+            busy,
+            locale
+          })
+
+      const rowClasses = ['subtask-tree-row']
+      if (isLast) rowClasses.push('is-last')
+      if (isCurrent) rowClasses.push('is-current')
+      if (busy) rowClasses.push('is-busy')
+      if (isWaiting) rowClasses.push('is-waiting')
+
+      const dotClass = isWaiting ? 'subtask-dot is-waiting' : 'subtask-dot is-running'
+
+      return `
+        <div class="${rowClasses.join(' ')}" data-subtask-row="1" data-duration-tier="${durationTier}">
+          <div class="subtask-tree-main" role="button" tabindex="0" data-action="open" data-id="${esc(child.id)}" data-subtask-open="${esc(child.id)}" title="${esc(openTitle)}" aria-label="${esc(openTitle)}">
+            <div class="subtask-tree-line">
+              <i class="${dotClass}" aria-hidden="true"></i>
+              <span class="subtask-name">${esc(displayName)}</span>
+              ${stepsHtml}
+              ${durHtml}
+            </div>
+            ${secondaryLabel ? `<div class="subtask-sub">${esc(secondaryLabel)}</div>` : ''}
+          </div>
+          ${quoteBtnHtml}
+        </div>`
+    })
+    .join('')
+
+  return `
+      <div class="subtask-drawer${opts.animating ? ' is-animating' : ''}" data-subtask-drawer="${esc(parentId)}" role="list" aria-label="${drawerAria}">
+        ${rowsHtml}
+      </div>`
+}

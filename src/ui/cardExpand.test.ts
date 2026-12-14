@@ -12,6 +12,7 @@ import {
   REPLY_COLLAPSED_MAX_LINES,
   appendInlineCollapseButton,
   findFittingPrefix,
+  layoutCardInlineExpands,
   renderInlineExpandButton,
   resolveCardInlineExpandPlan,
   stripBackendTrailingEllipsis,
@@ -411,7 +412,7 @@ describe('ui/cardExpand — 问最多 3 行 + 行尾内联 ... 展开全部统�
 
     // 3b. 超长展开盒自动将收起按钮移至滚动视口外紧凑行，避免滚完长文才能点收起
     const expandSrc = readFileSync(path.join(uiDir, 'cardExpand.ts'), 'utf8')
-    assert.ok(expandSrc.includes('fullEl.scrollHeight > fullEl.clientHeight + 2'))
+    assert.ok(expandSrc.includes('scrollEl.scrollHeight <= scrollEl.clientHeight + 2'))
     assert.ok(expandSrc.includes('inline-collapse-row'))
 
     // 4. CSS 规则：.card-prompt.is-clamped 锁定 3 行，.inline-expand-tail nowrap 不掉行
@@ -421,5 +422,151 @@ describe('ui/cardExpand — 问最多 3 行 + 行尾内联 ... 展开全部统�
     assert.ok(tailRule.includes('white-space: nowrap;'))
     const btnRule = cssSrc.match(/\.inline-expand-btn\s*\{[\s\S]*?\}/)?.[0] || ''
     assert.ok(btnRule.includes('display: inline;'))
+
+    // 5. 展开态「收起」始终贴最右、零遮字且配色统一 var(--accent)
+    const collapseRule = cssSrc.match(/\.inline-expand-btn\.is-collapse\s*\{[\s\S]*?\}/)?.[0] || ''
+    assert.ok(collapseRule.includes('float: right;'), 'inline collapse button must align flush right in short/non-scrolling expanded cards')
+    assert.ok(collapseRule.includes('color: var(--accent);'), 'collapse button must match accent color of expand button')
+    assert.equal(collapseRule.includes('color: var(--text-3);'), false, 'collapse button must not use dim gray text-3')
+    assert.ok(cssSrc.includes('.inline-collapse-row.is-pinned {'), 'overflowing scroll containers must pin collapse row outside scroll viewport')
+    assert.ok(cssSrc.includes('.preview-box.is-expanded.has-scroll-collapse .preview-full {'))
+    assert.ok(cssSrc.includes('.card-prompt.is-expanded::after {'))
+    assert.ok(cssSrc.includes('.preview-loading-row {'))
+    assert.ok(panelSrc.includes('card-prompt-expanded-box'))
+    assert.ok(panelSrc.includes('preview-loading-row'))
+    assert.ok(expandSrc.includes('pinCollapseButtonIfOverflowing('))
+    assert.ok(expandSrc.includes("row.className = 'inline-collapse-row is-pinned'"))
+    assert.ok(expandSrc.includes('.card-prompt-expanded-box'))
+  })
+
+  test('layoutCardInlineExpands 行为校验：超长滚动回答（含代码块结尾）与超长无答提问提升收起到底栏，短回答保持内联贴右', () => {
+    class MiniEl {
+      tagName: string
+      className = ''
+      clientHeight = 0
+      scrollHeight = 0
+      children: MiniEl[] = []
+      parentElement: MiniEl | null = null
+      ownerDocument: { createElement: (tag: string) => MiniEl }
+      constructor(tag: string, doc?: { createElement: (tag: string) => MiniEl }) {
+        this.tagName = tag.toUpperCase()
+        this.ownerDocument = doc ?? { createElement: (t) => new MiniEl(t, this.ownerDocument) }
+      }
+      get childNodes(): MiniEl[] {
+        return this.children
+      }
+      get classList() {
+        const self = this
+        return {
+          contains(cls: string) {
+            return self.className.split(/\s+/).filter(Boolean).includes(cls)
+          },
+          add(...clsList: string[]) {
+            const set = new Set(self.className.split(/\s+/).filter(Boolean))
+            for (const c of clsList) set.add(c)
+            self.className = [...set].join(' ')
+          }
+        }
+      }
+      appendChild(child: MiniEl): MiniEl {
+        if (child.parentElement) child.remove()
+        child.parentElement = this
+        this.children.push(child)
+        return child
+      }
+      remove(): void {
+        if (!this.parentElement) return
+        const idx = this.parentElement.children.indexOf(this)
+        if (idx >= 0) this.parentElement.children.splice(idx, 1)
+        this.parentElement = null
+      }
+      matches(sel: string): boolean {
+        const parts = sel.split('.').filter(Boolean)
+        const hasTag = !sel.startsWith('.')
+        if (hasTag) {
+          const tag = parts.shift()!.toUpperCase()
+          if (this.tagName !== tag) return false
+        }
+        return parts.every((c) => this.classList.contains(c))
+      }
+      querySelector<T = MiniEl>(sel: string): T | null {
+        const clean = sel.replace(/\[[^\]]+\]/g, '')
+        for (const ch of this.children) {
+          if (ch.matches(clean)) return ch as unknown as T
+          const nested = ch.querySelector<T>(sel)
+          if (nested) return nested
+        }
+        return null
+      }
+      querySelectorAll<T = MiniEl>(sel: string): T[] {
+        const out: T[] = []
+        const clean = sel.replace(/\[[^\]]+\]/g, '')
+        for (const ch of this.children) {
+          if (ch.matches(clean)) out.push(ch as unknown as T)
+          out.push(...ch.querySelectorAll<T>(sel))
+        }
+        return out
+      }
+    }
+
+    const root = new MiniEl('div')
+
+    // Case 1: Long scrollable reply ending with a code block (has an inner `.inline-collapse-row`) -> must hoist button out & remove empty inner row.
+    const longCard = root.appendChild(new MiniEl('article', root.ownerDocument))
+    longCard.className = 'card'
+    const longBox = longCard.appendChild(new MiniEl('div', root.ownerDocument))
+    longBox.className = 'preview-box is-expanded'
+    const longFull = longBox.appendChild(new MiniEl('div', root.ownerDocument))
+    longFull.className = 'preview-full md-body'
+    longFull.clientHeight = 280
+    longFull.scrollHeight = 520
+    const innerRow = longFull.appendChild(new MiniEl('div', root.ownerDocument))
+    innerRow.className = 'inline-collapse-row'
+    const longBtn = innerRow.appendChild(new MiniEl('button', root.ownerDocument))
+    longBtn.className = 'inline-expand-btn is-collapse'
+
+    // Case 2: Short single-line reply (`NO_REPLY`, no overflow) -> must stay inline without creating a pinned row.
+    const shortCard = root.appendChild(new MiniEl('article', root.ownerDocument))
+    shortCard.className = 'card'
+    const shortBox = shortCard.appendChild(new MiniEl('div', root.ownerDocument))
+    shortBox.className = 'preview-box is-expanded'
+    const shortFull = shortBox.appendChild(new MiniEl('div', root.ownerDocument))
+    shortFull.className = 'preview-full md-body'
+    shortFull.clientHeight = 22
+    shortFull.scrollHeight = 22
+    const shortP = shortFull.appendChild(new MiniEl('p', root.ownerDocument))
+    const shortBtn = shortP.appendChild(new MiniEl('button', root.ownerDocument))
+    shortBtn.className = 'inline-expand-btn is-collapse'
+
+    // Case 3: Prompt-only card with >220px scroll -> must hoist collapse button to `.inline-collapse-row.is-pinned`.
+    const promptCard = root.appendChild(new MiniEl('article', root.ownerDocument))
+    promptCard.className = 'card'
+    const promptBox = promptCard.appendChild(new MiniEl('div', root.ownerDocument))
+    promptBox.className = 'card-prompt-expanded-box'
+    const promptFull = promptBox.appendChild(new MiniEl('div', root.ownerDocument))
+    promptFull.className = 'card-prompt is-expanded'
+    promptFull.clientHeight = 220
+    promptFull.scrollHeight = 410
+    const promptBtn = promptFull.appendChild(new MiniEl('button', root.ownerDocument))
+    promptBtn.className = 'inline-expand-btn is-collapse'
+
+    layoutCardInlineExpands(root as unknown as HTMLElement)
+
+    // Verify Case 1
+    assert.equal(longBox.classList.contains('has-scroll-collapse'), true)
+    const longPinned = longBox.children.find((c) => c.classList.contains('inline-collapse-row') && c.classList.contains('is-pinned'))
+    assert.ok(longPinned, 'long reply must hoist collapse button to external pinned row')
+    assert.equal(longPinned.children[0], longBtn)
+    assert.equal(longFull.children.length, 0, 'empty inner collapse row must be cleaned up')
+
+    // Verify Case 2
+    assert.equal(shortBox.classList.contains('has-scroll-collapse'), false)
+    assert.equal(shortBtn.parentElement, shortP, 'short reply keeps collapse button inline for float-right alignment')
+
+    // Verify Case 3
+    assert.equal(promptBox.classList.contains('has-scroll-collapse'), true)
+    const promptPinned = promptBox.children.find((c) => c.classList.contains('inline-collapse-row') && c.classList.contains('is-pinned'))
+    assert.ok(promptPinned, 'overflowing prompt-only card must hoist collapse button to external pinned row')
+    assert.equal(promptPinned.children[0], promptBtn)
   })
 })
