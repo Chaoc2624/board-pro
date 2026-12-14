@@ -89,17 +89,20 @@
 
       <!-- Mode 3: Lightweight Todo & Agent Dispatch Mini View -->
       <section id="view-todos" class="shell" style="flex: 1 1 auto;" hidden>
-        <form id="todo-quick-form" class="quick-add-form">
-          <input
-            id="todo-quick-input"
-            class="text-input"
-            type="text"
-            data-i18n-placeholder="panel.todo.quickPlaceholder"
-            placeholder="Quick add todo, press Enter…"
-            autocomplete="off"
-          />
-          <button class="btn btn-solid-accent" type="submit" data-i18n="panel.todo.addBtn" style="height: 32px; flex-shrink: 0;">Add</button>
-        </form>
+        <div class="quick-add-wrap">
+          <form id="todo-quick-form" class="quick-add-form" novalidate>
+            <input
+              id="todo-quick-input"
+              class="text-input"
+              type="text"
+              data-i18n-placeholder="panel.todo.quickPlaceholder"
+              placeholder="Quick add todo, press Enter…"
+              autocomplete="off"
+            />
+            <button class="btn btn-solid-accent" type="submit" data-i18n="panel.todo.addBtn" style="height: 32px; flex-shrink: 0;">Add</button>
+          </form>
+          <div id="todo-quick-error" class="inline-field-error inline-field-error-bar" role="alert" hidden></div>
+        </div>
         <div id="todo-list" class="scroll-pane"></div>
       </section>
     </div>

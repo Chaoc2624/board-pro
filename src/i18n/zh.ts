@@ -653,5 +653,13 @@ export const zh: Record<MessageKey, string> = {
   'cli.handoffSendFailed': '发送给 {bot} 失败',
   'cli.readTranscriptFailed': '读取对话记录失败',
   'cli.replyTruncatedNotice': '...（完整回复较长，请点击卡片回到原对话阅读全文）',
-  'cli.replyNoAssistantBody': '暂未读到助手正文回复。'
+  'cli.replyNoAssistantBody': '暂未读到助手正文回复。',
+
+  // Inline field validation
+  'validation.replyEmpty': '请输入回复内容后再发送',
+  'validation.decisionEmpty': '请先输入你的拍板决定或补充要求后再提交',
+  'validation.textTooLong': '内容超过 {max} 字上限，请精简后再提交',
+  'validation.todoTitleEmpty': '请输入待办标题后再添加',
+  'validation.todoTitleTooLong': '待办标题请控制在 {max} 字以内',
+  'validation.selectWorkspace': '请先选择目标工作区后再派发'
 }

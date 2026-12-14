@@ -47,6 +47,15 @@ import {
   todoStatusLabel,
   updateOdometerEl
 } from './shared'
+import { createOptimisticTodoOverlay, type OptimisticTodoMutation } from './optimisticState'
+import { createLatestRequestTracker, createSearchDebouncer, createSubmitGuard } from './submitGuard'
+import {
+  buildFieldErrorId,
+  renderHubSectionSkeleton,
+  renderInlineFieldError,
+  validateTodoTitle,
+  validateTodoWorkspace
+} from './uxBaseline'
 
 type HubView = 'room' | 'worklog' | 'summary' | 'todos'
 type RoomSubView = 'overview' | 'office'
@@ -68,8 +77,24 @@ let activeView: HubView = 'worklog'
 let board: BoardSnapshot | null = null
 let roomSnap: CommandRoomSnapshot | null = null
 let worklog: WorklogSnapshot | null = null
+let baseTodos: TodoSnapshot | null = null
 let todos: TodoSnapshot | null = null
 let summaryReport: WorklogSummaryReport | null = null
+
+const todoOverlay = createOptimisticTodoOverlay()
+const submitGuard = createSubmitGuard()
+const latestRequests = createLatestRequestTracker()
+const todoSearchDebouncer = createSearchDebouncer(160)
+const todoDispatchErrors = new Map<string, string>()
+
+function setBaseTodos(next: TodoSnapshot | null): void {
+  baseTodos = next
+  todos = todoOverlay.project(baseTodos)
+}
+
+function reprojectTodos(): void {
+  todos = todoOverlay.project(baseTodos)
+}
 
 let roomSubView: RoomSubView = 'overview'
 let roomStatusFilter: RoomStatusFilter = 'all'
@@ -122,6 +147,27 @@ const hubSummaryBodyEl = document.getElementById('hub-summary-body') as HTMLElem
 
 const createTodoForm = document.getElementById('hub-create-todo-form') as HTMLFormElement
 const todoTitleInput = document.getElementById('hub-todo-title') as HTMLInputElement
+const todoCreateErrorEl = document.getElementById('hub-todo-create-error') as HTMLElement | null
+
+function setHubTodoCreateError(message: string | null): void {
+  if (message) {
+    if (todoCreateErrorEl) {
+      todoCreateErrorEl.textContent = message
+      todoCreateErrorEl.hidden = false
+    }
+    todoTitleInput.classList.add('is-field-invalid')
+    todoTitleInput.setAttribute('aria-invalid', 'true')
+    todoTitleInput.setAttribute('aria-describedby', 'hub-todo-create-error')
+  } else {
+    if (todoCreateErrorEl) {
+      todoCreateErrorEl.textContent = ''
+      todoCreateErrorEl.hidden = true
+    }
+    todoTitleInput.classList.remove('is-field-invalid')
+    todoTitleInput.removeAttribute('aria-invalid')
+    todoTitleInput.removeAttribute('aria-describedby')
+  }
+}
 const todoNotesInput = document.getElementById('hub-todo-notes') as HTMLInputElement
 const todoPrioritySel = document.getElementById('hub-todo-priority') as HTMLSelectElement
 const todoWorkspaceSel = document.getElementById('hub-todo-workspace') as HTMLSelectElement
@@ -236,7 +282,7 @@ function renderCommandRoomView(): void {
   })
 
   if (!roomSnap) {
-    hubRoomBodyEl.innerHTML = `<div class="empty-state"><div class="empty-title">${esc(t('hub.room.connecting'))}</div></div>`
+    hubRoomBodyEl.innerHTML = renderHubSectionSkeleton('room')
     return
   }
 
@@ -497,7 +543,7 @@ function renderWorklogView(): void {
 
   if (!worklog) {
     weekStripEl.innerHTML = ''
-    hubWorklogBodyEl.innerHTML = `<div class="empty-state"><div class="empty-title">${esc(t('hub.worklog.loading'))}</div></div>`
+    hubWorklogBodyEl.innerHTML = renderHubSectionSkeleton('worklog')
     return
   }
 
@@ -688,10 +734,16 @@ function renderKanbanCard(item: TodoItem, snap: TodoSnapshot): string {
     agent: item.linkedAgent || agentList[0] || 'antigravity'
   }
 
+  const dispatchErr = todoDispatchErrors.get(item.id) || ''
+  const dispatchErrId = buildFieldErrorId('hub-todo-ws', item.id)
+  const dispatchInvalidAttrs = dispatchErr
+    ? ` aria-invalid="true" aria-describedby="${esc(dispatchErrId)}"`
+    : ''
+
   const dispatchPanel = showDispatch
     ? `
       <div class="dispatch-inline">
-        <select class="select-input" style="width:100%;flex:none;" data-k-ws="${esc(item.id)}">
+        <select class="select-input${dispatchErr ? ' is-field-invalid' : ''}" style="width:100%;flex:none;" data-k-ws="${esc(item.id)}"${dispatchInvalidAttrs}>
           ${
             wsList.length === 0
               ? `<option value="">${esc(t('panel.todo.noWorkspaces'))}</option>`
@@ -703,6 +755,7 @@ function renderKanbanCard(item: TodoItem, snap: TodoSnapshot): string {
                   .join('')
           }
         </select>
+        ${renderInlineFieldError(dispatchErrId, dispatchErr)}
         <div class="btn-row">
           <select class="select-input" style="flex:1;" data-k-agent="${esc(item.id)}">
             ${agentList
@@ -712,7 +765,7 @@ function renderKanbanCard(item: TodoItem, snap: TodoSnapshot): string {
               )
               .join('')}
           </select>
-          <button class="btn btn-xs btn-solid-accent" type="button" data-k-action="dispatch-run" data-id="${esc(item.id)}" ${busy ? 'disabled' : ''}>
+          <button class="btn btn-xs btn-solid-accent todo-dispatch-btn" type="button" data-k-action="dispatch-run" data-id="${esc(item.id)}" ${busy ? 'disabled' : ''}>
             ${esc(busy ? t('panel.todo.dispatching') : t('hub.todo.launchAgent'))}
           </button>
         </div>
@@ -771,7 +824,7 @@ function renderKanbanCard(item: TodoItem, snap: TodoSnapshot): string {
 
 function renderTodoKanban(): void {
   if (!todos) {
-    kanbanGridEl.innerHTML = `<div class="empty-state"><div class="empty-title">${esc(t('hub.todo.loading'))}</div></div>`
+    kanbanGridEl.innerHTML = renderHubSectionSkeleton('todos')
     return
   }
 
@@ -836,22 +889,28 @@ function buildSummaryRequestInput(): { range: WorklogSummaryRange; date?: string
 }
 
 async function loadSummaryReport(): Promise<void> {
+  const req = latestRequests.next('summary.load')
   summaryLoading = true
   renderSummaryView()
   try {
-    summaryReport = await orca.plugin.request('worklog.summarize', buildSummaryRequestInput())
+    const nextReport = await orca.plugin.request('worklog.summarize', buildSummaryRequestInput())
+    if (!req.isCurrent()) return
+    summaryReport = nextReport
   } catch (err) {
+    if (!req.isCurrent()) return
     pushToast(t('hub.summary.generateFailed', { error: (err as Error).message }), 'danger')
   } finally {
-    summaryLoading = false
-    if (activeView === 'summary') renderSummaryView()
+    if (req.isCurrent()) {
+      summaryLoading = false
+      if (activeView === 'summary') renderSummaryView()
+    }
   }
 }
 
 function renderSummaryView(): void {
   syncSummaryFilters()
   if (summaryLoading && !summaryReport) {
-    hubSummaryBodyEl.innerHTML = `<div class="empty-state"><div class="empty-title">${esc(t('hub.summary.loading', { range: summaryRange }))}</div></div>`
+    hubSummaryBodyEl.innerHTML = renderHubSectionSkeleton('summary', getLocale(), { range: summaryRange })
     return
   }
   if (!summaryReport) {
@@ -1035,7 +1094,9 @@ document.querySelectorAll<HTMLButtonElement>('[data-hub-view]').forEach((btn) =>
     renderActive()
     if (next === 'summary') void loadSummaryReport()
     if (next === 'room' && !roomSnap) {
+      const req = latestRequests.next('room.load')
       void orca.plugin.request('room.get', { refresh: false }).then((snap) => {
+        if (!req.isCurrent()) return
         roomSnap = snap
         if (activeView === 'room') renderCommandRoomView()
       })
@@ -1129,20 +1190,22 @@ sumCopyMdBtn.addEventListener('click', async () => {
 })
 
 sumAiLaunchBtn.addEventListener('click', async () => {
-  sumAiLaunchBtn.disabled = true
-  try {
-    const res = await orca.plugin.request('worklog.aiSummarizeWithAgent', {
-      ...buildSummaryRequestInput(),
-      agent: sumAgentSel.value || 'antigravity'
-    })
-    pushToast(
-      res.message || (res.ok ? t('hub.summary.aiLaunched') : t('hub.summary.aiLaunchFailed')),
-      res.ok ? 'success' : 'danger',
-      4500
-    )
-  } finally {
-    sumAiLaunchBtn.disabled = false
-  }
+  await submitGuard.run('hub:ai-summary', async () => {
+    sumAiLaunchBtn.disabled = true
+    try {
+      const res = await orca.plugin.request('worklog.aiSummarizeWithAgent', {
+        ...buildSummaryRequestInput(),
+        agent: sumAgentSel.value || 'antigravity'
+      })
+      pushToast(
+        res.message || (res.ok ? t('hub.summary.aiLaunched') : t('hub.summary.aiLaunchFailed')),
+        res.ok ? 'success' : 'danger',
+        4500
+      )
+    } finally {
+      sumAiLaunchBtn.disabled = false
+    }
+  })
 })
 
 hubSummaryBodyEl.addEventListener('click', async (ev) => {
@@ -1177,26 +1240,31 @@ hubSummaryBodyEl.addEventListener('click', async (ev) => {
 })
 
 hubRefreshBtn.addEventListener('click', async () => {
-  hubRefreshBtn.disabled = true
-  try {
-    const [b, r, w, td] = await Promise.all([
-      orca.plugin.request('board.get', { refresh: false }),
-      orca.plugin.request('room.get', { refresh: activeView === 'room' }),
-      orca.plugin.request('worklog.get', { days: 14, refresh: true }),
-      orca.plugin.request('todo.get', { refresh: true })
-    ])
-    board = b
-    roomSnap = r
-    worklog = w
-    todos = td
-    if (activeView === 'summary') await loadSummaryReport()
-    renderActive()
-    pushToast(t('hub.refreshedAll'), 'success', 1800)
-  } catch (err) {
-    pushToast((err as Error).message || t('common.refreshFailed'), 'danger')
-  } finally {
-    hubRefreshBtn.disabled = false
-  }
+  await submitGuard.run('hub:refresh', async () => {
+    const req = latestRequests.next('hub.refresh')
+    hubRefreshBtn.disabled = true
+    try {
+      const [b, r, w, td] = await Promise.all([
+        orca.plugin.request('board.get', { refresh: false }),
+        orca.plugin.request('room.get', { refresh: activeView === 'room' }),
+        orca.plugin.request('worklog.get', { days: 14, refresh: true }),
+        orca.plugin.request('todo.get', { refresh: true })
+      ])
+      if (!req.isCurrent()) return
+      board = b
+      roomSnap = r
+      worklog = w
+      setBaseTodos(td)
+      if (activeView === 'summary') await loadSummaryReport()
+      renderActive()
+      pushToast(t('hub.refreshedAll'), 'success', 1800)
+    } catch (err) {
+      if (!req.isCurrent()) return
+      pushToast((err as Error).message || t('common.refreshFailed'), 'danger')
+    } finally {
+      hubRefreshBtn.disabled = false
+    }
+  })
 })
 
 weekStripEl.addEventListener('click', (ev) => {
@@ -1227,15 +1295,17 @@ wlAgentSel.addEventListener('change', () => {
 })
 
 hubExportMdBtn.addEventListener('click', async () => {
-  const res = await orca.plugin.request('worklog.exportMarkdown', {
-    date: selectedDate,
-    spanDays,
-    ...(projectFilter !== '__all__' ? { project: projectFilter } : {})
+  await submitGuard.run('hub:export-md', async () => {
+    const res = await orca.plugin.request('worklog.exportMarkdown', {
+      date: selectedDate,
+      spanDays,
+      ...(projectFilter !== '__all__' ? { project: projectFilter } : {})
+    })
+    if (res.ok) {
+      const ok = await copyTextToClipboard(res.markdown)
+      pushToast(ok ? t('hub.worklog.copiedMd') : t('common.copyFailedClipboard'), ok ? 'success' : 'warning')
+    }
   })
-  if (res.ok) {
-    const ok = await copyTextToClipboard(res.markdown)
-    pushToast(ok ? t('hub.worklog.copiedMd') : t('common.copyFailedClipboard'), ok ? 'success' : 'warning')
-  }
 })
 
 hubWorklogBodyEl.addEventListener('click', async (ev) => {
@@ -1254,38 +1324,88 @@ hubWorklogBodyEl.addEventListener('click', async (ev) => {
   else if (res.message) pushToast(res.message, 'success', 2200)
 })
 
+async function runOptimisticHubTodoAction(
+  id: string,
+  mutation: OptimisticTodoMutation,
+  fn: () => Promise<{ ok: boolean; message?: string; snapshot?: TodoSnapshot }>
+): Promise<void> {
+  await submitGuard.run(`hub-todo-opt:${mutation.type}:${id}`, async () => {
+    const opId = todoOverlay.add(mutation)
+    reprojectTodos()
+    renderTodoKanban()
+    try {
+      const res = await fn()
+      todoOverlay.remove(opId)
+      if (res.snapshot) {
+        setBaseTodos(res.snapshot)
+      } else {
+        reprojectTodos()
+      }
+      if (!res.ok) {
+        pushToast(res.message || t('common.operationFailed'), 'danger')
+      }
+      renderTodoKanban()
+    } catch (err) {
+      todoOverlay.remove(opId)
+      reprojectTodos()
+      renderTodoKanban()
+      pushToast((err as Error).message || t('common.requestFailed'), 'danger')
+    }
+  })
+}
+
+todoTitleInput.addEventListener('input', () => {
+  setHubTodoCreateError(null)
+})
+
 createTodoForm.addEventListener('submit', async (ev) => {
   ev.preventDefault()
-  const title = todoTitleInput.value.trim()
-  if (!title) return
+  const validation = validateTodoTitle(todoTitleInput.value)
+  if (!validation.ok) {
+    setHubTodoCreateError(validation.message)
+    todoTitleInput.focus()
+    return
+  }
+  setHubTodoCreateError(null)
+  const title = validation.value
   const notes = todoNotesInput.value.trim()
   const priority = (todoPrioritySel.value || 'medium') as TodoPriority
   const workspaceId = todoWorkspaceSel.value || null
   const ws = todos?.workspaces.find((w) => w.id === workspaceId)
 
-  const res = await orca.plugin.request('todo.create', {
-    title,
-    notes,
-    priority,
-    status: 'todo',
-    workspaceId,
-    workspaceName: ws?.name ?? null,
-    project: ws?.project ?? null
+  await submitGuard.run('hub:todo-create', async () => {
+    const res = await orca.plugin.request('todo.create', {
+      title,
+      notes,
+      priority,
+      status: 'todo',
+      workspaceId,
+      workspaceName: ws?.name ?? null,
+      project: ws?.project ?? null
+    })
+    if (res.snapshot) setBaseTodos(res.snapshot)
+    if (res.ok) {
+      todoTitleInput.value = ''
+      todoNotesInput.value = ''
+    } else {
+      pushToast(res.message || t('toast.createFailed'), 'danger')
+    }
+    renderTodoKanban()
   })
-  if (res.snapshot) todos = res.snapshot
-  if (res.ok) {
-    todoTitleInput.value = ''
-    todoNotesInput.value = ''
-    pushToast(t('toast.todoCreated'), 'success', 2000)
-  } else {
-    pushToast(res.message || t('toast.createFailed'), 'danger')
-  }
-  renderTodoKanban()
 })
 
-todoSearchInput.addEventListener('input', () => {
-  todoSearch = todoSearchInput.value
+const applyHubTodoSearch = (nextSearch: string): void => {
+  if (todoSearch === nextSearch) return
+  todoSearch = nextSearch
   renderTodoKanban()
+}
+
+todoSearchInput.addEventListener('input', () => {
+  todoSearchDebouncer.schedule(todoSearchInput.value, applyHubTodoSearch)
+})
+
+todoSearchInput.addEventListener('search', () => {
+  todoSearchDebouncer.schedule(todoSearchInput.value, applyHubTodoSearch)
 })
 
 todoProjectSel.addEventListener('change', () => {
@@ -1299,6 +1419,10 @@ kanbanGridEl.addEventListener('change', (ev) => {
     const id = sel.dataset.kWs
     const prev = dispatchSelections.get(id) || { workspaceId: '', agent: 'antigravity' }
     dispatchSelections.set(id, { ...prev, workspaceId: sel.value })
+    if (todoDispatchErrors.has(id)) {
+      todoDispatchErrors.delete(id)
+      renderTodoKanban()
+    }
   } else if (sel.dataset.kAgent) {
     const id = sel.dataset.kAgent
     const prev = dispatchSelections.get(id) || { workspaceId: '', agent: 'antigravity' }
@@ -1315,28 +1439,27 @@ kanbanGridEl.addEventListener('click', async (ev) => {
 
   if (action === 'cycle-prio') {
     const nextPrio = (btn.dataset.priority || 'medium') as TodoPriority
-    const res = await orca.plugin.request('todo.update', { id, priority: nextPrio })
-    if (res.snapshot) todos = res.snapshot
-    renderTodoKanban()
+    await runOptimisticHubTodoAction(
+      id,
+      { type: 'priority', id, priority: nextPrio, at: Date.now() },
+      () => orca.plugin.request('todo.update', { id, priority: nextPrio })
+    )
   } else if (action === 'move') {
     const status = btn.dataset.status as TodoStatus
-    busyIds.add(id)
-    renderTodoKanban()
-    try {
-      const res = await orca.plugin.request('todo.update', { id, status })
-      if (res.snapshot) todos = res.snapshot
-      if (res.ok && status === 'done') pushToast(t('hub.todo.doneArchivedToast'), 'success')
-    } finally {
-      busyIds.delete(id)
-      renderTodoKanban()
-    }
+    await runOptimisticHubTodoAction(
+      id,
+      { type: 'status', id, status, at: Date.now() },
+      () => orca.plugin.request('todo.update', { id, status })
+    )
   } else if (action === 'delete') {
-    const res = await orca.plugin.request('todo.delete', { id })
-    if (res.snapshot) todos = res.snapshot
-    renderTodoKanban()
-    if (res.ok) pushToast(t('toast.todoDeleted'), 'neutral', 1800)
+    await runOptimisticHubTodoAction(
+      id,
+      { type: 'delete', id },
+      () => orca.plugin.request('todo.delete', { id })
+    )
   } else if (action === 'dispatch-toggle') {
     openDispatchId = openDispatchId === id ? null : id
+    todoDispatchErrors.delete(id)
     renderTodoKanban()
   } else if (action === 'dispatch-run') {
     const wsEl = kanbanGridEl.querySelector<HTMLSelectElement>(`[data-k-ws="${CSS.escape(id)}"]`)
@@ -1344,25 +1467,31 @@ kanbanGridEl.addEventListener('click', async (ev) => {
     const item = todos.items.find((tItem) => tItem.id === id)
     const workspaceId = wsEl?.value || item?.workspaceId || todos.workspaces[0]?.id || ''
     const agent = agEl?.value || item?.linkedAgent || todos.agents[0] || 'antigravity'
-    if (!workspaceId) {
-      pushToast(t('toast.selectWorkspaceFirst'), 'warning')
+    const wsValidation = validateTodoWorkspace(workspaceId)
+    if (!wsValidation.ok) {
+      todoDispatchErrors.set(id, wsValidation.message)
+      renderTodoKanban()
+      kanbanGridEl.querySelector<HTMLSelectElement>(`[data-k-ws="${CSS.escape(id)}"]`)?.focus()
       return
     }
-    busyIds.add(id)
-    renderTodoKanban()
-    try {
-      const res = await orca.plugin.request('todo.dispatch', { id, workspaceId, agent })
-      if (res.snapshot) todos = res.snapshot
-      if (res.ok) {
-        openDispatchId = null
-        pushToast(res.message || t('hub.todo.dispatchedToast'), 'success')
-      } else {
-        pushToast(res.message || t('toast.dispatchFailed'), 'danger')
-      }
-    } finally {
-      busyIds.delete(id)
+    todoDispatchErrors.delete(id)
+    await submitGuard.run(`hub:todo-dispatch:${id}`, async () => {
+      busyIds.add(id)
       renderTodoKanban()
-    }
+      try {
+        const res = await orca.plugin.request('todo.dispatch', { id, workspaceId: wsValidation.value, agent })
+        if (res.snapshot) setBaseTodos(res.snapshot)
+        if (res.ok) {
+          openDispatchId = null
+          pushToast(res.message || t('hub.todo.dispatchedToast'), 'success')
+        } else {
+          pushToast(res.message || t('toast.dispatchFailed'), 'danger')
+        }
+      } finally {
+        busyIds.delete(id)
+        renderTodoKanban()
+      }
+    })
   }
 })
 
@@ -1428,9 +1557,12 @@ async function boot(): Promise<void> {
   })
 
   orca.plugin.on('todo.changed', (next: TodoSnapshot) => {
-    todos = next
+    setBaseTodos(next)
     if (activeView === 'todos') renderTodoKanban()
   })
+
+  // Render layout-matched skeleton immediately before async handshake resolves.
+  renderActive()
 
   // Fetch initial data before completing document handshake so the very first frame renders real content.
   try {
@@ -1446,7 +1578,7 @@ async function boot(): Promise<void> {
     }
     roomSnap = r
     worklog = w
-    todos = td
+    setBaseTodos(td)
     const todayCount = w.entries.filter((e) => e.date === selectedDate).length
     if (todayCount === 0 && w.entries.length > 0) {
       spanDays = 7

@@ -167,6 +167,30 @@ import {
   type QuestionDraftStore,
   type QuestionSelectionState
 } from './questionAnswerState'
+import {
+  createOptimisticBoardOverlay,
+  createOptimisticTodoOverlay,
+  type OptimisticBoardMutation,
+  type OptimisticTodoMutation
+} from './optimisticState'
+import { createLatestRequestTracker, createSearchDebouncer, createSubmitGuard } from './submitGuard'
+import {
+  createCardExitController,
+  shouldAnimateCardExit,
+  type CardExitContext
+} from './cardExitTransition'
+import {
+  buildFieldErrorId,
+  renderCardDetailSkeleton,
+  renderInlineFieldError,
+  renderReviewListSkeleton,
+  renderTodoListSkeleton,
+  renderWorklogListSkeleton,
+  resolveTooltipOpenDelayMs,
+  validateReplyText,
+  validateTodoTitle,
+  validateTodoWorkspace
+} from './uxBaseline'
 
 type SidebarMode = 'review' | 'worklog' | 'todos'
 type WorklogRange = 'today' | 'yesterday' | 'week'
@@ -194,9 +218,53 @@ let optimisticFocus: OptimisticFocusState | null = null
 let optimisticFocusTimer: number | null = null
 let openCardRequestSeq = 0
 
+let baseBoard: BoardSnapshot | null = null
 let board: BoardSnapshot | null = null
 let worklog: WorklogSnapshot | null = null
+let baseTodos: TodoSnapshot | null = null
 let todos: TodoSnapshot | null = null
+
+const boardOverlay = createOptimisticBoardOverlay()
+const todoOverlay = createOptimisticTodoOverlay()
+const submitGuard = createSubmitGuard()
+const latestRequests = createLatestRequestTracker()
+const searchDebouncer = createSearchDebouncer(160)
+const cardExitController = createCardExitController()
+let lastExitContext: CardExitContext | null = null
+
+function captureExitContext(): CardExitContext {
+  return {
+    mode: activeMode,
+    tab: activeTab,
+    searchQuery: searchQuery.trim(),
+    workspaceFilter,
+    showingArchived: showingArchivedDone,
+    runningViewMode,
+    hasBoard: Boolean(board)
+  }
+}
+
+const replyFieldErrors = new Map<string, string>()
+const questionFieldErrors = new Map<string, { qIdx: number | null; message: string }>()
+const todoDispatchErrors = new Map<string, string>()
+
+function setBaseBoard(next: BoardSnapshot | null): void {
+  baseBoard = next
+  board = boardOverlay.project(baseBoard)
+}
+
+function reprojectBoard(): void {
+  board = boardOverlay.project(baseBoard)
+}
+
+function setBaseTodos(next: TodoSnapshot | null): void {
+  baseTodos = next
+  todos = todoOverlay.project(baseTodos)
+}
+
+function reprojectTodos(): void {
+  todos = todoOverlay.project(baseTodos)
+}
 
 let worklogRange: WorklogRange = 'today'
 let busyIds = new Set<string>()
@@ -277,7 +345,28 @@ const worklogListEl = document.getElementById('worklog-list') as HTMLElement
 const todoListEl = document.getElementById('todo-list') as HTMLElement
 const todoQuickForm = document.getElementById('todo-quick-form') as HTMLFormElement
 const todoQuickInput = document.getElementById('todo-quick-input') as HTMLInputElement
+const todoQuickErrorEl = document.getElementById('todo-quick-error') as HTMLElement | null
 const toastDockEl = document.getElementById('toast-dock') as HTMLElement
+
+function setTodoQuickError(message: string | null): void {
+  if (message) {
+    if (todoQuickErrorEl) {
+      todoQuickErrorEl.textContent = message
+      todoQuickErrorEl.hidden = false
+    }
+    todoQuickInput.classList.add('is-field-invalid')
+    todoQuickInput.setAttribute('aria-invalid', 'true')
+    todoQuickInput.setAttribute('aria-describedby', 'todo-quick-error')
+  } else {
+    if (todoQuickErrorEl) {
+      todoQuickErrorEl.textContent = ''
+      todoQuickErrorEl.hidden = true
+    }
+    todoQuickInput.classList.remove('is-field-invalid')
+    todoQuickInput.removeAttribute('aria-invalid')
+    todoQuickInput.removeAttribute('aria-describedby')
+  }
+}
 
 const odoContainers: Record<ReviewBucket, HTMLElement> = {
   review: document.getElementById('odo-review') as HTMLElement,
@@ -511,20 +600,24 @@ function isRecentNew(cardId: string, bucket: 'review' | 'working'): boolean {
 function renderReplyComposer(cardId: string, placeholder: string, submitAction: string, submitLabel: string): string {
   const draft = replyDrafts.get(cardId) || ''
   const busy = busyIds.has(cardId)
+  const fieldErr = replyFieldErrors.get(cardId) || ''
+  const errId = buildFieldErrorId('reply', cardId)
+  const invalidAttrs = fieldErr ? ` aria-invalid="true" aria-describedby="${esc(errId)}"` : ''
   return `
     <div class="reply-box">
       <textarea
-        class="textarea-input"
+        class="textarea-input${fieldErr ? ' is-field-invalid' : ''}"
         data-reply-input="${esc(cardId)}"
-        placeholder="${esc(placeholder)}"
+        placeholder="${esc(placeholder)}"${invalidAttrs}
         ${busy ? 'disabled' : ''}
       >${esc(draft)}</textarea>
+      ${renderInlineFieldError(errId, fieldErr)}
       <div class="reply-footer">
         <span>${esc(t('card.replyShortcut'))}</span>
         <div class="btn-row">
           <button class="btn btn-xs btn-ghost" type="button" data-action="close-reply" data-id="${esc(cardId)}">${esc(t('common.cancel'))}</button>
           <button
-            class="btn btn-xs btn-solid-accent"
+            class="btn btn-xs btn-solid-accent reply-submit-btn"
             type="button"
             data-action="${esc(submitAction)}"
             data-id="${esc(cardId)}"
@@ -595,11 +688,76 @@ function parseSingleHtmlElement(html: string): HTMLElement {
   return tpl.content.firstElementChild as HTMLElement
 }
 
+function reconcileLiveDomOrder(
+  desiredNodes: readonly HTMLElement[],
+  container: HTMLElement = reviewListEl
+): void {
+  const liveChildren = (Array.from(container.children) as HTMLElement[]).filter(
+    (c) => !cardExitController.isExitingElement(c)
+  )
+  for (let i = 0; i < desiredNodes.length; i += 1) {
+    const node = desiredNodes[i]
+    const currentAtIdx = liveChildren[i]
+    if (currentAtIdx === node) continue
+    const oldIdx = liveChildren.indexOf(node)
+    if (oldIdx >= 0) liveChildren.splice(oldIdx, 1)
+    container.insertBefore(node, currentAtIdx ?? null)
+    liveChildren.splice(i, 0, node)
+  }
+}
+
+function transitionReviewListToEmpty(
+  emptyHtml: string,
+  allowExitAnimation: boolean,
+  leadingSubbarHtml?: string
+): void {
+  if (allowExitAnimation) {
+    const exitingCandidates: Array<{ cardId: string; el: HTMLElement }> = []
+    for (const child of Array.from(reviewListEl.children) as HTMLElement[]) {
+      if (cardExitController.isExitingElement(child)) continue
+      const rowCardId = resolveCardListRowId(child)
+      if (rowCardId) {
+        exitingCandidates.push({ cardId: rowCardId, el: child })
+      }
+    }
+    if (exitingCandidates.length > 0) {
+      for (const child of Array.from(reviewListEl.children) as HTMLElement[]) {
+        if (cardExitController.isExitingElement(child)) continue
+        if (!resolveCardListRowId(child)) {
+          reviewListEl.removeChild(child)
+        }
+      }
+      if (leadingSubbarHtml) {
+        const subbarNode = parseSingleHtmlElement(leadingSubbarHtml)
+        reviewListEl.insertBefore(subbarNode, reviewListEl.firstElementChild ?? null)
+      }
+      const { animatedCount } = cardExitController.animateRemovedCards(reviewListEl, exitingCandidates, {
+        onAllDone: () => {
+          if (activeMode === 'review') renderReviewView()
+        }
+      })
+      if (animatedCount > 0) {
+        lastStaticListHtml = ''
+        return
+      }
+    } else if (cardExitController.activeCount() > 0) {
+      return
+    }
+  }
+
+  const finalHtml = leadingSubbarHtml ? leadingSubbarHtml + emptyHtml : emptyHtml
+  if (lastStaticListHtml !== finalHtml) {
+    lastStaticListHtml = finalHtml
+    reviewListEl.innerHTML = finalHtml
+  }
+}
+
 function syncReviewListDom(
   subbarHtml: string,
   bucketCards: readonly ReviewCard[],
   currentId: string | null,
-  forceCardId: string | null
+  forceCardId: string | null,
+  allowExitAnimation = false
 ): void {
   const activeEl = document.activeElement as HTMLElement | null
   const isFocusedInput = Boolean(
@@ -640,6 +798,7 @@ function syncReviewListDom(
   let existingSubbar: HTMLElement | null = null
   const existingCards = new Map<string, HTMLElement>()
   for (const child of Array.from(reviewListEl.children) as HTMLElement[]) {
+    if (cardExitController.isExitingElement(child)) continue
     if (child.classList.contains('subbar') && !existingSubbar) {
       existingSubbar = child
     } else if (child.tagName === 'ARTICLE' && child.dataset.cardId) {
@@ -659,6 +818,9 @@ function syncReviewListDom(
   const keepSet = new Set<HTMLElement>([subbarNode])
 
   for (const card of bucketCards) {
+    if (cardExitController.isExiting(card.id)) {
+      cardExitController.cancelCard(card.id)
+    }
     const existingEl = existingCards.get(card.id)
     if (patchMode === 'preserve_card' && card.id === focusedCardId && existingEl) {
       const timeEl = existingEl.querySelector<HTMLElement>('.card-meta-time, .card-time')
@@ -689,19 +851,20 @@ function syncReviewListDom(
     keepSet.add(freshEl)
   }
 
+  const removedCards: Array<{ cardId: string; el: HTMLElement }> = []
   for (const child of Array.from(reviewListEl.children) as HTMLElement[]) {
-    if (!keepSet.has(child)) {
+    if (keepSet.has(child) || cardExitController.isExitingElement(child)) continue
+    if (allowExitAnimation && child.tagName === 'ARTICLE' && child.dataset.cardId) {
+      removedCards.push({ cardId: child.dataset.cardId, el: child })
+    } else {
       reviewListEl.removeChild(child)
     }
   }
-
-  for (let i = 0; i < desiredNodes.length; i += 1) {
-    const node = desiredNodes[i]
-    const currentAtIdx = reviewListEl.children[i] as HTMLElement | undefined
-    if (currentAtIdx !== node) {
-      reviewListEl.insertBefore(node, currentAtIdx ?? null)
-    }
+  if (removedCards.length > 0) {
+    cardExitController.animateRemovedCards(reviewListEl, removedCards)
   }
+
+  reconcileLiveDomOrder(desiredNodes)
 
   for (const ta of Array.from(reviewListEl.querySelectorAll<HTMLTextAreaElement>('textarea.option-other-input'))) {
     if (ta !== document.activeElement) {
@@ -748,10 +911,11 @@ function buildCardListFingerprint(
     ? `${switcher.cardId}:${switcher.phase}:${switcher.draft.agent}:${switcher.draft.model || ''}:${switcher.draft.effort || ''}:${switcher.query}:${switcher.error || ''}`
     : ''
   const titlingSig = board?.titlingSessionIds?.length ? board.titlingSessionIds.join(',') : ''
+  const optSig = `${boardOverlay.size()}:${cardExitController.activeCount()}`
   let h = 0x811c9dc5
   h = hashFingerprintStep(
     h,
-    `${listKey}|${density}|${locale}|${showLastReply}|${currentId || ''}|${minuteBucket}|${detailCacheVersion}|${switcherSig}|${titlingSig}|${subbarHtml}|${extra}|`
+    `${listKey}|${density}|${locale}|${showLastReply}|${currentId || ''}|${minuteBucket}|${detailCacheVersion}|${optSig}|${switcherSig}|${titlingSig}|${subbarHtml}|${extra}|`
   )
   for (let i = 0; i < cards.length; i += 1) {
     const c = cards[i]
@@ -771,6 +935,7 @@ function buildCardListFingerprint(
 function measureAndSyncVirtualHeights(session: VirtualListSession, rangeStart: number, rangeEnd: number, headerOffsetPx: number): void {
   const measurements: Array<{ key: string; height: number }> = []
   for (const child of Array.from(session.itemsEl.children) as HTMLElement[]) {
+    if (cardExitController.isExitingElement(child)) continue
     const rowCardId = resolveCardListRowId(child)
     if (!rowCardId) continue
     const rect = child.getBoundingClientRect()
@@ -805,7 +970,7 @@ function measureAndSyncVirtualHeights(session: VirtualListSession, rangeStart: n
 
 function paintVirtualWindow(
   session: VirtualListSession,
-  opts?: { forceRepaint?: boolean; targetScrollTop?: number }
+  opts?: { forceRepaint?: boolean; targetScrollTop?: number; allowExitAnimation?: boolean }
 ): void {
   const headerOffsetPx = session.subbarNode.offsetHeight > 0 ? session.subbarNode.offsetHeight + 8 : 26
   const viewportHeight = reviewListEl.clientHeight > 0 ? reviewListEl.clientHeight : 640
@@ -823,6 +988,7 @@ function paintVirtualWindow(
 
   const existingCards = new Map<string, HTMLElement>()
   for (const child of Array.from(session.itemsEl.children) as HTMLElement[]) {
+    if (cardExitController.isExitingElement(child)) continue
     const rowCardId = resolveCardListRowId(child)
     if (rowCardId) existingCards.set(rowCardId, child)
   }
@@ -833,6 +999,9 @@ function paintVirtualWindow(
 
   for (let i = range.start; i < range.end; i += 1) {
     const card = session.cards[i]
+    if (cardExitController.isExiting(card.id)) {
+      cardExitController.cancelCard(card.id)
+    }
     const nextHtml = session.renderCard(card, i)
     const existingEl = existingCards.get(card.id)
     if (existingEl && cardRenderHtmlCache.get(existingEl) === nextHtml) {
@@ -847,19 +1016,23 @@ function paintVirtualWindow(
     insertedCards.push(freshEl)
   }
 
+  // Only animate cards genuinely removed from `session.cards` (never cards merely scrolled out of the virtual window).
+  const sessionCardIds = opts?.allowExitAnimation ? new Set(session.cards.map((c) => c.id)) : null
+  const removedCards: Array<{ cardId: string; el: HTMLElement }> = []
   for (const child of Array.from(session.itemsEl.children) as HTMLElement[]) {
-    if (!keepSet.has(child)) {
+    if (keepSet.has(child) || cardExitController.isExitingElement(child)) continue
+    const rowCardId = sessionCardIds ? resolveCardListRowId(child) : null
+    if (rowCardId && sessionCardIds && !sessionCardIds.has(rowCardId)) {
+      removedCards.push({ cardId: rowCardId, el: child })
+    } else {
       session.itemsEl.removeChild(child)
     }
   }
-
-  for (let i = 0; i < desiredNodes.length; i += 1) {
-    const node = desiredNodes[i]
-    const currentAtIdx = session.itemsEl.children[i] as HTMLElement | undefined
-    if (currentAtIdx !== node) {
-      session.itemsEl.insertBefore(node, currentAtIdx ?? null)
-    }
+  if (removedCards.length > 0) {
+    cardExitController.animateRemovedCards(session.itemsEl, removedCards, { viewport: reviewListEl })
   }
+
+  reconcileLiveDomOrder(desiredNodes, session.itemsEl)
 
   if (session.onCardInserted && insertedCards.length > 0) {
     for (const el of insertedCards) session.onCardInserted(el)
@@ -883,6 +1056,7 @@ interface SyncCardListOptions {
   listKey?: string
   renderFingerprint?: string
   force?: boolean
+  allowExitAnimation?: boolean
 }
 
 /**
@@ -899,6 +1073,7 @@ function syncCardListDom(
   listOpts?: SyncCardListOptions
 ): void {
   lastStaticListHtml = ''
+  const allowExitAnimation = Boolean(listOpts?.allowExitAnimation)
   const useVirtual = Boolean(listOpts?.virtualize && cards.length > VIRTUAL_LIST_THRESHOLD && !tailHtml)
   const fp = listOpts?.renderFingerprint || ''
 
@@ -933,11 +1108,13 @@ function syncCardListDom(
     let itemsEl: HTMLElement
     let bottomSpacerEl: HTMLElement
 
-    if (
+    const reusingVirtualSession = Boolean(
       activeVirtualSession &&
-      activeVirtualSession.listKey === listKey &&
-      reviewListEl.contains(activeVirtualSession.viewportEl)
-    ) {
+        activeVirtualSession.listKey === listKey &&
+        reviewListEl.contains(activeVirtualSession.viewportEl)
+    )
+
+    if (reusingVirtualSession && activeVirtualSession) {
       if (lastListSubbarHtml === subbarHtml && reviewListEl.contains(activeVirtualSession.subbarNode)) {
         subbarNode = activeVirtualSession.subbarNode
       } else {
@@ -954,6 +1131,7 @@ function syncCardListDom(
       itemsEl = activeVirtualSession.itemsEl
       bottomSpacerEl = activeVirtualSession.bottomSpacerEl
     } else {
+      cardExitController.cancelAll()
       subbarNode = parseSingleHtmlElement(subbarHtml)
       lastListSubbarHtml = subbarHtml
       lastListTailHtml = ''
@@ -999,6 +1177,7 @@ function syncCardListDom(
     pendingRestoreScrollTop = null
     paintVirtualWindow(session, {
       forceRepaint: true,
+      allowExitAnimation: allowExitAnimation && reusingVirtualSession,
       ...(restoreTop !== null ? { targetScrollTop: restoreTop } : {})
     })
     return
@@ -1021,6 +1200,7 @@ function syncCardListDom(
   let existingTail: HTMLElement | null = null
   const existingCards = new Map<string, HTMLElement>()
   for (const child of Array.from(reviewListEl.children) as HTMLElement[]) {
+    if (cardExitController.isExitingElement(child)) continue
     if (child.classList.contains('subbar') && !existingSubbar) {
       existingSubbar = child
     } else if (child.dataset.action === 'load-more-done' && !existingTail) {
@@ -1047,6 +1227,9 @@ function syncCardListDom(
 
   for (let i = 0; i < cards.length; i += 1) {
     const card = cards[i]
+    if (cardExitController.isExiting(card.id)) {
+      cardExitController.cancelCard(card.id)
+    }
     const nextHtml = renderCard(card, i)
     const existingEl = existingCards.get(card.id)
     if (existingEl && cardRenderHtmlCache.get(existingEl) === nextHtml) {
@@ -1075,19 +1258,21 @@ function syncCardListDom(
     lastListTailHtml = ''
   }
 
+  const removedCards: Array<{ cardId: string; el: HTMLElement }> = []
   for (const child of Array.from(reviewListEl.children) as HTMLElement[]) {
-    if (!keepSet.has(child)) {
+    if (keepSet.has(child) || cardExitController.isExitingElement(child)) continue
+    const rowCardId = allowExitAnimation ? resolveCardListRowId(child) : null
+    if (rowCardId) {
+      removedCards.push({ cardId: rowCardId, el: child })
+    } else {
       reviewListEl.removeChild(child)
     }
   }
-
-  for (let i = 0; i < desiredNodes.length; i += 1) {
-    const node = desiredNodes[i]
-    const currentAtIdx = reviewListEl.children[i] as HTMLElement | undefined
-    if (currentAtIdx !== node) {
-      reviewListEl.insertBefore(node, currentAtIdx ?? null)
-    }
+  if (removedCards.length > 0) {
+    cardExitController.animateRemovedCards(reviewListEl, removedCards)
   }
+
+  reconcileLiveDomOrder(desiredNodes)
 
   if (onCardInserted && insertedCards.length > 0) {
     for (const el of insertedCards) onCardInserted(el)
@@ -1101,20 +1286,51 @@ function syncCardListDom(
   }
 }
 
+function clearReplyFieldErrorInDom(cardId: string, ta: HTMLTextAreaElement): void {
+  if (!replyFieldErrors.has(cardId)) return
+  replyFieldErrors.delete(cardId)
+  ta.classList.remove('is-field-invalid')
+  ta.removeAttribute('aria-invalid')
+  ta.removeAttribute('aria-describedby')
+  const errEl = ta.closest('.reply-box')?.querySelector<HTMLElement>('.inline-field-error')
+  errEl?.remove()
+}
+
+function clearQuestionFieldErrorInDom(cardId: string): void {
+  if (!questionFieldErrors.has(cardId)) return
+  questionFieldErrors.delete(cardId)
+  const article = reviewListEl.querySelector<HTMLElement>(`article[data-card-id="${CSS.escape(cardId)}"]`)
+  if (!article) return
+  article.querySelectorAll<HTMLElement>('.is-field-invalid').forEach((el) => el.classList.remove('is-field-invalid'))
+  article.querySelectorAll<HTMLElement>('[aria-invalid="true"]').forEach((el) => {
+    el.removeAttribute('aria-invalid')
+    el.removeAttribute('aria-describedby')
+  })
+  article.querySelectorAll<HTMLElement>('[data-q-inline-err]').forEach((el) => el.remove())
+}
+
 function submitCardQuestionAnswers(cardId: string): void {
   const card = board?.cards.find((c) => c.id === cardId)
   if (!card?.itemQuestions?.length) return
   const payload = buildCardQuestionAnswerPayload(questionDrafts, cardId, card.itemQuestions)
   if (!payload.ok) {
-    pushToast(payload.message, { tone: 'warning', replaceId: 'item-answer-validate', ttlMs: 2600 })
     if (payload.reason === 'empty_other') {
       const evaluation = evaluateCardQuestions(questionDrafts, cardId, card.itemQuestions)
       const firstEmpty = evaluation.items.find((it) => it.isEmptyOther)
-      if (firstEmpty) focusOtherInput(cardId, firstEmpty.qIdx)
+      const targetQIdx = firstEmpty ? firstEmpty.qIdx : null
+      questionFieldErrors.set(cardId, { qIdx: targetQIdx, message: payload.message })
+      renderReviewView({ forceCardId: cardId })
+      if (targetQIdx !== null) focusOtherInput(cardId, targetQIdx)
+    } else {
+      questionFieldErrors.set(cardId, { qIdx: null, message: payload.message })
+      renderReviewView({ forceCardId: cardId })
+      const article = reviewListEl.querySelector<HTMLElement>(`article[data-card-id="${CSS.escape(cardId)}"]`)
+      article?.querySelector<HTMLButtonElement>('.option-choice')?.focus()
     }
     return
   }
 
+  questionFieldErrors.delete(cardId)
   void runCardAction(
     cardId,
     async () => {
@@ -1125,7 +1341,9 @@ function submitCardQuestionAnswers(cardId: string): void {
       })
       if (res.ok) {
         clearCardQuestionDrafts(questionDrafts, cardId)
+        questionFieldErrors.delete(cardId)
         replyDrafts.delete(cardId)
+        replyFieldErrors.delete(cardId)
         if (openReplyCardId === cardId) openReplyCardId = null
       }
       return res
@@ -1133,6 +1351,52 @@ function submitCardQuestionAnswers(cardId: string): void {
     undefined,
     { consumeReviewAction: isReviewConsumingAction('submit-item-selections') }
   )
+}
+
+function submitReplyComposer(cardId: string, mode: 'reply' | 'decision'): void {
+  const validation = validateReplyText(replyDrafts.get(cardId) || '', mode)
+  if (!validation.ok) {
+    replyFieldErrors.set(cardId, validation.message)
+    renderReviewView({ forceCardId: cardId })
+    const ta = reviewListEl.querySelector<HTMLTextAreaElement>(`[data-reply-input="${CSS.escape(cardId)}"]`)
+    ta?.focus()
+    return
+  }
+  replyFieldErrors.delete(cardId)
+  const text = validation.value
+  if (mode === 'decision') {
+    void runCardAction(
+      cardId,
+      async () => {
+        const res = await orca.plugin.request('item.answer', { id: cardId, answer: text })
+        if (res.ok) {
+          clearCardQuestionDrafts(questionDrafts, cardId)
+          questionFieldErrors.delete(cardId)
+          replyDrafts.delete(cardId)
+          replyFieldErrors.delete(cardId)
+          openReplyCardId = null
+        }
+        return res
+      },
+      undefined,
+      { consumeReviewAction: isReviewConsumingAction('submit-item-answer') }
+    )
+  } else {
+    void runCardAction(
+      cardId,
+      async () => {
+        const res = await orca.plugin.request('card.reply', { id: cardId, text })
+        if (res.ok) {
+          replyDrafts.delete(cardId)
+          replyFieldErrors.delete(cardId)
+          openReplyCardId = null
+        }
+        return res
+      },
+      undefined,
+      { consumeReviewAction: isReviewConsumingAction('submit-reply') }
+    )
+  }
 }
 
 // "其他" row: when selected the row itself becomes the (auto-growing) input — same row box, no nested input box.
@@ -1158,8 +1422,12 @@ function renderOtherOptionRow(
 
   if (view.mode === 'editing') {
     const toggleAria = isMulti ? t('question.otherToggleMultiAria') : t('question.otherToggleSingleAria')
+    const qErr = questionFieldErrors.get(cardId)
+    const isInvalid = Boolean(qErr && qErr.qIdx === qIdx)
+    const errId = buildFieldErrorId('q-other', `${cardId}-${qIdx}`)
+    const invalidAttrs = isInvalid ? ` aria-invalid="true" aria-describedby="${esc(errId)}"` : ''
     return `
-      <div class="option-choice option-choice-other is-selected is-editing${recClass}${multiClass}" data-other-row="${esc(cardId)}" data-q-idx="${qIdx}">
+      <div class="option-choice option-choice-other is-selected is-editing${isInvalid ? ' is-field-invalid' : ''}${recClass}${multiClass}" data-other-row="${esc(cardId)}" data-q-idx="${qIdx}">
         <button
           class="option-other-toggle"
           type="button"
@@ -1179,7 +1447,7 @@ function renderOtherOptionRow(
             data-q-idx="${qIdx}"
             placeholder="${esc(getOtherInputPlaceholder())}"
             title="${esc(t('question.otherInputTitle'))}"
-            aria-label="${esc(t('question.otherInputAria', { num: qIdx + 1 }))}"
+            aria-label="${esc(t('question.otherInputAria', { num: qIdx + 1 }))}"${invalidAttrs}
             ${busy ? 'disabled' : ''}
           >${esc(view.value)}</textarea>
           ${detailHtml}
@@ -1307,17 +1575,30 @@ function renderNeedsYouCard(card: ReviewCard, currentId: string | null): string 
                  ${multiBadge}
                </div>`
 
+        const qErr = questionFieldErrors.get(card.id)
+        const qInlineErrHtml =
+          qErr && qErr.qIdx === qIdx
+            ? `<div data-q-inline-err="1">${renderInlineFieldError(buildFieldErrorId('q-other', `${card.id}-${qIdx}`), qErr.message)}</div>`
+            : ''
+
         return `
           <div class="question-block">
             ${headHtml}
             ${optsHtml}
+            ${qInlineErrHtml}
           </div>`
       })
       .join('')
 
+    const cardLevelErr = questionFieldErrors.get(card.id)
+    const cardLevelErrHtml =
+      cardLevelErr && cardLevelErr.qIdx === null
+        ? `<div data-q-inline-err="1">${renderInlineFieldError(buildFieldErrorId('q-card', card.id), cardLevelErr.message)}</div>`
+        : ''
+
     const submitBar =
       evaluation.optionQuestionCount > 0
-        ? `<div class="multi-submit-row">
+        ? `${cardLevelErrHtml}<div class="multi-submit-row">
              <button
                class="btn btn-solid-success"
                style="width:100%;"
@@ -1391,8 +1672,9 @@ function renderReplyPreviewBlock(card: ReviewCard, compact: boolean): string {
   const detailEntry = detailCache.get(card.id)
   if (isExpanded) {
     const collapseBtn = renderInlineExpandButton(card.id, { expanded: true })
+    // Renders shimmer skeleton inside .preview-loading-row while card.detail is loading.
     const content = detailEntry?.loading
-      ? `<div class="preview-text preview-loading-row"><span>${esc(t('card.replyLoading'))}</span>${collapseBtn}</div>`
+      ? renderCardDetailSkeleton(collapseBtn)
       : `<div class="preview-full md-body">${appendInlineCollapseButton(renderSimpleMarkdown(detailEntry?.text || card.replyPreview), collapseBtn)}</div>`
     return `
       <div class="preview-box is-expanded">
@@ -1500,7 +1782,8 @@ function setCardQuoteFeedback(cardId: string, state: 'inserted' | 'copied'): voi
 }
 
 async function handleQuoteCard(id: string): Promise<void> {
-  if (quotingCardIds.has(id)) return
+  const lockKey = `quote:${id}`
+  if (quotingCardIds.has(id) || !submitGuard.tryAcquire(lockKey)) return
   const prev = quoteFeedback.get(id)
   if (prev) {
     window.clearTimeout(prev.timer)
@@ -1550,6 +1833,8 @@ async function handleQuoteCard(id: string): Promise<void> {
       ttlMs: 3200,
       replaceId: 'card-quote-fallback'
     })
+  } finally {
+    submitGuard.release(lockKey)
   }
 }
 
@@ -2047,13 +2332,20 @@ function refreshLiveWorkingDurations(): void {
 }
 
 function renderReviewView(opts?: { forceCardId?: string }): void {
+  const nextExitCtx = captureExitContext()
+  const allowExitAnimation = shouldAnimateCardExit(lastExitContext, nextExitCtx)
+  lastExitContext = nextExitCtx
+  if (!allowExitAnimation) {
+    cardExitController.cancelAll()
+  }
+
   if (!board) {
     deactivateVirtualList()
     lastReviewSubbarHtml = ''
     lastListSubbarHtml = ''
     lastListTailHtml = ''
     lastStaticListHtml = ''
-    reviewListEl.innerHTML = `<div class="empty-state"><div class="empty-title">${esc(t('panel.review.syncing'))}</div></div>`
+    reviewListEl.innerHTML = renderReviewListSkeleton(3, { compact: getDensity() === 'compact' })
     return
   }
 
@@ -2094,10 +2386,7 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
         <div class="empty-title">${info.title}</div>
         <div class="empty-desc">${info.desc}</div>
       </div>`
-    if (lastStaticListHtml !== emptyHtml) {
-      lastStaticListHtml = emptyHtml
-      reviewListEl.innerHTML = emptyHtml
-    }
+    transitionReviewListToEmpty(emptyHtml, allowExitAnimation)
     return
   }
 
@@ -2116,7 +2405,7 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
             : ''
         }
       </div>`
-    syncReviewListDom(subbar, bucketCards, currentId, opts?.forceCardId ?? null)
+    syncReviewListDom(subbar, bucketCards, currentId, opts?.forceCardId ?? null, allowExitAnimation)
     if (pendingRestoreScrollTop !== null) {
       reviewListEl.scrollTop = pendingRestoreScrollTop
       pendingRestoreScrollTop = null
@@ -2161,7 +2450,8 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
           if (beamEl) {
             syncWorkingBeamPhase(beamEl, nowPerf)
           }
-        }
+        },
+        { allowExitAnimation }
       )
     } else {
       const flatById = new Map(summary.flatItems.map((item) => [item.card.id, item]))
@@ -2178,7 +2468,8 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
           if (beamEl) {
             syncWorkingBeamPhase(beamEl, nowPerf)
           }
-        }
+        },
+        { allowExitAnimation }
       )
     }
     refreshLiveWorkingDurations()
@@ -2200,7 +2491,8 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
         estimatedItemHeight: compact ? 96 : 164,
         listKey: 'snoozed',
         renderFingerprint: buildCardListFingerprint('snoozed', subbar, bucketCards, currentId),
-        force: Boolean(opts?.forceCardId)
+        force: Boolean(opts?.forceCardId),
+        allowExitAnimation
       }
     )
     return
@@ -2247,7 +2539,8 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
         gap: 6,
         listKey: 'done:archived',
         renderFingerprint: buildCardListFingerprint('done:archived', subbar, filteredArchived, currentId),
-        force: Boolean(opts?.forceCardId)
+        force: Boolean(opts?.forceCardId),
+        allowExitAnimation
       }
     )
     return
@@ -2266,16 +2559,11 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
       archivedCount > 0
         ? t('panel.review.empty.doneWithArchivedDesc', { count: archivedCount })
         : t('panel.review.empty.done.desc')
-    const doneEmptyHtml =
-      subbar +
-      `<div class="empty-state">
+    const emptyBodyHtml = `<div class="empty-state">
         <div class="empty-title">${esc(t('panel.review.empty.done.title'))}</div>
         <div class="empty-desc">${esc(desc)}</div>
       </div>`
-    if (lastStaticListHtml !== doneEmptyHtml) {
-      lastStaticListHtml = doneEmptyHtml
-      reviewListEl.innerHTML = doneEmptyHtml
-    }
+    transitionReviewListToEmpty(emptyBodyHtml, allowExitAnimation, subbar)
     return
   }
   const compact = getDensity() === 'compact'
@@ -2290,7 +2578,8 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
       estimatedItemHeight: compact ? 96 : 168,
       listKey: 'done',
       renderFingerprint: buildCardListFingerprint('done', subbar, bucketCards, currentId),
-      force: Boolean(opts?.forceCardId)
+      force: Boolean(opts?.forceCardId),
+      allowExitAnimation
     }
   )
 }
@@ -2312,7 +2601,7 @@ function renderWorklogView(): void {
   })
 
   if (!worklog) {
-    worklogListEl.innerHTML = `<div class="empty-state"><div class="empty-title">${esc(t('panel.worklog.loading'))}</div></div>`
+    worklogListEl.innerHTML = renderWorklogListSkeleton(3)
     return
   }
 
@@ -2434,10 +2723,16 @@ function renderTodoCardMini(item: TodoItem, snap: TodoSnapshot): string {
     agent: item.linkedAgent || agentList[0] || 'antigravity'
   }
 
+  const dispatchErr = todoDispatchErrors.get(item.id) || ''
+  const dispatchErrId = buildFieldErrorId('todo-ws', item.id)
+  const dispatchInvalidAttrs = dispatchErr
+    ? ` aria-invalid="true" aria-describedby="${esc(dispatchErrId)}"`
+    : ''
+
   const dispatchHtml = showDispatch
     ? `
       <div class="dispatch-inline">
-        <select class="select-input" style="width:100%;flex:none;" data-dispatch-ws="${esc(item.id)}">
+        <select class="select-input${dispatchErr ? ' is-field-invalid' : ''}" style="width:100%;flex:none;" data-dispatch-ws="${esc(item.id)}"${dispatchInvalidAttrs}>
           ${
             wsList.length === 0
               ? `<option value="">${esc(t('panel.todo.noWorkspaces'))}</option>`
@@ -2449,6 +2744,7 @@ function renderTodoCardMini(item: TodoItem, snap: TodoSnapshot): string {
                   .join('')
           }
         </select>
+        ${renderInlineFieldError(dispatchErrId, dispatchErr)}
         <div class="btn-row">
           <select class="select-input" style="flex:1;" data-dispatch-agent="${esc(item.id)}">
             ${agentList
@@ -2458,7 +2754,7 @@ function renderTodoCardMini(item: TodoItem, snap: TodoSnapshot): string {
               )
               .join('')}
           </select>
-          <button class="btn btn-xs btn-solid-accent" type="button" data-action="todo-dispatch-run" data-id="${esc(item.id)}" ${busy ? 'disabled' : ''}>
+          <button class="btn btn-xs btn-solid-accent todo-dispatch-btn" type="button" data-action="todo-dispatch-run" data-id="${esc(item.id)}" ${busy ? 'disabled' : ''}>
             ${esc(busy ? t('panel.todo.dispatching') : t('panel.todo.dispatchNow'))}
           </button>
         </div>
@@ -2508,7 +2804,7 @@ function renderTodoCardMini(item: TodoItem, snap: TodoSnapshot): string {
 
 function renderTodoView(): void {
   if (!todos) {
-    todoListEl.innerHTML = `<div class="empty-state"><div class="empty-title">${esc(t('panel.todo.loading'))}</div></div>`
+    todoListEl.innerHTML = renderTodoListSkeleton(3)
     return
   }
 
@@ -2547,18 +2843,20 @@ function renderActiveMode(): void {
 
 // --- RPC Operations ---
 async function openHub(preferredView: 'worklog' | 'summary' | 'todos', summaryRange?: string): Promise<void> {
-  try {
-    await orca.storage.set(HUB_VIEW_PREF_KEY, preferredView)
-    if (summaryRange) {
-      await orca.storage.set('hub-preferred-summary-range-v1', summaryRange)
+  await submitGuard.run('hub:open', async () => {
+    try {
+      await orca.storage.set(HUB_VIEW_PREF_KEY, preferredView)
+      if (summaryRange) {
+        await orca.storage.set('hub-preferred-summary-range-v1', summaryRange)
+      }
+    } catch {
+      // Non-fatal.
     }
-  } catch {
-    // Non-fatal.
-  }
-  const res = await orca.plugin.request('hub.open', { view: preferredView })
-  if (!res.ok) {
-    pushToast(res.message || t('toast.openHubFailed'), { tone: 'danger' })
-  }
+    const res = await orca.plugin.request('hub.open', { view: preferredView })
+    if (!res.ok) {
+      pushToast(res.message || t('toast.openHubFailed'), { tone: 'danger' })
+    }
+  })
 }
 
 function clearOptimisticFocus(): void {
@@ -2613,7 +2911,7 @@ async function openCardFromPanel(
     const res = await requestFn()
     if (seq !== openCardRequestSeq) return
     if (res.snapshot) {
-      board = res.snapshot
+      setBaseBoard(res.snapshot)
       syncOptimisticFocusFromSnapshot(res.snapshot)
     }
     if (!res.ok) {
@@ -2663,68 +2961,140 @@ async function runCardAction(
   successToast?: string,
   _options?: { consumeReviewAction?: boolean }
 ): Promise<void> {
-  if (busyIds.has(cardId)) return
-  busyIds.add(cardId)
-  renderReviewView({ forceCardId: cardId })
-  try {
-    const res = await fn()
-    if (res.snapshot) board = res.snapshot
-    if (!res.ok) {
-      pushToast(res.message || t('common.operationFailed'), { tone: 'danger' })
-    } else if (res.locateFallback) {
-      const fb = res.locateFallback
-      const copyText = fb.copyText?.trim() || ''
-      pushToast(fb.message, {
-        tone: 'warning',
-        ttlMs: 12000,
-        replaceId: 'turn-locate-fallback',
-        ...(copyText
-          ? {
-              actionLabel: t('toast.copyKeyword'),
-              onAction: () => {
-                void copyTextToClipboard(copyText).then((copied) => {
-                  pushToast(copied ? t('toast.copiedKeyword') : t('toast.copyKeywordFailed'), {
-                    tone: copied ? 'success' : 'warning',
-                    ttlMs: 2200,
-                    replaceId: 'turn-locate-copy'
-                  })
-                })
-              }
-            }
-          : {})
-      })
-    } else if (successToast || res.message) {
-      pushToast(successToast || res.message || t('common.done'), { tone: 'success' })
-    }
-  } catch (err) {
-    pushToast((err as Error).message || t('common.requestFailed'), { tone: 'danger' })
-  } finally {
-    busyIds.delete(cardId)
+  await submitGuard.run(`card-action:${cardId}`, async () => {
+    if (busyIds.has(cardId)) return
+    busyIds.add(cardId)
     renderReviewView({ forceCardId: cardId })
-  }
+    try {
+      const res = await fn()
+      if (res.snapshot) setBaseBoard(res.snapshot)
+      if (!res.ok) {
+        pushToast(res.message || t('common.operationFailed'), { tone: 'danger' })
+      } else if (res.locateFallback) {
+        const fb = res.locateFallback
+        const copyText = fb.copyText?.trim() || ''
+        pushToast(fb.message, {
+          tone: 'warning',
+          ttlMs: 12000,
+          replaceId: 'turn-locate-fallback',
+          ...(copyText
+            ? {
+                actionLabel: t('toast.copyKeyword'),
+                onAction: () => {
+                  void copyTextToClipboard(copyText).then((copied) => {
+                    pushToast(copied ? t('toast.copiedKeyword') : t('toast.copyKeywordFailed'), {
+                      tone: copied ? 'success' : 'warning',
+                      ttlMs: 2200,
+                      replaceId: 'turn-locate-copy'
+                    })
+                  })
+                }
+              }
+            : {})
+        })
+      } else if (successToast || res.message) {
+        pushToast(successToast || res.message || t('common.done'), { tone: 'success' })
+      }
+    } catch (err) {
+      pushToast((err as Error).message || t('common.requestFailed'), { tone: 'danger' })
+    } finally {
+      busyIds.delete(cardId)
+      renderReviewView({ forceCardId: cardId })
+    }
+  })
+}
+
+/**
+ * 0ms Optimistic UI runner for lightweight reversible board state transitions
+ * (complete / reopen / snooze / unsnooze / archive / unarchive).
+ * Immediately projects the local snapshot without blocking neighboring clicks,
+ * stays quiet on normal success (no redundant bottom toast), and surgically rolls back + alerts on RPC failure.
+ */
+async function runOptimisticBoardAction(
+  cardId: string,
+  mutation: OptimisticBoardMutation,
+  fn: () => Promise<{ ok: boolean; message?: string; snapshot?: BoardSnapshot }>,
+  fallbackError = t('common.operationFailed')
+): Promise<void> {
+  await submitGuard.run(`card-opt:${mutation.type}:${cardId}`, async () => {
+    const opId = boardOverlay.add(mutation)
+    reprojectBoard()
+    renderReviewView()
+    try {
+      const res = await fn()
+      boardOverlay.remove(opId)
+      if (res.snapshot) {
+        setBaseBoard(res.snapshot)
+      } else {
+        reprojectBoard()
+      }
+      if (!res.ok) {
+        pushToast(res.message || fallbackError, { tone: 'danger' })
+      }
+      renderReviewView()
+    } catch (err) {
+      boardOverlay.remove(opId)
+      reprojectBoard()
+      renderReviewView()
+      pushToast((err as Error).message || t('common.requestFailed'), { tone: 'danger' })
+    }
+  })
+}
+
+async function runOptimisticTodoAction(
+  id: string,
+  mutation: OptimisticTodoMutation,
+  fn: () => Promise<{ ok: boolean; message?: string; snapshot?: TodoSnapshot }>,
+  fallbackError = t('common.operationFailed')
+): Promise<void> {
+  await submitGuard.run(`todo-opt:${mutation.type}:${id}`, async () => {
+    const opId = todoOverlay.add(mutation)
+    reprojectTodos()
+    renderTodoView()
+    try {
+      const res = await fn()
+      todoOverlay.remove(opId)
+      if (res.snapshot) {
+        setBaseTodos(res.snapshot)
+      } else {
+        reprojectTodos()
+      }
+      if (!res.ok) {
+        pushToast(res.message || fallbackError, { tone: 'danger' })
+      }
+      renderTodoView()
+    } catch (err) {
+      todoOverlay.remove(opId)
+      reprojectTodos()
+      renderTodoView()
+      pushToast((err as Error).message || t('common.requestFailed'), { tone: 'danger' })
+    }
+  })
 }
 
 async function handleResumeCard(cardId: string): Promise<void> {
-  if (busyIds.has(cardId) || resumingIds.has(cardId)) return
-  busyIds.add(cardId)
-  resumingIds.add(cardId)
-  renderReviewView()
-  try {
-    const res = await orca.plugin.request('card.resume', { id: cardId })
-    if (res.snapshot) board = res.snapshot
-    if (!res.ok) {
-      pushToast(res.message || t('toast.resumeFailed'), { tone: 'danger' })
-    } else {
-      if (openReplyCardId === cardId) openReplyCardId = null
-      pushToast(res.message || t('toast.resumeSent'), { tone: 'success' })
-    }
-  } catch (err) {
-    pushToast((err as Error).message || t('common.requestFailed'), { tone: 'danger' })
-  } finally {
-    busyIds.delete(cardId)
-    resumingIds.delete(cardId)
+  await submitGuard.run(`resume:${cardId}`, async () => {
+    if (busyIds.has(cardId) || resumingIds.has(cardId)) return
+    busyIds.add(cardId)
+    resumingIds.add(cardId)
     renderReviewView()
-  }
+    try {
+      const res = await orca.plugin.request('card.resume', { id: cardId })
+      if (res.snapshot) setBaseBoard(res.snapshot)
+      if (!res.ok) {
+        pushToast(res.message || t('toast.resumeFailed'), { tone: 'danger' })
+      } else {
+        if (openReplyCardId === cardId) openReplyCardId = null
+        pushToast(res.message || t('toast.resumeSent'), { tone: 'success' })
+      }
+    } catch (err) {
+      pushToast((err as Error).message || t('common.requestFailed'), { tone: 'danger' })
+    } finally {
+      busyIds.delete(cardId)
+      resumingIds.delete(cardId)
+      renderReviewView()
+    }
+  })
 }
 
 const SWITCHER_SLIDER_PAD_PX = 12
@@ -2755,6 +3125,7 @@ function applySwitcherSliderPointer(sliderEl: HTMLElement, clientX: number): voi
 function closeSwitcher(): void {
   if (!switcher) return
   const id = switcher.cardId
+  latestRequests.invalidate(`switcher:${id}`)
   switcher = null
   renderReviewView({ forceCardId: id })
 }
@@ -2767,17 +3138,19 @@ async function toggleSwitcher(cardId: string): Promise<void> {
   }
   if (busyIds.has(cardId) || resumingIds.has(cardId)) return
   const prevId = switcher?.cardId
+  if (prevId) latestRequests.invalidate(`switcher:${prevId}`)
   if (openReplyCardId === cardId) openReplyCardId = null
   switcher = createSwitcherState(cardId)
   renderReviewView({ forceCardId: cardId })
   if (prevId) renderReviewView({ forceCardId: prevId })
+  const req = latestRequests.next(`switcher:${cardId}`)
   let opened: SwitcherState
   try {
     const res = await orca.plugin.request('card.resumeOptions', { id: cardId })
-    if (!switcher || switcher.cardId !== cardId) return
+    if (!req.isCurrent() || !switcher || switcher.cardId !== cardId) return
     opened = applySwitcherOptions(switcher, res)
   } catch (err) {
-    if (!switcher || switcher.cardId !== cardId) return
+    if (!req.isCurrent() || !switcher || switcher.cardId !== cardId) return
     opened = { ...switcher, phase: 'ready', error: (err as Error).message || t('resume.loadFailed') }
   }
   switcher = opened
@@ -2790,78 +3163,56 @@ function updateSwitcher(next: SwitcherState): void {
 }
 
 async function confirmSwitcher(cardId: string): Promise<void> {
-  const state = switcher
-  if (!state || state.cardId !== cardId || !canConfirmSwitcher(state)) return
-  const card = board?.cards.find((c) => c.id === cardId)
-  const reviewIndex = getFilteredCards()
-    .filter((c) => c.bucket === 'review')
-    .findIndex((c) => c.id === cardId)
-  switcher = { ...state, phase: 'submitting', error: null }
-  busyIds.add(cardId)
-  renderReviewView({ forceCardId: cardId })
-  try {
-    const res = await orca.plugin.request('card.resumeWith', { id: cardId, ...switcherDraftToRequest(state) })
-    if (res.snapshot) board = res.snapshot
-    if (res.ok) {
-      switcher = null
-      const message = res.message || t('resume.switchedDefault')
-      if (card && reviewIndex >= 0 && activeTab === 'review') {
-        switchSuccess.set(cardId, { message, at: Date.now(), card, index: reviewIndex })
-        window.setTimeout(() => {
-          pruneExpiredSuccess(switchSuccess, Date.now())
-          renderReviewView()
-        }, SUCCESS_STRIP_TTL_MS + 50)
-      }
-      pushToast(message, { tone: 'success', ttlMs: 5000 })
-    } else {
-      switcher = { ...(switcher ?? state), phase: 'ready', error: res.message || t('resume.switchFailedRetry') }
-    }
-  } catch (err) {
-    switcher = { ...(switcher ?? state), phase: 'ready', error: (err as Error).message || t('common.requestFailed') }
-  } finally {
-    busyIds.delete(cardId)
+  await submitGuard.run(`resume-with:${cardId}`, async () => {
+    const state = switcher
+    if (!state || state.cardId !== cardId || !canConfirmSwitcher(state)) return
+    const card = board?.cards.find((c) => c.id === cardId)
+    const reviewIndex = getFilteredCards()
+      .filter((c) => c.bucket === 'review')
+      .findIndex((c) => c.id === cardId)
+    switcher = { ...state, phase: 'submitting', error: null }
+    busyIds.add(cardId)
     renderReviewView({ forceCardId: cardId })
-  }
+    try {
+      const res = await orca.plugin.request('card.resumeWith', { id: cardId, ...switcherDraftToRequest(state) })
+      if (res.snapshot) setBaseBoard(res.snapshot)
+      if (res.ok) {
+        switcher = null
+        const message = res.message || t('resume.switchedDefault')
+        if (card && reviewIndex >= 0 && activeTab === 'review') {
+          switchSuccess.set(cardId, { message, at: Date.now(), card, index: reviewIndex })
+          window.setTimeout(() => {
+            pruneExpiredSuccess(switchSuccess, Date.now())
+            renderReviewView()
+          }, SUCCESS_STRIP_TTL_MS + 50)
+        }
+        pushToast(message, { tone: 'success', ttlMs: 5000 })
+      } else {
+        switcher = { ...(switcher ?? state), phase: 'ready', error: res.message || t('resume.switchFailedRetry') }
+      }
+    } catch (err) {
+      switcher = { ...(switcher ?? state), phase: 'ready', error: (err as Error).message || t('common.requestFailed') }
+    } finally {
+      busyIds.delete(cardId)
+      renderReviewView({ forceCardId: cardId })
+    }
+  })
 }
 
 async function handleArchiveCard(cardId: string): Promise<void> {
-  if (busyIds.has(cardId)) return
-  busyIds.add(cardId)
-  renderReviewView()
-  try {
-    const res = await orca.plugin.request('card.archive', { id: cardId })
-    if (res.snapshot) board = res.snapshot
-    if (!res.ok) {
-      pushToast(res.message || t('toast.archiveFailed'), { tone: 'danger' })
-      return
-    }
-    pushToast(t('toast.archived'), {
-      tone: 'neutral',
-      ttlMs: 8000,
-      replaceId: 'undo-archive',
-      actionLabel: t('common.undo'),
-      onAction: async () => {
-        dismissToast('undo-archive')
-        const undoRes = await orca.plugin.request('card.unarchive', { id: cardId })
-        if (undoRes.snapshot) board = undoRes.snapshot
-        renderReviewView()
-        pushToast(undoRes.ok ? t('toast.unarchived') : undoRes.message || t('toast.unarchiveFailed'), {
-          tone: undoRes.ok ? 'success' : 'danger',
-          ttlMs: 2400
-        })
-      }
-    })
-  } catch (err) {
-    pushToast((err as Error).message || t('common.requestFailed'), { tone: 'danger' })
-  } finally {
-    busyIds.delete(cardId)
-    renderReviewView()
-  }
+  await runOptimisticBoardAction(
+    cardId,
+    { type: 'archive', cardId, at: Date.now() },
+    () => orca.plugin.request('card.archive', { id: cardId }),
+    t('toast.archiveFailed')
+  )
 }
 
 async function toggleDetail(cardId: string): Promise<void> {
+  const detailChannel = `card.detail:${cardId}`
   if (expandedDetailIds.has(cardId)) {
     expandedDetailIds.delete(cardId)
+    latestRequests.invalidate(detailChannel)
     renderReviewView({ forceCardId: cardId })
     return
   }
@@ -2882,8 +3233,10 @@ async function toggleDetail(cardId: string): Promise<void> {
   })
   detailCacheVersion += 1
   renderReviewView({ forceCardId: cardId })
+  const req = latestRequests.next(detailChannel)
   try {
     const res = await orca.plugin.request('card.detail', { id: cardId })
+    if (!req.isCurrent() || !expandedDetailIds.has(cardId)) return
     const nextText = res.ok && res.text ? res.text : card?.replyPreview || ''
     const nextPrompt = (res.ok && res.prompt ? res.prompt : undefined) || fallbackPrompt
     detailCache.set(cardId, {
@@ -2893,6 +3246,7 @@ async function toggleDetail(cardId: string): Promise<void> {
     })
     detailCacheVersion += 1
   } catch {
+    if (!req.isCurrent() || !expandedDetailIds.has(cardId)) return
     detailCache.set(cardId, {
       hash,
       text: card?.replyPreview || '',
@@ -2910,55 +3264,53 @@ async function handleClearNonBlocking(): Promise<void> {
     .map((c) => c.id)
   if (clearable.length === 0) return
 
-  const res = await orca.plugin.request('board.clearNonBlocking', { sessionIds: clearable })
-  if (res.snapshot) board = res.snapshot
-  renderReviewView()
-
-  if (!res.ok) {
-    pushToast(res.message || t('toast.clearFailed'), { tone: 'danger' })
-    return
-  }
-
-  const batchId = res.batchId
-  const cleared = res.clearedCount ?? clearable.length
-  const skipped = res.skippedDecisionCount ?? 0
-  const msg =
-    skipped > 0
-      ? t('toast.clearedWithSkipped', { cleared, skipped })
-      : t('toast.clearedCount', { cleared })
-  pushToast(msg, {
-    tone: 'warning',
-    ttlMs: 60_000,
-    replaceId: 'undo-clear',
-    actionLabel: batchId ? t('common.undo') : undefined,
-    onAction: batchId
-      ? async () => {
-          dismissToast('undo-clear')
-          const undoRes = await orca.plugin.request('board.undoClear', { batchId })
-          if (undoRes.snapshot) board = undoRes.snapshot
-          renderReviewView()
-          pushToast(undoRes.ok ? t('toast.undoClearOk') : undoRes.message || t('toast.unarchiveFailed'), {
-            tone: undoRes.ok ? 'success' : 'danger'
-          })
-        }
-      : undefined
+  await submitGuard.run('board:clearNonBlocking', async () => {
+    const opId = boardOverlay.add({ type: 'clearNonBlocking', cardIds: clearable, at: Date.now() })
+    reprojectBoard()
+    renderReviewView()
+    try {
+      const res = await orca.plugin.request('board.clearNonBlocking', { sessionIds: clearable })
+      boardOverlay.remove(opId)
+      if (res.snapshot) {
+        setBaseBoard(res.snapshot)
+      } else {
+        reprojectBoard()
+      }
+      renderReviewView()
+      if (!res.ok) {
+        pushToast(res.message || t('toast.clearFailed'), { tone: 'danger' })
+      }
+    } catch (err) {
+      boardOverlay.remove(opId)
+      reprojectBoard()
+      renderReviewView()
+      pushToast((err as Error).message || t('toast.clearFailed'), { tone: 'danger' })
+    }
   })
 }
 
 async function loadWorklog(refresh = false): Promise<void> {
+  const req = latestRequests.next('worklog.load')
   try {
-    worklog = await orca.plugin.request('worklog.get', { days: 14, refresh })
+    const snap = await orca.plugin.request('worklog.get', { days: 14, refresh })
+    if (!req.isCurrent()) return
+    worklog = snap
     if (activeMode === 'worklog') renderWorklogView()
   } catch (err) {
+    if (!req.isCurrent()) return
     pushToast(t('toast.loadWorklogFailed', { error: (err as Error).message }), { tone: 'danger' })
   }
 }
 
 async function loadTodos(refresh = false): Promise<void> {
+  const req = latestRequests.next('todos.load')
   try {
-    todos = await orca.plugin.request('todo.get', { refresh })
+    const snap = await orca.plugin.request('todo.get', { refresh })
+    if (!req.isCurrent()) return
+    setBaseTodos(snap)
     if (activeMode === 'todos') renderTodoView()
   } catch (err) {
+    if (!req.isCurrent()) return
     pushToast(t('toast.loadTodosFailed', { error: (err as Error).message }), { tone: 'danger' })
   }
 }
@@ -2976,6 +3328,8 @@ document.querySelectorAll<HTMLButtonElement>('.mode-btn').forEach((btn) => {
     if (next === 'review') {
       pendingRestoreScrollTop = tabScrollMemory.get(getCurrentReviewScrollKey())
     }
+    cardExitController.cancelAll()
+    lastExitContext = captureExitContext()
     renderActiveMode()
     if (next === 'worklog' && !worklog) void loadWorklog(false)
     if (next === 'todos' && !todos) void loadTodos(false)
@@ -2999,30 +3353,44 @@ openHubBtn.addEventListener('click', () => {
 })
 
 refreshBtn.addEventListener('click', async () => {
-  refreshBtn.disabled = true
-  try {
-    if (activeMode === 'review') {
-      board = await orca.plugin.request('board.get', { refresh: true, track: 'slow' })
-      renderReviewView()
-    } else if (activeMode === 'worklog') {
-      await loadWorklog(true)
-    } else {
-      await loadTodos(true)
+  await submitGuard.run('panel:refresh', async () => {
+    refreshBtn.disabled = true
+    try {
+      if (activeMode === 'review') {
+        const req = latestRequests.next('board.refresh')
+        const snap = await orca.plugin.request('board.get', { refresh: true, track: 'slow' })
+        if (!req.isCurrent()) return
+        setBaseBoard(snap)
+        renderReviewView()
+      } else if (activeMode === 'worklog') {
+        await loadWorklog(true)
+      } else {
+        await loadTodos(true)
+      }
+      pushToast(t('common.refreshed'), { tone: 'success', ttlMs: 1800, replaceId: 'refresh' })
+    } catch (err) {
+      pushToast((err as Error).message || t('common.refreshFailed'), { tone: 'danger' })
+    } finally {
+      refreshBtn.disabled = false
     }
-    pushToast(t('common.refreshed'), { tone: 'success', ttlMs: 1800, replaceId: 'refresh' })
-  } catch (err) {
-    pushToast((err as Error).message || t('common.refreshFailed'), { tone: 'danger' })
-  } finally {
-    refreshBtn.disabled = false
-  }
+  })
 })
 
-searchInput.addEventListener('input', () => {
-  searchQuery = searchInput.value
+const applyReviewSearchQuery = (nextQuery: string): void => {
+  if (searchQuery === nextQuery) return
+  searchQuery = nextQuery
   filterCollapsedWorkingParentIds.clear()
   tabScrollMemory.reset(getCurrentReviewScrollKey())
   pendingRestoreScrollTop = 0
   renderReviewView()
+}
+
+searchInput.addEventListener('input', () => {
+  searchDebouncer.schedule(searchInput.value, applyReviewSearchQuery)
+})
+
+searchInput.addEventListener('search', () => {
+  searchDebouncer.schedule(searchInput.value, applyReviewSearchQuery)
 })
 
 workspaceSelect.addEventListener('change', () => {
@@ -3081,31 +3449,42 @@ document.getElementById('wl-range-pills')?.addEventListener('click', async (ev) 
 })
 
 // Todo quick create
+todoQuickInput.addEventListener('input', () => {
+  setTodoQuickError(null)
+})
+
 todoQuickForm.addEventListener('submit', async (ev) => {
   ev.preventDefault()
-  const title = todoQuickInput.value.trim()
-  if (!title) return
-  todoQuickInput.disabled = true
-  try {
-    const focusedWs = todos?.workspaces.find((w) => w.name === board?.focusedWorkspace)
-    const res = await orca.plugin.request('todo.create', {
-      title,
-      workspaceId: focusedWs?.id ?? null,
-      workspaceName: focusedWs?.name ?? null,
-      project: focusedWs?.project ?? null
-    })
-    if (res.snapshot) todos = res.snapshot
-    if (res.ok) {
-      todoQuickInput.value = ''
-      pushToast(t('toast.todoCreated'), { tone: 'success', ttlMs: 2000 })
-    } else {
-      pushToast(res.message || t('toast.createFailed'), { tone: 'danger' })
-    }
-  } finally {
-    todoQuickInput.disabled = false
+  const validation = validateTodoTitle(todoQuickInput.value)
+  if (!validation.ok) {
+    setTodoQuickError(validation.message)
     todoQuickInput.focus()
-    renderTodoView()
+    return
   }
+  setTodoQuickError(null)
+  const title = validation.value
+  await submitGuard.run('todo:quick-create', async () => {
+    todoQuickInput.disabled = true
+    try {
+      const focusedWs = todos?.workspaces.find((w) => w.name === board?.focusedWorkspace)
+      const res = await orca.plugin.request('todo.create', {
+        title,
+        workspaceId: focusedWs?.id ?? null,
+        workspaceName: focusedWs?.name ?? null,
+        project: focusedWs?.project ?? null
+      })
+      if (res.snapshot) setBaseTodos(res.snapshot)
+      if (res.ok) {
+        todoQuickInput.value = ''
+      } else {
+        pushToast(res.message || t('toast.createFailed'), { tone: 'danger' })
+      }
+    } finally {
+      todoQuickInput.disabled = false
+      todoQuickInput.focus()
+      renderTodoView()
+    }
+  })
 })
 
 // Toast actions
@@ -3140,6 +3519,7 @@ reviewListEl.addEventListener('compositionend', (ev) => {
     const q = Number.isInteger(qIdx) ? card?.itemQuestions?.[qIdx] : undefined
     if (card && q) {
       updateOtherText(questionDrafts, cardId, q, qIdx, otherTa.value)
+      clearQuestionFieldErrorInDom(cardId)
       autoResizeTextarea(otherTa)
       syncCardQuestionValidationDom(cardId, card)
     }
@@ -3179,6 +3559,7 @@ reviewListEl.addEventListener('input', (ev) => {
     const q = Number.isInteger(qIdx) ? card?.itemQuestions?.[qIdx] : undefined
     if (card && q) {
       updateOtherText(questionDrafts, cardId, q, qIdx, otherTa.value)
+      clearQuestionFieldErrorInDom(cardId)
       autoResizeTextarea(otherTa)
       syncCardQuestionValidationDom(cardId, card)
     }
@@ -3187,6 +3568,7 @@ reviewListEl.addEventListener('input', (ev) => {
   const ta = (ev.target as HTMLElement).closest<HTMLTextAreaElement>('[data-reply-input]')
   if (ta?.dataset.replyInput) {
     replyDrafts.set(ta.dataset.replyInput, ta.value)
+    clearReplyFieldErrorInDom(ta.dataset.replyInput, ta)
   }
 })
 
@@ -3251,38 +3633,7 @@ reviewListEl.addEventListener('keydown', (ev) => {
   if (!id) return
   ev.preventDefault()
   const card = board?.cards.find((c) => c.id === id)
-  const text = (replyDrafts.get(id) || '').trim()
-  if (!text) return
-  if (card?.kind === 'item') {
-    void runCardAction(
-      id,
-      async () => {
-        const res = await orca.plugin.request('item.answer', { id, answer: text })
-        if (res.ok) {
-          clearCardQuestionDrafts(questionDrafts, id)
-          replyDrafts.delete(id)
-          openReplyCardId = null
-        }
-        return res
-      },
-      undefined,
-      { consumeReviewAction: isReviewConsumingAction('submit-item-answer') }
-    )
-  } else {
-    void runCardAction(
-      id,
-      async () => {
-        const res = await orca.plugin.request('card.reply', { id, text })
-        if (res.ok) {
-          replyDrafts.delete(id)
-          openReplyCardId = null
-        }
-        return res
-      },
-      undefined,
-      { consumeReviewAction: isReviewConsumingAction('submit-reply') }
-    )
-  }
+  submitReplyComposer(id, card?.kind === 'item' ? 'decision' : 'reply')
 })
 
 reviewListEl.addEventListener('pointerdown', (ev) => {
@@ -3449,23 +3800,40 @@ reviewListEl.addEventListener('click', (ev) => {
     return
   }
   if (action === 'complete') {
-    void runCardAction(id, () => orca.plugin.request('card.complete', { id }), undefined, {
-      consumeReviewAction: isReviewConsumingAction(action)
-    })
+    void runOptimisticBoardAction(
+      id,
+      { type: 'complete', cardId: id, at: Date.now() },
+      () => orca.plugin.request('card.complete', { id })
+    )
   } else if (action === 'resume') {
     void handleResumeCard(id)
   } else if (action === 'snooze') {
-    void runCardAction(id, () => orca.plugin.request('card.snooze', { id }), undefined, {
-      consumeReviewAction: isReviewConsumingAction(action)
-    })
+    void runOptimisticBoardAction(
+      id,
+      { type: 'snooze', cardId: id, at: Date.now() },
+      () => orca.plugin.request('card.snooze', { id })
+    )
   } else if (action === 'unsnooze') {
-    void runCardAction(id, () => orca.plugin.request('card.unsnooze', { id }))
+    void runOptimisticBoardAction(
+      id,
+      { type: 'unsnooze', cardId: id, at: Date.now() },
+      () => orca.plugin.request('card.unsnooze', { id })
+    )
   } else if (action === 'reopen') {
-    void runCardAction(id, () => orca.plugin.request('card.reopen', { id }))
+    void runOptimisticBoardAction(
+      id,
+      { type: 'reopen', cardId: id, at: Date.now() },
+      () => orca.plugin.request('card.reopen', { id })
+    )
   } else if (action === 'archive') {
     void handleArchiveCard(id)
   } else if (action === 'unarchive') {
-    void runCardAction(id, () => orca.plugin.request('card.unarchive', { id }), t('toast.restoredToDone'))
+    void runOptimisticBoardAction(
+      id,
+      { type: 'unarchive', cardId: id, at: Date.now() },
+      () => orca.plugin.request('card.unarchive', { id }),
+      t('toast.unarchiveFailed')
+    )
   } else if (action === 'open') {
     ev.stopPropagation()
     if (
@@ -3485,31 +3853,16 @@ reviewListEl.addEventListener('click', (ev) => {
     renderReviewView({ forceCardId: id })
   } else if (action === 'open-reply') {
     openReplyCardId = openReplyCardId === id ? null : id
+    if (openReplyCardId !== id) replyFieldErrors.delete(id)
     renderReviewView({ forceCardId: id })
     const ta = reviewListEl.querySelector<HTMLTextAreaElement>(`[data-reply-input="${CSS.escape(id)}"]`)
     ta?.focus()
   } else if (action === 'close-reply') {
     openReplyCardId = null
+    replyFieldErrors.delete(id)
     renderReviewView({ forceCardId: id })
   } else if (action === 'submit-reply') {
-    const text = (replyDrafts.get(id) || '').trim()
-    if (!text) {
-      pushToast(t('toast.enterReplyFirst'), { tone: 'warning' })
-      return
-    }
-    void runCardAction(
-      id,
-      async () => {
-        const res = await orca.plugin.request('card.reply', { id, text })
-        if (res.ok) {
-          replyDrafts.delete(id)
-          openReplyCardId = null
-        }
-        return res
-      },
-      undefined,
-      { consumeReviewAction: isReviewConsumingAction(action) }
-    )
+    submitReplyComposer(id, 'reply')
   } else if (action === 'answer-option') {
     const answer = btn.dataset.answer || ''
     if (!answer) return
@@ -3522,6 +3875,7 @@ reviewListEl.addEventListener('click', (ev) => {
     const card = board?.cards.find((c) => c.id === id)
     const q = Number.isInteger(qIdx) ? card?.itemQuestions?.[qIdx] : undefined
     if (!q || !Number.isInteger(oIdx)) return
+    questionFieldErrors.delete(id)
     selectPresetOption(questionDrafts, id, q, qIdx, oIdx)
     renderReviewView({ forceCardId: id })
   } else if (action === 'select-item-other') {
@@ -3529,6 +3883,7 @@ reviewListEl.addEventListener('click', (ev) => {
     const card = board?.cards.find((c) => c.id === id)
     const q = Number.isInteger(qIdx) ? card?.itemQuestions?.[qIdx] : undefined
     if (!q) return
+    questionFieldErrors.delete(id)
     const nextState = toggleOtherOption(questionDrafts, id, q, qIdx)
     renderReviewView({ forceCardId: id })
     if (nextState.otherSelected) {
@@ -3537,25 +3892,7 @@ reviewListEl.addEventListener('click', (ev) => {
   } else if (action === 'submit-item-selections') {
     submitCardQuestionAnswers(id)
   } else if (action === 'submit-item-answer') {
-    const text = (replyDrafts.get(id) || '').trim()
-    if (!text) {
-      pushToast(t('toast.enterDecisionFirst'), { tone: 'warning' })
-      return
-    }
-    void runCardAction(
-      id,
-      async () => {
-        const res = await orca.plugin.request('item.answer', { id, answer: text })
-        if (res.ok) {
-          clearCardQuestionDrafts(questionDrafts, id)
-          replyDrafts.delete(id)
-          openReplyCardId = null
-        }
-        return res
-      },
-      undefined,
-      { consumeReviewAction: isReviewConsumingAction(action) }
-    )
+    submitReplyComposer(id, 'decision')
   }
 })
 
@@ -3574,9 +3911,12 @@ worklogListEl.addEventListener('click', async (ev) => {
     return
   }
   if (btn.dataset.action === 'wl-open' && btn.dataset.id) {
-    const res = await orca.plugin.request('worklog.openSession', { entryId: btn.dataset.id })
-    if (!res.ok) pushToast(res.message || t('toast.openSessionFailed'), { tone: 'danger' })
-    else if (res.message) pushToast(res.message, { tone: 'success', ttlMs: 2200 })
+    const entryId = btn.dataset.id
+    await submitGuard.run(`wl-open:${entryId}`, async () => {
+      const res = await orca.plugin.request('worklog.openSession', { entryId })
+      if (!res.ok) pushToast(res.message || t('toast.openSessionFailed'), { tone: 'danger' })
+      else if (res.message) pushToast(res.message, { tone: 'success', ttlMs: 2200 })
+    })
   }
 })
 
@@ -3587,6 +3927,10 @@ todoListEl.addEventListener('change', (ev) => {
     const id = sel.dataset.dispatchWs
     const prev = dispatchSelections.get(id) || { workspaceId: '', agent: 'antigravity' }
     dispatchSelections.set(id, { ...prev, workspaceId: sel.value })
+    if (todoDispatchErrors.has(id)) {
+      todoDispatchErrors.delete(id)
+      renderTodoView()
+    }
   } else if (sel.dataset.dispatchAgent) {
     const id = sel.dataset.dispatchAgent
     const prev = dispatchSelections.get(id) || { workspaceId: '', agent: 'antigravity' }
@@ -3605,60 +3949,63 @@ todoListEl.addEventListener('click', async (ev) => {
     return
   }
   if (!id || !todos) return
-  const item = todos.items.find((t) => t.id === id)
+  const item = todos.items.find((tItem) => tItem.id === id)
   if (!item) return
 
   if (action === 'todo-cycle-prio') {
     const nextPrio = (btn.dataset.priority || 'medium') as 'high' | 'medium' | 'low'
-    const res = await orca.plugin.request('todo.update', { id, priority: nextPrio })
-    if (res.snapshot) todos = res.snapshot
-    renderTodoView()
+    await runOptimisticTodoAction(
+      id,
+      { type: 'priority', id, priority: nextPrio, at: Date.now() },
+      () => orca.plugin.request('todo.update', { id, priority: nextPrio })
+    )
   } else if (action === 'todo-toggle-done') {
-    busyIds.add(id)
-    renderTodoView()
-    try {
-      const nextStatus = item.status === 'done' ? 'todo' : 'done'
-      const res = await orca.plugin.request('todo.update', { id, status: nextStatus })
-      if (res.snapshot) todos = res.snapshot
-      if (res.ok) {
-        pushToast(nextStatus === 'done' ? t('toast.todoDoneLogged') : t('toast.todoReopened'), { tone: 'success' })
-      }
-    } finally {
-      busyIds.delete(id)
-      renderTodoView()
-    }
+    const nextStatus = item.status === 'done' ? 'todo' : 'done'
+    await runOptimisticTodoAction(
+      id,
+      { type: 'status', id, status: nextStatus, at: Date.now() },
+      () => orca.plugin.request('todo.update', { id, status: nextStatus })
+    )
   } else if (action === 'todo-delete') {
-    const res = await orca.plugin.request('todo.delete', { id })
-    if (res.snapshot) todos = res.snapshot
-    renderTodoView()
-    if (res.ok) pushToast(t('toast.todoDeleted'), { tone: 'neutral', ttlMs: 2000 })
+    await runOptimisticTodoAction(
+      id,
+      { type: 'delete', id },
+      () => orca.plugin.request('todo.delete', { id })
+    )
   } else if (action === 'todo-dispatch-toggle') {
     openDispatchTodoId = openDispatchTodoId === id ? null : id
+    todoDispatchErrors.delete(id)
     renderTodoView()
   } else if (action === 'todo-dispatch-run') {
     const wsEl = todoListEl.querySelector<HTMLSelectElement>(`[data-dispatch-ws="${CSS.escape(id)}"]`)
     const agEl = todoListEl.querySelector<HTMLSelectElement>(`[data-dispatch-agent="${CSS.escape(id)}"]`)
     const workspaceId = wsEl?.value || item.workspaceId || todos.workspaces[0]?.id || ''
     const agent = agEl?.value || item.linkedAgent || todos.agents[0] || 'antigravity'
-    if (!workspaceId) {
-      pushToast(t('toast.selectWorkspaceFirst'), { tone: 'warning' })
+    const wsValidation = validateTodoWorkspace(workspaceId)
+    if (!wsValidation.ok) {
+      todoDispatchErrors.set(id, wsValidation.message)
+      renderTodoView()
+      todoListEl.querySelector<HTMLSelectElement>(`[data-dispatch-ws="${CSS.escape(id)}"]`)?.focus()
       return
     }
-    busyIds.add(id)
-    renderTodoView()
-    try {
-      const res = await orca.plugin.request('todo.dispatch', { id, workspaceId, agent })
-      if (res.snapshot) todos = res.snapshot
-      if (res.ok) {
-        openDispatchTodoId = null
-        pushToast(res.message || t('toast.todoDispatched'), { tone: 'success' })
-      } else {
-        pushToast(res.message || t('toast.dispatchFailed'), { tone: 'danger' })
-      }
-    } finally {
-      busyIds.delete(id)
+    todoDispatchErrors.delete(id)
+    await submitGuard.run(`todo-dispatch:${id}`, async () => {
+      busyIds.add(id)
       renderTodoView()
-    }
+      try {
+        const res = await orca.plugin.request('todo.dispatch', { id, workspaceId: wsValidation.value, agent })
+        if (res.snapshot) setBaseTodos(res.snapshot)
+        if (res.ok) {
+          openDispatchTodoId = null
+          pushToast(res.message || t('toast.todoDispatched'), { tone: 'success' })
+        } else {
+          pushToast(res.message || t('toast.dispatchFailed'), { tone: 'danger' })
+        }
+      } finally {
+        busyIds.delete(id)
+        renderTodoView()
+      }
+    })
   }
 })
 
@@ -3671,14 +4018,18 @@ document.body.appendChild(titleTooltipEl)
 
 let tooltipTimer: number | null = null
 let tooltipAnchorEl: HTMLElement | null = null
+let lastTooltipHiddenAt = 0
 
 function hideTitleTooltip(): void {
   if (tooltipTimer !== null) {
     window.clearTimeout(tooltipTimer)
     tooltipTimer = null
   }
+  if (tooltipAnchorEl && titleTooltipEl.classList.contains('is-visible')) {
+    lastTooltipHiddenAt = Date.now()
+  }
   tooltipAnchorEl = null
-  titleTooltipEl.classList.remove('is-visible')
+  titleTooltipEl.classList.remove('is-visible', 'is-instant')
   titleTooltipEl.setAttribute('aria-hidden', 'true')
 }
 
@@ -3687,7 +4038,7 @@ function isTitleElementTruncated(el: HTMLElement): boolean {
   return textEl.scrollWidth > textEl.clientWidth + 1 || textEl.scrollHeight > textEl.clientHeight + 1
 }
 
-function showTitleTooltipFor(el: HTMLElement): void {
+function showTitleTooltipFor(el: HTMLElement, instant = false): void {
   const full = (el.dataset.fullTitle || '').trim()
   if (!full || el.classList.contains('is-retitling')) return
   if (!isTitleElementTruncated(el)) return
@@ -3696,6 +4047,7 @@ function showTitleTooltipFor(el: HTMLElement): void {
   titleTooltipEl.textContent = full
   titleTooltipEl.style.left = '-9999px'
   titleTooltipEl.style.top = '-9999px'
+  titleTooltipEl.classList.toggle('is-instant', instant)
   titleTooltipEl.classList.add('is-visible')
   titleTooltipEl.setAttribute('aria-hidden', 'false')
 
@@ -3723,12 +4075,18 @@ document.addEventListener('pointerover', (ev) => {
     return
   }
   if (target === tooltipAnchorEl) return
+  const wasVisible = titleTooltipEl.classList.contains('is-visible')
   hideTitleTooltip()
+  const delayMs = resolveTooltipOpenDelayMs(wasVisible, lastTooltipHiddenAt, Date.now())
+  if (delayMs === 0) {
+    showTitleTooltipFor(target, true)
+    return
+  }
   tooltipTimer = window.setTimeout(() => {
     tooltipTimer = null
     if (!document.contains(target) || target.classList.contains('is-retitling')) return
-    showTitleTooltipFor(target)
-  }, 200)
+    showTitleTooltipFor(target, false)
+  }, delayMs)
 })
 
 document.addEventListener('pointerout', (ev) => {
@@ -3774,10 +4132,12 @@ async function boot(): Promise<void> {
       runningViewMode = normalizeRunningViewMode(savedRunningViewRaw)
     }
     if (cached && Array.isArray(cached.cards)) {
-      board = { ...cached, focusedSessionId: null }
+      setBaseBoard({ ...cached, focusedSessionId: null })
       if (cached.settings.workspaceScope === 'focused' && cached.focusedWorkspace) {
         workspaceFilter = cached.focusedWorkspace
       }
+      renderActiveMode()
+    } else {
       renderActiveMode()
     }
   } catch {
@@ -3792,7 +4152,8 @@ async function boot(): Promise<void> {
   })
 
   orca.plugin.on('board.changed', (next: BoardSnapshot) => {
-    board = next
+    latestRequests.invalidate('board.refresh')
+    setBaseBoard(next)
     if (next.settings?.language) {
       const nextLoc = normalizeLocale(next.settings.language)
       if (nextLoc !== getLocale()) {
@@ -3813,12 +4174,14 @@ async function boot(): Promise<void> {
   })
 
   orca.plugin.on('worklog.changed', (next: WorklogSnapshot) => {
+    latestRequests.invalidate('worklog.load')
     worklog = next
     if (activeMode === 'worklog') renderWorklogView()
   })
 
   orca.plugin.on('todo.changed', (next: TodoSnapshot) => {
-    todos = next
+    latestRequests.invalidate('todos.load')
+    setBaseTodos(next)
     if (activeMode === 'todos') renderTodoView()
   })
 
@@ -3896,16 +4259,19 @@ async function boot(): Promise<void> {
 
   // 3. Initial live fetch.
   try {
+    const req = latestRequests.next('board.refresh')
     const snap = await orca.plugin.request('board.get', { refresh: false })
-    board = snap
-    if (snap.settings?.language) {
-      applyLocale(normalizeLocale(snap.settings.language))
+    if (req.isCurrent()) {
+      setBaseBoard(snap)
+      if (snap.settings?.language) {
+        applyLocale(normalizeLocale(snap.settings.language))
+      }
+      syncOptimisticFocusFromSnapshot(snap)
+      if (snap.settings.workspaceScope === 'focused' && snap.focusedWorkspace && workspaceFilter === '__all__') {
+        workspaceFilter = snap.focusedWorkspace
+      }
+      renderActiveMode()
     }
-    syncOptimisticFocusFromSnapshot(snap)
-    if (snap.settings.workspaceScope === 'focused' && snap.focusedWorkspace && workspaceFilter === '__all__') {
-      workspaceFilter = snap.focusedWorkspace
-    }
-    renderActiveMode()
   } catch (err) {
     pushToast(t('panel.review.initFailed', { error: (err as Error).message }), { tone: 'danger' })
   }

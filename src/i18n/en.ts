@@ -651,7 +651,15 @@ export const en = {
   'cli.handoffSendFailed': 'Failed to send message to {bot}',
   'cli.readTranscriptFailed': 'Failed to read chat history',
   'cli.replyTruncatedNotice': '...(Full reply is long — open the original chat to read all)',
-  'cli.replyNoAssistantBody': 'No assistant reply found yet.'
+  'cli.replyNoAssistantBody': 'No assistant reply found yet.',
+
+  // Inline field validation
+  'validation.replyEmpty': 'Enter a reply message before sending.',
+  'validation.decisionEmpty': 'Enter your decision or instructions before submitting.',
+  'validation.textTooLong': 'Keep text under {max} characters before submitting.',
+  'validation.todoTitleEmpty': 'Enter a todo title before adding.',
+  'validation.todoTitleTooLong': 'Keep the todo title within {max} characters.',
+  'validation.selectWorkspace': 'Choose a target workspace before dispatching.'
 } as const
 
 export type MessageKey = keyof typeof en

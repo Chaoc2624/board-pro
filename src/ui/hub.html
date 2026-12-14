@@ -130,34 +130,36 @@
 
         <!-- View 3: 4-Column Todo & Agent Dispatch Kanban -->
         <section id="hub-todos" class="hub-container" hidden>
-          <form id="hub-create-todo-form" class="create-todo-panel">
-            <input
-              id="hub-todo-title"
-              class="text-input"
-              type="text"
-              data-i18n-placeholder="hub.todo.titlePlaceholder"
-              placeholder="Todo title (required)…"
-              autocomplete="off"
-              required
-            />
-            <input
-              id="hub-todo-notes"
-              class="text-input"
-              type="text"
-              data-i18n-placeholder="hub.todo.notesPlaceholder"
-              placeholder="Notes / context for Agent dispatch (optional)…"
-              autocomplete="off"
-            />
-            <select id="hub-todo-priority" class="select-input" style="flex:none;height:32px;" data-i18n-aria-label="hub.todo.priorityAria" aria-label="Priority">
-              <option value="medium" data-i18n="todo.priority.mediumFull">Normal Priority</option>
-              <option value="high" data-i18n="todo.priority.highFull">High Priority</option>
-              <option value="low" data-i18n="todo.priority.lowFull">Low Priority</option>
-            </select>
-            <select id="hub-todo-workspace" class="select-input" style="flex:none;height:32px;" data-i18n-aria-label="hub.todo.workspaceAria" aria-label="Default workspace">
-              <option value="" data-i18n="hub.todo.anyWorkspace">Any Workspace</option>
-            </select>
-            <button class="btn btn-solid-accent" type="submit" data-i18n="hub.todo.createBtn" style="height:32px;">+ Add Todo</button>
-          </form>
+          <div class="create-todo-wrap">
+            <form id="hub-create-todo-form" class="create-todo-panel" novalidate>
+              <input
+                id="hub-todo-title"
+                class="text-input"
+                type="text"
+                data-i18n-placeholder="hub.todo.titlePlaceholder"
+                placeholder="Todo title (required)…"
+                autocomplete="off"
+              />
+              <input
+                id="hub-todo-notes"
+                class="text-input"
+                type="text"
+                data-i18n-placeholder="hub.todo.notesPlaceholder"
+                placeholder="Notes / context for Agent dispatch (optional)…"
+                autocomplete="off"
+              />
+              <select id="hub-todo-priority" class="select-input" style="flex:none;height:32px;" data-i18n-aria-label="hub.todo.priorityAria" aria-label="Priority">
+                <option value="medium" data-i18n="todo.priority.mediumFull">Normal Priority</option>
+                <option value="high" data-i18n="todo.priority.highFull">High Priority</option>
+                <option value="low" data-i18n="todo.priority.lowFull">Low Priority</option>
+              </select>
+              <select id="hub-todo-workspace" class="select-input" style="flex:none;height:32px;" data-i18n-aria-label="hub.todo.workspaceAria" aria-label="Default workspace">
+                <option value="" data-i18n="hub.todo.anyWorkspace">Any Workspace</option>
+              </select>
+              <button class="btn btn-solid-accent" type="submit" data-i18n="hub.todo.createBtn" style="height:32px;">+ Add Todo</button>
+            </form>
+            <div id="hub-todo-create-error" class="inline-field-error inline-field-error-bar" role="alert" hidden></div>
+          </div>
 
           <div class="hub-toolbar">
             <div class="hub-filters">

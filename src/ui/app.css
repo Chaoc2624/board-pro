@@ -43,6 +43,7 @@
   --font: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Segoe UI', sans-serif;
   --mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   color-scheme: light;
 }
 
@@ -258,7 +259,7 @@ button:disabled {
 .topbar-actions {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: 6px;
   flex-shrink: 0;
 }
 
@@ -1375,6 +1376,154 @@ html.dark .card.is-flat-subtask.is-running-beam:not(.is-current) {
 }
 @media (prefers-reduced-motion: reduce) {
   .title-skeleton { animation: none; background: var(--active); }
+}
+
+/* 1. Skeleton Screen (layout-matched CSS shimmer + reduced-motion static fallback) */
+@keyframes ux-skel-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+.ux-skel-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 4px 0 8px;
+}
+
+.ux-skel-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 11px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  flex-shrink: 0;
+}
+.ux-skel-card.is-compact {
+  gap: 6px;
+  padding: 8px 10px;
+}
+
+.ux-skel-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ux-skel-between {
+  justify-content: space-between;
+}
+
+.ux-skel-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-sub);
+}
+
+.ux-skel-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ux-skel-bar,
+.ux-skel-pill,
+.ux-skel-btn,
+.ux-skel-icon-btn {
+  display: block;
+  border-radius: 5px;
+  background: linear-gradient(
+    90deg,
+    var(--hover) 0%,
+    var(--active) 45%,
+    var(--border-strong) 50%,
+    var(--active) 55%,
+    var(--hover) 100%
+  );
+  background-size: 220% 100%;
+  animation: ux-skel-shimmer 1.3s linear infinite;
+}
+.ux-skel-pill {
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+.ux-skel-btn {
+  flex: 1 1 0;
+  height: 28px;
+  border-radius: var(--radius-sm);
+}
+.ux-skel-icon-btn {
+  width: 24px;
+  height: 28px;
+  border-radius: var(--radius-sm);
+  flex-shrink: 0;
+}
+
+.ux-detail-skeleton {
+  align-items: flex-start;
+  width: 100%;
+}
+.ux-detail-skeleton-lines {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 2px 0;
+}
+
+.ux-skel-hub {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.ux-skel-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+.ux-skel-kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+.ux-skel-kanban {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+.ux-skel-kanban-col {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border);
+  background: var(--surface-sub);
+  min-height: 220px;
+}
+@media (max-width: 960px) {
+  .ux-skel-kpi-grid,
+  .ux-skel-kanban {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ux-skel-bar,
+  .ux-skel-pill,
+  .ux-skel-btn,
+  .ux-skel-icon-btn {
+    animation: none;
+    background: var(--active);
+  }
 }
 .title-time {
   flex-shrink: 0;
@@ -4185,4 +4334,264 @@ body.mode-hub .hub-header {
   background: var(--accent-soft);
   border-color: var(--accent-border);
   font-weight: 600;
+}
+
+/* ============================================================================
+ * Frontend UX Interaction Baseline (10 Standards) & Emil Micro-Interactions
+ * ============================================================================ */
+
+/* 2. Hit Slop (invisible >=32x32px target expansion via ::after, zero visual change, zero sibling overlap) */
+.icon-btn,
+.card-head-icon-btn,
+.toast .toast-close,
+.split-btn .split-caret,
+.card-quote-btn,
+.subtask-quote-btn,
+.inline-expand-btn {
+  position: relative;
+}
+
+.icon-btn::after {
+  content: '';
+  position: absolute;
+  inset: -4px;
+}
+.topbar-actions .icon-btn::after {
+  inset: -4px -3px;
+}
+.card-head-icon-btn::after {
+  content: '';
+  position: absolute;
+  inset: -3px;
+}
+.toast .toast-close::after {
+  content: '';
+  position: absolute;
+  inset: -6px;
+}
+.split-btn .split-caret::after {
+  content: '';
+  position: absolute;
+  inset: -4px -5px;
+}
+.card-quote-btn::after,
+.subtask-quote-btn::after {
+  content: '';
+  position: absolute;
+  inset: -6px -2px;
+}
+.inline-expand-btn::after {
+  content: '';
+  position: absolute;
+  inset: -6px -4px;
+}
+
+/* 5. Layout Shift Control (tabular-nums across dynamic counts + stable width for state-switching buttons) */
+.tab-count,
+.subbar,
+.card-time,
+.badge,
+.question-num,
+.pending-q-opt-num,
+.wl-day-sticky-count,
+.hub-stats,
+#room-meta-summary,
+.task-steps-num,
+.kanban-col-head .badge {
+  font-variant-numeric: tabular-nums;
+}
+
+.card-quote-btn,
+.card-quote-btn.is-quoting,
+.card-quote-btn.is-quoted,
+.card-quote-btn.is-copied {
+  min-width: 62px;
+}
+.reply-submit-btn {
+  min-width: 62px;
+}
+.todo-dispatch-btn {
+  min-width: 68px;
+}
+
+/* 8. Scroll Chaining Protection across all scrollable containers & expanded viewports */
+.card-prompt.is-expanded,
+.preview-full,
+.option-other-input,
+.hub-main,
+.rs-agents,
+.kanban-col,
+.day-pills,
+.mermaid-code {
+  overscroll-behavior: contain;
+}
+
+/* 10. Inline Field Validation (role="alert" + aria-invalid visual states) */
+.quick-add-wrap,
+.create-todo-wrap {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+}
+
+.inline-field-error {
+  margin-top: 2px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  font-weight: 500;
+  color: var(--danger);
+  word-break: break-word;
+}
+
+.inline-field-error-bar {
+  margin-top: 0;
+  padding: 0 10px 6px;
+}
+.create-todo-wrap .inline-field-error-bar {
+  padding: 4px 2px 0;
+}
+
+.textarea-input.is-field-invalid,
+.text-input.is-field-invalid,
+.select-input.is-field-invalid {
+  border-color: var(--danger);
+  box-shadow: 0 0 0 1px var(--danger-border);
+}
+.textarea-input.is-field-invalid:focus,
+.text-input.is-field-invalid:focus,
+.select-input.is-field-invalid:focus {
+  border-color: var(--danger);
+  box-shadow: 0 0 0 2px var(--danger-soft);
+}
+.option-choice-other.is-editing.is-field-invalid {
+  border-color: var(--danger);
+  box-shadow: 0 0 0 1px var(--danger-border);
+}
+
+/* Emil Design Engineering Micro-Interactions: explicit transitions + crisp ease-out + tactile press feedback */
+.btn,
+.rs-btn {
+  transition:
+    background-color 140ms var(--ease-out),
+    border-color 140ms var(--ease-out),
+    color 140ms var(--ease-out),
+    transform 140ms var(--ease-out);
+}
+.icon-btn,
+.ghost-btn,
+.day-pill,
+.subbar-toggle,
+.running-view-btn {
+  transition:
+    background-color 140ms var(--ease-out),
+    border-color 140ms var(--ease-out),
+    color 140ms var(--ease-out),
+    transform 140ms var(--ease-out);
+}
+.card-head-icon-btn,
+.card-quote-btn,
+.subtask-quote-btn {
+  transition:
+    background-color 140ms var(--ease-out),
+    border-color 140ms var(--ease-out),
+    color 140ms var(--ease-out),
+    transform 140ms var(--ease-out);
+}
+
+.btn:active:not(:disabled):not([aria-disabled='true']),
+.icon-btn:active:not(:disabled),
+.ghost-btn:active:not(:disabled),
+.day-pill:active:not(:disabled),
+.subbar-toggle:active:not(:disabled),
+.running-view-btn:active:not(:disabled),
+.rs-btn:active:not(:disabled),
+.card-head-icon-btn:active:not(:disabled),
+.card-quote-btn:active:not(:disabled),
+.subtask-quote-btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+/* Instant tooltip switch when moving across adjacent truncated titles */
+.title-tooltip.is-instant {
+  transition-duration: 0ms;
+}
+
+/* Card Exit Transition (180-220ms ease-out fade + gentle right nudge + seamless height & gap collapse) */
+.card.is-card-exiting,
+.archived-item.is-card-exiting {
+  pointer-events: none !important;
+  opacity: 0;
+  transform: translateX(10px) scale(0.97);
+  height: 0 !important;
+  min-height: 0 !important;
+  padding-top: 0 !important;
+  padding-bottom: 0 !important;
+  border-top-width: 0 !important;
+  border-bottom-width: 0 !important;
+  margin-top: 0 !important;
+  margin-bottom: -8px !important;
+  will-change: transform, opacity, height;
+  transition:
+    opacity 180ms var(--ease-out),
+    transform 200ms var(--ease-out),
+    height 200ms var(--ease-out),
+    padding-top 200ms var(--ease-out),
+    padding-bottom 200ms var(--ease-out),
+    margin-bottom 200ms var(--ease-out),
+    border-top-width 200ms var(--ease-out),
+    border-bottom-width 200ms var(--ease-out);
+}
+.card.is-card-exiting::before,
+.card.is-card-exiting .dot {
+  animation: none !important;
+}
+.vlist-items[data-gap='6'] > .archived-item.is-card-exiting {
+  margin-bottom: -6px !important;
+}
+
+/* Reduced-motion global safety net for UX baseline animations & press transforms */
+@media (prefers-reduced-motion: reduce) {
+  .card.is-card-exiting,
+  .archived-item.is-card-exiting {
+    transform: none;
+    transition:
+      opacity 100ms var(--ease-out),
+      height 100ms var(--ease-out),
+      padding-top 100ms var(--ease-out),
+      padding-bottom 100ms var(--ease-out),
+      margin-bottom 100ms var(--ease-out),
+      border-top-width 100ms var(--ease-out),
+      border-bottom-width 100ms var(--ease-out);
+  }
+  .ux-skel-bar,
+  .ux-skel-pill,
+  .ux-skel-btn,
+  .ux-skel-icon-btn {
+    animation: none;
+    background: var(--active);
+  }
+  .btn:active:not(:disabled):not([aria-disabled='true']),
+  .icon-btn:active:not(:disabled),
+  .ghost-btn:active:not(:disabled),
+  .day-pill:active:not(:disabled),
+  .subbar-toggle:active:not(:disabled),
+  .running-view-btn:active:not(:disabled),
+  .rs-btn:active:not(:disabled),
+  .card-head-icon-btn:active:not(:disabled),
+  .card-quote-btn:active:not(:disabled),
+  .subtask-quote-btn:active:not(:disabled) {
+    transform: none;
+  }
+  .btn,
+  .icon-btn,
+  .ghost-btn,
+  .day-pill,
+  .subbar-toggle,
+  .running-view-btn,
+  .rs-btn,
+  .card-head-icon-btn,
+  .card-quote-btn,
+  .subtask-quote-btn {
+    transition-duration: 0.01ms;
+  }
 }
