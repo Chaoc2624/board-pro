@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "board-pro",
   "name": "Board Pro",
-  "version": "0.8.18",
+  "version": "0.8.19",
   "icon": "assets/icon.png",
   "cover": {
     "path": "assets/cover.png",

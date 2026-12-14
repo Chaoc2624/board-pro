@@ -523,17 +523,22 @@ function getFilteredArchivedCards(): ReviewCard[] {
 }
 
 function getRunningHierarchy(): RunningHierarchySummary {
-  const allWorking = (board?.cards ?? []).filter((c) => c.bucket === 'working')
+  const allCards = board?.cards ?? []
+  const allWorking = allCards.filter((c) => c.bucket === 'working')
+  const failedSubtaskCards = allCards.filter((c) => c.bucket === 'review' && Boolean(c.interruption))
   const q = searchQuery.trim().toLowerCase()
   const isFiltered = workspaceFilter !== '__all__' || q.length > 0
   if (!isFiltered) {
-    return buildRunningHierarchy(allWorking, { isFiltered: false })
+    return buildRunningHierarchy(allWorking, { isFiltered: false, failedSubtaskCards })
   }
   const matchingIds = new Set<string>()
   for (const c of allWorking) {
     if (matchesCardFilter(c, q)) matchingIds.add(c.id)
   }
-  return buildRunningHierarchy(allWorking, { isFiltered: true, matchingIds })
+  for (const c of failedSubtaskCards) {
+    if (matchesCardFilter(c, q)) matchingIds.add(c.id)
+  }
+  return buildRunningHierarchy(allWorking, { isFiltered: true, matchingIds, failedSubtaskCards })
 }
 
 function syncWorkspaceSelect(): void {
@@ -2192,13 +2197,32 @@ function renderPendingQuestionsBlock(card: ReviewCard, compact: boolean, _isCurr
     </div>`
 }
 
+function isDangerInterruption(kind: ReviewCard['interruption'] extends infer T ? (T extends { kind: infer K } ? K : never) : never): boolean {
+  return kind === 'quota' || kind === 'failed' || kind === 'cancelled'
+}
+
 function renderInterruptionBadge(card: ReviewCard): string {
   const info = card.interruption
   if (!info || card.bucket === 'working') return ''
-  const toneClass = info.kind === 'quota' || info.kind === 'failed' ? 'badge-danger' : 'badge-warning'
+  const toneClass = isDangerInterruption(info.kind) ? 'badge-danger' : 'badge-warning'
   const tipAttr = info.detail ? ` title="${esc(info.detail)}"` : ''
   const label = interruptionLabel(info.kind) || info.label
   return `<span class="badge ${toneClass}"${tipAttr}>⚠ ${esc(label)}</span>`
+}
+
+function renderInterruptionDetailBanner(card: ReviewCard, isExpanded = false): string {
+  const info = card.interruption
+  if (!info || card.bucket === 'working') return ''
+  const detail = (info.detail || '').trim()
+  if (!detail) return ''
+  const replyNorm = (card.replyPreview || '').replace(/\s+/g, ' ').trim().toLowerCase()
+  const detailNorm = detail.replace(/\s+/g, ' ').trim().toLowerCase()
+  if (!isExpanded && replyNorm && (replyNorm === detailNorm || replyNorm.startsWith(detailNorm.slice(0, 60)))) {
+    return ''
+  }
+  const toneClass = isDangerInterruption(info.kind) ? 'is-danger' : 'is-warning'
+  const titleAttr = `${t('card.interruptionDetailTitle')}：${detail}`
+  return `<div class="interruption-detail-banner ${toneClass}" role="alert" title="${esc(titleAttr)}"><svg class="interruption-detail-ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.2" /><path d="M8 4.8v3.8M8 11.2h.01" /></svg><span class="interruption-detail-text">${esc(detail)}</span></div>`
 }
 
 function renderResumeButton(card: ReviewCard, busy: boolean): string {
@@ -2232,9 +2256,7 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
   if (isCurrent) classes.push('is-current')
   else if (card.needsDecision) classes.push('is-danger')
   else if (hasInterruption) {
-    classes.push(
-      card.interruption!.kind === 'quota' || card.interruption!.kind === 'failed' ? 'is-danger' : 'is-interrupted'
-    )
+    classes.push(isDangerInterruption(card.interruption!.kind) ? 'is-danger' : 'is-interrupted')
   } else if (isNew) classes.push('is-new')
   if (busy) classes.push('is-busy')
 
@@ -2274,6 +2296,7 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
       ${renderCardTitleEl(card)}
       ${renderTaskStepsBlock(card)}
       ${!hasPendingQuestions ? renderCardPromptBlock(card, promptText, compact, Boolean(previewBlock)) : ''}
+      ${!hasPendingQuestions ? renderInterruptionDetailBanner(card, expandedDetailIds.has(card.id)) : ''}
       ${pendingQuestionsBlock}
       ${previewBlock}
       ${renderHandoffLine(card)}
@@ -2293,6 +2316,8 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
 interface RenderWorkingCardOptions {
   children?: readonly ReviewCard[]
   childNodes?: readonly RunningSubtaskNode[]
+  runningChildCount?: number
+  failedChildCount?: number
   isExpanded?: boolean
   autoExpandForFilter?: boolean
   animatingDrawer?: boolean
@@ -2311,32 +2336,38 @@ function renderWorkingCard(
   const busy = busyIds.has(card.id)
   const flatItem = opts.flatItem
   const isSubtask = Boolean(flatItem?.isSubtask)
+  const isFailedFlatSubtask = Boolean(flatItem?.isFailedSubtask)
   const isStandaloneSubtask = Boolean(opts.isOrphanSubtask)
   const children = opts.children ?? []
-  const workingChildCount = children.length
+  const workingChildCount = isFailedFlatSubtask ? 0 : children.length
+  const failedChildCount = opts.failedChildCount ?? children.filter((ch) => ch.bucket !== 'working' && Boolean(ch.interruption)).length
+  const runningChildCount = opts.runningChildCount ?? Math.max(0, workingChildCount - failedChildCount)
   const isExpanded = Boolean(opts.isExpanded && workingChildCount > 0)
   const promptText = cleanCardPrompt(card.promptPreview)
-  const sinceMs = card.workingSinceAt || card.updatedAt
+  const sinceMs = isFailedFlatSubtask ? (card.reviewSinceAt || card.updatedAt) : (card.workingSinceAt || card.updatedAt)
   const topState = resolveWorkingCardTopState(card, {
     sinceMs,
     isSubtask,
     isStandaloneSubtask,
-    workingChildCount
+    workingChildCount: runningChildCount
   })
-  const durationTier = topState.durationTier
+  const durationTier = isFailedFlatSubtask ? null : topState.durationTier
 
   const classes = ['card', 'is-clickable']
   if (compact) classes.push('compact')
   if (isSubtask) classes.push('is-subtask', 'is-flat-subtask')
   else if (isStandaloneSubtask) classes.push('is-orphan-subtask')
+  if (isFailedFlatSubtask) classes.push('is-failed-subtask')
   if (isCurrent) classes.push('is-current')
-  else if (isNew) classes.push('is-new')
-  if (topState.hasRunningBeam) {
+  else if (isFailedFlatSubtask) {
+    classes.push(card.interruption && isDangerInterruption(card.interruption.kind) ? 'is-danger' : 'is-interrupted')
+  } else if (isNew) classes.push('is-new')
+  if (!isFailedFlatSubtask && topState.hasRunningBeam) {
     classes.push('is-running-beam')
   }
   if (busy) classes.push('is-busy')
 
-  const statusTag = topState.statusTagHtml
+  const statusTag = isFailedFlatSubtask ? renderInterruptionBadge(card) : topState.statusTagHtml
 
   let navBtnHtml = ''
   let navInlineSpacerHtml = ''
@@ -2347,48 +2378,82 @@ function renderWorkingCard(
     const chipLabel = esc(t('card.subtasksChip'))
     const autoAttr = opts.autoExpandForFilter ? '1' : '0'
     const expCls = isExpanded ? ' is-expanded' : ''
-    const chipInnerHtml = `<span>${chipLabel} (${workingChildCount})</span>${chevron}`
-    navBtnHtml = `<button class="btn-nav-chip-hit${expCls}" type="button" data-action="toggle-working-children" data-id="${esc(card.id)}" data-auto-expand="${autoAttr}" aria-expanded="${isExpanded}" aria-label="${label}"><span class="btn btn-xs btn-nav-chip${expCls}">${chipInnerHtml}</span></button>`
+    const failCls = failedChildCount > 0 ? ' has-failed-subtasks' : ''
+    const failedPillHtml =
+      failedChildCount > 0
+        ? `<span class="subtasks-failed-pill">· ${esc(t('card.subtasksFailedTag', { count: failedChildCount }))}</span>`
+        : ''
+    const baseChipText = runningChildCount > 0 ? `${chipLabel} (${runningChildCount})` : chipLabel
+    const chipInnerHtml = `<span>${baseChipText}</span>${failedPillHtml}${chevron}`
+    navBtnHtml = `<button class="btn-nav-chip-hit${expCls}${failCls}" type="button" data-action="toggle-working-children" data-id="${esc(card.id)}" data-auto-expand="${autoAttr}" aria-expanded="${isExpanded}" aria-label="${label}"><span class="btn btn-xs btn-nav-chip${expCls}${failCls}">${chipInnerHtml}</span></button>`
     navInlineSpacerHtml = `<span class="preview-inline-spacer" aria-hidden="true">${chipInnerHtml}</span>`
-    navInlineHitBtnHtml = `<button class="btn-nav-chip-hit preview-inline-hit${expCls}" type="button" data-action="toggle-working-children" data-id="${esc(card.id)}" data-auto-expand="${autoAttr}" aria-expanded="${isExpanded}" aria-label="${label}"><span class="btn btn-xs btn-nav-chip preview-inline-btn${expCls}">${chipInnerHtml}</span></button>`
+    navInlineHitBtnHtml = `<button class="btn-nav-chip-hit preview-inline-hit${expCls}${failCls}" type="button" data-action="toggle-working-children" data-id="${esc(card.id)}" data-auto-expand="${autoAttr}" aria-expanded="${isExpanded}" aria-label="${label}"><span class="btn btn-xs btn-nav-chip preview-inline-btn${expCls}${failCls}">${chipInnerHtml}</span></button>`
   }
 
-  const taskPrefix = esc(t('card.taskPrefix'))
-  let promptAndNavHtml = ''
-  if (promptText) {
-    if (compact) {
-      promptAndNavHtml = navBtnHtml
-        ? `<div class="card-prompt-row"><div class="card-prompt">${taskPrefix}${esc(compactSnippet(promptText, 84))}</div>${navBtnHtml}</div>`
-        : `<div class="card-prompt is-single-line">${taskPrefix}${esc(compactSnippet(promptText, 84))}</div>`
-    } else if (navInlineHitBtnHtml) {
-      promptAndNavHtml = `
+  let bodyAndDrawerHtml = ''
+  if (isFailedFlatSubtask) {
+    const showReply = openReplyCardId === card.id
+    const previewBlock = renderReplyPreviewBlock(card, compact)
+    const actionsHtml = renderReviewCardActionRow(card, {
+      isCurrent,
+      busy,
+      hasPendingQuestions: false,
+      hasInterruption: true,
+      resumeButtonHtml: renderResumeButton(card, busy)
+    })
+    bodyAndDrawerHtml = `
+      ${renderCardPromptBlock(card, promptText, compact, Boolean(previewBlock))}
+      ${renderInterruptionDetailBanner(card, expandedDetailIds.has(card.id))}
+      ${previewBlock}
+      ${renderHandoffLine(card)}
+      ${renderNativeSwitchHint(card)}
+      ${
+        showReply
+          ? renderReplyComposer(card.id, t('card.replyPlaceholder'), 'submit-reply', t('card.replySend'))
+          : withResumeSwitcher(card, actionsHtml)
+      }`
+  } else {
+    const taskPrefix = esc(t('card.taskPrefix'))
+    let promptAndNavHtml = ''
+    if (promptText) {
+      if (compact) {
+        promptAndNavHtml = navBtnHtml
+          ? `<div class="card-prompt-row"><div class="card-prompt">${taskPrefix}${esc(compactSnippet(promptText, 84))}</div>${navBtnHtml}</div>`
+          : `<div class="card-prompt is-single-line">${taskPrefix}${esc(compactSnippet(promptText, 84))}</div>`
+      } else if (navInlineHitBtnHtml) {
+        promptAndNavHtml = `
         <div class="preview-box has-inline-action">
           <div class="preview-float-wrap">
             <div class="preview-float-text">${navInlineSpacerHtml}${taskPrefix}${esc(compactSnippet(promptText, 180))}</div>
           </div>
           ${navInlineHitBtnHtml}
         </div>`
-    } else {
-      promptAndNavHtml = `<div class="preview-box"><div class="preview-text clamp-3">${taskPrefix}${esc(compactSnippet(promptText, 180))}</div></div>`
+      } else {
+        promptAndNavHtml = `<div class="preview-box"><div class="preview-text clamp-3">${taskPrefix}${esc(compactSnippet(promptText, 180))}</div></div>`
+      }
+    } else if (navBtnHtml) {
+      promptAndNavHtml = `<div class="btn-row nav-chip-bar">${navBtnHtml}</div>`
     }
-  } else if (navBtnHtml) {
-    promptAndNavHtml = `<div class="btn-row nav-chip-bar">${navBtnHtml}</div>`
+
+    const drawerHtml = isExpanded
+      ? renderSubtaskTreeDrawer(card.id, children, {
+          currentId,
+          compact,
+          animating: Boolean(opts.animatingDrawer),
+          expandedDetailIds: expandedSubtaskDetailIds,
+          childNodes: opts.childNodes,
+          parentBotName: card.botName,
+          isBusy: (cid) => busyIds.has(cid),
+          isResuming: (cid) => resumingIds.has(cid),
+          renderSwitcherHtml: (ch) => (switcher?.cardId === ch.id ? renderSwitcher(switcher, Date.now()) : ''),
+          resolveQuoteState: (cid) => resolveCardQuoteState(cid),
+          isCurrentConversation: (ch) => isCardCurrentConversation(ch, board, optimisticFocus)
+        })
+      : ''
+    bodyAndDrawerHtml = `${promptAndNavHtml}${drawerHtml}`
   }
 
   const flatEyebrowHtml = flatItem ? renderFlatSubtaskEyebrow(flatItem) : ''
-  const drawerHtml = isExpanded
-    ? renderSubtaskTreeDrawer(card.id, children, {
-        currentId,
-        compact,
-        animating: Boolean(opts.animatingDrawer),
-        expandedDetailIds: expandedSubtaskDetailIds,
-        childNodes: opts.childNodes,
-        parentBotName: card.botName,
-        isBusy: (cid) => busyIds.has(cid),
-        resolveQuoteState: (cid) => resolveCardQuoteState(cid),
-        isCurrentConversation: (ch) => isCardCurrentConversation(ch, board, optimisticFocus)
-      })
-    : ''
 
   return `
     <article class="${classes.join(' ')}"${durationTier ? ` data-duration-tier="${durationTier}"` : ''} data-card-id="${esc(card.id)}" data-session-key="${esc(resolveCardSessionKey(card))}"${renderWorkingCardOpenAttrs(card.id, isCurrent)}>
@@ -2411,8 +2476,7 @@ function renderWorkingCard(
       </div>
       ${renderCardTitleEl(card)}
       ${renderTaskStepsBlock(card)}
-      ${promptAndNavHtml}
-      ${drawerHtml}
+      ${bodyAndDrawerHtml}
     </article>`
 }
 
@@ -2450,6 +2514,7 @@ function renderSnoozedCard(card: ReviewCard, currentId: string | null): string {
       ${renderCardTitleEl(card)}
       ${renderTaskStepsBlock(card)}
       ${renderCardPromptBlock(card, promptText, compact, Boolean(previewBlock))}
+      ${renderInterruptionDetailBanner(card, expandedDetailIds.has(card.id))}
       ${previewBlock}
       ${renderHandoffLine(card)}
       ${renderSnoozedCardActionRow(card, { busy })}
@@ -2490,6 +2555,7 @@ function renderDoneCard(card: ReviewCard, currentId: string | null): string {
       ${renderCardTitleEl(card)}
       ${renderTaskStepsBlock(card)}
       ${renderCardPromptBlock(card, promptText, compact, Boolean(previewBlock))}
+      ${!isTurnSnap ? renderInterruptionDetailBanner(card, expandedDetailIds.has(card.id)) : ''}
       ${previewBlock}
       ${renderHandoffLine(card)}
       ${actionRow}
@@ -2719,6 +2785,8 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
           return renderWorkingCard(card, currentId, {
             children,
             childNodes: g?.childNodes,
+            runningChildCount: g?.runningChildCount,
+            failedChildCount: g?.failedChildCount,
             isExpanded,
             autoExpandForFilter: autoExpand,
             animatingDrawer: isExpanded && animateParentId === card.id,
@@ -4113,18 +4181,22 @@ reviewListEl.addEventListener('click', (ev) => {
     return
   }
   if (action === 'rs-toggle') {
+    ev.stopPropagation()
     void toggleSwitcher(id)
     return
   }
   if (action === 'rs-cancel') {
+    ev.stopPropagation()
     if (switcher?.phase !== 'submitting') closeSwitcher()
     return
   }
   if (action === 'rs-confirm') {
+    ev.stopPropagation()
     void confirmSwitcher(id)
     return
   }
   if (action === 'rs-agent' || action === 'rs-model' || action === 'rs-effort') {
+    ev.stopPropagation()
     if (!switcher || switcher.cardId !== id || switcher.phase !== 'ready') return
     if (btn.getAttribute('aria-disabled') === 'true') return
     if (action === 'rs-agent') updateSwitcher(chooseSwitcherAgent(switcher, btn.dataset.agent || ''))
@@ -4145,6 +4217,7 @@ reviewListEl.addEventListener('click', (ev) => {
       () => orca.plugin.request('card.complete', { id })
     )
   } else if (action === 'resume') {
+    ev.stopPropagation()
     void handleResumeCard(id)
   } else if (action === 'snooze') {
     void runOptimisticBoardAction(

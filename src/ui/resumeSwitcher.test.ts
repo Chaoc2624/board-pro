@@ -479,6 +479,15 @@ describe('panel wiring + 360px layout invariants', () => {
     assert.equal((panelSrc.match(/resumeButtonHtml: hasInterruption \? renderResumeButton\(card, busy\) : ''/g) ?? []).length, 1)
     assert.equal((panelSrc.match(/card\.interruption \? renderResumeButton\(card, busy\) : ''/g) ?? []).length, 1)
     assert.ok(/btn-grid cols-2">\s*\$\{resumeButtonHtml\}\s*<button[^>]*data-action="complete"/.test(cardOpenSrc))
+    // Interrupted cards render prominent red badge + error detail banner in both collapsed list and expanded detail views
+    assert.ok(panelSrc.includes('function renderInterruptionDetailBanner('))
+    assert.ok(panelSrc.includes('renderInterruptionDetailBanner(card, expandedDetailIds.has(card.id))'))
+    assert.ok(panelSrc.includes("kind === 'quota' || kind === 'failed' || kind === 'cancelled'"))
+    // Flat working view & subtask drawer both wire stopPropagation on resume/rs-toggle and render switcher cleanly
+    assert.ok(panelSrc.includes('isFailedFlatSubtask'))
+    assert.ok(cssSrc.includes('.interruption-detail-banner'))
+    assert.ok(cssSrc.includes('.subtask-failed-badge'))
+    assert.ok(cssSrc.includes('.subtask-resume-btn'))
   })
 
   test('CSS: split button sits inside the grid cell; the picker matches the native look (12px radius, 1px lines, own scroll, no gradients, theme vars only)', () => {

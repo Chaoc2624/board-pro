@@ -5,7 +5,11 @@ import { assert, describe, test } from 'orca/testing'
 import type { ReviewCard } from '../protocol'
 import { en } from '../i18n/en'
 import { zh } from '../i18n/zh'
-import { createCardPointerGestureTracker, isCardOpenInteractiveTarget } from './cardOpenInteraction'
+import {
+  CARD_OPEN_INTERACTIVE_SELECTOR,
+  createCardPointerGestureTracker,
+  isCardOpenInteractiveTarget
+} from './cardOpenInteraction'
 import {
   buildRunningHierarchy,
   formatRunningSubbarStats,
@@ -1159,5 +1163,262 @@ describe('ui/runningGrouping — 跨 Bot Handoff 两层嵌套归组、抽屉二�
     const css = readFileSync(path.join(__dirname, 'app.css'), 'utf8')
     assert.ok(css.includes('.subtask-tree-row.is-nested'))
     assert.ok(css.includes('.subtask-outer-trunk'))
+  })
+
+  test('失败/中断子任务挂入进行中主卡抽屉与平铺展示，独立计数绝不混入运行中数，带红点/微徽标/一键继续且严守防冒泡白名单', () => {
+    const now = 1_797_282_800_000
+    const mainCard = makeWorkingCard({
+      id: 'chat:bot-main',
+      bucket: 'working',
+      rawState: 'done',
+      waitingForChildren: true,
+      workingPhase: 'waiting_children',
+      activeChildCount: 1,
+      isBotChat: true,
+      botName: 'AtlasBot',
+      title: '移动端原生化改造与网页体验优化',
+      childSessionIds: ['chat:worker-failed', 'chat:worker-running'],
+      updatedAt: now - 16 * 60_000,
+      workingSinceAt: now - 16 * 60_000
+    })
+    const runningChild = makeWorkingCard({
+      id: 'chat:worker-running',
+      bucket: 'working',
+      rawState: 'working',
+      workspace: 'main',
+      repo: 'demo-mobile',
+      parentSessionId: 'chat:bot-main',
+      title: 'Read /Users/demo/.agent/skills/sample-mode/SKILL.md in full...',
+      updatedAt: now - 5 * 60_000,
+      workingSinceAt: now - 5 * 60_000
+    })
+    const failedChild = makeWorkingCard({
+      id: 'chat:worker-failed',
+      bucket: 'review',
+      rawState: 'done',
+      workspace: 'main',
+      repo: 'demo-mobile',
+      parentSessionId: 'chat:bot-main',
+      title: 'Read /Users/demo/.agent/skills/sample-mode/SKILL.md in full...',
+      promptPreview: '剖析移动端切换页签卡顿并优化帧率',
+      interruption: {
+        kind: 'failed',
+        label: '执行失败',
+        detail: 'Antigravity stopped while this response was in progress. You can continue in this conversation.'
+      },
+      resumeSwitch: 'worker',
+      resumeCoordinator: 'AtlasBot',
+      updatedAt: now - 6 * 60_000
+    })
+    const dismissedFailedChild = makeWorkingCard({
+      id: 'chat:worker-done-failed',
+      bucket: 'done',
+      rawState: 'done',
+      workspace: 'main',
+      parentSessionId: 'chat:bot-main',
+      interruption: { kind: 'failed', label: '执行失败' },
+      updatedAt: now - 20 * 60_000
+    })
+
+    // 1. Hierarchy grouping: failedChild attaches first under mainCard, does NOT inflate running subtaskCount
+    const summary = buildRunningHierarchy([mainCard, runningChild], {
+      failedSubtaskCards: [failedChild, dismissedFailedChild],
+      locale: 'zh'
+    })
+    assert.equal(summary.mainCount, 1)
+    assert.equal(summary.subtaskCount, 1, 'failed subtask MUST NOT inflate running subtaskCount')
+    assert.equal(summary.failedSubtaskCount, 1)
+    assert.equal(summary.totalCount, 2)
+    assert.equal(summary.groups.length, 1)
+    assert.equal(summary.groups[0].runningChildCount, 1)
+    assert.equal(summary.groups[0].failedChildCount, 1)
+    assert.deepEqual(
+      summary.groups[0].children.map((c) => c.id),
+      ['chat:worker-failed', 'chat:worker-running'],
+      'failed subtask surfaces first inside drawer; done-bucket failed child stays excluded'
+    )
+    assert.equal(summary.groups[0].childNodes?.[0].isFailed, true)
+    assert.equal(summary.groups[0].childNodes?.[1].isFailed, undefined)
+
+    // 2. Flat view includes the failed subtask with attribution and isFailedSubtask=true
+    const flatFailed = summary.flatItems.find((i) => i.card.id === 'chat:worker-failed')
+    assert.ok(flatFailed)
+    assert.equal(flatFailed.isSubtask, true)
+    assert.equal(flatFailed.isFailedSubtask, true)
+    assert.equal(flatFailed.parentShortTitle, '移动端原生化改造与网页体验优化')
+
+    // 3. Subbar stats cleanly separate running count vs failed count in both zh and en (zero raw keys)
+    const rawKeyRe = /\b(?:panel|card|resume|interruption|common)\.[a-zA-Z0-9_.]+\b/
+    const zhStats = formatRunningSubbarStats(summary, 'zh')
+    const enStats = formatRunningSubbarStats(summary, 'en')
+    assert.ok(zhStats.includes('1 个主任务') && zhStats.includes('1 个子任务运行中') && zhStats.includes('1 个失败'))
+    assert.ok(enStats.includes('1 main') && enStats.includes('1 subtasks running') && enStats.includes('1 failed'))
+    assert.equal(rawKeyRe.test(zhStats), false)
+    assert.equal(rawKeyRe.test(enStats), false)
+    const zhSubbarHtml = renderRunningSubbar(summary, 'grouped', 'zh')
+    assert.ok(zhSubbarHtml.includes('working-subbar-failed'))
+    assert.equal(rawKeyRe.test(zhSubbarHtml), false)
+
+    // 4. Filter matching ONLY the failed subtask retains parent group and auto-expands
+    const filtered = buildRunningHierarchy([mainCard, runningChild], {
+      failedSubtaskCards: [failedChild],
+      isFiltered: true,
+      matchingIds: new Set(['chat:worker-failed']),
+      locale: 'zh'
+    })
+    assert.equal(filtered.groups.length, 1)
+    assert.equal(filtered.groups[0].autoExpandForFilter, true)
+    assert.equal(filtered.subtaskCount, 0)
+    assert.equal(filtered.failedSubtaskCount, 1)
+
+    // 5. Drawer rendering: red dot, compact Failed badge, static relative time (no live-since),
+    //    inline Continue + caret switch button, expanded error banner, and zero raw keys in zh & en
+    for (const loc of ['zh', 'en'] as const) {
+      const html = renderSubtaskTreeDrawer(mainCard.id, summary.groups[0].children, {
+        currentId: null,
+        compact: false,
+        now,
+        locale: loc,
+        childNodes: summary.groups[0].childNodes,
+        expandedDetailIds: new Set(['chat:worker-failed']),
+        isBusy: () => false,
+        isResuming: () => false,
+        resolveQuoteState: () => 'idle',
+        isCurrentConversation: () => false
+      })
+      assert.equal(rawKeyRe.test(html), false, `no raw i18n key leak in ${loc} drawer`)
+      assert.ok(html.includes('subtask-tree-row is-failed') || html.includes('is-failed'))
+      assert.ok(html.includes('subtask-dot is-failed'))
+      assert.ok(html.includes('subtask-failed-badge'))
+      assert.ok(html.includes(loc === 'zh' ? '>失败<' : '>Failed<'))
+      assert.ok(html.includes('data-action="resume" data-id="chat:worker-failed"'))
+      assert.ok(html.includes('data-action="rs-toggle" data-id="chat:worker-failed"'))
+      assert.ok(html.includes('subtask-detail-error'))
+      assert.ok(html.includes('Antigravity stopped while this response was in progress'))
+      // Failed row must NOT have running sheen or live-incrementing timer
+      const failedRowStart = html.indexOf('data-subtask-failed="1"')
+      const nextRowStart = html.indexOf('data-subtask-row="1"', failedRowStart + 1)
+      assert.ok(failedRowStart >= 0 && nextRowStart > failedRowStart)
+      const failedSlice = html.slice(failedRowStart, nextRowStart)
+      assert.equal(failedSlice.includes('data-subtask-sheen="1"'), false)
+      assert.equal(failedSlice.includes('data-live-since='), false)
+    }
+
+    // 6. Resuming state disables the quick resume controls and shows busy copy
+    const resumingHtml = renderSubtaskTreeDrawer(mainCard.id, [failedChild], {
+      currentId: null,
+      compact: false,
+      now,
+      locale: 'zh',
+      isBusy: () => true,
+      isResuming: (id) => id === 'chat:worker-failed',
+      resolveQuoteState: () => 'idle',
+      isCurrentConversation: () => false
+    })
+    assert.ok(resumingHtml.includes('继续中…'))
+    assert.ok(resumingHtml.includes('disabled'))
+
+    // 7. Anti-bubbling whitelist intercepts failed-subtask Resume button, caret, and detail actions
+    const mkTarget = (sel: string) => ({
+      closest(query: string) {
+        return query
+          .split(',')
+          .map((s) => s.trim())
+          .includes(sel)
+          ? {}
+          : null
+      }
+    })
+    for (const sel of [
+      '.subtask-resume-btn',
+      '.subtask-resume-caret',
+      '.subtask-resume-split',
+      '.subtask-actions',
+      '.subtask-detail-actions',
+      '.subtask-switcher-wrap'
+    ]) {
+      assert.equal(
+        CARD_OPEN_INTERACTIVE_SELECTOR.includes(sel),
+        true,
+        `${sel} must be in CARD_OPEN_INTERACTIVE_SELECTOR`
+      )
+      assert.equal(
+        isCardOpenInteractiveTarget(mkTarget(sel)),
+        true,
+        `clicking ${sel} must never bubble to parent card.open`
+      )
+    }
+
+    // 8. Two-level cross-Bot handoff nesting (Bot A -> Bot B -> failed grandson worker + running grandson worker)
+    const botA = makeWorkingCard({
+      id: 'chat:bot-alpha',
+      isBotChat: true,
+      botName: 'AlphaBot',
+      title: '多站点重构协调主任务',
+      childSessionIds: ['chat:bot-beta']
+    })
+    const botB = makeWorkingCard({
+      id: 'chat:bot-beta',
+      isBotChat: true,
+      botName: 'BetaBot',
+      parentSessionId: 'chat:bot-alpha',
+      title: 'AlphaBot: 执行 3 站点迁移与验证',
+      childSessionIds: ['chat:grandson-failed', 'chat:grandson-running']
+    })
+    const grandsonRunning = makeWorkingCard({
+      id: 'chat:grandson-running',
+      workspace: 'site-a-upgrade',
+      parentSessionId: 'chat:bot-beta',
+      title: 'site-a-upgrade'
+    })
+    const grandsonFailed = makeWorkingCard({
+      id: 'chat:grandson-failed',
+      bucket: 'review',
+      rawState: 'done',
+      workspace: 'site-b-upgrade',
+      parentSessionId: 'chat:bot-beta',
+      title: 'site-b-upgrade',
+      interruption: {
+        kind: 'failed',
+        label: 'Failed',
+        detail: 'Antigravity stopped while this response was in progress. You can continue in this conversation.'
+      },
+      resumeSwitch: 'worker',
+      resumeCoordinator: 'BetaBot',
+      updatedAt: now - 3 * 60_000
+    })
+    const nestedSummary = buildRunningHierarchy([botA, botB, grandsonRunning], {
+      failedSubtaskCards: [grandsonFailed],
+      locale: 'zh'
+    })
+    assert.equal(nestedSummary.mainCount, 1)
+    assert.equal(nestedSummary.subtaskCount, 2, 'only Bot B + running grandson count as running subtasks')
+    assert.equal(nestedSummary.failedSubtaskCount, 1)
+    assert.deepEqual(
+      nestedSummary.groups[0].children.map((c) => c.id),
+      ['chat:bot-beta', 'chat:grandson-failed', 'chat:grandson-running']
+    )
+    assert.deepEqual(
+      nestedSummary.groups[0].childNodes?.map((n) => ({ id: n.card.id, depth: n.depth, isFailed: Boolean(n.isFailed) })),
+      [
+        { id: 'chat:bot-beta', depth: 1, isFailed: false },
+        { id: 'chat:grandson-failed', depth: 2, isFailed: true },
+        { id: 'chat:grandson-running', depth: 2, isFailed: false }
+      ]
+    )
+    const nestedDrawerHtml = renderSubtaskTreeDrawer(botA.id, nestedSummary.groups[0].children, {
+      currentId: null,
+      compact: false,
+      now,
+      locale: 'zh',
+      childNodes: nestedSummary.groups[0].childNodes,
+      parentBotName: 'AlphaBot',
+      isBusy: () => false,
+      isResuming: () => false,
+      resolveQuoteState: () => 'idle',
+      isCurrentConversation: () => false
+    })
+    assert.ok(nestedDrawerHtml.includes('data-subtask-depth="2" data-subtask-failed="1"'))
+    assert.ok(nestedDrawerHtml.includes('data-action="resume" data-id="chat:grandson-failed"'))
   })
 })

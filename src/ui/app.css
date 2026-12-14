@@ -1089,6 +1089,17 @@ html.dark .card.is-subtask.is-running-beam.is-current {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.working-subbar-failed {
+  color: var(--danger);
+  font-weight: 600;
+}
+.subtasks-failed-pill {
+  color: var(--danger);
+  font-weight: 600;
+}
+.btn-nav-chip.has-failed-subtasks {
+  border-color: var(--danger-border);
+}
 .running-view-switch {
   display: inline-flex;
   align-items: center;
@@ -1404,6 +1415,170 @@ html.dark .subtask-tree-row[data-subtask-sheen='1'].is-current {
 }
 .subtask-dot.is-waiting {
   background: var(--amber);
+}
+.subtask-dot.is-failed {
+  background: var(--danger);
+  box-shadow: 0 0 0 1.5px var(--danger-soft);
+}
+.subtask-tree-row.is-failed .subtask-tree-main {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+}
+.subtask-tree-row.is-failed .subtask-tree-main:hover:not(:has(.subtask-steps-hit:hover)) {
+  border-color: var(--danger);
+  background: var(--danger-soft);
+}
+.subtask-failed-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 15px;
+  padding: 0 4.5px;
+  border-radius: 4px;
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--danger);
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-border);
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.subtask-actions {
+  display: inline-flex;
+  align-items: flex-start;
+  align-self: stretch;
+  padding: 2px 0 2px 4px;
+  flex-shrink: 0;
+}
+.subtask-resume-split {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  min-height: 20px;
+  max-height: 20px;
+  flex-shrink: 0;
+}
+.subtask-resume-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--accent);
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: filter 120ms var(--ease), opacity 120ms var(--ease);
+}
+.subtask-resume-split.has-caret .subtask-resume-btn {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.subtask-resume-btn:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+.subtask-resume-btn:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+.subtask-resume-ico {
+  width: 8px;
+  height: 8px;
+  fill: currentColor;
+  flex-shrink: 0;
+}
+.subtask-resume-caret {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 17px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid var(--accent);
+  border-left: 1px solid rgba(255, 255, 255, 0.28);
+  border-top-right-radius: 5px;
+  border-bottom-right-radius: 5px;
+  background: var(--accent);
+  color: #ffffff;
+  cursor: pointer;
+  transition: filter 120ms var(--ease), opacity 120ms var(--ease);
+}
+.subtask-resume-caret:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+.subtask-resume-caret:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.subtask-resume-caret svg {
+  width: 8px;
+  height: 8px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: transform 140ms var(--ease);
+}
+.subtask-resume-caret.is-open svg {
+  transform: rotate(180deg);
+}
+.subtask-detail-panel.is-failed {
+  border-color: var(--danger-border);
+}
+.subtask-detail-error,
+.interruption-detail-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 11px;
+  line-height: 1.4;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+.interruption-detail-banner.is-warning {
+  border-color: var(--amber-border);
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+.subtask-err-ico,
+.interruption-detail-ico {
+  width: 13px;
+  height: 13px;
+  margin-top: 1px;
+  flex-shrink: 0;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.interruption-detail-text {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.subtask-detail-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding-top: 2px;
+}
+.subtask-switcher-wrap {
+  margin: 2px 2px 4px;
+}
+.card.is-flat-subtask.is-failed-subtask {
+  border-left-color: var(--danger);
 }
 .subtask-tree-row[data-duration-tier='warm'] .subtask-dot.is-running { background: #d97706; }
 .subtask-tree-row[data-duration-tier='warn'] .subtask-dot.is-running { background: #ea580c; }

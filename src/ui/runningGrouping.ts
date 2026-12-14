@@ -1,6 +1,6 @@
 // Pure hierarchy grouping, counting, view derivation, and compact subtask tree rendering for the "Working" tab.
-import type { ReviewCard } from '../protocol'
-import { getLocale, localizeSentinelText, t, type Locale } from '../i18n/index'
+import type { InterruptionKind, ReviewCard } from '../protocol'
+import { getLocale, interruptionLabel, localizeSentinelText, t, type Locale } from '../i18n/index'
 import type { CardQuoteButtonState } from './cardOpenInteraction'
 import {
   agentLabel,
@@ -8,6 +8,7 @@ import {
   compactSnippet,
   esc,
   formatDuration,
+  formatRelativeTime,
   normalizeId,
   renderCliSessionBadge,
   resolveWorkingDurationTier,
@@ -28,15 +29,21 @@ export interface RunningSubtaskNode {
   parentId: string
   /** True when at least one visible nested descendant follows immediately under this node. */
   hasNestedChildren: boolean
+  /** True when this child is a recently failed / abnormally interrupted subtask (NOT counted as running). */
+  isFailed?: boolean
 }
 
 export interface RunningGroup {
   /** Top-level main task card (or orphan running subtask when its parent is not in `working`). */
   card: ReviewCard
-  /** Deduplicated running child workers belonging to this top-level task in stable DFS tree order. */
+  /** Deduplicated child workers belonging to this top-level task in stable DFS tree order (failed subtasks surfaced alongside running ones). */
   children: ReviewCard[]
   /** Tree metadata aligned 1:1 with `children` for multi-level drawer indentation. */
   childNodes?: RunningSubtaskNode[]
+  /** Count of actively running child subtasks in this group (excludes failed/interrupted subtasks). */
+  runningChildCount?: number
+  /** Count of recently failed/interrupted child subtasks attached to this group. */
+  failedChildCount?: number
   /** True when `card` carries parent metadata whose parent session is not currently in `working`. */
   isOrphanSubtask: boolean
   /** True when search/workspace filtering matched child tasks so the drawer auto-expands to keep matches visible. */
@@ -51,6 +58,8 @@ export interface RunningFlatItem {
   isSubtask: boolean
   /** True when the card is a subtask whose parent is no longer in `working`. */
   isOrphanSubtask: boolean
+  /** True when the card is an abnormally interrupted/failed child surfaced under an active parent. */
+  isFailedSubtask?: boolean
   /** Concise parent title for the flat-mode eyebrow (`↳ 子任务 · <parentShortTitle>`). */
   parentShortTitle: string | null
   /** Full parent title for tooltip display. */
@@ -60,8 +69,10 @@ export interface RunningFlatItem {
 export interface RunningHierarchySummary {
   /** Top-level count (main tasks + orphan subtasks; excludes grouped child workers). Used for Tab badge & subbar. */
   mainCount: number
-  /** Count of running subtasks grouped under active main tasks. */
+  /** Count of actively running subtasks grouped under active main tasks (strictly excludes failed subtasks). */
   subtaskCount: number
+  /** Count of unacknowledged failed/interrupted subtasks surfaced under active main tasks. */
+  failedSubtaskCount: number
   /** Total visible running tasks (`mainCount + subtaskCount`). */
   totalCount: number
   /** Grouped view items (main tasks first, orphan subtasks after, each preserving stable order). */
@@ -75,7 +86,29 @@ export interface BuildRunningHierarchyOptions {
   matchingIds?: ReadonlySet<string> | null
   /** True when a search query or non-default workspace filter is active. */
   isFiltered?: boolean
+  /** Optional unacknowledged failed/interrupted non-working cards (e.g. `bucket === 'review' && interruption`) eligible to attach under active parents. */
+  failedSubtaskCards?: readonly ReviewCard[]
   locale?: Locale
+}
+
+export function isFailedSubtaskCard(card: Pick<ReviewCard, 'bucket' | 'interruption'>): boolean {
+  return card.bucket === 'review' && Boolean(card.interruption)
+}
+
+export function shortSubtaskInterruptionLabel(kind: InterruptionKind, locale: Locale = getLocale()): string {
+  switch (kind) {
+    case 'quota':
+      return t('card.subtaskBadge.quota', undefined, locale)
+    case 'network':
+      return t('card.subtaskBadge.network', undefined, locale)
+    case 'cancelled':
+      return t('card.subtaskBadge.stopped', undefined, locale)
+    case 'stalled':
+      return t('card.subtaskBadge.stalled', undefined, locale)
+    case 'failed':
+    default:
+      return t('card.subtaskBadge.failed', undefined, locale)
+  }
 }
 
 const SENTINEL_TITLES = new Set([
@@ -377,6 +410,57 @@ export function buildRunningHierarchy(
     }
   }
 
+  // 3b. Attach unacknowledged failed/interrupted child subtasks under their active parent (direct or nested).
+  // Failed subtasks surface prominently at the front of their parent's drawer and NEVER inflate running `subtaskCount`.
+  const failedParentById = new Map<string, string>()
+  if (opts.failedSubtaskCards && opts.failedSubtaskCards.length > 0) {
+    const failedSeen = new Set<string>()
+    const failedById = new Map<string, ReviewCard>()
+    const failedByNorm = new Map<string, ReviewCard>()
+    const failedCandidates: ReviewCard[] = []
+    for (const fc of opts.failedSubtaskCards) {
+      if (!fc?.id || !isFailedSubtaskCard(fc) || seenCardIds.has(fc.id) || failedSeen.has(fc.id)) continue
+      failedSeen.add(fc.id)
+      failedCandidates.push(fc)
+      failedById.set(fc.id, fc)
+      const fn = normalizeId(fc.id)
+      if (fn && !failedByNorm.has(fn)) failedByNorm.set(fn, fc)
+    }
+
+    for (const fc of failedCandidates) {
+      if (fc.parentSessionId) {
+        const hit = byId.get(fc.parentSessionId) ?? byNormId.get(normalizeId(fc.parentSessionId))
+        if (hit && hit.id !== fc.id) {
+          failedParentById.set(fc.id, hit.id)
+          directParentById.set(fc.id, hit.id)
+        }
+      }
+    }
+    for (const activeCard of uniqueCards) {
+      for (const rawCid of activeCard.childSessionIds ?? []) {
+        if (!rawCid) continue
+        const fc = failedById.get(rawCid) ?? failedByNorm.get(normalizeId(rawCid))
+        if (fc && fc.id !== activeCard.id && !failedParentById.has(fc.id)) {
+          failedParentById.set(fc.id, activeCard.id)
+          directParentById.set(fc.id, activeCard.id)
+        }
+      }
+    }
+
+    const failedChildrenByParentId = new Map<string, ReviewCard[]>()
+    for (const fc of failedCandidates) {
+      const dp = failedParentById.get(fc.id)
+      if (!dp) continue
+      const bucket = failedChildrenByParentId.get(dp) ?? []
+      bucket.push(fc)
+      failedChildrenByParentId.set(dp, bucket)
+    }
+    for (const [parentId, failedList] of failedChildrenByParentId.entries()) {
+      const existing = directChildrenByParentId.get(parentId) ?? []
+      directChildrenByParentId.set(parentId, [...failedList, ...existing])
+    }
+  }
+
   const collectDfsChildren = (rootId: string): { children: ReviewCard[]; childNodes: RunningSubtaskNode[] } => {
     const children: ReviewCard[] = []
     const childNodes: RunningSubtaskNode[] = []
@@ -387,12 +471,14 @@ export function buildRunningHierarchy(
         if (visited.has(ch.id)) continue
         visited.add(ch.id)
         const nested = (directChildrenByParentId.get(ch.id) ?? []).filter((gc) => !visited.has(gc.id))
+        const isFailed = isFailedSubtaskCard(ch)
         children.push(ch)
         childNodes.push({
           card: ch,
           depth,
           parentId,
-          hasNestedChildren: nested.length > 0
+          hasNestedChildren: nested.length > 0,
+          ...(isFailed ? { isFailed: true } : {})
         })
         if (nested.length > 0) {
           visit(ch.id, depth + 1)
@@ -425,12 +511,16 @@ export function buildRunningHierarchy(
       }
     }
 
-    return visibleCards.map((card) => ({
-      card,
-      depth: depthById.get(card.id) ?? 1,
-      parentId: parentByVisibleId.get(card.id) ?? rootId,
-      hasNestedChildren: hasNestedSet.has(card.id)
-    }))
+    return visibleCards.map((card) => {
+      const isFailed = isFailedSubtaskCard(card)
+      return {
+        card,
+        depth: depthById.get(card.id) ?? 1,
+        parentId: parentByVisibleId.get(card.id) ?? rootId,
+        hasNestedChildren: hasNestedSet.has(card.id),
+        ...(isFailed ? { isFailed: true } : {})
+      }
+    })
   }
 
   const baseGroups: Array<{
@@ -451,7 +541,8 @@ export function buildRunningHierarchy(
 
   // 4. Build full flat metadata lookup (direct parent attribution for every card).
   const toFlatItem = (card: ReviewCard, isOrphanSubtask: boolean): RunningFlatItem => {
-    const rootId = rootById.get(card.id) ?? null
+    const isFailedSubtask = isFailedSubtaskCard(card)
+    const rootId = rootById.get(card.id) ?? (failedParentById.has(card.id) ? failedParentById.get(card.id)! : null)
     const hasActiveParent = Boolean(rootId)
     const directParentId = hasActiveParent ? directParentById.get(card.id) ?? rootId : null
     const parentCard = directParentId ? byId.get(directParentId) ?? null : null
@@ -464,6 +555,7 @@ export function buildRunningHierarchy(
       hasActiveParent,
       isSubtask: hasActiveParent || isOrphanSubtask,
       isOrphanSubtask,
+      ...(isFailedSubtask ? { isFailedSubtask: true } : {}),
       parentShortTitle: shortTitle,
       parentFullTitle: fullTitle
     }
@@ -475,15 +567,32 @@ export function buildRunningHierarchy(
   const groups: RunningGroup[] = []
   const flatItems: RunningFlatItem[] = []
 
+  const buildGroupRecord = (
+    card: ReviewCard,
+    children: ReviewCard[],
+    childNodes: RunningSubtaskNode[],
+    isOrphanSubtask: boolean,
+    autoExpandForFilter: boolean
+  ): RunningGroup => {
+    let failedChildCount = 0
+    for (const ch of children) {
+      if (isFailedSubtaskCard(ch)) failedChildCount += 1
+    }
+    const runningChildCount = children.length - failedChildCount
+    return {
+      card,
+      children,
+      childNodes,
+      runningChildCount,
+      failedChildCount,
+      isOrphanSubtask,
+      autoExpandForFilter
+    }
+  }
+
   if (!isFiltered || !matchingIds) {
     for (const g of baseGroups) {
-      groups.push({
-        card: g.card,
-        children: g.children,
-        childNodes: g.childNodes,
-        isOrphanSubtask: g.isOrphanSubtask,
-        autoExpandForFilter: false
-      })
+      groups.push(buildGroupRecord(g.card, g.children, g.childNodes, g.isOrphanSubtask, false))
       flatItems.push(toFlatItem(g.card, g.isOrphanSubtask))
       for (const child of g.children) {
         flatItems.push(toFlatItem(child, false))
@@ -506,40 +615,40 @@ export function buildRunningHierarchy(
       }
 
       if (!parentMatched && matchedChildren.length > 0) {
-        // Preserve parent card when a subtask (including nested grandson workers) matches filter, and auto-expand.
-        groups.push({
-          card: g.card,
-          children: matchedChildren,
-          childNodes: deriveVisibleChildNodes(g.card.id, matchedChildren),
-          isOrphanSubtask: g.isOrphanSubtask,
-          autoExpandForFilter: true
-        })
+        // Preserve parent card when a subtask (including nested grandson workers or failed children) matches filter, and auto-expand.
+        groups.push(
+          buildGroupRecord(
+            g.card,
+            matchedChildren,
+            deriveVisibleChildNodes(g.card.id, matchedChildren),
+            g.isOrphanSubtask,
+            true
+          )
+        )
       } else if (matchedChildren.length > 0 && matchedChildren.length < g.children.length) {
-        groups.push({
-          card: g.card,
-          children: matchedChildren,
-          childNodes: deriveVisibleChildNodes(g.card.id, matchedChildren),
-          isOrphanSubtask: g.isOrphanSubtask,
-          autoExpandForFilter: true
-        })
+        groups.push(
+          buildGroupRecord(
+            g.card,
+            matchedChildren,
+            deriveVisibleChildNodes(g.card.id, matchedChildren),
+            g.isOrphanSubtask,
+            true
+          )
+        )
       } else {
-        groups.push({
-          card: g.card,
-          children: g.children,
-          childNodes: g.childNodes,
-          isOrphanSubtask: g.isOrphanSubtask,
-          autoExpandForFilter: false
-        })
+        groups.push(buildGroupRecord(g.card, g.children, g.childNodes, g.isOrphanSubtask, false))
       }
     }
   }
 
   const mainCount = groups.length
-  const subtaskCount = groups.reduce((acc, g) => acc + g.children.length, 0)
+  const subtaskCount = groups.reduce((acc, g) => acc + (g.runningChildCount ?? 0), 0)
+  const failedSubtaskCount = groups.reduce((acc, g) => acc + (g.failedChildCount ?? 0), 0)
 
   return {
     mainCount,
     subtaskCount,
+    failedSubtaskCount,
     totalCount: mainCount + subtaskCount,
     groups,
     flatItems
@@ -547,25 +656,42 @@ export function buildRunningHierarchy(
 }
 
 export function formatRunningSubbarStats(
-  summary: Pick<RunningHierarchySummary, 'mainCount' | 'subtaskCount'>,
+  summary: Pick<RunningHierarchySummary, 'mainCount' | 'subtaskCount'> & { failedSubtaskCount?: number },
   locale: Locale = getLocale()
 ): string {
-  if (summary.subtaskCount > 0) {
-    return t(
-      'panel.review.subbar.workingSplit',
-      { main: summary.mainCount, subtasks: summary.subtaskCount },
-      locale
-    )
+  const base =
+    summary.subtaskCount > 0
+      ? t(
+          'panel.review.subbar.workingSplit',
+          { main: summary.mainCount, subtasks: summary.subtaskCount },
+          locale
+        )
+      : t('panel.review.subbar.workingMainOnly', { count: summary.mainCount }, locale)
+  const failed = summary.failedSubtaskCount ?? 0
+  if (failed > 0) {
+    return `${base} · ${t('panel.review.subbar.workingFailedSuffix', { count: failed }, locale)}`
   }
-  return t('panel.review.subbar.workingMainOnly', { count: summary.mainCount }, locale)
+  return base
 }
 
 export function renderRunningSubbar(
-  summary: Pick<RunningHierarchySummary, 'mainCount' | 'subtaskCount'>,
+  summary: Pick<RunningHierarchySummary, 'mainCount' | 'subtaskCount'> & { failedSubtaskCount?: number },
   viewMode: RunningViewMode,
   locale: Locale = getLocale()
 ): string {
-  const statsText = formatRunningSubbarStats(summary, locale)
+  const baseText =
+    summary.subtaskCount > 0
+      ? t(
+          'panel.review.subbar.workingSplit',
+          { main: summary.mainCount, subtasks: summary.subtaskCount },
+          locale
+        )
+      : t('panel.review.subbar.workingMainOnly', { count: summary.mainCount }, locale)
+  const failed = summary.failedSubtaskCount ?? 0
+  const failedHtml =
+    failed > 0
+      ? `<span class="working-subbar-failed"> · ${esc(t('panel.review.subbar.workingFailedSuffix', { count: failed }, locale))}</span>`
+      : ''
   const groupedActive = viewMode === 'grouped'
   const flatActive = viewMode === 'flat'
   const switchAria = esc(t('panel.review.workingView.aria', undefined, locale))
@@ -574,7 +700,7 @@ export function renderRunningSubbar(
 
   return `
       <div class="subbar working-subbar">
-        <span class="working-subbar-stats">${esc(statsText)}</span>
+        <span class="working-subbar-stats">${esc(baseText)}${failedHtml}</span>
         <div class="running-view-switch" role="group" aria-label="${switchAria}">
           <button class="running-view-btn${groupedActive ? ' is-active' : ''}" type="button" data-action="set-running-view" data-mode="grouped" aria-pressed="${groupedActive}">${groupedLabel}</button>
           <button class="running-view-btn${flatActive ? ' is-active' : ''}" type="button" data-action="set-running-view" data-mode="flat" aria-pressed="${flatActive}">${flatLabel}</button>
@@ -675,8 +801,38 @@ export interface SubtaskTreeDrawerOptions {
   /** Optional parent Bot name used to strip redundant `<parentBotName>: ` prefix on cross-Bot subtask subtitles. */
   parentBotName?: string
   isBusy: (cardId: string) => boolean
+  /** True while a quick-resume request is in flight for this subtask row. */
+  isResuming?: (cardId: string) => boolean
+  /** Optional inline Agent/model switcher HTML rendered directly under a failed subtask row when toggled open. */
+  renderSwitcherHtml?: (card: ReviewCard) => string
   resolveQuoteState: (cardId: string) => CardQuoteButtonState
   isCurrentConversation: (card: ReviewCard) => boolean
+}
+
+export function renderSubtaskResumeControls(
+  card: Pick<ReviewCard, 'id' | 'resumeSwitch'>,
+  opts: { busy: boolean; resuming: boolean; switcherOpen?: boolean; locale?: Locale }
+): string {
+  const locale = opts.locale ?? getLocale()
+  const idAttr = esc(card.id)
+  const disabledAttr = opts.busy || opts.resuming ? 'disabled' : ''
+  const resumeLbl = opts.resuming
+    ? t('resume.buttonBusy', undefined, locale)
+    : t('resume.button', undefined, locale)
+  const resumeTitle = t('card.subtaskResumeTitle', undefined, locale)
+  const mainBtn = `<button class="subtask-resume-btn${opts.resuming ? ' is-resuming' : ''}" type="button" data-action="resume" data-id="${idAttr}" title="${esc(resumeTitle)}" aria-label="${esc(resumeTitle)}" ${disabledAttr}>${
+    opts.resuming
+      ? `<span>${esc(resumeLbl)}</span>`
+      : `<svg class="subtask-resume-ico" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 2.2 9.6 6 3 9.8Z" /></svg><span>${esc(resumeLbl)}</span>`
+  }</button>`
+
+  if (card.resumeSwitch !== 'relay' && card.resumeSwitch !== 'worker') {
+    return `<span class="subtask-resume-split">${mainBtn}</span>`
+  }
+
+  const switchTitle = t('card.subtaskSwitchTitle', undefined, locale)
+  const caretBtn = `<button class="subtask-resume-caret${opts.switcherOpen ? ' is-open' : ''}" type="button" data-action="rs-toggle" data-id="${idAttr}" title="${esc(switchTitle)}" aria-label="${esc(switchTitle)}" aria-expanded="${Boolean(opts.switcherOpen)}" ${disabledAttr}><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.6 5 6.6 8 3.6" /></svg></button>`
+  return `<span class="subtask-resume-split has-caret${opts.switcherOpen ? ' is-open' : ''}">${mainBtn}${caretBtn}</span>`
 }
 
 /**
@@ -832,11 +988,13 @@ function deriveFallbackDrawerNodes(
     if (visited.has(card.id)) return
     visited.add(card.id)
     const kids = (nestedByParent.get(card.id) ?? []).filter((k) => !visited.has(k.id))
+    const isFailed = isFailedSubtaskCard(card)
     out.push({
       card,
       depth,
       parentId: pId,
-      hasNestedChildren: kids.length > 0
+      hasNestedChildren: kids.length > 0,
+      ...(isFailed ? { isFailed: true } : {})
     })
     for (const k of kids) {
       visit(k, depth + 1, card.id)
@@ -883,12 +1041,22 @@ export function renderSubtaskTreeDrawer(
       const hasOuterTrunk = isNested && hasLaterDepth1
       const isCurrent = opts.currentId === child.id
       const busy = opts.isBusy(child.id)
+      const isFailed = Boolean(node.isFailed ?? isFailedSubtaskCard(child))
+      const resuming = isFailed && Boolean(opts.isResuming?.(child.id))
+      const switcherHtml = isFailed && opts.renderSwitcherHtml ? opts.renderSwitcherHtml(child) : ''
       const sinceMs = child.workingSinceAt || child.updatedAt || 0
       const isWaiting =
-        child.workingPhase === 'waiting_children' || (child.waitingForChildren && child.rawState !== 'working')
+        !isFailed &&
+        (child.workingPhase === 'waiting_children' || (child.waitingForChildren && child.rawState !== 'working'))
       const elapsedMs = sinceMs > 0 ? Math.max(0, now - sinceMs) : 0
-      const durationTier = !isWaiting && sinceMs > 0 ? resolveWorkingDurationTier(elapsedMs) : 'normal'
-      const durText = sinceMs > 0 ? formatDuration(sinceMs, now, locale) : ''
+      const durationTier = !isFailed && !isWaiting && sinceMs > 0 ? resolveWorkingDurationTier(elapsedMs) : 'normal'
+      const durText = isFailed
+        ? child.updatedAt > 0
+          ? formatRelativeTime(child.updatedAt, now, locale)
+          : ''
+        : sinceMs > 0
+          ? formatDuration(sinceMs, now, locale)
+          : ''
       const baseDisplayName = resolveSubtaskDisplayName(child, locale)
       const rawSecondary = resolveSubtaskSecondaryLabel(child, baseDisplayName, locale, opts.parentBotName)
       const displayName =
@@ -899,8 +1067,16 @@ export function renderSubtaskTreeDrawer(
       const openTitle = t('card.subtaskOpenTitle', { name: displayName }, locale)
       const stepsSummary = summarizeTaskSteps(child.taskSteps)
       const detailPrompt = cleanCardPrompt(child.promptPreview)
+      const interruptionDetail = (child.interruption?.detail || '').trim()
+      const interruptionFullLabel = child.interruption
+        ? interruptionLabel(child.interruption.kind, locale) || child.interruption.label
+        : ''
+      const failedShortLabel = child.interruption
+        ? shortSubtaskInterruptionLabel(child.interruption.kind, locale)
+        : t('card.subtaskBadge.failed', undefined, locale)
+      const failedTooltip = interruptionDetail || interruptionFullLabel
       const hasSteps = Boolean(stepsSummary && child.taskSteps && child.taskSteps.length > 0)
-      const hasDetailContent = hasSteps || Boolean(detailPrompt)
+      const hasDetailContent = hasSteps || Boolean(detailPrompt) || Boolean(isFailed && (interruptionDetail || interruptionFullLabel))
       const isDetailExpanded = hasDetailContent && Boolean(opts.expandedDetailIds?.has(child.id))
 
       const detailToggleAria = t(
@@ -914,25 +1090,46 @@ export function renderSubtaskTreeDrawer(
           ? `${stepsSummary.done}/${stepsSummary.total} · ${stepsSummary.currentStep.title} (${detailToggleAria})`
           : detailToggleAria
         stepsHtml = `<button class="subtask-steps-hit${isDetailExpanded ? ' is-expanded' : ''}" type="button" data-action="toggle-subtask-detail" data-id="${esc(child.id)}" aria-expanded="${isDetailExpanded}" aria-label="${esc(detailToggleAria)}" title="${esc(stepTooltip)}"><span class="subtask-steps subtask-steps-btn${isDetailExpanded ? ' is-expanded' : ''}"><span>${stepsSummary.done}/${stepsSummary.total}</span>${renderSubtaskDetailChevron(isDetailExpanded)}</span></button>`
-      } else if (detailPrompt) {
+      } else if (detailPrompt || (isFailed && interruptionDetail)) {
         stepsHtml = `<button class="subtask-steps-hit is-info-only${isDetailExpanded ? ' is-expanded' : ''}" type="button" data-action="toggle-subtask-detail" data-id="${esc(child.id)}" aria-expanded="${isDetailExpanded}" aria-label="${esc(detailToggleAria)}" title="${esc(detailToggleAria)}"><span class="subtask-steps subtask-steps-btn is-info-only${isDetailExpanded ? ' is-expanded' : ''}"><span>${esc(t('card.subtaskDetailBtn', undefined, locale))}</span>${renderSubtaskDetailChevron(isDetailExpanded)}</span></button>`
       }
 
-      const durHtml =
-        sinceMs > 0
+      const failedBadgeHtml = isFailed
+        ? `<span class="subtask-failed-badge" title="${esc(failedTooltip)}">${esc(failedShortLabel)}</span>`
+        : ''
+
+      const durHtml = isFailed
+        ? durText
+          ? `<span class="subtask-dur is-failed-time" title="${esc(failedTooltip || durText)}">${esc(durText)}</span>`
+          : ''
+        : sinceMs > 0
           ? `<span class="subtask-dur" data-live-since="${sinceMs}" title="${esc(durText ? t('card.elapsedTitle', { dur: durText }, locale) : '')}">${esc(durText)}</span>`
           : ''
-      const hideQuote = opts.isCurrentConversation(child)
-      const quoteBtnHtml = hideQuote
-        ? ''
-        : renderSubtaskQuoteButton(child.id, {
-            state: opts.resolveQuoteState(child.id),
+
+      const resumeControlsHtml = isFailed
+        ? renderSubtaskResumeControls(child, {
             busy,
+            resuming,
+            switcherOpen: Boolean(switcherHtml),
             locale
           })
+        : ''
+
+      const hideQuote = opts.isCurrentConversation(child)
+      const quoteBtnHtml =
+        hideQuote || isFailed
+          ? ''
+          : renderSubtaskQuoteButton(child.id, {
+              state: opts.resolveQuoteState(child.id),
+              busy,
+              locale
+            })
 
       let detailPanelHtml = ''
       if (isDetailExpanded) {
+        const errorBannerHtml = isFailed
+          ? `<div class="subtask-detail-error" title="${esc(failedTooltip)}"><svg class="subtask-err-ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.2" /><path d="M8 4.8v3.8M8 11.2h.01" /></svg><span>${esc(interruptionDetail || interruptionFullLabel)}</span></div>`
+          : ''
         const stepsListHtml =
           hasSteps && stepsSummary && child.taskSteps
             ? `<div class="subtask-detail-steps">
@@ -953,8 +1150,13 @@ export function renderSubtaskTreeDrawer(
         const promptHtml = detailPrompt
           ? `<div class="subtask-detail-prompt"><span class="subtask-detail-prompt-prefix">${esc(t('card.taskPrefix', undefined, locale))}</span>${esc(detailPrompt)}</div>`
           : ''
-        detailPanelHtml = `<div class="subtask-detail-panel" data-subtask-detail="${esc(child.id)}">${stepsListHtml}${promptHtml}</div>`
+        const detailActionsHtml = isFailed
+          ? `<div class="subtask-detail-actions">${resumeControlsHtml}</div>`
+          : ''
+        detailPanelHtml = `<div class="subtask-detail-panel${isFailed ? ' is-failed' : ''}" data-subtask-detail="${esc(child.id)}">${errorBannerHtml}${stepsListHtml}${promptHtml}${detailActionsHtml}</div>`
       }
+
+      const switcherWrapHtml = switcherHtml ? `<div class="subtask-switcher-wrap">${switcherHtml}</div>` : ''
 
       const rowClasses = ['subtask-tree-row']
       if (isNested) rowClasses.push('is-nested')
@@ -963,12 +1165,17 @@ export function renderSubtaskTreeDrawer(
       if (isLast) rowClasses.push('is-last')
       if (isCurrent) rowClasses.push('is-current')
       if (busy) rowClasses.push('is-busy')
-      if (isWaiting) rowClasses.push('is-waiting')
+      if (isFailed) rowClasses.push('is-failed')
+      else if (isWaiting) rowClasses.push('is-waiting')
       if (isDetailExpanded) rowClasses.push('is-detail-expanded')
 
-      const dotClass = isWaiting ? 'subtask-dot is-waiting' : 'subtask-dot is-running'
+      const dotClass = isFailed
+        ? 'subtask-dot is-failed'
+        : isWaiting
+          ? 'subtask-dot is-waiting'
+          : 'subtask-dot is-running'
       const cliBadgeHtml = renderCliSessionBadge(child, { locale, variant: 'subtask' })
-      const hasRunningSheen = !isWaiting
+      const hasRunningSheen = !isFailed && !isWaiting
       const sheenAttrs = hasRunningSheen
         ? ` data-subtask-sheen="1" style="--beam-delay: ${resolveGroupedSubtaskSheenDelayMs(runningSheenIndex++)}ms;"`
         : ''
@@ -976,7 +1183,7 @@ export function renderSubtaskTreeDrawer(
 
       const hasStepsHit = Boolean(stepsHtml)
       return `
-        <div class="${rowClasses.join(' ')}" data-subtask-row="1" data-subtask-depth="${visualDepth}" data-duration-tier="${durationTier}"${sheenAttrs}>
+        <div class="${rowClasses.join(' ')}" data-subtask-row="1" data-subtask-depth="${visualDepth}"${isFailed ? ' data-subtask-failed="1"' : ''} data-duration-tier="${durationTier}"${sheenAttrs}>
           ${outerTrunkHtml}
           <div class="subtask-tree-top">
             <div class="subtask-tree-main${hasStepsHit ? ' has-steps-hit' : ''}" role="button" tabindex="0" data-action="open" data-id="${esc(child.id)}" data-subtask-open="${esc(child.id)}" title="${esc(openTitle)}" aria-label="${esc(openTitle)}">
@@ -985,15 +1192,17 @@ export function renderSubtaskTreeDrawer(
                   <i class="${dotClass}" aria-hidden="true"></i>
                   ${cliBadgeHtml}
                   <span class="subtask-name">${esc(displayName)}</span>
+                  ${failedBadgeHtml}
                 </span>
                 ${stepsHtml}
                 ${durHtml}
               </div>
               ${secondaryLabel && !isDetailExpanded ? `<div class="subtask-sub">${esc(secondaryLabel)}</div>` : ''}
             </div>
-            ${quoteBtnHtml}
+            ${isFailed ? `<div class="subtask-actions">${resumeControlsHtml}</div>` : quoteBtnHtml}
           </div>
           ${detailPanelHtml}
+          ${switcherWrapHtml}
         </div>`
     })
     .join('')

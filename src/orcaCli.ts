@@ -44,8 +44,18 @@ import { isTidyUpBotChat, type TidyUpBotChatInput } from './state'
 
 export { isTidyUpBotChat, type TidyUpBotChatInput }
 
+export type FocusChatExpectedState = 'failed' | 'working' | 'waiting' | 'done'
+
 export interface FocusNativeChatOptions {
   initialDelayMs?: number
+  /** Bare Orca session ID for disambiguating same-title tabs in a multi-tab workspace. */
+  sessionId?: string
+  /** Full Orca paneKey (`structured-agent-session-<sid>:...`) when available. */
+  paneKey?: string
+  /** Target session visual state hint (`failed` / `working` / `waiting` / `done`) for tab disambiguation. */
+  expectedState?: FocusChatExpectedState
+  /** 0-based order index among same-title sibling tabs in this workspace as final tie-breaker. */
+  sameTitleIndex?: number
 }
 
 export interface LocateTurnInChatOptions {
@@ -339,9 +349,28 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
+const TAB_STATE_FAILED_RE =
+  /(?:^|[\s,(（])(?:失败|错误|中断|已中断|异常|意外中止|failed|error|stopped|interrupted|aborted)(?:$|[\s,)）：:·-])/i
+const TAB_STATE_WORKING_RE =
+  /(?:^|[\s,(（])(?:工作中|运行中|进行中|执行中|working|running|in progress|busy)(?:$|[\s,)）：:·-])/i
+const TAB_STATE_WAITING_RE =
+  /(?:^|[\s,(（])(?:等待|待审|需你拍板|需要你|阻塞|waiting|blocked|needs you)(?:$|[\s,)）：:·-])/i
+const TAB_STATE_DONE_RE =
+  /(?:^|[\s,(（])(?:完成|已完成|空闲|done|completed|idle)(?:$|[\s,)）：:·-])/i
+
+function detectAxLabelState(label: string): FocusChatExpectedState | null {
+  if (!label) return null
+  if (TAB_STATE_FAILED_RE.test(label)) return 'failed'
+  if (TAB_STATE_WORKING_RE.test(label)) return 'working'
+  if (TAB_STATE_WAITING_RE.test(label)) return 'waiting'
+  if (TAB_STATE_DONE_RE.test(label)) return 'done'
+  return null
+}
+
 export function findChatElementsInTree(
   treeText: string,
-  title: string
+  title: string,
+  options?: FocusNativeChatOptions
 ): { index: number; via: 'tab' | 'sidebar' }[] {
   const cleanTitle = (title || '').trim()
   if (!cleanTitle || !treeText) return []
@@ -368,16 +397,17 @@ export function findChatElementsInTree(
     ? new RegExp(`(?:^|\\s|Text:\\s*)${escapedShort8}[^\\n]*?(?:…|\\.\\.\\.)(?:\\s|$|,)`)
     : null
 
-  const exactTabs: number[] = []
-  const fallbackTabs: number[] = []
-  const shortTabs12: number[] = []
-  const shortTabs8: number[] = []
-  const plainTabs: number[] = []
-  const sidebarMatches: number[] = []
-  const sidebarBareMatches: number[] = []
-  const shortSidebarMatches12: number[] = []
-  const shortSidebarMatches8: number[] = []
-  const shortSidebarBareMatches8: number[] = []
+  type CandidateHit = { index: number; label: string }
+  const exactTabs: CandidateHit[] = []
+  const fallbackTabs: CandidateHit[] = []
+  const shortTabs12: CandidateHit[] = []
+  const shortTabs8: CandidateHit[] = []
+  const plainTabs: CandidateHit[] = []
+  const sidebarMatches: CandidateHit[] = []
+  const sidebarBareMatches: CandidateHit[] = []
+  const shortSidebarMatches12: CandidateHit[] = []
+  const shortSidebarMatches8: CandidateHit[] = []
+  const shortSidebarBareMatches8: CandidateHit[] = []
 
   for (const line of lines) {
     const tabMatch = line.match(/^\s*(\d+)\s+sortable\s+(.+)$/)
@@ -385,22 +415,22 @@ export function findChatElementsInTree(
       const idx = Number(tabMatch[1])
       const label = tabMatch[2]
       if (closePattern.test(label) || tabPrefixPattern.test(label) || homeTabPattern.test(label)) {
-        exactTabs.push(idx)
+        exactTabs.push({ index: idx, label })
         continue
       }
       const isTabChrome = /(关闭选项卡|Close tab|主聊天|Home Chat)/i.test(label)
       if (label.includes(cleanTitle) && isTabChrome) {
-        fallbackTabs.push(idx)
+        fallbackTabs.push({ index: idx, label })
       } else if (shortPrefix12 && label.includes(shortPrefix12) && isTabChrome) {
-        shortTabs12.push(idx)
+        shortTabs12.push({ index: idx, label })
       } else if (shortPrefix8 && label.includes(shortPrefix8) && isTabChrome) {
-        shortTabs8.push(idx)
+        shortTabs8.push({ index: idx, label })
       } else if (
         label.trim() === cleanTitle ||
         label.trim().startsWith(`${cleanTitle} `) ||
         label.includes(` ${cleanTitle}`)
       ) {
-        plainTabs.push(idx)
+        plainTabs.push({ index: idx, label })
       }
       continue
     }
@@ -410,26 +440,66 @@ export function findChatElementsInTree(
       const idx = Number(rowMatch[1])
       const label = rowMatch[2]
       if (sidebarPattern.test(label)) {
-        sidebarMatches.push(idx)
+        sidebarMatches.push({ index: idx, label })
       } else if (sidebarBarePattern.test(label)) {
-        sidebarBareMatches.push(idx)
+        sidebarBareMatches.push({ index: idx, label })
       } else if (shortSidebarPattern12 && shortSidebarPattern12.test(label)) {
-        shortSidebarMatches12.push(idx)
+        shortSidebarMatches12.push({ index: idx, label })
       } else if (shortSidebarPattern8 && shortSidebarPattern8.test(label)) {
-        shortSidebarMatches8.push(idx)
+        shortSidebarMatches8.push({ index: idx, label })
       } else if (shortSidebarBarePattern8 && shortSidebarBarePattern8.test(label)) {
-        shortSidebarBareMatches8.push(idx)
+        shortSidebarBareMatches8.push({ index: idx, label })
       }
     }
   }
 
+  const cleanSid = bareSessionId(options?.sessionId)
+  const cleanPaneKey = (options?.paneKey || '').trim().toLowerCase()
+  const expectedState = options?.expectedState
+  const sameTitleIndex =
+    typeof options?.sameTitleIndex === 'number' && Number.isInteger(options.sameTitleIndex) && options.sameTitleIndex >= 0
+      ? options.sameTitleIndex
+      : null
+
+  const rankBucket = (items: CandidateHit[]): CandidateHit[] => {
+    if (items.length <= 1 || (!cleanSid && !cleanPaneKey && !expectedState && sameTitleIndex === null)) {
+      return items
+    }
+    const scored = items.map((item, pos) => {
+      const lower = item.label.toLowerCase()
+      let idScore = 0
+      if (cleanPaneKey && lower.includes(cleanPaneKey)) {
+        idScore = 3
+      } else if (cleanSid && lower.includes(cleanSid)) {
+        idScore = 2
+      }
+      let stateScore = 0
+      if (expectedState) {
+        const detected = detectAxLabelState(item.label)
+        if (detected === expectedState) stateScore = 2
+        else if (detected === null) stateScore = 1
+        else stateScore = 0
+      }
+      const posBoost = sameTitleIndex !== null && pos === sameTitleIndex ? 1 : 0
+      return { item, pos, idScore, stateScore, posBoost }
+    })
+    scored.sort(
+      (a, b) =>
+        b.idScore - a.idScore ||
+        b.stateScore - a.stateScore ||
+        b.posBoost - a.posBoost ||
+        a.pos - b.pos
+    )
+    return scored.map((s) => s.item)
+  }
+
   const ordered: { index: number; via: 'tab' | 'sidebar' }[] = []
   const seen = new Set<number>()
-  const pushAll = (ids: number[], via: 'tab' | 'sidebar'): void => {
-    for (const id of ids) {
-      if (seen.has(id)) continue
-      seen.add(id)
-      ordered.push({ index: id, via })
+  const pushAll = (hits: CandidateHit[], via: 'tab' | 'sidebar'): void => {
+    for (const hit of rankBucket(hits)) {
+      if (seen.has(hit.index)) continue
+      seen.add(hit.index)
+      ordered.push({ index: hit.index, via })
     }
   }
 
@@ -448,9 +518,10 @@ export function findChatElementsInTree(
 
 export function findChatElementInTree(
   treeText: string,
-  title: string
+  title: string,
+  options?: FocusNativeChatOptions
 ): { index: number; via: 'tab' | 'sidebar' } | null {
-  return findChatElementsInTree(treeText, title)[0] ?? null
+  return findChatElementsInTree(treeText, title, options)[0] ?? null
 }
 
 function sleep(ms: number): Promise<void> {
@@ -533,8 +604,10 @@ export type RawWorkerRow = {
   runId?: string | null
   workerState?: string | null
   state?: string | null
+  stage?: string | null
   dispatchStatus?: string | null
   terminalState?: string | null
+  lastError?: string | null
   agentTerminalHandle?: string | null
   terminal?: string | null
   resource?: {
@@ -1201,6 +1274,63 @@ export const STALLED_GRACE_WINDOW_MS = 45 * 1000
 export const INTERRUPTION_RECENCY_WINDOW_MS = 12 * 60 * 60 * 1000
 export const OPEN_DISPATCH_INTERRUPTION_WINDOW_MS = 24 * 60 * 60 * 1000
 
+const FAILED_WORKER_STATES = new Set(['failed', 'error', 'lost', 'exited', 'process_exited', 'crashed'])
+const FAILED_OUTCOME_STATES = new Set(['failure', 'failed', 'error', 'lost', 'exited', 'process_exited', 'crashed'])
+const INTERRUPTED_OUTCOME_STATES = new Set(['interruption', 'interrupted'])
+const CANCELLED_OUTCOME_STATES = new Set(['cancellation', 'cancelled', 'canceled', 'aborted'])
+
+export function extractFailedWorkerSignal(w: RawWorkerRow): { state: string; lastError?: string } | null {
+  const outcomeNorm = (w.projection?.outcome || '').trim().toLowerCase()
+  if (outcomeNorm === 'succeeded' || outcomeNorm === 'success') return null
+  const candidates = [
+    w.dispatchStatus,
+    w.workerState,
+    w.state,
+    w.stage,
+    w.projection?.stage?.dispatch,
+    w.projection?.stage?.worker,
+    w.projection?.outcome
+  ]
+  for (const raw of candidates) {
+    const norm = (raw || '').trim().toLowerCase()
+    if (norm && FAILED_WORKER_STATES.has(norm)) {
+      const err = (w.lastError || w.projection?.stage?.detail || '').trim()
+      return { state: norm, ...(err ? { lastError: err } : {}) }
+    }
+  }
+  return null
+}
+
+function collectFailedWorkerSignalsBySession(
+  workers: readonly RawWorkerRow[]
+): Map<string, { state: string; lastError?: string }> {
+  const map = new Map<string, { state: string; lastError?: string }>()
+  for (const w of workers) {
+    const incSid = extractIncarnationSessionId(w.resource?.endpointIncarnation)
+    if (!incSid) continue
+    const failed = extractFailedWorkerSignal(w)
+    if (failed) {
+      if (!map.has(incSid)) map.set(incSid, failed)
+    } else if (isWorkerDispatchClosed(w)) {
+      // A newer settled/succeeded dispatch supersedes an older failed row when rows arrive newest-first;
+      // only keep failed entries when no explicit succeeded row already claimed this session.
+      const st = (
+        w.projection?.outcome ||
+        w.dispatchStatus ||
+        w.workerState ||
+        w.state ||
+        ''
+      )
+        .trim()
+        .toLowerCase()
+      if (st === 'succeeded' || st === 'success' || st === 'completed') {
+        map.delete(incSid)
+      }
+    }
+  }
+  return map
+}
+
 export interface DetectSessionInterruptionInput {
   rawState: RawAgentState
   activeChildCount?: number
@@ -1209,6 +1339,16 @@ export interface DetectSessionInterruptionInput {
   mainAgentOutcome?: string | null
   dbTurnOutcome?: string | null
   turnState?: string | null
+  /** Persisted latest turn state from `agent-session-domain.db` (never shadowed by `ps.mainAgent.state = "done"`). */
+  dbTurnState?: string | null
+  /** Activity status from `orca worktree ps` (e.g. `activity.status = "failed"`). */
+  activityStatus?: string | null
+  /** Worker dispatch failure state from `orca orchestration worker-list` (e.g. `failed` / `lost` / `exited` / `process_exited`). */
+  workerState?: string | null
+  /** Optional `lastError` string from failed worker dispatch. */
+  workerLastError?: string | null
+  /** Latest error/orca-stop status item text from `agent-session-domain.db` (e.g. `Antigravity stopped while this response was in progress.`). */
+  statusErrorText?: string | null
   lastAssistantMessage?: string | null
   taskSteps?: readonly TaskStepItem[] | null
   updatedAt?: number | null
@@ -1222,14 +1362,17 @@ const QUOTA_ERROR_RE =
 const NETWORK_ERROR_RE =
   /(?:there was a network issue|network error|connection (?:reset|refused|closed|lost|dropped)|econnreset|econnrefused|etimedout|enotfound|socket hang up|fetch failed|request timed out|gateway timeout|timed out(?:\s+(?:waiting|after|while|connecting))?|service unavailable|bad gateway|server restart(?:ed|ing)?|upstream connect error|stream disconnected|broken pipe|网络中断|网络连接失败|连接超时|请求超时)/i
 
+const STOPPED_OR_CRASHED_ERROR_RE =
+  /(?:stopped while (?:this )?response was in progress|stopped while\b[^\n]{0,40}\b(?:in progress|responding|streaming|generating)|worker lost(?: without reporting)?|process exited(?:\s+unexpectedly)?|provider\s*exited|providerexited|the worker['’]?s chat was closed|response was interrupted|you can continue in this conversation)/i
+
 const CANCELLED_ERROR_RE =
   /(?:stopped without reporting|turn was (?:cancelled|canceled|interrupted)|interrupted by user|aborted by user|process exited unexpectedly)/i
 
 const GENERIC_FAILURE_ERROR_RE =
-  /(?:please try again(?:\s+later)?|unexpected error occurred|internal server error|an error occurred while)/i
+  /(?:please try again(?:\s+later)?|unexpected error occurred|internal server error|an error occurred while|stopped while (?:this )?response was in progress|worker lost(?: without reporting)?|process exited|provider\s*exited)/i
 
 const STRONG_SYSTEM_ERROR_RE =
-  /(?:individual quota reached|quota exceeded|there was a network issue|stopped without reporting|insufficient[_ ]quota|rate[_ ]limit exceeded|server restart(?:ed|ing)?|please try again(?:\s+later)?)/i
+  /(?:individual quota reached|quota exceeded|there was a network issue|stopped without reporting|stopped while (?:this )?response was in progress|worker lost(?: without reporting)?|insufficient[_ ]quota|rate[_ ]limit exceeded|server restart(?:ed|ing)?|please try again(?:\s+later)?)/i
 
 function compactInterruptionDetail(text: string | null | undefined, maxLen = 140): string | undefined {
   const cleaned = (text || '').replace(/\s+/g, ' ').trim()
@@ -1262,56 +1405,79 @@ export function detectSessionInterruption(input: DetectSessionInterruptionInput)
   }
 
   const msg = (input.lastAssistantMessage || '').trim()
+  const statusErr = (input.statusErrorText || '').trim()
+  const workerErr = (input.workerLastError || '').trim()
+  const primaryErrorText = statusErr || workerErr || msg
+
   const outcomes = [input.turnOutcome, input.mainAgentOutcome, input.dbTurnOutcome]
     .map((v) => (v || '').trim().toLowerCase())
     .filter(Boolean)
-  const turnState = (input.turnState || '').trim().toLowerCase()
+  const turnStates = [input.turnState, input.dbTurnState]
+    .map((v) => (v || '').trim().toLowerCase())
+    .filter(Boolean)
+  const activityStatus = (input.activityStatus || '').trim().toLowerCase()
+  const workerState = (input.workerState || '').trim().toLowerCase()
 
+  const isFailedSignal =
+    outcomes.some((o) => FAILED_OUTCOME_STATES.has(o)) ||
+    FAILED_WORKER_STATES.has(activityStatus) ||
+    FAILED_WORKER_STATES.has(workerState) ||
+    Boolean(statusErr)
+  const isInterruptedSignal =
+    outcomes.some((o) => INTERRUPTED_OUTCOME_STATES.has(o)) ||
+    turnStates.some((s) => s === 'interrupted') ||
+    activityStatus === 'interrupted'
   const isCancelledSignal =
-    outcomes.some((o) => o === 'cancellation' || o === 'cancelled' || o === 'canceled') ||
+    outcomes.some((o) => CANCELLED_OUTCOME_STATES.has(o)) ||
     input.interrupted === true ||
-    turnState === 'interrupted'
-  const isFailedSignal = outcomes.some((o) => o === 'failure' || o === 'failed' || o === 'error')
-  const hasHardSignal = isCancelledSignal || isFailedSignal
+    isInterruptedSignal
+  const hasHardSignal = isFailedSignal || isCancelledSignal
   const isExplicitSuccess = !hasHardSignal && outcomes.some((o) => o === 'success' || o === 'succeeded')
 
   if (hasHardSignal) {
-    if (msg && QUOTA_ERROR_RE.test(msg)) {
-      return { kind: 'quota', label: interruptionLabel('quota'), detail: compactInterruptionDetail(msg) }
+    const quotaText = [statusErr, workerErr, msg].find((t) => Boolean(t && QUOTA_ERROR_RE.test(t)))
+    if (quotaText) {
+      return { kind: 'quota', label: interruptionLabel('quota'), detail: compactInterruptionDetail(quotaText) }
     }
-    if (msg && NETWORK_ERROR_RE.test(msg)) {
-      return { kind: 'network', label: interruptionLabel('network'), detail: compactInterruptionDetail(msg) }
+    const netText = [statusErr, workerErr, msg].find((t) => Boolean(t && NETWORK_ERROR_RE.test(t)))
+    if (netText) {
+      return { kind: 'network', label: interruptionLabel('network'), detail: compactInterruptionDetail(netText) }
+    }
+    if (isFailedSignal) {
+      return {
+        kind: 'failed',
+        label: interruptionLabel('failed'),
+        ...(primaryErrorText ? { detail: compactInterruptionDetail(primaryErrorText) } : {})
+      }
     }
     if (isCancelledSignal) {
       return {
         kind: 'cancelled',
         label: interruptionLabel('cancelled'),
-        ...(msg ? { detail: compactInterruptionDetail(msg) } : {})
+        ...(primaryErrorText ? { detail: compactInterruptionDetail(primaryErrorText) } : {})
       }
-    }
-    return {
-      kind: 'failed',
-      label: interruptionLabel('failed'),
-      ...(msg ? { detail: compactInterruptionDetail(msg) } : {})
     }
   }
 
-  // Fallback to assistant message error patterns when hard outcome is absent or when an agent emitted a raw system error message.
-  if (msg && looksLikeErrorReply(msg)) {
-    const allowMsgMatch = !isExplicitSuccess || STRONG_SYSTEM_ERROR_RE.test(msg)
-    if (allowMsgMatch) {
-      if (QUOTA_ERROR_RE.test(msg)) {
-        return { kind: 'quota', label: interruptionLabel('quota'), detail: compactInterruptionDetail(msg) }
-      }
-      if (NETWORK_ERROR_RE.test(msg)) {
-        return { kind: 'network', label: interruptionLabel('network'), detail: compactInterruptionDetail(msg) }
-      }
-      if (!isExplicitSuccess && CANCELLED_ERROR_RE.test(msg)) {
-        return { kind: 'cancelled', label: interruptionLabel('cancelled'), detail: compactInterruptionDetail(msg) }
-      }
-      if (!isExplicitSuccess && GENERIC_FAILURE_ERROR_RE.test(msg)) {
-        return { kind: 'failed', label: interruptionLabel('failed'), detail: compactInterruptionDetail(msg) }
-      }
+  // Fallback to assistant message / worker error patterns when hard outcome is absent or when an agent emitted a raw system error message.
+  const textCandidates = [workerErr, msg].filter((t) => Boolean(t && looksLikeErrorReply(t)))
+  for (const cand of textCandidates) {
+    const allowMsgMatch = !isExplicitSuccess || STRONG_SYSTEM_ERROR_RE.test(cand)
+    if (!allowMsgMatch) continue
+    if (QUOTA_ERROR_RE.test(cand)) {
+      return { kind: 'quota', label: interruptionLabel('quota'), detail: compactInterruptionDetail(cand) }
+    }
+    if (NETWORK_ERROR_RE.test(cand)) {
+      return { kind: 'network', label: interruptionLabel('network'), detail: compactInterruptionDetail(cand) }
+    }
+    if (STOPPED_OR_CRASHED_ERROR_RE.test(cand)) {
+      return { kind: 'failed', label: interruptionLabel('failed'), detail: compactInterruptionDetail(cand) }
+    }
+    if (!isExplicitSuccess && CANCELLED_ERROR_RE.test(cand)) {
+      return { kind: 'cancelled', label: interruptionLabel('cancelled'), detail: compactInterruptionDetail(cand) }
+    }
+    if (!isExplicitSuccess && GENERIC_FAILURE_ERROR_RE.test(cand)) {
+      return { kind: 'failed', label: interruptionLabel('failed'), detail: compactInterruptionDetail(cand) }
     }
   }
 
@@ -1538,6 +1704,7 @@ export function applyWorktreeHierarchy(
   const allWorkerRunIdsBySession = new Map<string, Set<string>>()
   const activeWorkerRunIdsBySession = new Map<string, Set<string>>()
   const openDispatchIdBySession = new Map<string, string>()
+  const failedWorkerBySession = collectFailedWorkerSignalsBySession(workers)
 
   const resolveParentPaneFromPs = (ps: RawPsAgent | undefined): string | null => {
     const direct = (ps?.parentPaneKey || '').trim()
@@ -2429,6 +2596,7 @@ export function applyWorktreeHierarchy(
 
     const activeChildCount = directChildren + delegatedDescendants + unreadPending
     const openDispatchId = openDispatchIdBySession.get(sid) || s.openDispatchId
+    const failedWorker = failedWorkerBySession.get(sid)
     const interruption = detectSessionInterruption({
       rawState: effectiveRawState,
       activeChildCount,
@@ -2436,6 +2604,9 @@ export function applyWorktreeHierarchy(
       turnOutcome: ps?.mainAgent?.outcome,
       mainAgentOutcome: ps?.mainAgent?.outcome,
       turnState: ps?.mainAgent?.state,
+      activityStatus: ps?.activity?.status,
+      workerState: failedWorker?.state,
+      workerLastError: failedWorker?.lastError,
       lastAssistantMessage: s.lastAssistantMessage,
       taskSteps: s.taskSteps,
       updatedAt: s.updatedAt,
@@ -2761,6 +2932,8 @@ export interface TaskStepsLookupEntry {
   latestUserPromptPos?: TaskStepTurnPosition | null
   turnOutcome?: string | null
   turnState?: string | null
+  /** Error/orca-stop status item text belonging to the session's latest turn (e.g. `Antigravity stopped while this response was in progress.`). */
+  statusErrorText?: string | null
   /** True when the session's latest prompt in agent-session-domain.db was triggered by an Orca automation. */
   latestPromptIsAutomation?: boolean
 }
@@ -2996,6 +3169,7 @@ async function readTaskStepsForSessions(
     'steps_out = {}',
     'turns_out = {}',
     'prompts_out = {}',
+    'status_err_out = {}',
     'auto_latest_out = []',
     'CHUNK = 400',
     'for i in range(0, len(ids), CHUNK):',
@@ -3043,7 +3217,7 @@ async function readTaskStepsForSessions(
     '                ji.ordinal AS latest_turn_ord,',
     '                ji.rowid AS latest_turn_rowid,',
     '                COALESCE(json_extract(ji.payload_json, \'$.body.outcome\'), json_extract(ji.payload_json, \'$.outcome\')) AS outcome,',
-    '                COALESCE(json_extract(ji.payload_json, \'$.body.state\'), json_extract(ji.payload_json, \'$.state\')) AS state,',
+    '                COALESCE(json_extract(ji.payload_json, \'$.body.state\'), json_extract(ji.payload_json, \'$.state\'), ji.lifecycle_state) AS state,',
     '                ROW_NUMBER() OVER (',
     '                    PARTITION BY ji.session_id',
     '                    ORDER BY ji.sequence DESC, ji.sequence_index DESC, ji.ordinal DESC, ji.rowid DESC',
@@ -3119,7 +3293,40 @@ async function readTaskStepsForSessions(
     '    """',
     '    for (sid,) in con.execute(auto_sql, chunk):',
     '        auto_latest_out.append(sid)',
-    'print(json.dumps({"steps": steps_out, "turns": turns_out, "prompts": prompts_out, "autoLatest": auto_latest_out}, ensure_ascii=False))'
+    '    status_sql = f"""',
+    '        WITH ranked_status AS (',
+    '            SELECT',
+    '                ji.session_id,',
+    '                ji.sequence AS st_seq,',
+    '                ji.ordinal AS st_ord,',
+    '                ji.rowid AS st_rowid,',
+    '                COALESCE(json_extract(ji.payload_json, \'$.body.text\'), json_extract(ji.payload_json, \'$.text\'), \'\') AS st_text,',
+    '                COALESCE(json_extract(ji.payload_json, \'$.body.failure.kind\'), \'\') AS fail_kind,',
+    '                ROW_NUMBER() OVER (',
+    '                    PARTITION BY ji.session_id',
+    '                    ORDER BY ji.sequence DESC, ji.sequence_index DESC, ji.ordinal DESC, ji.rowid DESC',
+    '                ) AS rn',
+    '            FROM journal_chat_state cs',
+    '            JOIN journal_items ji',
+    '              ON ji.session_id = cs.session_id',
+    '             AND ji.epoch = cs.epoch',
+    '             AND ji.hidden = 0',
+    '             AND ji.kind = \'status\'',
+    '             AND (',
+    '                 json_extract(ji.payload_json, \'$.body.tone\') = \'error\'',
+    '                 OR json_extract(ji.payload_json, \'$.body.presentation\') = \'orca-stop\'',
+    '                 OR json_extract(ji.payload_json, \'$.body.failure\') IS NOT NULL',
+    '             )',
+    '            WHERE cs.session_id IN ({ph})',
+    '        )',
+    '        SELECT session_id, st_seq, st_ord, st_rowid, st_text, fail_kind',
+    '        FROM ranked_status',
+    '        WHERE rn = 1',
+    '    """',
+    '    for sid, st_seq, st_ord, st_rowid, st_text, fail_kind in con.execute(status_sql, chunk):',
+    '        if st_text or fail_kind:',
+    '            status_err_out[sid] = [st_seq, st_ord, st_rowid, st_text, fail_kind]',
+    'print(json.dumps({"steps": steps_out, "turns": turns_out, "prompts": prompts_out, "statusErrs": status_err_out, "autoLatest": auto_latest_out}, ensure_ascii=False))'
   ].join('\n')
 
   return new Promise((resolve) => {
@@ -3138,17 +3345,25 @@ async function readTaskStepsForSessions(
             steps?: Record<string, [string | null, string | null, number | null, number | null, number | null, string]>
             turns?: Record<string, [string | null, number | null, number | null, number | null, string | null, string | null]>
             prompts?: Record<string, [number | null, number | null, number | null]>
+            statusErrs?: Record<string, [number | null, number | null, number | null, string | null, string | null]>
             autoLatest?: string[]
           }
           const stepsMap = parsed?.steps ?? {}
           const turnsMap = parsed?.turns ?? {}
           const promptsMap = parsed?.prompts ?? {}
+          const statusErrsMap = parsed?.statusErrs ?? {}
           const autoLatestSet = new Set<string>(Array.isArray(parsed?.autoLatest) ? parsed.autoLatest : [])
-          const allSids = new Set<string>([...Object.keys(stepsMap), ...Object.keys(turnsMap), ...autoLatestSet])
+          const allSids = new Set<string>([
+            ...Object.keys(stepsMap),
+            ...Object.keys(turnsMap),
+            ...Object.keys(statusErrsMap),
+            ...autoLatestSet
+          ])
           for (const sid of allSids) {
             const tuple = stepsMap[sid]
             const turnTuple = turnsMap[sid]
             const promptTuple = promptsMap[sid]
+            const statusErrTuple = statusErrsMap[sid]
             const rawSteps = Array.isArray(tuple) && tuple.length >= 6 ? parseTaskStepsPayload(tuple[5]) : []
             const stepTurnItemId = Array.isArray(tuple) ? (tuple[0] ?? null) : null
             const derivedTurnItemId = Array.isArray(tuple) ? (tuple[1] ?? null) : null
@@ -3169,6 +3384,25 @@ async function readTaskStepsForSessions(
             const turnState = Array.isArray(turnTuple) ? (turnTuple[5] ?? null) : null
             const latestPromptIsAutomation = autoLatestSet.has(sid)
 
+            let statusErrorText: string | null = null
+            if (Array.isArray(statusErrTuple) && statusErrTuple.length >= 5) {
+              const stPos: TaskStepTurnPosition = {
+                sequence: statusErrTuple[0],
+                ordinal: statusErrTuple[1],
+                rowId: statusErrTuple[2]
+              }
+              const cmpTurn = compareTurnPositions(stPos, latestTurnPos)
+              const cmpPrompt = compareTurnPositions(stPos, latestUserPromptPos)
+              const isFromLatestTurn =
+                (cmpTurn === null || cmpTurn >= 0) && (cmpPrompt === null || cmpPrompt >= 0)
+              const normOutcome = (turnOutcome || '').trim().toLowerCase()
+              if (isFromLatestTurn && normOutcome !== 'success' && normOutcome !== 'succeeded') {
+                const rawStText = (statusErrTuple[3] || '').trim()
+                const rawFailKind = (statusErrTuple[4] || '').trim()
+                statusErrorText = rawStText || rawFailKind || null
+              }
+            }
+
             const steps =
               rawSteps.length > 0 &&
               !shouldHideStaleTaskSteps({
@@ -3183,7 +3417,7 @@ async function readTaskStepsForSessions(
                 ? rawSteps
                 : []
 
-            if (steps.length > 0 || turnOutcome || turnState || latestPromptIsAutomation) {
+            if (steps.length > 0 || turnOutcome || turnState || statusErrorText || latestPromptIsAutomation) {
               result.set(sid, {
                 steps,
                 turnItemId: stepTurnItemId,
@@ -3194,6 +3428,7 @@ async function readTaskStepsForSessions(
                 latestUserPromptPos,
                 turnOutcome,
                 turnState,
+                ...(statusErrorText ? { statusErrorText } : {}),
                 ...(latestPromptIsAutomation ? { latestPromptIsAutomation: true } : {})
               })
             }
@@ -3543,7 +3778,7 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
         return { ok: false, error: snap.error || t('cli.snapshotFailed') }
       }
       const treeText = (snap.result as { snapshot?: { treeText?: string } } | null)?.snapshot?.treeText || ''
-      const hits = findChatElementsInTree(treeText, clean)
+      const hits = findChatElementsInTree(treeText, clean, options)
       if (hits.length === 0) continue
 
       let retryOnNextAttempt = false
@@ -3733,6 +3968,8 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
 
     applyTaskStepsLookupToCache(taskStepsCache, stepQueryIds, freshStepsRes, updatedAtByBare, rawStateByBare)
 
+    const failedWorkerBySession = collectFailedWorkerSignalsBySession(cachedWorkers)
+
     return list.map((s) => {
       const bare = bareSessionId(s.id)
       const cachedStep = s.kind === 'chat' ? taskStepsCache.get(bare)?.entry : null
@@ -3758,8 +3995,8 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
       }
       const qs = pendingMap.get(bare)
       const ps = (s.paneKey ? psByPane.get(s.paneKey) : undefined) ?? psBySid.get(bare)
+      const failedWorker = failedWorkerBySession.get(bare)
       const effectiveOutcome = ps?.mainAgent?.outcome || cachedStep?.turnOutcome || null
-      const effectiveTurnState = ps?.mainAgent?.state || cachedStep?.turnState || null
       const interruption = detectSessionInterruption({
         rawState: s.rawState,
         activeChildCount: s.activeChildCount,
@@ -3767,7 +4004,12 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
         turnOutcome: effectiveOutcome,
         mainAgentOutcome: ps?.mainAgent?.outcome,
         dbTurnOutcome: cachedStep?.turnOutcome,
-        turnState: effectiveTurnState,
+        turnState: ps?.mainAgent?.state,
+        dbTurnState: cachedStep?.turnState,
+        activityStatus: ps?.activity?.status,
+        workerState: failedWorker?.state,
+        workerLastError: failedWorker?.lastError,
+        statusErrorText: cachedStep?.statusErrorText,
         lastAssistantMessage: s.lastAssistantMessage,
         taskSteps: taskSteps ?? s.taskSteps,
         updatedAt: s.updatedAt,
@@ -4633,8 +4875,19 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
           }
         }
       }
+      const chatFocusOpts: FocusNativeChatOptions = {
+        sessionId: bareSessionId(session.id),
+        ...(session.paneKey ? { paneKey: session.paneKey } : {}),
+        expectedState: session.interruption
+          ? 'failed'
+          : session.rawState === 'working'
+            ? 'working'
+            : session.rawState === 'waiting' || session.rawState === 'blocked'
+              ? 'waiting'
+              : 'done'
+      }
       if (session.kind === 'chat') {
-        const jumped = await tryClickNativeChat(session.title)
+        const jumped = await tryClickNativeChat(session.activityTitle || session.title, chatFocusOpts)
         if (jumped.ok) return { ok: true }
       }
       if (!session.worktreeId) {
@@ -4654,7 +4907,10 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
         }
       }
       if (session.kind === 'chat') {
-        const jumped = await tryClickNativeChat(session.title, { initialDelayMs: 180 })
+        const jumped = await tryClickNativeChat(session.activityTitle || session.title, {
+          ...chatFocusOpts,
+          initialDelayMs: 180
+        })
         if (jumped.ok) return { ok: true }
       }
       return { ok: true }

@@ -3291,3 +3291,95 @@ test('card.open returns honest bilingual openWarning on multi-chat Bot or hidden
   assert.equal(/\b(?:toast|cli|worker)\.[a-zA-Z0-9_.]+\b/.test(botOpenEn.openWarning || ''), false)
   await workerEn.deactivate()
 })
+
+test('card.open passes exact sessionId, paneKey, expectedState, and sameTitleIndex when opening a failed tab in a multi-tab workspace', async () => {
+  const sameTitle = 'Read /Users/demo/.agent/skills/sample-mode/SKILL.md in full, includin...'
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'a9dd95b2-dd65-4caa-99af-b77ed40a77ee',
+        kind: 'chat',
+        agent: 'antigravity',
+        rawState: 'working',
+        worktreeId: 'wt-demo-main',
+        workspace: 'main',
+        repo: 'demo-mobile',
+        paneKey: 'structured-agent-session-a9dd95b2-dd65-4caa-99af-b77ed40a77ee:1111',
+        title: sameTitle,
+        activityTitle: sameTitle,
+        lastAssistantMessage: '',
+        updatedAt: 2_000
+      },
+      {
+        id: 'e36a300d-5953-4e41-9651-3443a27d8993',
+        kind: 'chat',
+        agent: 'antigravity',
+        rawState: 'done',
+        worktreeId: 'wt-demo-main',
+        workspace: 'main',
+        repo: 'demo-mobile',
+        paneKey: 'structured-agent-session-e36a300d-5953-4e41-9651-3443a27d8993:0823',
+        title: sameTitle,
+        activityTitle: sameTitle,
+        lastAssistantMessage: '继续推进第二阶段 UI 渲染层改造',
+        interruption: {
+          kind: 'failed',
+          label: 'Failed',
+          detail: 'Antigravity stopped while this response was in progress. You can continue in this conversation.'
+        },
+        updatedAt: 1_900
+      }
+    ]
+  }
+  const cli = makeMockCli(sessionsRef)
+  workerModule.__setCliAdapterForTests(cli)
+
+  const host = mockHost({
+    settings: { language: 'en', seedExistingDoneOnFirstRun: false },
+    results: {
+      'workspace.list': {
+        workspaces: [
+          {
+            id: 'wt-demo-main',
+            kind: 'worktree',
+            name: 'main',
+            project: 'demo-mobile',
+            path: '/tmp/demo-mobile',
+            branch: 'main',
+            hostId: 'local'
+          }
+        ],
+        truncated: false
+      },
+      'workspace.open': { opened: true }
+    }
+  })
+
+  const worker = await mountWorker(workerModule, { host })
+  await worker.request('board.get', { refresh: true })
+
+  const openFailed = await worker.request('card.open', { id: 'e36a300d-5953-4e41-9651-3443a27d8993' })
+  assert.equal(openFailed.ok, true)
+  assert.deepEqual(cli.focusedTabs, [sameTitle])
+  assert.deepEqual(cli.focusedTabOptions, [
+    {
+      initialDelayMs: 180,
+      sessionId: 'e36a300d-5953-4e41-9651-3443a27d8993',
+      paneKey: 'structured-agent-session-e36a300d-5953-4e41-9651-3443a27d8993:0823',
+      expectedState: 'failed',
+      sameTitleIndex: 1
+    }
+  ])
+
+  const openRunning = await worker.request('card.open', { id: 'a9dd95b2-dd65-4caa-99af-b77ed40a77ee' })
+  assert.equal(openRunning.ok, true)
+  assert.deepEqual(cli.focusedTabOptions[1], {
+    initialDelayMs: 180,
+    sessionId: 'a9dd95b2-dd65-4caa-99af-b77ed40a77ee',
+    paneKey: 'structured-agent-session-a9dd95b2-dd65-4caa-99af-b77ed40a77ee:1111',
+    expectedState: 'working',
+    sameTitleIndex: 0
+  })
+
+  await worker.deactivate()
+})

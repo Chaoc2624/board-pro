@@ -1630,6 +1630,48 @@ describe('review state machine', () => {
     const bareSidebarTree = '88 outline row 工作中 审查看板插件主控 model-pro 1m'
     assert.deepEqual(findChatElementInTree(bareSidebarTree, '审查看板插件主控'), { index: 88, via: 'sidebar' })
 
+    // Multi-tab disambiguation in same workspace (same title, one working + one failed)
+    const sameTitleTabsTree = [
+      '201 sortable 工作中 Read /Users/demo/.agent/skills/sample-mode/SKILL.md 关闭选项卡 Read /Users/demo/.agent/skills/sample-mode/SKILL.md',
+      '202 sortable 失败 Read /Users/demo/.agent/skills/sample-mode/SKILL.md 关闭选项卡 Read /Users/demo/.agent/skills/sample-mode/SKILL.md'
+    ].join('\n')
+    assert.deepEqual(
+      findChatElementsInTree(sameTitleTabsTree, 'Read /Users/demo/.agent/skills/sample-mode/SKILL.md', {
+        expectedState: 'failed'
+      })[0],
+      { index: 202, via: 'tab' }
+    )
+    assert.deepEqual(
+      findChatElementsInTree(sameTitleTabsTree, 'Read /Users/demo/.agent/skills/sample-mode/SKILL.md', {
+        expectedState: 'working'
+      })[0],
+      { index: 201, via: 'tab' }
+    )
+
+    // Stateless same-title tabs fall back cleanly to sameTitleIndex / sessionId disambiguation
+    const statelessSameTitleTree = [
+      '301 sortable Read /Users/demo/.agent/SKILL.md 关闭选项卡 Read /Users/demo/.agent/SKILL.md',
+      '302 sortable Read /Users/demo/.agent/SKILL.md 关闭选项卡 Read /Users/demo/.agent/SKILL.md'
+    ].join('\n')
+    assert.deepEqual(
+      findChatElementsInTree(statelessSameTitleTree, 'Read /Users/demo/.agent/SKILL.md', {
+        expectedState: 'failed',
+        sameTitleIndex: 1
+      })[0],
+      { index: 302, via: 'tab' }
+    )
+
+    const idAnnotatedTree = [
+      '401 sortable Read /Users/demo/.agent/SKILL.md (aaa11111-1111-4111-8111-000000000001) 关闭选项卡 Read /Users/demo/.agent/SKILL.md',
+      '402 sortable Read /Users/demo/.agent/SKILL.md (bbb22222-2222-4222-8222-000000000002) 关闭选项卡 Read /Users/demo/.agent/SKILL.md'
+    ].join('\n')
+    assert.deepEqual(
+      findChatElementsInTree(idAnnotatedTree, 'Read /Users/demo/.agent/SKILL.md', {
+        sessionId: 'bbb22222-2222-4222-8222-000000000002'
+      })[0],
+      { index: 402, via: 'tab' }
+    )
+
     // Parsed structworker_ and dispatch: handles from mail envelopes
     const swParsed = parseInterAgentPrompt(
       '──── From: STRUCTWORKER_SAMPLE (structworker_80000001-aaaa-4aaa-8aaa-000000000003) (worker_done) ──── ok'
@@ -2574,7 +2616,7 @@ describe('review state machine', () => {
       'cancelled'
     )
 
-    // 4. Generic execution failure
+    // 4. Generic execution failure & live Orca crash/interruption signals
     assert.equal(
       detectSessionInterruption({
         rawState: 'done',
@@ -2589,6 +2631,85 @@ describe('review state machine', () => {
         turnOutcome: 'failure'
       })?.label,
       'Failed'
+    )
+
+    // 4b. Real Orca Antigravity crash payload: mainAgent.outcome='interruption', mainAgent.state='done',
+    //     activity.status='failed', dbTurnState='interrupted', normal lastAssistantMessage + statusErrorText.
+    const agCrash = detectSessionInterruption({
+      rawState: 'done',
+      interrupted: false,
+      mainAgentOutcome: 'interruption',
+      turnState: 'done',
+      dbTurnState: 'interrupted',
+      activityStatus: 'failed',
+      statusErrorText: 'Antigravity stopped while this response was in progress. You can continue in this conversation.',
+      lastAssistantMessage: '继续推进第二阶段 UI 渲染层改造…'
+    })
+    assert.equal(agCrash?.kind, 'failed')
+    assert.equal(agCrash?.label, 'Failed')
+    assert.equal(
+      agCrash?.detail,
+      'Antigravity stopped while this response was in progress. You can continue in this conversation.'
+    )
+
+    // 4c. dbTurnState='interrupted' is NOT shadowed by ps.mainAgent.state='done'
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        turnState: 'done',
+        dbTurnState: 'interrupted',
+        lastAssistantMessage: '部分输出'
+      })?.kind,
+      'cancelled'
+    )
+
+    // 4d. Text fallback & strong system error penetration for `stopped while in progress` / `Worker lost` / `exited` / `failed`
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        dbTurnOutcome: 'success',
+        lastAssistantMessage: 'Antigravity stopped while this response was in progress. You can continue in this conversation.'
+      })?.kind,
+      'failed'
+    )
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        lastAssistantMessage: 'Worker lost without reporting Worker structworker sample01'
+      })?.kind,
+      'failed'
+    )
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        workerState: 'process_exited',
+        workerLastError: "The worker's chat was closed in Orca"
+      })?.kind,
+      'failed'
+    )
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        workerState: 'lost',
+        lastAssistantMessage: 'Working on SwiftUI view'
+      })?.kind,
+      'failed'
+    )
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        workerState: 'exited',
+        lastAssistantMessage: 'Working on tests'
+      })?.kind,
+      'failed'
+    )
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        activityStatus: 'failed',
+        lastAssistantMessage: 'Normal partial response'
+      })?.kind,
+      'failed'
     )
 
     // 5. Stalled checklist steps (ONLY when no explicit success outcome and within 12h recency window)
@@ -2826,6 +2947,132 @@ describe('review state machine', () => {
     assert.equal(openHit?.openDispatchId, 'ctx_open_123')
     assert.equal(closedHit?.interruption, undefined)
     assert.equal(closedHit?.openDispatchId, undefined)
+
+    // Cross-version integration (v0.8.18 anti-false-review x v0.8.19 failed worker surfacing):
+    // Under one Bot coordinator:
+    //  1) flickering running worker (live in worker-list) stays in `working`
+    //  2) normal completed worker (even with leftover in_progress checklist step) stays in `done` (never pollutes review)
+    //  3) genuinely crashed worker (outcome='interruption' + activity.status='failed') surfaces with interruption.kind='failed'
+    //     and attaches to parent childSessionIds WITHOUT inflating parent activeChildCount!
+    const now = 1_797_282_800_000
+    const parentBot = session({
+      id: '10000001-2bd7-4252-be12-d3d6abf4a3d2',
+      rawState: 'done',
+      workspace: 'AtlasBot',
+      repo: 'Bots',
+      isBotChat: true,
+      botName: 'AtlasBot',
+      paneKey: 'structured-agent-session-10000001-2bd7-4252-be12-d3d6abf4a3d2:1a07',
+      updatedAt: now - 10_000
+    })
+    const crashedChild = session({
+      id: '20000002-5953-4e41-9651-3443a27d8993',
+      rawState: 'done',
+      workspace: 'main',
+      repo: 'demo-mobile',
+      paneKey: 'structured-agent-session-20000002-5953-4e41-9651-3443a27d8993:0823',
+      lastAssistantMessage: '继续推进第二阶段 UI 渲染层改造',
+      updatedAt: now - 5_000
+    })
+    const runningChild = session({
+      id: '30000003-dd65-4caa-99af-b77ed40a77ee',
+      rawState: 'done',
+      workspace: 'main',
+      repo: 'demo-mobile',
+      paneKey: 'structured-agent-session-30000003-dd65-4caa-99af-b77ed40a77ee:1111',
+      lastAssistantMessage: '正在执行单元测试中…',
+      updatedAt: now - 2_000
+    })
+    const normalDoneChild = session({
+      id: '40000004-dd65-4caa-99af-b77ed40a77ee',
+      rawState: 'done',
+      workspace: 'feat-normal-done',
+      repo: 'demo-mobile',
+      paneKey: 'structured-agent-session-40000004-dd65-4caa-99af-b77ed40a77ee:2222',
+      lastAssistantMessage: '本轮重构与单测已全部完成。',
+      taskSteps: [{ title: '收尾核对', status: 'in_progress' }],
+      updatedAt: now - 120_000
+    })
+    const crashedEnriched = applyWorktreeHierarchy(
+      [parentBot, crashedChild, runningChild, normalDoneChild],
+      [
+        {
+          worktreeId: 'wt-demo-main',
+          repo: 'demo-mobile',
+          displayName: 'main',
+          agents: [
+            {
+              orcaSessionId: crashedChild.id,
+              paneKey: crashedChild.paneKey,
+              parentPaneKey: parentBot.paneKey,
+              state: 'done',
+              interrupted: false,
+              mainAgent: { state: 'done', outcome: 'interruption' },
+              activity: { title: 'Read SKILL.md', status: 'failed' }
+            },
+            {
+              orcaSessionId: runningChild.id,
+              paneKey: runningChild.paneKey,
+              parentPaneKey: parentBot.paneKey,
+              state: 'done',
+              activity: { title: 'Read SKILL.md', status: 'working' }
+            },
+            {
+              orcaSessionId: normalDoneChild.id,
+              paneKey: normalDoneChild.paneKey,
+              parentPaneKey: parentBot.paneKey,
+              state: 'done',
+              mainAgent: { state: 'done', outcome: 'success' },
+              activity: { title: 'Normal Done Worker', status: 'done' }
+            }
+          ]
+        }
+      ],
+      [],
+      now,
+      [
+        {
+          dispatchId: 'ctx_live_run',
+          state: 'ready',
+          workerState: 'ready',
+          projection: { stage: { activity: 'working', worker: 'ready' }, outcome: 'in_progress', liveness: { verdict: 'live' } },
+          resource: { endpointIncarnation: `structured:${runningChild.id}` }
+        },
+        {
+          dispatchId: 'ctx_done_ok',
+          state: 'succeeded',
+          workerState: 'settled',
+          projection: { outcome: 'succeeded', liveness: { verdict: 'exited' } },
+          resource: { endpointIncarnation: `structured:${normalDoneChild.id}` }
+        }
+      ]
+    )
+    const crashedResolved = crashedEnriched.find((s) => s.id === crashedChild.id)
+    const runningResolved = crashedEnriched.find((s) => s.id === runningChild.id)
+    const normalDoneResolved = crashedEnriched.find((s) => s.id === normalDoneChild.id)
+    const parentResolved = crashedEnriched.find((s) => s.id === parentBot.id)
+    assert.equal(crashedResolved?.interruption?.kind, 'failed')
+    assert.equal(crashedResolved?.parentSessionId, parentBot.id)
+    assert.equal(runningResolved?.rawState, 'working', 'live worker flicker stays working per v0.8.18')
+    assert.equal(normalDoneResolved?.interruption, undefined, 'succeeded exited worker is never misclassified as failed')
+    assert.equal(parentResolved?.activeChildCount, 1, 'failed child must NOT inflate activeChildCount')
+
+    const recStore = reconcileSessions(emptyStore(), crashedEnriched, {
+      now,
+      seedExistingDoneOnFirstRun: false
+    }).store
+    const built = buildCards(recStore, crashedEnriched, [], [])
+    const parentCard = built.cards.find((c) => c.id === parentBot.id)
+    const crashedCard = built.cards.find((c) => c.id === crashedChild.id)
+    const runningCard = built.cards.find((c) => c.id === runningChild.id)
+    const normalDoneCard = built.cards.find((c) => c.id === normalDoneChild.id)
+    assert.equal(parentCard?.bucket, 'working')
+    assert.equal(runningCard?.bucket, 'working')
+    assert.equal(normalDoneCard, undefined, 'normal completed subordinate worker stays hidden from review/done per v0.8.18')
+    assert.equal(crashedCard?.bucket, 'review')
+    assert.equal(crashedCard?.interruption?.kind, 'failed')
+    assert.ok(parentCard?.childSessionIds?.includes(crashedChild.id))
+    assert.ok(parentCard?.childSessionIds?.includes(runningChild.id))
     assert.equal(isWorkerDispatchClosed({ dispatchStatus: 'closed' }), true)
     assert.equal(isWorkerDispatchClosed({ dispatchStatus: 'open', workerState: 'running' }), false)
   })

@@ -2957,9 +2957,11 @@ export function buildCards(
     if (!s.parentSessionId) continue
     const pb = bareId(s.parentSessionId)
     if (!pb || pb === bareId(s.id)) continue
+    const rec = store.records[s.id]
     const isActiveChild =
       s.rawState === 'working' || s.rawState === 'blocked' || s.rawState === 'waiting' || (s.activeChildCount ?? 0) > 0
-    if (!isActiveChild) continue
+    const isUnackedFailedChild = Boolean(s.interruption) && (!rec || rec.bucket === 'review')
+    if (!isActiveChild && !isUnackedFailedChild) continue
     const list = derivedChildrenByParentBare.get(pb) ?? []
     list.push(s)
     derivedChildrenByParentBare.set(pb, list)

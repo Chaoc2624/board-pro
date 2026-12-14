@@ -74,7 +74,13 @@ import {
 import { formatTurnLocateFallback, pickTurnSearchSnippet } from './turnLocate'
 import { formatCardQuoteReference, writeTextToSystemClipboard } from './quoteReference'
 import { matchActiveSessionByTab, type SessionFallbackContent } from './activeChatProbe'
-import { bareSessionId, createOrcaCliAdapter, type ListSessionsOptions, type OrcaCliAdapter } from './orcaCli'
+import {
+  bareSessionId,
+  createOrcaCliAdapter,
+  type FocusNativeChatOptions,
+  type ListSessionsOptions,
+  type OrcaCliAdapter
+} from './orcaCli'
 import {
   serializeQuestionAnswerEntries,
   validateStructuredAnswers
@@ -2982,14 +2988,43 @@ export default function activate(orca: OrcaWorkerApi): void {
         const candidateTitles = [session.activityTitle, session.title].filter(
           (t, i, arr): t is string => Boolean(t && t.trim()) && arr.indexOf(t) === i
         )
+        const sameWorkspaceChats = liveSessions.filter(
+          (s) =>
+            s.kind === 'chat' &&
+            ((Boolean(session.worktreeId) && s.worktreeId === session.worktreeId) ||
+              (!session.worktreeId && s.workspace === session.workspace && s.repo === session.repo))
+        )
+        const expectedState: FocusNativeChatOptions['expectedState'] = session.interruption
+          ? 'failed'
+          : session.rawState === 'working'
+            ? 'working'
+            : session.rawState === 'waiting' || session.rawState === 'blocked'
+              ? 'waiting'
+              : 'done'
+        const needsDisambiguation = sameWorkspaceChats.length > 1 || Boolean(session.interruption)
         let lastTabFocusError = ''
         for (let i = 0; i < candidateTitles.length; i += 1) {
           if (reqSeq !== openFocusSeq) return { ok: true }
           const candidate = candidateTitles[i]
-          const tabFocus = await cli.focusNativeChatTab(
-            candidate,
+          let focusOpts: FocusNativeChatOptions | undefined =
             openedWorkspace && i === 0 ? { initialDelayMs: 180 } : undefined
-          )
+          if (needsDisambiguation) {
+            const sameTitleSiblings = sameWorkspaceChats.filter(
+              (s) => (s.activityTitle || '').trim() === candidate || (s.title || '').trim() === candidate
+            )
+            const sameTitleIdx =
+              sameTitleSiblings.length > 1
+                ? sameTitleSiblings.findIndex((s) => bareSessionId(s.id) === bareSessionId(session.id))
+                : -1
+            focusOpts = {
+              ...(focusOpts ?? {}),
+              sessionId: bareSessionId(session.id),
+              ...(session.paneKey ? { paneKey: session.paneKey } : {}),
+              expectedState,
+              ...(sameTitleIdx >= 0 ? { sameTitleIndex: sameTitleIdx } : {})
+            }
+          }
+          const tabFocus = await cli.focusNativeChatTab(candidate, focusOpts)
           if (reqSeq !== openFocusSeq) return { ok: true }
           if (tabFocus.ok) {
             return buildTurnLocateOutcome(session, true)
