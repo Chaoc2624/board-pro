@@ -730,21 +730,24 @@ describe('ui/shared helpers', () => {
     const keyframesEnd = cssSrc.indexOf('\n}', keyframesStart)
     assert.ok(keyframesEnd > keyframesStart, 'expected closing brace for @keyframes subtask-sheen-sweep')
     const keyframesBody = cssSrc.slice(keyframesStart, keyframesEnd + 2)
-    const stopMatches = Array.from(
-      keyframesBody.matchAll(/([0-9.]+)%\s*\{\s*transform:\s*translate3d\(\s*(-?[0-9.]+)%\s*,\s*0\s*,\s*0\s*\)\s*;\s*\}/g),
-      (m) => ({ pct: Number(m[1]), tx: Number(m[2]) })
+    // Quiet rest leads the cycle (0%..>=60% completely off-left with opacity: 0) so frame-0 mounts NEVER flash.
+    const restMatch = keyframesBody.match(
+      /0%\s*,\s*([0-9.]+)%\s*\{[\s\S]*?transform:\s*translate3d\(\s*(-?[0-9.]+)%\s*,\s*0\s*,\s*0\s*\)\s*;[\s\S]*?opacity:\s*0\s*;/
     )
-    assert.equal(stopMatches.length, 3, 'expected 3 keyframe stops: start off-left, end sweep off-right, hold rest off-right')
-    const [startStop, sweepEndStop, holdEndStop] = stopMatches
-    assert.equal(startStop.pct, 0)
-    assert.ok(startStop.tx <= -100, `start stop must be completely off the left edge (got ${startStop.tx}%)`)
+    assert.ok(restMatch, 'expected rest-first keyframe stop `0%, <pct>%` off-left with opacity: 0')
+    const restEndPct = Number(restMatch[1])
+    const restStartTx = Number(restMatch[2])
     assert.ok(
-      sweepEndStop.pct >= 20 && sweepEndStop.pct <= 36,
-      `sweep segment should leave a ~2x-3x rest window (got sweep end ${sweepEndStop.pct}%)`
+      restEndPct >= 60 && restEndPct <= 80,
+      `quiet rest lead-in should occupy ~2x pause (>= 60%) before sweep (got ${restEndPct}%)`
     )
-    assert.ok(sweepEndStop.tx >= 100, `sweep end must be completely off the right edge (got ${sweepEndStop.tx}%)`)
-    assert.equal(holdEndStop.pct, 100)
-    assert.equal(holdEndStop.tx, sweepEndStop.tx, 'rest segment must hold stationary off the right edge until cycle end')
+    assert.ok(restStartTx <= -100, `start stop must be completely off the left edge (got ${restStartTx}%)`)
+    const endMatch = keyframesBody.match(
+      /100%\s*\{[\s\S]*?transform:\s*translate3d\(\s*(-?[0-9.]+)%\s*,\s*0\s*,\s*0\s*\)\s*;[\s\S]*?opacity:\s*0\s*;/
+    )
+    assert.ok(endMatch, 'expected 100% keyframe stop off-right with opacity: 0')
+    const endTx = Number(endMatch[1])
+    assert.ok(endTx >= 100, `sweep end must be completely off the right edge (got ${endTx}%)`)
 
     assert.ok(beamSection.includes('.card.is-subtask.is-running-beam:not(.is-current)'))
     assert.ok(beamSection.includes('border-color: var(--border);'))

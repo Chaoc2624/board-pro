@@ -175,8 +175,14 @@ button:focus-visible,
   box-shadow: none;
 }
 
-button:disabled {
+button:disabled,
+[aria-disabled='true'] {
   opacity: 0.72;
+  cursor: not-allowed;
+}
+button:disabled.is-busy,
+button:disabled.is-quoting,
+button:disabled[aria-busy='true'] {
   cursor: progress;
 }
 
@@ -260,6 +266,7 @@ button:disabled {
   background: var(--active);
   color: var(--text);
   font-weight: 600;
+  cursor: default;
 }
 
 .topbar-actions {
@@ -393,6 +400,7 @@ button:disabled {
 .tab-btn.active {
   color: var(--text);
   font-weight: 600;
+  cursor: default;
 }
 .tab-btn.active::after {
   content: '';
@@ -771,6 +779,7 @@ html.dark .tab-btn.is-unread-review.is-unread-danger:not(.active)::before {
   line-height: 1.45;
   white-space: nowrap;
   border: 1px solid transparent;
+  cursor: default;
 }
 .badge-neutral { background: var(--hover); color: var(--text-2); border-color: var(--border); }
 .badge-accent { background: var(--accent-soft); color: var(--accent); }
@@ -803,12 +812,23 @@ html.dark .tab-btn.is-unread-review.is-unread-danger:not(.active)::before {
 
 /* --- Cards --- */
 /* --- Running cards: quiet Plan B parent heat status dot + subtask shimmer sweep --- */
-/* Single-band sweep + rest: sweep across the card (0% -> 33%) at the same visual speed as v0.6.18,
-   then hold completely outside the right edge (33% -> 100%) for ~2x pause so running cards stay noticeable without constant visual noise. */
+/* Quiet rest first (0% -> 66% held completely off-left at opacity 0), then a single gentle sweep
+   (66% -> 100%) so newly mounted or re-rendered cards NEVER flash at frame 0 while preserving the ~2x pause ratio. */
 @keyframes subtask-sheen-sweep {
-  0% { transform: translate3d(-110%, 0, 0); }
-  33% { transform: translate3d(110%, 0, 0); }
-  100% { transform: translate3d(110%, 0, 0); }
+  0%, 66% {
+    transform: translate3d(-115%, 0, 0);
+    opacity: 0;
+  }
+  72% {
+    opacity: 0.9;
+  }
+  94% {
+    opacity: 0.9;
+  }
+  100% {
+    transform: translate3d(115%, 0, 0);
+    opacity: 0;
+  }
 }
 
 @keyframes pulse-dot {
@@ -846,8 +866,8 @@ html.dark .tab-btn.is-unread-review.is-unread-danger:not(.active)::before {
   --sheen-period: 5.4s;
   --sheen-tint: rgba(59, 120, 231, 0.045);
   --sheen-edge: rgba(59, 120, 231, 0.08);
-  --sheen-core: rgba(59, 120, 231, 0.17);
-  --sheen-spark: rgba(147, 197, 253, 0.34);
+  --sheen-core: rgba(59, 120, 231, 0.14);
+  --sheen-spark: rgba(147, 197, 253, 0.24);
   --heat-badge-bg: var(--accent-soft);
   --heat-badge-text: var(--accent);
   --heat-badge-border: transparent;
@@ -855,9 +875,9 @@ html.dark .tab-btn.is-unread-review.is-unread-danger:not(.active)::before {
 html.dark .card.is-running-beam {
   --heat-dot-glow: rgba(108, 158, 248, 0.54);
   --sheen-tint: rgba(108, 158, 248, 0.06);
-  --sheen-edge: rgba(108, 158, 248, 0.09);
-  --sheen-core: rgba(108, 158, 248, 0.2);
-  --sheen-spark: rgba(191, 219, 254, 0.34);
+  --sheen-edge: rgba(108, 158, 248, 0.08);
+  --sheen-core: rgba(108, 158, 248, 0.16);
+  --sheen-spark: rgba(147, 197, 253, 0.22);
 }
 
 /* Duration heat tiers: normal (<5m) -> warm (5-12m) -> warn (12-25m) -> critical (>=25m) */
@@ -867,8 +887,8 @@ html.dark .card.is-running-beam {
   --sheen-period: 8.4s;
   --sheen-tint: rgba(245, 158, 11, 0.055);
   --sheen-edge: rgba(217, 119, 6, 0.09);
-  --sheen-core: rgba(245, 158, 11, 0.2);
-  --sheen-spark: rgba(253, 224, 71, 0.38);
+  --sheen-core: rgba(245, 158, 11, 0.16);
+  --sheen-spark: rgba(251, 191, 36, 0.25);
   --heat-time-color: #b45309;
   --heat-badge-bg: rgba(245, 158, 11, 0.13);
   --heat-badge-text: #b45309;
@@ -878,8 +898,8 @@ html.dark .card.is-running-beam[data-duration-tier='warm'] {
   --heat-dot-glow: rgba(251, 191, 36, 0.56);
   --sheen-tint: rgba(245, 158, 11, 0.075);
   --sheen-edge: rgba(245, 158, 11, 0.11);
-  --sheen-core: rgba(251, 191, 36, 0.23);
-  --sheen-spark: rgba(254, 243, 199, 0.36);
+  --sheen-core: rgba(251, 191, 36, 0.18);
+  --sheen-spark: rgba(251, 191, 36, 0.24);
   --heat-time-color: #fbbf24;
   --heat-badge-bg: rgba(245, 158, 11, 0.15);
   --heat-badge-text: #fbbf24;
@@ -895,8 +915,8 @@ html.dark .card.is-running-beam[data-duration-tier='warm'] {
   --sheen-period: 12.6s;
   --sheen-tint: rgba(249, 115, 22, 0.065);
   --sheen-edge: rgba(234, 88, 12, 0.1);
-  --sheen-core: rgba(249, 115, 22, 0.22);
-  --sheen-spark: rgba(253, 186, 116, 0.4);
+  --sheen-core: rgba(249, 115, 22, 0.18);
+  --sheen-spark: rgba(251, 146, 60, 0.26);
   --heat-time-color: #c2410c;
   --heat-badge-bg: rgba(249, 115, 22, 0.13);
   --heat-badge-text: #c2410c;
@@ -906,8 +926,8 @@ html.dark .card.is-running-beam[data-duration-tier='warn'] {
   --heat-dot-glow: rgba(251, 146, 60, 0.6);
   --sheen-tint: rgba(249, 115, 22, 0.085);
   --sheen-edge: rgba(249, 115, 22, 0.12);
-  --sheen-core: rgba(251, 146, 60, 0.25);
-  --sheen-spark: rgba(254, 215, 170, 0.38);
+  --sheen-core: rgba(251, 146, 60, 0.2);
+  --sheen-spark: rgba(251, 146, 60, 0.25);
   --heat-time-color: #fb923c;
   --heat-badge-bg: rgba(249, 115, 22, 0.16);
   --heat-badge-text: #fb923c;
@@ -924,8 +944,8 @@ html.dark .card.is-running-beam[data-duration-tier='warn'] {
   --sheen-period: 19.5s;
   --sheen-tint: rgba(239, 68, 68, 0.075);
   --sheen-edge: rgba(220, 38, 38, 0.11);
-  --sheen-core: rgba(239, 68, 68, 0.24);
-  --sheen-spark: rgba(254, 202, 202, 0.42);
+  --sheen-core: rgba(239, 68, 68, 0.19);
+  --sheen-spark: rgba(248, 113, 113, 0.27);
   --heat-time-color: #dc2626;
   --heat-badge-bg: rgba(239, 68, 68, 0.13);
   --heat-badge-text: #dc2626;
@@ -935,8 +955,8 @@ html.dark .card.is-running-beam[data-duration-tier='critical'] {
   --heat-dot-glow: rgba(248, 113, 113, 0.64);
   --sheen-tint: rgba(239, 68, 68, 0.095);
   --sheen-edge: rgba(239, 68, 68, 0.14);
-  --sheen-core: rgba(248, 113, 113, 0.27);
-  --sheen-spark: rgba(254, 226, 226, 0.4);
+  --sheen-core: rgba(248, 113, 113, 0.21);
+  --sheen-spark: rgba(248, 113, 113, 0.26);
   --heat-time-color: #f87171;
   --heat-badge-bg: rgba(239, 68, 68, 0.17);
   --heat-badge-text: #f87171;
@@ -965,12 +985,25 @@ html.dark .card.is-running-beam[data-duration-tier='critical'] {
   border-color: var(--border-strong);
   background: linear-gradient(135deg, var(--sheen-tint), transparent 68%), var(--hover);
 }
+/* Harmonize running sheen on current green cards so the sweep matches the green theme softly without harsh white glare */
+.card.is-subtask.is-running-beam.is-current {
+  --sheen-edge: rgba(34, 154, 87, 0.06);
+  --sheen-core: rgba(34, 154, 87, 0.12);
+  --sheen-spark: rgba(74, 222, 128, 0.18);
+}
+html.dark .card.is-subtask.is-running-beam.is-current {
+  --sheen-edge: rgba(69, 196, 124, 0.07);
+  --sheen-core: rgba(69, 196, 124, 0.14);
+  --sheen-spark: rgba(110, 231, 183, 0.2);
+}
 .card.is-subtask.is-running-beam::before {
   content: '';
   position: absolute;
   inset: 0;
   pointer-events: none;
   z-index: 0;
+  opacity: 0;
+  transform: translate3d(-115%, 0, 0);
   background: linear-gradient(
     110deg,
     transparent 0%,
@@ -1014,8 +1047,6 @@ html.dark .card.is-running-beam[data-duration-tier='critical'] {
 .card.is-current {
   border-color: var(--green-border);
   background: var(--green-soft);
-}
-.card.is-current:not([data-card-open]) {
   cursor: default;
 }
 .card.is-subtask { background: var(--surface-sub); }
@@ -1023,7 +1054,9 @@ html.dark .card.is-running-beam[data-duration-tier='critical'] {
 .card.is-snoozed { background: var(--surface-sub); }
 .card.is-snoozed.is-current { background: var(--green-soft); }
 .card.is-clickable { cursor: pointer; }
-.card.is-clickable:hover { border-color: var(--accent); background: var(--hover); }
+.card.is-clickable.is-current { cursor: default; }
+.card.is-clickable:not(.is-current):hover { border-color: var(--accent); background: var(--hover); }
+.card.is-current.is-clickable:hover { border-color: var(--green-border); background: var(--green-soft); }
 .card.is-clickable:focus:not(:focus-visible) { outline: none; box-shadow: none; }
 .card.is-clickable:focus-visible { outline: none; border-color: var(--focus-ring); box-shadow: 0 0 0 1px var(--focus-ring); }
 .card.is-clickable.is-busy { cursor: progress; opacity: 0.78; }
@@ -1101,6 +1134,7 @@ html.dark .card.is-running-beam[data-duration-tier='critical'] {
   background: var(--active);
   color: var(--text);
   font-weight: 600;
+  cursor: default;
 }
 
 /* Parent card subtask toggle chip expanded hit zone + active highlight */
@@ -1256,10 +1290,94 @@ html.dark .card.is-running-beam[data-duration-tier='critical'] {
 .subtask-tree-row.is-current .subtask-tree-main {
   background: var(--green-soft);
   border-color: var(--green-border);
+  cursor: default;
+}
+.subtask-tree-row.is-current .subtask-tree-main:hover {
+  background: var(--green-soft);
+  border-color: var(--green-border);
 }
 .subtask-tree-row.is-busy .subtask-tree-main {
   opacity: 0.72;
   cursor: progress;
+}
+
+/* Grouped running subtask rows: subtle low-saturation sheen sharing 0%->66% quiet-rest sweep & staggered delay */
+.subtask-tree-row[data-subtask-sheen='1'] {
+  --sub-sheen-period: 5.4s;
+  --sub-sheen-edge: rgba(59, 120, 231, 0.035);
+  --sub-sheen-core: rgba(59, 120, 231, 0.08);
+  --sub-sheen-spark: rgba(147, 197, 253, 0.14);
+}
+html.dark .subtask-tree-row[data-subtask-sheen='1'] {
+  --sub-sheen-edge: rgba(108, 158, 248, 0.04);
+  --sub-sheen-core: rgba(108, 158, 248, 0.09);
+  --sub-sheen-spark: rgba(147, 197, 253, 0.14);
+}
+.subtask-tree-row[data-subtask-sheen='1'][data-duration-tier='warm'] {
+  --sub-sheen-period: 8.4s;
+  --sub-sheen-edge: rgba(217, 119, 6, 0.04);
+  --sub-sheen-core: rgba(245, 158, 11, 0.09);
+  --sub-sheen-spark: rgba(251, 191, 36, 0.15);
+}
+.subtask-tree-row[data-subtask-sheen='1'][data-duration-tier='warn'] {
+  --sub-sheen-period: 12.6s;
+  --sub-sheen-edge: rgba(234, 88, 12, 0.045);
+  --sub-sheen-core: rgba(249, 115, 22, 0.1);
+  --sub-sheen-spark: rgba(251, 146, 60, 0.16);
+}
+.subtask-tree-row[data-subtask-sheen='1'][data-duration-tier='critical'] {
+  --sub-sheen-period: 19.5s;
+  --sub-sheen-edge: rgba(220, 38, 38, 0.05);
+  --sub-sheen-core: rgba(239, 68, 68, 0.11);
+  --sub-sheen-spark: rgba(248, 113, 113, 0.17);
+}
+.subtask-tree-row[data-subtask-sheen='1'].is-current {
+  --sub-sheen-edge: rgba(34, 154, 87, 0.035);
+  --sub-sheen-core: rgba(34, 154, 87, 0.08);
+  --sub-sheen-spark: rgba(74, 222, 128, 0.13);
+}
+html.dark .subtask-tree-row[data-subtask-sheen='1'].is-current {
+  --sub-sheen-edge: rgba(69, 196, 124, 0.04);
+  --sub-sheen-core: rgba(69, 196, 124, 0.09);
+  --sub-sheen-spark: rgba(110, 231, 183, 0.14);
+}
+.subtask-tree-row[data-subtask-sheen='1'] .subtask-tree-main {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+}
+.subtask-tree-row[data-subtask-sheen='1'] .subtask-tree-main > * {
+  position: relative;
+  z-index: 1;
+}
+.subtask-tree-row[data-subtask-sheen='1'] .subtask-tree-main::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0;
+  transform: translate3d(-115%, 0, 0);
+  background: linear-gradient(
+    110deg,
+    transparent 0%,
+    transparent 24%,
+    var(--sub-sheen-edge) 38%,
+    var(--sub-sheen-core) 49%,
+    var(--sub-sheen-spark) 52%,
+    var(--sub-sheen-core) 55%,
+    var(--sub-sheen-edge) 66%,
+    transparent 80%,
+    transparent 100%
+  );
+  will-change: transform, opacity;
+  animation: subtask-sheen-sweep var(--sub-sheen-period, 5.4s) linear var(--beam-delay, 0ms) infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .subtask-tree-row[data-subtask-sheen='1'] .subtask-tree-main::before {
+    animation: none;
+    opacity: 0;
+  }
 }
 
 .subtask-tree-line {
@@ -2059,6 +2177,7 @@ html.dark .card.is-flat-subtask.is-running-beam:not(.is-current) {
   font-size: 11.5px;
   color: var(--text-2);
   text-align: left;
+  cursor: pointer;
   transition: background 120ms var(--ease), color 120ms var(--ease);
 }
 .task-steps-toggle:hover {
@@ -2165,6 +2284,7 @@ html.dark .card.is-flat-subtask.is-running-beam:not(.is-current) {
   font-size: 11.5px;
   line-height: 1.42;
   min-width: 0;
+  cursor: default;
 }
 .task-step-ico {
   width: 13px;
@@ -3356,6 +3476,7 @@ html.dark .toast {
   border-color: var(--accent);
   color: var(--accent);
   font-weight: 600;
+  cursor: default;
 }
 
 /* --- Sidebar Worklog timeline cards (left time + vertical rail + project dot) --- */
@@ -4801,9 +4922,9 @@ body.mode-hub .hub-header {
 .btn:active:not(:disabled):not([aria-disabled='true']),
 .icon-btn:active:not(:disabled),
 .ghost-btn:active:not(:disabled),
-.day-pill:active:not(:disabled),
+.day-pill:active:not(:disabled):not(.active),
 .subbar-toggle:active:not(:disabled),
-.running-view-btn:active:not(:disabled),
+.running-view-btn:active:not(:disabled):not(.is-active),
 .rs-btn:active:not(:disabled),
 .card-head-icon-btn:active:not(:disabled),
 .card-quote-btn:active:not(:disabled) {
@@ -4841,6 +4962,7 @@ body.mode-hub .hub-header {
     border-bottom-width 200ms var(--ease-out);
 }
 .card.is-card-exiting::before,
+.card.is-card-exiting .subtask-tree-main::before,
 .card.is-card-exiting .dot {
   animation: none !important;
 }

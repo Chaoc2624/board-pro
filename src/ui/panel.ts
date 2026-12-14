@@ -56,6 +56,7 @@ import {
   renderInlineExpandButton,
   stripBackendTrailingEllipsis
 } from './cardExpand'
+import { reconcileCardNodeInPlace } from './cardDomPatch'
 import {
   createTabScrollMemory,
   DEFAULT_ESTIMATED_ITEM_HEIGHT,
@@ -976,20 +977,16 @@ function syncReviewListDom(
     }
 
     const nextHtml = renderReviewCard(card, currentId)
-    if (existingEl && cardRenderHtmlCache.get(existingEl) === nextHtml) {
-      desiredNodes.push(existingEl)
-      keepSet.add(existingEl)
-      continue
-    }
-
-    const freshEl = parseSingleHtmlElement(nextHtml)
-    cardRenderHtmlCache.set(freshEl, nextHtml)
-    // In-place replacement prevents container height collapse & scrollTop clamping during card refresh.
-    if (existingEl && existingEl.parentElement === reviewListEl) {
-      replaceChildInPlace(reviewListEl, freshEl, existingEl)
-    }
-    desiredNodes.push(freshEl)
-    keepSet.add(freshEl)
+    const rec = reconcileCardNodeInPlace(reviewListEl, existingEl, nextHtml, {
+      cache: cardRenderHtmlCache,
+      parseHtml: parseSingleHtmlElement,
+      replaceInPlace: (_parent, freshEl, prevEl) => {
+        const existingEl = prevEl
+        replaceChildInPlace(reviewListEl, freshEl, existingEl)
+      }
+    })
+    desiredNodes.push(rec.el)
+    keepSet.add(rec.el)
   }
 
   const removedCards: Array<{ cardId: string; sessionKey?: string; el: HTMLElement }> = []
@@ -1156,6 +1153,7 @@ function paintVirtualWindow(
   const desiredNodes: HTMLElement[] = []
   const keepSet = new Set<HTMLElement>()
   const insertedCards: HTMLElement[] = []
+  const mutatedCards: HTMLElement[] = []
 
   for (let i = range.start; i < range.end; i += 1) {
     const card = session.cards[i]
@@ -1168,19 +1166,21 @@ function paintVirtualWindow(
     }
     const nextHtml = session.renderCard(card, i)
     const existingEl = existingCards.get(card.id)
-    if (existingEl && cardRenderHtmlCache.get(existingEl) === nextHtml) {
-      desiredNodes.push(existingEl)
-      keepSet.add(existingEl)
-      continue
+    const rec = reconcileCardNodeInPlace(session.itemsEl, existingEl, nextHtml, {
+      cache: cardRenderHtmlCache,
+      parseHtml: parseSingleHtmlElement,
+      replaceInPlace: (_parent, freshEl, prevEl) => {
+        const existingEl = prevEl
+        replaceChildInPlace(session.itemsEl, freshEl, existingEl)
+      }
+    })
+    desiredNodes.push(rec.el)
+    keepSet.add(rec.el)
+    if (rec.mountedFresh) {
+      insertedCards.push(rec.el)
+    } else if (rec.changed) {
+      mutatedCards.push(rec.el)
     }
-    const freshEl = parseSingleHtmlElement(nextHtml)
-    cardRenderHtmlCache.set(freshEl, nextHtml)
-    if (existingEl && existingEl.parentElement === session.itemsEl) {
-      replaceChildInPlace(session.itemsEl, freshEl, existingEl)
-    }
-    desiredNodes.push(freshEl)
-    keepSet.add(freshEl)
-    insertedCards.push(freshEl)
   }
 
   // Only animate cards genuinely removed from `session.cards` (never cards merely scrolled out of the virtual window).
@@ -1209,11 +1209,12 @@ function paintVirtualWindow(
 
   reconcileLiveDomOrder(desiredNodes, session.itemsEl)
 
-  if (session.onCardInserted && insertedCards.length > 0) {
+  if (session.onCardInserted && (insertedCards.length > 0 || mutatedCards.length > 0)) {
     for (const el of insertedCards) session.onCardInserted(el)
+    for (const el of mutatedCards) session.onCardInserted(el)
   }
 
-  if (insertedCards.length > 0 || opts?.forceRepaint) {
+  if (insertedCards.length > 0 || mutatedCards.length > 0 || opts?.forceRepaint) {
     layoutCardInlineExpands(reviewListEl)
   }
 
@@ -1448,6 +1449,7 @@ function syncCardListDom(
   const desiredNodes: HTMLElement[] = [subbarNode]
   const keepSet = new Set<HTMLElement>([subbarNode])
   const insertedCards: HTMLElement[] = []
+  const mutatedCards: HTMLElement[] = []
   const nextCardIds = new Set<string>()
   const nextSessionKeys = new Set<string>()
 
@@ -1464,19 +1466,21 @@ function syncCardListDom(
     }
     const nextHtml = renderCard(card, i)
     const existingEl = existingCards.get(card.id)
-    if (existingEl && cardRenderHtmlCache.get(existingEl) === nextHtml) {
-      desiredNodes.push(existingEl)
-      keepSet.add(existingEl)
-      continue
+    const rec = reconcileCardNodeInPlace(reviewListEl, existingEl, nextHtml, {
+      cache: cardRenderHtmlCache,
+      parseHtml: parseSingleHtmlElement,
+      replaceInPlace: (_parent, freshEl, prevEl) => {
+        const existingEl = prevEl
+        replaceChildInPlace(reviewListEl, freshEl, existingEl)
+      }
+    })
+    desiredNodes.push(rec.el)
+    keepSet.add(rec.el)
+    if (rec.mountedFresh) {
+      insertedCards.push(rec.el)
+    } else if (rec.changed) {
+      mutatedCards.push(rec.el)
     }
-    const freshEl = parseSingleHtmlElement(nextHtml)
-    cardRenderHtmlCache.set(freshEl, nextHtml)
-    if (existingEl && existingEl.parentElement === reviewListEl) {
-      replaceChildInPlace(reviewListEl, freshEl, existingEl)
-    }
-    desiredNodes.push(freshEl)
-    keepSet.add(freshEl)
-    insertedCards.push(freshEl)
   }
 
   if (tailHtml) {
@@ -1510,8 +1514,9 @@ function syncCardListDom(
 
   reconcileLiveDomOrder(desiredNodes)
 
-  if (onCardInserted && insertedCards.length > 0) {
+  if (onCardInserted && (insertedCards.length > 0 || mutatedCards.length > 0)) {
     for (const el of insertedCards) onCardInserted(el)
+    for (const el of mutatedCards) onCardInserted(el)
   }
   layoutCardInlineExpands(reviewListEl)
   lastListRenderFingerprint = fp
@@ -2547,6 +2552,10 @@ function renderArchivedCardItem(card: ReviewCard, currentId: string | null): str
     </article>`
 }
 
+function hasWorkingBeamDelay(el: HTMLElement): boolean {
+  return typeof el.style?.getPropertyValue === 'function' && Boolean(el.style.getPropertyValue('--beam-delay'))
+}
+
 function syncWorkingBeamPhase(el: HTMLElement, nowPerf = performance.now()): void {
   const period = resolveWorkingAnimationPeriodMs(el.dataset.durationTier, el.classList.contains('is-subtask'))
   el.style.setProperty('--beam-delay', `${(-(nowPerf % period)).toFixed(1)}ms`)
@@ -2713,7 +2722,7 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
           const beamEl = el.classList.contains('is-running-beam')
             ? el
             : el.querySelector<HTMLElement>('.card.is-running-beam')
-          if (beamEl) {
+          if (beamEl && !hasWorkingBeamDelay(beamEl)) {
             syncWorkingBeamPhase(beamEl, nowPerf)
           }
         },
@@ -2731,7 +2740,7 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
           const beamEl = el.classList.contains('is-running-beam')
             ? el
             : el.querySelector<HTMLElement>('.card.is-running-beam')
-          if (beamEl) {
+          if (beamEl && !hasWorkingBeamDelay(beamEl)) {
             syncWorkingBeamPhase(beamEl, nowPerf)
           }
         },

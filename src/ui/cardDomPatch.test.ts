@@ -1,0 +1,673 @@
+// Unit tests for in-place card DOM patching, unchanged card `===` node preservation,
+// outer `.card` shell preservation during expand/collapse, and zero-flash sheen CSS invariants.
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { assert, describe, test } from 'orca/testing'
+import type { ReviewCard } from '../protocol'
+import { patchCardElementInPlace, reconcileCardNodeInPlace } from './cardDomPatch'
+import {
+  GROUPED_SUBTASK_SHEEN_STAGGER_MS,
+  renderSubtaskTreeDrawer,
+  resolveGroupedSubtaskSheenDelayMs
+} from './runningGrouping'
+
+const UI_DIR = path.dirname(fileURLToPath(import.meta.url))
+
+// Minimal faithful DOM tree implementation for Node tests (supports attributes, classList,
+// outerHTML, querySelector for simple attribute/class/tag selectors, insertBefore, removeChild, replaceChild).
+class MiniNode {
+  readonly nodeType: number
+  parentNode: MiniElement | null = null
+  nodeValue: string | null = null
+  readonly ownerDocument: { activeElement: MiniElement | null }
+
+  constructor(nodeType: number, ownerDocument: { activeElement: MiniElement | null }, nodeValue: string | null = null) {
+    this.nodeType = nodeType
+    this.ownerDocument = ownerDocument
+    this.nodeValue = nodeValue
+  }
+
+  get parentElement(): MiniElement | null {
+    return this.parentNode
+  }
+
+  get nextSibling(): MiniNode | null {
+    if (!this.parentNode) return null
+    const idx = this.parentNode.childNodes.indexOf(this)
+    return idx >= 0 && idx + 1 < this.parentNode.childNodes.length ? this.parentNode.childNodes[idx + 1] : null
+  }
+}
+
+class MiniText extends MiniNode {
+  constructor(value: string, ownerDocument: { activeElement: MiniElement | null }) {
+    super(3, ownerDocument, value)
+  }
+
+  get textContent(): string {
+    return this.nodeValue ?? ''
+  }
+
+  set textContent(v: string) {
+    this.nodeValue = v
+  }
+}
+
+class MiniElement extends MiniNode {
+  readonly tagName: string
+  readonly childNodes: MiniNode[] = []
+  private readonly attrMap = new Map<string, string>()
+
+  constructor(tagName: string, ownerDocument: { activeElement: MiniElement | null }) {
+    super(1, ownerDocument)
+    this.tagName = tagName.toUpperCase()
+  }
+
+  get firstChild(): MiniNode | null {
+    return this.childNodes[0] ?? null
+  }
+
+  get children(): MiniElement[] {
+    return this.childNodes.filter((n): n is MiniElement => n instanceof MiniElement)
+  }
+
+  get attributes(): Array<{ name: string; value: string }> {
+    return Array.from(this.attrMap.entries(), ([name, value]) => ({ name, value }))
+  }
+
+  get classList() {
+    return {
+      contains: (cls: string): boolean => {
+        const raw = this.attrMap.get('class') || ''
+        return raw.split(/\s+/).includes(cls)
+      }
+    }
+  }
+
+  getAttribute(name: string): string | null {
+    return this.attrMap.has(name) ? this.attrMap.get(name)! : null
+  }
+
+  setAttribute(name: string, value: string): void {
+    this.attrMap.set(name, String(value))
+  }
+
+  removeAttribute(name: string): void {
+    this.attrMap.delete(name)
+  }
+
+  appendChild<T extends MiniNode>(node: T): T {
+    return this.insertBefore(node, null)
+  }
+
+  insertBefore<T extends MiniNode>(node: T, ref: MiniNode | null): T {
+    if (node.parentNode) {
+      node.parentNode.removeChild(node)
+    }
+    node.parentNode = this
+    if (!ref) {
+      this.childNodes.push(node)
+      return node
+    }
+    const idx = this.childNodes.indexOf(ref)
+    if (idx < 0) {
+      this.childNodes.push(node)
+    } else {
+      this.childNodes.splice(idx, 0, node)
+    }
+    return node
+  }
+
+  removeChild<T extends MiniNode>(node: T): T {
+    const idx = this.childNodes.indexOf(node)
+    if (idx >= 0) {
+      this.childNodes.splice(idx, 1)
+      node.parentNode = null
+    }
+    return node
+  }
+
+  replaceChild<T extends MiniNode>(fresh: MiniNode, existing: T): T {
+    const idx = this.childNodes.indexOf(existing)
+    if (idx < 0) throw new Error('existing node not found')
+    if (fresh.parentNode) fresh.parentNode.removeChild(fresh)
+    fresh.parentNode = this
+    existing.parentNode = null
+    this.childNodes[idx] = fresh
+    return existing
+  }
+
+  get textContent(): string {
+    return this.childNodes
+      .map((n) => (n instanceof MiniText ? n.textContent : n instanceof MiniElement ? n.textContent : ''))
+      .join('')
+  }
+
+  set textContent(v: string) {
+    for (const c of this.childNodes) c.parentNode = null
+    this.childNodes.length = 0
+    if (v) this.appendChild(new MiniText(v, this.ownerDocument))
+  }
+
+  get outerHTML(): string {
+    const tag = this.tagName.toLowerCase()
+    const attrs = Array.from(this.attrMap.entries())
+      .map(([k, v]) => ` ${k}="${v}"`)
+      .join('')
+    const inner = this.childNodes
+      .map((n) => (n instanceof MiniText ? n.textContent : n instanceof MiniElement ? n.outerHTML : ''))
+      .join('')
+    return `<${tag}${attrs}>${inner}</${tag}>`
+  }
+
+  private matchesSimple(sel: string): boolean {
+    const s = sel.trim()
+    if (!s) return false
+    const attrMatch = s.match(/^\[([^\]=]+)(?:="([^"]*)")?\]$/)
+    if (attrMatch) {
+      const val = this.getAttribute(attrMatch[1])
+      if (val === null) return false
+      return attrMatch[2] === undefined ? true : val === attrMatch[2]
+    }
+    if (s.startsWith('.')) {
+      return this.classList.contains(s.slice(1))
+    }
+    return this.tagName.toLowerCase() === s.toLowerCase()
+  }
+
+  querySelector(selectorList: string): MiniElement | null {
+    const sels = selectorList.split(',').map((s) => s.trim())
+    const walk = (el: MiniElement): MiniElement | null => {
+      for (const child of el.children) {
+        if (sels.some((sel) => child.matchesSimple(sel))) return child
+        const hit = walk(child)
+        if (hit) return hit
+      }
+      return null
+    }
+    return walk(this)
+  }
+}
+
+/** Lightweight recursive-descent HTML fragment parser for card markup in tests. */
+function parseMiniHtml(html: string, doc: { activeElement: MiniElement | null } = { activeElement: null }): MiniElement {
+  const src = html.trim()
+  let pos = 0
+  const stack: MiniElement[] = []
+  let root: MiniElement | null = null
+
+  const parseAttrs = (raw: string, el: MiniElement): void => {
+    const attrRe = /([a-zA-Z0-9_:-]+)(?:\s*=\s*"([^"]*)")?/g
+    let m: RegExpExecArray | null
+    while ((m = attrRe.exec(raw)) !== null) {
+      el.setAttribute(m[1], m[2] ?? '')
+    }
+  }
+
+  while (pos < src.length) {
+    const lt = src.indexOf('<', pos)
+    if (lt === -1) {
+      const text = src.slice(pos)
+      if (text && stack.length > 0) stack[stack.length - 1].appendChild(new MiniText(text, doc))
+      break
+    }
+    if (lt > pos) {
+      const text = src.slice(pos, lt)
+      if (stack.length > 0) stack[stack.length - 1].appendChild(new MiniText(text, doc))
+    }
+    const gt = src.indexOf('>', lt)
+    if (gt === -1) break
+    const token = src.slice(lt + 1, gt).trim()
+    pos = gt + 1
+
+    if (token.startsWith('/')) {
+      stack.pop()
+      continue
+    }
+    const selfClosing = token.endsWith('/')
+    const body = selfClosing ? token.slice(0, -1).trim() : token
+    const spaceIdx = body.search(/\s/)
+    const tag = spaceIdx === -1 ? body : body.slice(0, spaceIdx)
+    const attrStr = spaceIdx === -1 ? '' : body.slice(spaceIdx + 1)
+
+    const el = new MiniElement(tag, doc)
+    if (attrStr) parseAttrs(attrStr, el)
+    if (stack.length === 0) {
+      root = el
+    } else {
+      stack[stack.length - 1].appendChild(el)
+    }
+    if (!selfClosing) {
+      stack.push(el)
+    }
+  }
+
+  if (!root) throw new Error(`Failed to parse HTML fragment: ${html}`)
+  return root
+}
+
+function renderSampleCardA(opts: { stepsOpen: boolean; drawerOpen: boolean; detailOpen: boolean }): string {
+  const stepsList = opts.stepsOpen
+    ? `<ul class="task-steps-list"><li class="task-step-row is-done"><span class="task-step-title">Step 1</span></li></ul>`
+    : ''
+  const detailPanel = opts.detailOpen
+    ? `<div class="subtask-detail-panel" data-subtask-detail="sub-2"><div class="subtask-detail-prompt">Detail body</div></div>`
+    : ''
+  const drawer = opts.drawerOpen
+    ? `<div class="subtask-drawer" data-subtask-drawer="card-a">
+        <div class="subtask-tree-row" data-subtask-row="1">
+          <div class="subtask-tree-top">
+            <div class="subtask-tree-main" data-subtask-open="sub-1"><span class="subtask-name">worker-alpha</span></div>
+          </div>
+        </div>
+        <div class="subtask-tree-row is-last" data-subtask-row="1">
+          <div class="subtask-tree-top">
+            <div class="subtask-tree-main" data-subtask-open="sub-2"><span class="subtask-name">worker-beta</span><button class="subtask-steps-hit" data-action="toggle-subtask-detail" data-id="sub-2" aria-expanded="${opts.detailOpen}">详情</button></div>
+          </div>
+          ${detailPanel}
+        </div>
+      </div>`
+    : ''
+
+  return `<article class="card is-clickable is-running-beam" data-duration-tier="warm" data-card-id="card-a" data-session-key="card-a">
+    <div class="card-meta">
+      <div class="card-meta-main"><span class="card-time card-meta-time">今天 02:25</span></div>
+      <div class="card-tags"><span class="badge badge-running"><i class="dot"></i><span class="live-duration" data-live-since="1700000000000"></span></span></div>
+    </div>
+    <div class="card-title">核心路由性能优化与单测补齐</div>
+    <div class="task-steps-box${opts.stepsOpen ? ' is-expanded' : ''}">
+      <button class="task-steps-toggle" type="button" data-action="toggle-steps" data-id="card-a" aria-expanded="${opts.stepsOpen}">任务 1/4</button>
+      ${stepsList}
+    </div>
+    <div class="preview-box has-inline-action">
+      <div class="preview-float-wrap"><div class="preview-float-text">任务摘要</div></div>
+      <button class="btn-nav-chip-hit preview-inline-hit${opts.drawerOpen ? ' is-expanded' : ''}" type="button" data-action="toggle-working-children" data-id="card-a" aria-expanded="${opts.drawerOpen}">子任务 (2)</button>
+    </div>
+    ${drawer}
+  </article>`
+}
+
+function renderSampleCurrentCardB(opts: { drawerOpen?: boolean; isSubtaskBeam?: boolean } = {}): string {
+  const classes = ['card', 'is-clickable', 'is-current']
+  if (opts.isSubtaskBeam) classes.push('is-subtask', 'is-flat-subtask', 'is-running-beam')
+  const drawer = opts.drawerOpen
+    ? `<div class="subtask-drawer" data-subtask-drawer="card-b"><div class="subtask-tree-row is-last" data-subtask-row="1"><div class="subtask-tree-top"><div class="subtask-tree-main" data-subtask-open="sub-b1">worker-b1</div></div></div></div>`
+    : ''
+  return `<article class="${classes.join(' ')}" data-card-id="card-b" data-session-key="card-b">
+    <div class="card-meta">
+      <div class="card-meta-main"><span class="card-time card-meta-time">今天 01:56</span></div>
+      <div class="card-tags"><span class="badge badge-success card-current-badge"><i class="dot"></i><span>当前</span></span></div>
+    </div>
+    <div class="card-title">前端组件库无障碍与体验升级</div>
+    <div class="preview-box has-inline-action">
+      <button class="btn-nav-chip-hit" type="button" data-action="toggle-working-children" data-id="card-b" aria-expanded="${Boolean(opts.drawerOpen)}">子任务 (1)</button>
+    </div>
+    ${drawer}
+  </article>`
+}
+
+describe('ui/cardDomPatch — 点 A 卡复用 B 卡与原地保留外层 .card 壳子防闪白', () => {
+  test('点 A 卡展开/收起触发重绘时，未变化的绿色当前 B 卡 DOM 节点严格保持 === 复用且 0 次 replaceChild', () => {
+    const doc = { activeElement: null as MiniElement | null }
+    const listEl = new MiniElement('div', doc)
+    const cache = new WeakMap<HTMLElement, string>()
+    let replaceCount = 0
+
+    const syncList = (htmlA: string, htmlB: string) => {
+      const existingById = new Map<string, HTMLElement>()
+      for (const child of listEl.children) {
+        const cid = child.getAttribute('data-card-id')
+        if (cid) existingById.set(cid, child as unknown as HTMLElement)
+      }
+      const results = [
+        { id: 'card-a', html: htmlA },
+        { id: 'card-b', html: htmlB }
+      ].map(({ id, html }) => {
+        const rec = reconcileCardNodeInPlace(listEl as unknown as HTMLElement, existingById.get(id), html, {
+          cache,
+          parseHtml: (h) => parseMiniHtml(h, doc) as unknown as HTMLElement,
+          replaceInPlace: (parent, fresh, existing) => {
+            replaceCount += 1
+            parent.replaceChild(fresh, existing)
+          }
+        })
+        if (!rec.el.parentElement) {
+          listEl.appendChild(rec.el as unknown as MiniElement)
+        }
+        return rec
+      })
+      return results
+    }
+
+    const htmlB = renderSampleCurrentCardB()
+    const [initA, initB] = syncList(renderSampleCardA({ stepsOpen: false, drawerOpen: false, detailOpen: false }), htmlB)
+    const cardAEl = initA.el as unknown as MiniElement
+    const cardBEl = initB.el as unknown as MiniElement
+    const cardBTitleEl = cardBEl.querySelector('.card-title')!
+    const cardALiveDur = cardAEl.querySelector('[data-live-since]')!
+    cardALiveDur.textContent = '7分钟'
+    cardAEl.setAttribute('style', '--beam-delay: -1820.5ms;')
+    cardAEl.setAttribute('data-inline-layout-sig', '300:zh')
+    cardBEl.setAttribute('data-inline-layout-sig', '300:zh')
+
+    const stepsToggleBefore = cardAEl.querySelector('[data-action="toggle-steps"]')!
+    const navBtnBefore = cardAEl.querySelector('[data-action="toggle-working-children"]')!
+
+    // 1. 点击 A 卡展开任务步骤
+    const [afterStepsA, afterStepsB] = syncList(
+      renderSampleCardA({ stepsOpen: true, drawerOpen: false, detailOpen: false }),
+      htmlB
+    )
+    assert.equal(replaceCount, 0, '展开 A 卡步骤绝不能触发 replaceChild')
+    assert.equal(afterStepsB.changed, false, '未变化的当前卡 B 必须命中缓存跳过')
+    assert.equal(afterStepsB.el, cardBEl as unknown as HTMLElement, 'B 卡根节点引用必须严格 ===')
+    assert.equal(cardBEl.querySelector('.card-title'), cardBTitleEl, 'B 卡内部子节点引用必须严格 ===')
+    assert.equal(cardBEl.getAttribute('data-inline-layout-sig'), '300:zh', 'B 卡测量签名必须原样保留')
+
+    // A 卡自身外层壳子与未变子控件也必须原地保留（绝不销毁重建导致 :hover 边框闪灰白！）
+    assert.equal(afterStepsA.changed, true)
+    assert.equal(afterStepsA.mountedFresh, false)
+    assert.equal(afterStepsA.el, cardAEl as unknown as HTMLElement, 'A 卡外层 <article> 壳子必须严格 === 保留')
+    assert.equal(cardAEl.querySelector('[data-action="toggle-steps"]'), stepsToggleBefore, '被点击的步骤按钮本体必须 === 保留')
+    assert.equal(cardAEl.querySelector('[data-action="toggle-working-children"]'), navBtnBefore, '未变按钮必须 === 保留')
+    assert.equal(stepsToggleBefore.getAttribute('aria-expanded'), 'true')
+    assert.ok(cardAEl.querySelector('.task-steps-list'), '步骤清单应原地插入')
+    assert.equal(cardAEl.getAttribute('style'), '--beam-delay: -1820.5ms;', '运行期 --beam-delay 相位必须原样保留')
+    assert.equal(cardALiveDur.textContent, '7分钟', 'data-live-since 实时计时文本绝不能闪空')
+    assert.equal(cardAEl.getAttribute('data-inline-layout-sig'), null, '内容变化的 A 卡应清掉旧 inlineLayoutSig 以便重测')
+
+    // 2. 点击 A 卡展开子任务抽屉，再点击第 2 条子任务展开详情
+    const [afterDrawerA, afterDrawerB] = syncList(
+      renderSampleCardA({ stepsOpen: true, drawerOpen: true, detailOpen: false }),
+      htmlB
+    )
+    assert.equal(afterDrawerA.el, cardAEl as unknown as HTMLElement)
+    assert.equal(afterDrawerB.el, cardBEl as unknown as HTMLElement)
+    const drawerEl = cardAEl.querySelector('.subtask-drawer')!
+    const subRow1Before = drawerEl.children[0]
+    const subRow2Before = drawerEl.children[1]
+
+    const [afterDetailA, afterDetailB] = syncList(
+      renderSampleCardA({ stepsOpen: true, drawerOpen: true, detailOpen: true }),
+      htmlB
+    )
+    assert.equal(replaceCount, 0)
+    assert.equal(afterDetailA.el, cardAEl as unknown as HTMLElement)
+    assert.equal(afterDetailB.el, cardBEl as unknown as HTMLElement)
+    assert.equal(cardAEl.querySelector('.subtask-drawer'), drawerEl, '抽屉容器必须原地复用')
+    assert.equal(drawerEl.children[0], subRow1Before, '未变化的兄弟子任务行必须严格 ===')
+    assert.equal(drawerEl.children[1], subRow2Before, '展开详情的子任务行壳子必须原地复用')
+    assert.ok(subRow2Before.querySelector('.subtask-detail-panel'), '子任务详情面板应原地插入目标行')
+  })
+
+  test('点当前卡自身展开/收起时，外层 .card.is-current 壳子严格 === 保留且不重置流光动画相位', () => {
+    const doc = { activeElement: null as MiniElement | null }
+    const listEl = new MiniElement('div', doc)
+    const cache = new WeakMap<HTMLElement, string>()
+    let replaceCount = 0
+
+    const initialHtml = renderSampleCurrentCardB({ drawerOpen: false, isSubtaskBeam: true })
+    const initialRec = reconcileCardNodeInPlace(listEl as unknown as HTMLElement, undefined, initialHtml, {
+      cache,
+      parseHtml: (h) => parseMiniHtml(h, doc) as unknown as HTMLElement,
+      replaceInPlace: (p, f, e) => {
+        replaceCount += 1
+        p.replaceChild(f, e)
+      }
+    })
+    const currentCardEl = initialRec.el as unknown as MiniElement
+    listEl.appendChild(currentCardEl)
+    currentCardEl.setAttribute('style', '--beam-delay: -2450.0ms;')
+
+    const expandedHtml = renderSampleCurrentCardB({ drawerOpen: true, isSubtaskBeam: true })
+    const afterExpand = reconcileCardNodeInPlace(
+      listEl as unknown as HTMLElement,
+      currentCardEl as unknown as HTMLElement,
+      expandedHtml,
+      {
+        cache,
+        parseHtml: (h) => parseMiniHtml(h, doc) as unknown as HTMLElement,
+        replaceInPlace: (p, f, e) => {
+          replaceCount += 1
+          p.replaceChild(f, e)
+        }
+      }
+    )
+
+    assert.equal(replaceCount, 0)
+    assert.equal(afterExpand.el, currentCardEl as unknown as HTMLElement, '当前卡自身展开绝不替换外层 <article>')
+    assert.equal(afterExpand.mountedFresh, false)
+    assert.equal(currentCardEl.getAttribute('style'), '--beam-delay: -2450.0ms;', '流光 --beam-delay 必须保持连续不重置')
+    assert.ok(currentCardEl.querySelector('.subtask-drawer'), '当前卡子任务抽屉应原地挂载')
+
+    // 再次收起同样原地保留外层壳子与流光相位
+    const afterCollapse = reconcileCardNodeInPlace(
+      listEl as unknown as HTMLElement,
+      currentCardEl as unknown as HTMLElement,
+      initialHtml,
+      {
+        cache,
+        parseHtml: (h) => parseMiniHtml(h, doc) as unknown as HTMLElement,
+        replaceInPlace: (p, f, e) => {
+          replaceCount += 1
+          p.replaceChild(f, e)
+        }
+      }
+    )
+    assert.equal(replaceCount, 0)
+    assert.equal(afterCollapse.el, currentCardEl as unknown as HTMLElement)
+    assert.equal(currentCardEl.querySelector('.subtask-drawer'), null)
+    assert.equal(currentCardEl.getAttribute('style'), '--beam-delay: -2450.0ms;')
+  })
+
+  test('根节点标签发生变化时安全回退 replaceInPlace 并更新缓存', () => {
+    const doc = { activeElement: null as MiniElement | null }
+    const listEl = new MiniElement('div', doc)
+    const cache = new WeakMap<HTMLElement, string>()
+    const oldEl = parseMiniHtml('<div class="card" data-card-id="x">old</div>', doc)
+    listEl.appendChild(oldEl)
+
+    assert.equal(
+      patchCardElementInPlace(
+        oldEl as unknown as HTMLElement,
+        parseMiniHtml('<article class="card" data-card-id="x">new</article>', doc) as unknown as HTMLElement
+      ),
+      false
+    )
+
+    let replaced = 0
+    const nextHtml = '<article class="card" data-card-id="x">new</article>'
+    const res = reconcileCardNodeInPlace(listEl as unknown as HTMLElement, oldEl as unknown as HTMLElement, nextHtml, {
+      cache,
+      parseHtml: (h) => parseMiniHtml(h, doc) as unknown as HTMLElement,
+      replaceInPlace: (p, f, e) => {
+        replaced += 1
+        p.replaceChild(f, e)
+      }
+    })
+    assert.equal(replaced, 1)
+    assert.equal(res.mountedFresh, true)
+    assert.equal((res.el as unknown as MiniElement).tagName, 'ARTICLE')
+    assert.equal(cache.get(res.el), nextHtml)
+  })
+})
+
+describe('ui/cardDomPatch — 流光 CSS 0% 零瞬闪与 panel.ts 接入不变量', () => {
+  test('app.css 流光关键帧 0% 帧完全隐藏静默、绿卡流光色系协调、悬停不破绿且尊重 reduced-motion', () => {
+    const css = readFileSync(path.join(UI_DIR, 'app.css'), 'utf8')
+
+    // 1. subtask-sheen-sweep 必须前段静默隐藏（0% 帧 opacity: 0 且在左外侧），绝不在 0% 起点瞬闪
+    const kfStart = css.indexOf('@keyframes subtask-sheen-sweep')
+    assert.ok(kfStart >= 0)
+    const kfEnd = css.indexOf('\n}', kfStart)
+    const kfBlock = css.slice(kfStart, kfEnd + 2)
+    const restLead = kfBlock.match(
+      /0%\s*,\s*([0-9.]+)%\s*\{[\s\S]*?transform:\s*translate3d\(\s*(-?[0-9.]+)%\s*,\s*0\s*,\s*0\s*\)\s*;[\s\S]*?opacity:\s*0\s*;/
+    )
+    assert.ok(restLead, 'subtask-sheen-sweep 0% 帧必须处于左外侧且 opacity: 0，彻底杜绝挂载/重绘首帧瞬闪')
+    assert.ok(Number(restLead[1]) >= 60, '静默前段需占 >= 60% 周期以留出充足间隔')
+    assert.ok(Number(restLead[2]) <= -100)
+
+    // 2. 绿色当前卡上的流光必须覆盖柔和绿色系变量（亮/暗主题均覆盖）
+    assert.ok(css.includes('.card.is-subtask.is-running-beam.is-current {'))
+    assert.ok(css.includes('html.dark .card.is-subtask.is-running-beam.is-current {'))
+
+    // 3. 绿色当前卡 hover 不得被普通蓝框灰底规则覆写闪色
+    assert.ok(css.includes('.card.is-clickable:not(.is-current):hover'))
+    assert.ok(css.includes('.card.is-current.is-clickable:hover'))
+
+    // 4. 遵守 reduced-motion 且零 transition: all
+    assert.ok(css.includes('.card.is-subtask.is-running-beam::before { animation: none; opacity: 0; }'))
+    assert.equal(/transition:\s*all\b/i.test(css), false)
+  })
+
+  test('panel.ts 全部 3 条卡片列表同步路径均接入 reconcileCardNodeInPlace 且保护已有 --beam-delay', () => {
+    const panelSrc = readFileSync(path.join(UI_DIR, 'panel.ts'), 'utf8')
+    const calls = panelSrc.match(/reconcileCardNodeInPlace\(/g) ?? []
+    assert.equal(calls.length, 3, 'syncReviewListDom / paintVirtualWindow / syncCardListDom 3 条路径必须全部接入就地 patch')
+    const beamGuards = panelSrc.match(/!hasWorkingBeamDelay\(beamEl\)/g) ?? []
+    assert.equal(beamGuards.length, 2, 'grouped 与 flat 两条运行中路径均须保护已存在的 --beam-delay 不被覆写')
+  })
+
+  test('光标诚实（Cursor Honesty）不变量：当前卡主体、激活态 Tab/分段/日期、静态徽标、只读步骤与禁用按钮均为 default/not-allowed，内部真按钮保持 pointer', () => {
+    const css = readFileSync(path.join(UI_DIR, 'app.css'), 'utf8')
+
+    // 1. 当前卡与当前子任务行主体为 default 且 hover 不变蓝/不亮框
+    assert.ok(css.includes('.card.is-clickable.is-current { cursor: default; }'))
+    assert.ok(css.includes('.card.is-current.is-clickable:hover { border-color: var(--green-border); background: var(--green-soft); }'))
+    const curSubRowRule = css.match(/\.subtask-tree-row\.is-current \.subtask-tree-main\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(curSubRowRule.includes('cursor: default;'), '当前态子任务行主体必须为 cursor: default')
+    assert.ok(css.includes('.subtask-tree-row.is-current .subtask-tree-main:hover'))
+
+    // 2. 已激活态 Tab / 模式切换 / 分段开关 / 日期胶囊 / 静态徽标 / 只读步骤行均为 cursor: default
+    for (const sel of ['.mode-btn.active', '.tab-btn.active', '.running-view-btn.is-active', '.day-pill.active', '.badge', '.task-steps-list', '.task-step-row']) {
+      const escaped = sel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const block = css.match(new RegExp(`${escaped}\\s*\\{[\\s\\S]*?\\}`))?.[0] ?? ''
+      assert.ok(block.includes('cursor: default;'), `${sel} 必须显式声明 cursor: default`)
+    }
+
+    // 3. 禁用与 aria-disabled 按钮绝不显示 cursor: pointer
+    const disabledRule = css.match(/button:disabled,\s*\[aria-disabled='true'\]\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(disabledRule.includes('cursor: not-allowed;'), 'disabled 与 aria-disabled 按钮必须为 cursor: not-allowed')
+
+    // 4. 卡片内部真正可点击子控件与热区保持 cursor: pointer
+    for (const sel of ['.task-steps-toggle', '.btn-nav-chip-hit', '.subtask-steps-hit', '.subtask-quote-btn', '.card-quote-btn', '.inline-expand-btn']) {
+      const escaped = sel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const block = css.match(new RegExp(`${escaped}\\s*\\{[\\s\\S]*?\\}`))?.[0] ?? ''
+      assert.ok(block.includes('cursor: pointer;'), `${sel} 作为真实交互热区必须保持 cursor: pointer`)
+    }
+  })
+
+  test('归组主卡运行中子任务行接入错峰柔和流光（等待行不挂载），并在原地 patch 与兄弟行移位时保留连续相位', () => {
+    // 1. 错峰步长 ~1.5s，相邻行绝不同步齐闪
+    assert.equal(GROUPED_SUBTASK_SHEEN_STAGGER_MS, 1500)
+    assert.deepEqual(
+      [0, 1, 2, 3, 4, 5].map((i) => resolveGroupedSubtaskSheenDelayMs(i)),
+      [0, 1500, 3000, 4500, 600, 2100]
+    )
+
+    const mkSub = (id: string, overrides: Partial<ReviewCard> = {}): ReviewCard => ({
+      id,
+      kind: 'chat',
+      agent: 'antigravity',
+      rawState: 'working',
+      bucket: 'working',
+      needsDecision: false,
+      activeChildCount: 0,
+      waitingForChildren: false,
+      worktreeId: `wt-${id}`,
+      workspace: `worker-${id}`,
+      repo: 'demo-repo',
+      paneKey: `pane-${id}`,
+      title: `Worker ${id}`,
+      replyPreview: '',
+      updatedAt: 1_700_000_000_000,
+      workingSinceAt: 1_700_000_000_000,
+      reviewSinceAt: null,
+      completedAt: null,
+      ...overrides
+    })
+
+    const subA = mkSub('sub-a')
+    const subWait = mkSub('sub-wait', { rawState: 'done', waitingForChildren: true, workingPhase: 'waiting_children' })
+    const subB = mkSub('sub-b')
+    const subC = mkSub('sub-c')
+
+    const drawerHtml = renderSubtaskTreeDrawer('parent-1', [subA, subWait, subB, subC], {
+      currentId: 'sub-c',
+      compact: false,
+      now: 1_700_000_120_000,
+      locale: 'zh',
+      expandedDetailIds: new Set<string>(),
+      isBusy: () => false,
+      resolveQuoteState: () => 'idle',
+      isCurrentConversation: (c) => c.id === 'sub-c'
+    })
+
+    const rows = drawerHtml.split('<div class="subtask-tree-row')
+    assert.equal(rows.length, 5)
+    // subA (running #0) -> 0ms
+    assert.ok(rows[1].includes('data-subtask-sheen="1" style="--beam-delay: 0ms;"'))
+    // subWait (waiting) -> no sheen
+    assert.equal(rows[2].includes('data-subtask-sheen="1"'), false)
+    // subB (running #1) -> 1500ms
+    assert.ok(rows[3].includes('data-subtask-sheen="1" style="--beam-delay: 1500ms;"'))
+    // subC (running #2, is-current) -> 3000ms
+    assert.ok(rows[4].includes('data-subtask-sheen="1" style="--beam-delay: 3000ms;"'))
+
+    // 2. 当 subA 结束后 subB 顶上成为第 0 条时，cardDomPatch 原地复用 subB 节点并保留其既有 --beam-delay: 1500ms，绝不跳相闪动
+    const doc = { activeElement: null as MiniElement | null }
+    const listEl = new MiniElement('div', doc)
+    const cache = new WeakMap<HTMLElement, string>()
+    const cardBefore = `<article class="card is-clickable" data-card-id="parent-1">${drawerHtml}</article>`
+    const init = reconcileCardNodeInPlace(listEl as unknown as HTMLElement, undefined, cardBefore, {
+      cache,
+      parseHtml: (h) => parseMiniHtml(h, doc) as unknown as HTMLElement,
+      replaceInPlace: (p, f, e) => p.replaceChild(f, e)
+    })
+    const cardEl = init.el as unknown as MiniElement
+    listEl.appendChild(cardEl)
+    const drawerEl = cardEl.querySelector('.subtask-drawer')!
+    const subBRowBefore = drawerEl.children[2]
+    assert.equal(subBRowBefore.getAttribute('style'), '--beam-delay: 1500ms;')
+
+    const drawerAfterSubAFinished = renderSubtaskTreeDrawer('parent-1', [subB, subC], {
+      currentId: 'sub-c',
+      compact: false,
+      now: 1_700_000_125_000,
+      locale: 'zh',
+      expandedDetailIds: new Set<string>(),
+      isBusy: () => false,
+      resolveQuoteState: () => 'idle',
+      isCurrentConversation: (c) => c.id === 'sub-c'
+    })
+    const cardAfter = `<article class="card is-clickable" data-card-id="parent-1">${drawerAfterSubAFinished}</article>`
+    const patched = reconcileCardNodeInPlace(
+      listEl as unknown as HTMLElement,
+      cardEl as unknown as HTMLElement,
+      cardAfter,
+      {
+        cache,
+        parseHtml: (h) => parseMiniHtml(h, doc) as unknown as HTMLElement,
+        replaceInPlace: (p, f, e) => p.replaceChild(f, e)
+      }
+    )
+    assert.equal(patched.el, cardEl as unknown as HTMLElement)
+    assert.equal(drawerEl.children[0], subBRowBefore, 'subB 行节点必须严格 === 原地复用')
+    assert.equal(
+      subBRowBefore.getAttribute('style'),
+      '--beam-delay: 1500ms;',
+      '兄弟行结束导致索引前移时，已运行行的 --beam-delay 相位必须原样保留不重播'
+    )
+
+    // 3. CSS 接线、正延迟前基础隐藏态（防错峰等待期显露）与 reduced-motion 护栏
+    const css = readFileSync(path.join(UI_DIR, 'app.css'), 'utf8')
+    const subSheenBeforeBlock =
+      css.match(/\.subtask-tree-row\[data-subtask-sheen='1'\] \.subtask-tree-main::before\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(subSheenBeforeBlock.includes('opacity: 0;'), '归组子任务流光伪元素基础态必须为 opacity: 0，避免正延迟等待期提前显露')
+    assert.ok(subSheenBeforeBlock.includes('transform: translate3d(-115%, 0, 0);'))
+    assert.ok(css.includes(".subtask-tree-row[data-subtask-sheen='1'].is-current"))
+    assert.ok(css.includes('animation: subtask-sheen-sweep var(--sub-sheen-period, 5.4s) linear var(--beam-delay, 0ms) infinite;'))
+    assert.ok(css.includes(".subtask-tree-row[data-subtask-sheen='1'] .subtask-tree-main::before {\n    animation: none;\n    opacity: 0;\n  }"))
+  })
+})

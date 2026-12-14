@@ -600,6 +600,19 @@ export interface SubtaskTreeDrawerOptions {
  * Clicking a subtask row opens that child worker directly without bubbling to the parent card,
  * while clicking the step badge (`2/6 ▾`) or detail trigger expands the full step checklist & task prompt inline.
  */
+export const GROUPED_SUBTASK_SHEEN_STAGGER_MS = 1500
+const GROUPED_SUBTASK_SHEEN_WRAP_MS = 5400
+
+/**
+ * Computes a deterministic staggered positive `--beam-delay` (1.5s step, wrapped cleanly inside the base 5.4s period)
+ * for grouped running subtask rows so sibling rows never sweep in distracting unison and always begin in the 0%->66%
+ * invisible rest phase when the drawer expands.
+ */
+export function resolveGroupedSubtaskSheenDelayMs(runningIndex: number): number {
+  if (!Number.isFinite(runningIndex) || runningIndex <= 0) return 0
+  return (Math.floor(runningIndex) * GROUPED_SUBTASK_SHEEN_STAGGER_MS) % GROUPED_SUBTASK_SHEEN_WRAP_MS
+}
+
 export function renderSubtaskTreeDrawer(
   parentId: string,
   children: readonly ReviewCard[],
@@ -609,6 +622,7 @@ export function renderSubtaskTreeDrawer(
   const locale = opts.locale ?? getLocale()
   const now = opts.now ?? Date.now()
   const drawerAria = esc(t('card.subtaskDrawerAria', undefined, locale))
+  let runningSheenIndex = 0
 
   const rowsHtml = children
     .map((child, idx) => {
@@ -691,10 +705,14 @@ export function renderSubtaskTreeDrawer(
       if (isDetailExpanded) rowClasses.push('is-detail-expanded')
 
       const dotClass = isWaiting ? 'subtask-dot is-waiting' : 'subtask-dot is-running'
+      const hasRunningSheen = !isWaiting
+      const sheenAttrs = hasRunningSheen
+        ? ` data-subtask-sheen="1" style="--beam-delay: ${resolveGroupedSubtaskSheenDelayMs(runningSheenIndex++)}ms;"`
+        : ''
 
       const hasStepsHit = Boolean(stepsHtml)
       return `
-        <div class="${rowClasses.join(' ')}" data-subtask-row="1" data-duration-tier="${durationTier}">
+        <div class="${rowClasses.join(' ')}" data-subtask-row="1" data-duration-tier="${durationTier}"${sheenAttrs}>
           <div class="subtask-tree-top">
             <div class="subtask-tree-main${hasStepsHit ? ' has-steps-hit' : ''}" role="button" tabindex="0" data-action="open" data-id="${esc(child.id)}" data-subtask-open="${esc(child.id)}" title="${esc(openTitle)}" aria-label="${esc(openTitle)}">
               <div class="subtask-tree-line">
