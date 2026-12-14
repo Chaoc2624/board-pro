@@ -9,6 +9,7 @@ import { createCardPointerGestureTracker, isCardOpenInteractiveTarget } from './
 import {
   buildRunningHierarchy,
   formatRunningSubbarStats,
+  formatWaitingChildrenDurationTitle,
   isDirtyPromptTitle,
   isWorkingGroupExpanded,
   normalizeRunningViewMode,
@@ -19,6 +20,7 @@ import {
   resolveParentShortTitle,
   resolveSubtaskDisplayName,
   resolveSubtaskSecondaryLabel,
+  resolveWorkingCardTopState,
   RUNNING_VIEW_MODE_PREF_KEY,
   toggleSubtaskDetailExpanded,
   toggleWorkingGroupExpanded
@@ -848,5 +850,130 @@ describe('ui/runningGrouping — cardOpenInteraction 防冒泡白名单与 panel
     assert.ok(cliRule.includes('height: 16px;'))
     assert.ok(cliRule.includes('white-space: nowrap;'))
     assert.ok(patchSrc.includes("'cli-badge'"))
+  })
+
+  test('Plan A 统一顶行耗时胶囊：归组/平铺有子任务主卡均渲染统一分色 .badge-running 胶囊，绝无裸灰字耗时与重复等子任务胶囊', () => {
+    const now = 1_700_000_000_000
+    const since17m = now - 17 * 60_000 // warn tier (12-25m)
+    const since12m = now - 12 * 60_000 // warn tier
+    const since3m = now - 3 * 60_000 // normal tier (<5m)
+
+    // 1. 归组模式有子任务主卡（waiting_children）：统一分色耗时胶囊，不渲染重复的 badge-warning「等 N 子任务」
+    const waitingParent = makeWorkingCard({
+      id: 'chat:p-wait',
+      rawState: 'done',
+      workingPhase: 'waiting_children',
+      waitingForChildren: true,
+      activeChildCount: 1,
+      workingSinceAt: since17m
+    })
+    // 2. 无子任务主卡（直接运行中）
+    const runningParent = makeWorkingCard({
+      id: 'chat:p-run',
+      rawState: 'working',
+      workingPhase: 'executing',
+      waitingForChildren: false,
+      activeChildCount: 0,
+      workingSinceAt: since12m
+    })
+
+    for (const [locale, waitTitlePrefix, runningTitle, dur17m, expectedWaitTip] of [
+      ['zh', '等 1 子任务', '正在运行', '17分钟', '等 1 子任务 · 已持续 17分钟'],
+      ['en', 'Wait 1', 'Running', '17m', 'Wait 1 · Elapsed 17m']
+    ] as const) {
+      const groupedWaiting = resolveWorkingCardTopState(waitingParent, {
+        sinceMs: since17m,
+        isSubtask: false,
+        isStandaloneSubtask: false,
+        workingChildCount: 1,
+        now,
+        locale
+      })
+      const groupedRunning = resolveWorkingCardTopState(runningParent, {
+        sinceMs: since12m,
+        isSubtask: false,
+        isStandaloneSubtask: false,
+        workingChildCount: 0,
+        now,
+        locale
+      })
+
+      assert.equal(groupedWaiting.isWaitingOnly, true)
+      assert.equal(groupedWaiting.hasRunningBeam, true, 'waiting main card keeps heat-tier duration pill coloring')
+      assert.equal(groupedWaiting.durationTier, 'warn')
+      assert.equal(groupedWaiting.waitingChildrenCount, 1)
+      assert.equal(RAW_KEY_PATTERN.test(groupedWaiting.statusTagHtml), false)
+      assert.ok(groupedWaiting.statusTagHtml.includes('class="badge badge-running"'))
+      assert.ok(groupedWaiting.statusTagHtml.includes('data-waiting-children="1"'))
+      assert.ok(groupedWaiting.statusTagHtml.includes(`title="${waitTitlePrefix}"`))
+      assert.ok(groupedWaiting.statusTagHtml.includes(`<i class="dot"></i><span class="live-duration" data-live-since="${since17m}"></span>`))
+      assert.equal(groupedWaiting.statusTagHtml.includes('badge-warning'), false, 'must not render duplicate waitingChildren warning pill')
+      assert.equal(groupedWaiting.statusTagHtml.includes('card-time'), false, 'must not demote duration to bare gray text')
+
+      // 无子任务主卡与有子任务主卡结构一致
+      assert.equal(groupedRunning.hasRunningBeam, true)
+      assert.equal(groupedRunning.durationTier, 'warn')
+      assert.ok(groupedRunning.statusTagHtml.includes('class="badge badge-running"'))
+      assert.ok(groupedRunning.statusTagHtml.includes(`title="${runningTitle}"`))
+      assert.equal(groupedRunning.statusTagHtml.includes('data-waiting-children'), false)
+
+      // 平铺模式主卡（下方无子任务抽屉，workingChildCount = 0）：同样保持统一耗时胶囊 + tooltip 呈现等待子任务态，绝不降级裸灰字
+      const flatWaiting = resolveWorkingCardTopState(waitingParent, {
+        sinceMs: since17m,
+        isSubtask: false,
+        isStandaloneSubtask: false,
+        workingChildCount: 0,
+        now,
+        locale
+      })
+      assert.equal(flatWaiting.hasRunningBeam, true)
+      assert.equal(flatWaiting.durationTier, 'warn')
+      assert.ok(flatWaiting.statusTagHtml.includes('class="badge badge-running"'))
+      assert.ok(flatWaiting.statusTagHtml.includes('data-waiting-children="1"'))
+      assert.equal(flatWaiting.statusTagHtml.includes('badge-warning'), false)
+      assert.equal(flatWaiting.statusTagHtml.includes('card-time'), false)
+
+      // Tooltip 拼装（中英文均无裸 key）
+      const fullWaitTip = formatWaitingChildrenDurationTitle(1, dur17m, locale)
+      assert.equal(fullWaitTip, expectedWaitTip)
+      assert.equal(RAW_KEY_PATTERN.test(fullWaitTip), false)
+      assert.equal(formatWaitingChildrenDurationTitle(1, '', locale), waitTitlePrefix)
+    }
+
+    // 3. 平铺子任务（isSubtask）：运行中保流光且无冗余 [子任务] 胶囊；等待孙任务不启流光但仍保持统一耗时胶囊
+    const runningSub = resolveWorkingCardTopState(
+      makeWorkingCard({ id: 'chat:sub-r', rawState: 'working', workingSinceAt: since3m }),
+      { sinceMs: since3m, isSubtask: true, isStandaloneSubtask: false, workingChildCount: 0, now, locale: 'zh' }
+    )
+    assert.equal(runningSub.hasRunningBeam, true)
+    assert.equal(runningSub.durationTier, 'normal')
+    assert.equal(runningSub.statusTagHtml.includes('badge-neutral'), false)
+    assert.ok(runningSub.statusTagHtml.includes('class="badge badge-running"'))
+
+    const waitingSub = resolveWorkingCardTopState(
+      makeWorkingCard({ id: 'chat:sub-w', rawState: 'done', waitingForChildren: true, workingPhase: 'waiting_children', activeChildCount: 2, workingSinceAt: since17m }),
+      { sinceMs: since17m, isSubtask: true, isStandaloneSubtask: false, workingChildCount: 0, now, locale: 'zh' }
+    )
+    assert.equal(waitingSub.hasRunningBeam, false, 'waiting nested subtask must not trigger subtask sheen sweep')
+    assert.equal(waitingSub.durationTier, null)
+    assert.ok(waitingSub.statusTagHtml.includes('class="badge badge-running"'))
+    assert.ok(waitingSub.statusTagHtml.includes('data-waiting-children="2"'))
+    assert.equal(waitingSub.statusTagHtml.includes('badge-warning'), false)
+
+    // 4. 独立孤立子任务保留 [子任务] + 统一耗时胶囊；交上游审保留 [交上游审] 且无裸灰字耗时
+    const orphanSub = resolveWorkingCardTopState(
+      makeWorkingCard({ id: 'chat:orphan-r', rawState: 'working', workingSinceAt: since3m }),
+      { sinceMs: since3m, isSubtask: false, isStandaloneSubtask: true, workingChildCount: 0, now, locale: 'zh' }
+    )
+    assert.ok(orphanSub.statusTagHtml.includes('<span class="badge badge-neutral">子任务</span>'))
+    assert.ok(orphanSub.statusTagHtml.includes('class="badge badge-running"'))
+
+    const upstreamReview = resolveWorkingCardTopState(
+      makeWorkingCard({ id: 'chat:up-rev', rawState: 'done', delegatedReviewerName: '总控助手', workingSinceAt: since17m }),
+      { sinceMs: since17m, isSubtask: false, isStandaloneSubtask: false, workingChildCount: 0, now, locale: 'zh' }
+    )
+    assert.equal(upstreamReview.isUpstreamReview, true)
+    assert.equal(upstreamReview.hasRunningBeam, false)
+    assert.equal(upstreamReview.statusTagHtml, '<span class="badge badge-neutral">交上游审</span>')
   })
 })

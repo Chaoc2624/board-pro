@@ -131,11 +131,13 @@ import {
 } from './reviewTabAutoSwitch'
 import {
   buildRunningHierarchy,
+  formatWaitingChildrenDurationTitle,
   isWorkingGroupExpanded,
   normalizeRunningViewMode,
   renderFlatSubtaskEyebrow,
   renderRunningSubbar,
   renderSubtaskTreeDrawer,
+  resolveWorkingCardTopState,
   RUNNING_VIEW_MODE_PREF_KEY,
   toggleSubtaskDetailExpanded,
   toggleWorkingGroupExpanded,
@@ -2313,11 +2315,13 @@ function renderWorkingCard(
   const isExpanded = Boolean(opts.isExpanded && workingChildCount > 0)
   const promptText = cleanCardPrompt(card.promptPreview)
   const sinceMs = card.workingSinceAt || card.updatedAt
-  const isWaitingOnly = card.workingPhase === 'waiting_children' || (card.waitingForChildren && card.rawState !== 'working')
-  const isActuallyRunning = card.rawState === 'working' && !isWaitingOnly
-  const durationTier = isActuallyRunning
-    ? resolveWorkingDurationTier(sinceMs > 0 ? Math.max(0, Date.now() - sinceMs) : 0)
-    : null
+  const topState = resolveWorkingCardTopState(card, {
+    sinceMs,
+    isSubtask,
+    isStandaloneSubtask,
+    workingChildCount
+  })
+  const durationTier = topState.durationTier
 
   const classes = ['card', 'is-clickable']
   if (compact) classes.push('compact')
@@ -2325,26 +2329,12 @@ function renderWorkingCard(
   else if (isStandaloneSubtask) classes.push('is-orphan-subtask')
   if (isCurrent) classes.push('is-current')
   else if (isNew) classes.push('is-new')
-  if (isActuallyRunning) {
+  if (topState.hasRunningBeam) {
     classes.push('is-running-beam')
   }
   if (busy) classes.push('is-busy')
 
-  const livePhaseTag = isWaitingOnly
-    ? `<span class="badge badge-warning"><i class="dot"></i>${esc(t('card.badge.waitingChildren', { count: Math.max(1, card.activeChildCount) }))}</span>`
-    : sinceMs > 0
-      ? `<span class="badge badge-running" title="${esc(t('card.runningTitle'))}"><i class="dot"></i><span class="live-duration" data-live-since="${sinceMs}"></span></span>`
-      : `<span class="badge badge-running"><i class="dot"></i>${esc(t('card.badge.running'))}</span>`
-
-  const statusTag = isSubtask
-    ? livePhaseTag
-    : isStandaloneSubtask
-      ? `<span class="badge badge-neutral">${esc(t('card.badge.subtask'))}</span>${livePhaseTag}`
-      : card.delegatedReviewerName && !isActuallyRunning
-        ? `<span class="badge badge-neutral">${esc(t('card.badge.inUpstreamReview'))}</span>`
-        : livePhaseTag
-
-  const showMetaDuration = !isActuallyRunning && sinceMs > 0
+  const statusTag = topState.statusTagHtml
 
   let navBtnHtml = ''
   let navInlineSpacerHtml = ''
@@ -2405,7 +2395,6 @@ function renderWorkingCard(
           <span class="card-meta-left">${esc(cardSourceLabel(card))} · ${esc(agentLabel(card.agent))}</span>
         </div>
         <div class="card-tags">
-          ${showMetaDuration ? `<span class="card-time" data-live-since="${sinceMs}"></span>` : ''}
           ${statusTag}
           ${
             isCurrent
@@ -2570,13 +2559,25 @@ function refreshLiveWorkingDurations(): void {
     if (Number.isFinite(since) && since > 0) {
       const dur = formatDuration(since, now)
       const isRunningBadge = el.classList.contains('live-duration')
-      const nextText = dur || (isRunningBadge ? t('card.badge.running') : '')
+      const badge = isRunningBadge ? el.closest<HTMLElement>('.badge-running') : null
+      const waitingChildrenCount = Number(badge?.dataset.waitingChildren || 0)
+      const nextText =
+        dur ||
+        (isRunningBadge
+          ? waitingChildrenCount > 0
+            ? t('card.badge.waitingChildren', { count: waitingChildrenCount })
+            : t('card.badge.running')
+          : '')
       if (el.textContent !== nextText) {
         el.textContent = nextText
       }
       if (isRunningBadge) {
-        const badge = el.closest<HTMLElement>('.badge-running')
-        const nextTitle = dur ? t('card.runningElapsedTitle', { dur }) : t('card.runningTitle')
+        const nextTitle =
+          waitingChildrenCount > 0
+            ? formatWaitingChildrenDurationTitle(waitingChildrenCount, dur)
+            : dur
+              ? t('card.runningElapsedTitle', { dur })
+              : t('card.runningTitle')
         if (badge && badge.title !== nextTitle) {
           badge.title = nextTitle
         }

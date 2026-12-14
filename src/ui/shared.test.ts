@@ -986,26 +986,37 @@ describe('ui/shared helpers', () => {
     assert.equal(workingCardSrc.includes('parentSessionId'), false)
   })
 
-  test('working card duration badge merges running status & elapsed time cleanly without redundant 已运行 text', () => {
+  test('working card duration badge merges running & waiting-children elapsed time into a single unified pill without bare gray text', () => {
     const uiDir = path.dirname(fileURLToPath(import.meta.url))
     const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
+    const groupingSrc = readFileSync(path.join(uiDir, 'runningGrouping.ts'), 'utf8')
     const cssSrc = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
 
     const workingCardStart = panelSrc.indexOf('function renderWorkingCard(')
     const workingCardEnd = panelSrc.indexOf('function renderSnoozedCard(')
     const workingCardSrc = panelSrc.slice(workingCardStart, workingCardEnd)
 
-    // Running badge embeds live duration inside a dedicated span so updating textContent never wipes the pulsing dot.
-    assert.ok(workingCardSrc.includes('<span class="badge badge-running" title="${esc(t(\'card.runningTitle\'))}"><i class="dot"></i><span class="live-duration" data-live-since="${sinceMs}"></span></span>'))
-    // Second row only renders `.card-time` when card is NOT actively running (e.g. waiting on subtasks).
-    assert.ok(workingCardSrc.includes('const showMetaDuration = !isActuallyRunning && sinceMs > 0'))
-    assert.ok(workingCardSrc.includes('${showMetaDuration ? `<span class="card-time" data-live-since="${sinceMs}"></span>` : \'\'}'))
+    // renderWorkingCard delegates unified top-row pill & heat-tier resolution to resolveWorkingCardTopState.
+    assert.ok(workingCardSrc.includes('resolveWorkingCardTopState(card, {'))
+    // Must NEVER demote elapsed duration to bare gray `.card-time` or render duplicate waiting warning badges in top row.
+    assert.equal(workingCardSrc.includes('showMetaDuration'), false)
+    assert.equal(workingCardSrc.includes('<span class="card-time"'), false)
+    assert.equal(workingCardSrc.includes('badge-warning'), false)
+    assert.equal(workingCardSrc.includes('card.badge.waitingChildren'), false)
+
+    // Unified running badge embeds live duration inside a dedicated span so updating textContent never wipes the pulsing dot.
+    assert.ok(
+      groupingSrc.includes(
+        '<span class="badge badge-running"${waitingAttr} title="${esc(pillTitle)}"><i class="dot"></i><span class="live-duration" data-live-since="${opts.sinceMs}"></span></span>'
+      )
+    )
 
     const timerStart = panelSrc.indexOf('function refreshLiveWorkingDurations(')
     const timerEnd = panelSrc.indexOf('function renderReviewView(')
     const timerSrc = panelSrc.slice(timerStart, timerEnd)
     assert.equal(timerSrc.includes('已运行 '), false, 'must not prepend redundant 已运行 prefix')
     assert.ok(timerSrc.includes("'card.runningElapsedTitle'"))
+    assert.ok(timerSrc.includes('formatWaitingChildrenDurationTitle('))
 
     const badgeRule = cssSrc.match(/\.badge-running\s*\{[\s\S]*?\}/)?.[0] ?? ''
     assert.ok(badgeRule.includes('font-variant-numeric: tabular-nums;'))
@@ -1053,11 +1064,9 @@ describe('ui/shared helpers', () => {
     checkMetaBeforeTitle('renderDoneCard', 'renderArchivedCardsList')
 
     // 4. Tree-indented subtasks (isSubtask) never render redundant [Subtask] / [子任务] neutral pill; only standalone subtasks may.
-    const workingStart = panelSrc.indexOf('function renderWorkingCard(')
-    const workingEnd = panelSrc.indexOf('function renderSnoozedCard(')
-    const workingSrc = panelSrc.slice(workingStart, workingEnd)
-    assert.ok(workingSrc.includes('const statusTag = isSubtask\n    ? livePhaseTag'))
-    assert.ok(workingSrc.includes('isStandaloneSubtask'))
+    const groupingSrc = readFileSync(path.join(uiDir, 'runningGrouping.ts'), 'utf8')
+    assert.ok(groupingSrc.includes('const statusTagHtml = opts.isSubtask\n    ? livePhaseTag'))
+    assert.ok(groupingSrc.includes('opts.isStandaloneSubtask'))
   })
 
   test('top-left unified card timestamp & zero-layout-shift eyebrow invariants across all card buckets', () => {
@@ -1124,10 +1133,12 @@ describe('ui/shared helpers', () => {
     assert.ok(badgeClampRule.includes('line-height: 16px;'))
     assert.ok(badgeClampRule.includes('box-sizing: border-box;'))
 
-    // 4. Running heat-tier coloring applies only to right-side elapsed timers, keeping top-left .card-meta-time neutral.
-    assert.ok(cssSrc.includes(".card.is-running-beam[data-duration-tier='warm'] .card-time:not(.card-meta-time)"))
-    assert.ok(cssSrc.includes(".card.is-running-beam[data-duration-tier='warn'] .card-time:not(.card-meta-time)"))
-    assert.ok(cssSrc.includes(".card.is-running-beam[data-duration-tier='critical'] .card-time:not(.card-meta-time)"))
+    // 4. Dead bare-timer heat rules are removed; running heat-tier coloring lives strictly on `.badge-running` while top-left `.card-meta-time` stays neutral.
+    assert.equal(cssSrc.includes('.card-time:not(.card-meta-time)'), false, 'dead bare-duration heat CSS should be removed')
+    assert.equal(cssSrc.includes('--heat-time-color'), false, 'unused --heat-time-color variable should be removed')
+    assert.ok(cssSrc.includes('--heat-badge-bg:'))
+    assert.ok(cssSrc.includes('--heat-badge-text:'))
+    assert.ok(cssSrc.includes('--heat-badge-border:'))
   })
 
   test('isCliTerminalCard and renderCliSessionBadge mark flat/standalone CLI cards in titles without mislabeling chat, Bot, or item cards', () => {

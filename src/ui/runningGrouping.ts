@@ -12,7 +12,8 @@ import {
   renderCliSessionBadge,
   resolveWorkingDurationTier,
   stripLegacyTitlePrefix,
-  summarizeTaskSteps
+  summarizeTaskSteps,
+  type WorkingDurationTier
 } from './shared'
 
 export type RunningViewMode = 'grouped' | 'flat'
@@ -612,6 +613,93 @@ const GROUPED_SUBTASK_SHEEN_WRAP_MS = 5400
 export function resolveGroupedSubtaskSheenDelayMs(runningIndex: number): number {
   if (!Number.isFinite(runningIndex) || runningIndex <= 0) return 0
   return (Math.floor(runningIndex) * GROUPED_SUBTASK_SHEEN_STAGGER_MS) % GROUPED_SUBTASK_SHEEN_WRAP_MS
+}
+
+export interface WorkingCardTopStateOptions {
+  sinceMs: number
+  isSubtask: boolean
+  isStandaloneSubtask: boolean
+  workingChildCount: number
+  now?: number
+  locale?: Locale
+}
+
+export interface WorkingCardTopState {
+  isWaitingOnly: boolean
+  isActuallyRunning: boolean
+  isUpstreamReview: boolean
+  hasRunningBeam: boolean
+  durationTier: WorkingDurationTier | null
+  waitingChildrenCount: number
+  statusTagHtml: string
+}
+
+/**
+ * Formats tooltip text for a unified duration pill whose main task is currently waiting on active subtasks.
+ * Reuses existing localized keys (`card.badge.waitingChildren` + `card.elapsedTitle`) with zero raw-key leaks.
+ */
+export function formatWaitingChildrenDurationTitle(
+  count: number,
+  dur: string,
+  locale: Locale = getLocale()
+): string {
+  const waitLabel = t('card.badge.waitingChildren', { count: Math.max(1, count) }, locale)
+  return dur ? `${waitLabel} · ${t('card.elapsedTitle', { dur }, locale)}` : waitLabel
+}
+
+/**
+ * Resolves the unified top-row status pill, duration heat tier, and running-beam eligibility for a Working tab card.
+ * Both grouped and flat views keep the exact same heat-colored `.badge-running` duration pill for running and
+ * waiting-for-children sessions—never demoting elapsed time to bare gray `.card-time` text or duplicating the
+ * bottom `Subtasks (N)` drawer toggle.
+ */
+export function resolveWorkingCardTopState(
+  card: ReviewCard,
+  opts: WorkingCardTopStateOptions
+): WorkingCardTopState {
+  const locale = opts.locale ?? getLocale()
+  const now = opts.now ?? Date.now()
+  const isWaitingOnly =
+    card.workingPhase === 'waiting_children' || (card.waitingForChildren && card.rawState !== 'working')
+  const isActuallyRunning = card.rawState === 'working' && !isWaitingOnly
+  const isUpstreamReview =
+    !opts.isSubtask && !opts.isStandaloneSubtask && Boolean(card.delegatedReviewerName) && !isActuallyRunning
+  const hasRunningBeam = isActuallyRunning || (isWaitingOnly && !opts.isSubtask && !isUpstreamReview)
+  const durationTier = hasRunningBeam
+    ? resolveWorkingDurationTier(opts.sinceMs > 0 ? Math.max(0, now - opts.sinceMs) : 0)
+    : null
+  const waitingChildrenCount = isWaitingOnly ? Math.max(1, card.activeChildCount, opts.workingChildCount) : 0
+  const waitingAttr = isWaitingOnly ? ` data-waiting-children="${waitingChildrenCount}"` : ''
+  const pillTitle = isWaitingOnly
+    ? formatWaitingChildrenDurationTitle(waitingChildrenCount, '', locale)
+    : t('card.runningTitle', undefined, locale)
+
+  const livePhaseTag =
+    opts.sinceMs > 0
+      ? `<span class="badge badge-running"${waitingAttr} title="${esc(pillTitle)}"><i class="dot"></i><span class="live-duration" data-live-since="${opts.sinceMs}"></span></span>`
+      : `<span class="badge badge-running"${waitingAttr}><i class="dot"></i>${esc(
+          isWaitingOnly
+            ? t('card.badge.waitingChildren', { count: waitingChildrenCount }, locale)
+            : t('card.badge.running', undefined, locale)
+        )}</span>`
+
+  const statusTagHtml = opts.isSubtask
+    ? livePhaseTag
+    : opts.isStandaloneSubtask
+      ? `<span class="badge badge-neutral">${esc(t('card.badge.subtask', undefined, locale))}</span>${livePhaseTag}`
+      : isUpstreamReview
+        ? `<span class="badge badge-neutral">${esc(t('card.badge.inUpstreamReview', undefined, locale))}</span>`
+        : livePhaseTag
+
+  return {
+    isWaitingOnly,
+    isActuallyRunning,
+    isUpstreamReview,
+    hasRunningBeam,
+    durationTier,
+    waitingChildrenCount,
+    statusTagHtml
+  }
 }
 
 export function renderSubtaskTreeDrawer(

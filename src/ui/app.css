@@ -889,7 +889,6 @@ html.dark .card.is-running-beam {
   --sheen-edge: rgba(217, 119, 6, 0.09);
   --sheen-core: rgba(245, 158, 11, 0.16);
   --sheen-spark: rgba(251, 191, 36, 0.25);
-  --heat-time-color: #b45309;
   --heat-badge-bg: rgba(245, 158, 11, 0.13);
   --heat-badge-text: #b45309;
   --heat-badge-border: rgba(217, 119, 6, 0.34);
@@ -900,13 +899,9 @@ html.dark .card.is-running-beam[data-duration-tier='warm'] {
   --sheen-edge: rgba(245, 158, 11, 0.11);
   --sheen-core: rgba(251, 191, 36, 0.18);
   --sheen-spark: rgba(251, 191, 36, 0.24);
-  --heat-time-color: #fbbf24;
   --heat-badge-bg: rgba(245, 158, 11, 0.15);
   --heat-badge-text: #fbbf24;
   --heat-badge-border: rgba(245, 158, 11, 0.38);
-}
-.card.is-running-beam[data-duration-tier='warm'] .card-time:not(.card-meta-time) {
-  color: var(--heat-time-color);
 }
 
 .card.is-running-beam[data-duration-tier='warn'] {
@@ -917,7 +912,6 @@ html.dark .card.is-running-beam[data-duration-tier='warm'] {
   --sheen-edge: rgba(234, 88, 12, 0.1);
   --sheen-core: rgba(249, 115, 22, 0.18);
   --sheen-spark: rgba(251, 146, 60, 0.26);
-  --heat-time-color: #c2410c;
   --heat-badge-bg: rgba(249, 115, 22, 0.13);
   --heat-badge-text: #c2410c;
   --heat-badge-border: rgba(234, 88, 12, 0.38);
@@ -928,14 +922,9 @@ html.dark .card.is-running-beam[data-duration-tier='warn'] {
   --sheen-edge: rgba(249, 115, 22, 0.12);
   --sheen-core: rgba(251, 146, 60, 0.2);
   --sheen-spark: rgba(251, 146, 60, 0.25);
-  --heat-time-color: #fb923c;
   --heat-badge-bg: rgba(249, 115, 22, 0.16);
   --heat-badge-text: #fb923c;
   --heat-badge-border: rgba(249, 115, 22, 0.42);
-}
-.card.is-running-beam[data-duration-tier='warn'] .card-time:not(.card-meta-time) {
-  color: var(--heat-time-color);
-  font-weight: 500;
 }
 
 .card.is-running-beam[data-duration-tier='critical'] {
@@ -946,7 +935,6 @@ html.dark .card.is-running-beam[data-duration-tier='warn'] {
   --sheen-edge: rgba(220, 38, 38, 0.11);
   --sheen-core: rgba(239, 68, 68, 0.19);
   --sheen-spark: rgba(248, 113, 113, 0.27);
-  --heat-time-color: #dc2626;
   --heat-badge-bg: rgba(239, 68, 68, 0.13);
   --heat-badge-text: #dc2626;
   --heat-badge-border: rgba(220, 38, 38, 0.42);
@@ -957,14 +945,9 @@ html.dark .card.is-running-beam[data-duration-tier='critical'] {
   --sheen-edge: rgba(239, 68, 68, 0.14);
   --sheen-core: rgba(248, 113, 113, 0.21);
   --sheen-spark: rgba(248, 113, 113, 0.26);
-  --heat-time-color: #f87171;
   --heat-badge-bg: rgba(239, 68, 68, 0.17);
   --heat-badge-text: #f87171;
   --heat-badge-border: rgba(239, 68, 68, 0.46);
-}
-.card.is-running-beam[data-duration-tier='critical'] .card-time:not(.card-meta-time) {
-  color: var(--heat-time-color);
-  font-weight: 600;
 }
 
 /* Subtask running cards: heat shimmer sweep across the surface with neutral border */
