@@ -1248,9 +1248,21 @@ export function detectSessionInterruption(input: DetectSessionInterruptionInput)
   return undefined
 }
 
+export interface RawDockDelegation {
+  source: string
+  target: string
+  lastAt: number
+  messageId?: string
+  msgType?: string | null
+  purpose?: string | null
+  outcome?: string | null
+  isOpenRequest?: boolean
+}
+
 /**
  * Enriches live sessions with hierarchy, Bot Chat vs child worktree separation,
- * real Bot topic titles, and authoritative Home Chat binding (NEVER falls back to list[0] on multi-chat Bots).
+ * real Bot topic titles, cross-Bot handoff parent attribution (`worker_dock_delegations`),
+ * and authoritative Home Chat binding (NEVER falls back to list[0] on multi-chat Bots).
  */
 export function applyWorktreeHierarchy(
   inputSessions: LiveSession[],
@@ -1262,7 +1274,8 @@ export function applyWorktreeHierarchy(
   launchDelegationsBySessionId: ReadonlyMap<string, ParsedDelegatedLaunchPrompt> = new Map(),
   botMetaByName: ReadonlyMap<string, BotChatsMeta> = new Map(),
   homeTitleOverrides: ReadonlyMap<string, string> = new Map(),
-  stickyRunCoordByRunId: ReadonlyMap<string, string> = new Map()
+  stickyRunCoordByRunId: ReadonlyMap<string, string> = new Map(),
+  dockDelegations: readonly RawDockDelegation[] = []
 ): LiveSession[] {
   const psByPane = new Map<string, RawPsAgent>()
   const psBySessionId = new Map<string, RawPsAgent>()
@@ -1901,6 +1914,163 @@ export function applyWorktreeHierarchy(
     }
   }
 
+  const isHomeChatById = new Map<string, boolean>()
+  const resolvedTitleById = new Map<string, string>()
+  for (const s of sessions) {
+    const sid = bareSessionId(s.id)
+    const ps = (s.paneKey ? psByPane.get(s.paneKey) : undefined) ?? psBySessionId.get(sid)
+    const botName = resolvedBotById.get(sid)
+    const isBotChat = Boolean(botName)
+    const activityTitle = (ps?.activity?.title || '').trim() || s.activityTitle || undefined
+    const botMeta = botName ? getBotMeta(botName) : undefined
+    const isHomeChat =
+      isBotChat &&
+      Boolean(
+        (botMeta?.homeChatId && bareSessionId(botMeta.homeChatId) === sid) ||
+          isHomeActivityTitle(activityTitle) ||
+          s.isHomeChat
+      )
+    if (isHomeChat) isHomeChatById.set(sid, true)
+
+    let resolvedTitle = s.title
+    if (isBotChat) {
+      if (isHomeChat) {
+        const overrideTitle = homeTitleOverrides.get(sid)?.trim()
+        resolvedTitle = overrideTitle && !isHomeActivityTitle(overrideTitle) ? overrideTitle : '主聊天'
+      } else if (activityTitle && activityTitle.toLowerCase() !== botName!.toLowerCase()) {
+        resolvedTitle = activityTitle
+      } else {
+        const cachedTitle = botMeta?.titlesById.get(sid)?.trim()
+        if (cachedTitle && !isHomeActivityTitle(cachedTitle) && cachedTitle.toLowerCase() !== botName!.toLowerCase()) {
+          resolvedTitle = cachedTitle
+        }
+      }
+    }
+    resolvedTitleById.set(sid, resolvedTitle)
+  }
+
+  // Cross-Bot handoff parent resolution from Orca's native `worker_dock_delegations` table.
+  // Safety guards:
+  // 1. Only accept handoff delegations where both endpoints are distinct live sessions.
+  // 2. Break mutual A <-> B handoffs by keeping ONLY the strictly newer direction (drop equal-timestamp ties).
+  // 3. For multi-source targets, keep ONLY the latest source by `lastAt`.
+  // 4. Never attach Bot Home Chats or stale (>12h) reopened independent turns unless an open handoff is still pending.
+  // 5. Reject any edge that would introduce a cycle with existing `parentIdsByChild` or already-accepted dock edges.
+  const DOCK_HOME_CHAT_RECENCY_MS = 60 * 60 * 1000
+  const DOCK_TOPIC_STALE_TURN_MS = 12 * 60 * 60 * 1000
+  const dockParentById = new Map<string, { source: LiveSession; isOpenHandoff: boolean; lastAt: number }>()
+
+  if (dockDelegations.length > 0) {
+    type NormDockEdge = {
+      source: string
+      target: string
+      lastAt: number
+      isOpenHandoff: boolean
+    }
+    const validEdges: NormDockEdge[] = []
+    for (const raw of dockDelegations) {
+      const source = bareSessionId(raw.source)
+      const target = bareSessionId(raw.target)
+      if (!source || !target || source === target) continue
+      if (!sessionById.has(source) || !sessionById.has(target)) continue
+      const purpose = (raw.purpose || '').trim().toLowerCase()
+      const msgType = (raw.msgType || '').trim().toLowerCase()
+      if ((purpose && purpose !== 'handoff') || (msgType && msgType !== 'handoff')) continue
+      const lastAt = typeof raw.lastAt === 'number' && Number.isFinite(raw.lastAt) ? raw.lastAt : 0
+      const outcome = (raw.outcome || '').trim().toLowerCase()
+      const isOpenHandoff = Boolean(raw.isOpenRequest) || (purpose === 'handoff' && outcome === '')
+      validEdges.push({ source, target, lastAt, isOpenHandoff })
+    }
+
+    // Deduplicate same directed edge (keep latest `lastAt`) and resolve mutual A <-> B pairs by latest `lastAt`.
+    const directedLatest = new Map<string, NormDockEdge>()
+    for (const edge of validEdges) {
+      const key = `${edge.source}->${edge.target}`
+      const prev = directedLatest.get(key)
+      if (!prev || edge.lastAt > prev.lastAt || (edge.lastAt === prev.lastAt && edge.isOpenHandoff && !prev.isOpenHandoff)) {
+        directedLatest.set(key, edge)
+      }
+    }
+
+    const bestByTarget = new Map<string, NormDockEdge>()
+    for (const edge of directedLatest.values()) {
+      const reverse = directedLatest.get(`${edge.target}->${edge.source}`)
+      if (reverse) {
+        if (edge.lastAt <= reverse.lastAt) {
+          // Drop older direction (or both directions on exact tie) to guarantee zero 2-cycles.
+          continue
+        }
+      }
+      const prev = bestByTarget.get(edge.target)
+      if (!prev || edge.lastAt > prev.lastAt) {
+        bestByTarget.set(edge.target, edge)
+      }
+    }
+
+    const wouldCreateCycle = (childSid: string, candidateParentSid: string): boolean => {
+      const visited = new Set<string>([childSid])
+      const queue: string[] = [candidateParentSid]
+      while (queue.length > 0) {
+        const cur = queue.shift()!
+        if (cur === childSid) return true
+        if (visited.has(cur)) continue
+        visited.add(cur)
+        for (const p of parentIdsByChild.get(cur) ?? []) {
+          if (p === childSid) return true
+          if (!visited.has(p)) queue.push(p)
+        }
+        const dockP = dockParentById.get(cur)
+        if (dockP) {
+          const dpId = bareSessionId(dockP.source.id)
+          if (dpId === childSid) return true
+          if (!visited.has(dpId)) queue.push(dpId)
+        }
+      }
+      return false
+    }
+
+    const sortedCandidates = [...bestByTarget.values()].sort((a, b) => b.lastAt - a.lastAt)
+    for (const edge of sortedCandidates) {
+      // Respect stronger direct execution edges (parentPaneKey / runWorkers / explicit prompt mail) if already present.
+      if ((parentIdsByChild.get(edge.target)?.size ?? 0) > 0) continue
+      const targetSess = sessionById.get(edge.target)
+      const sourceSess = sessionById.get(edge.source)
+      if (!targetSess || !sourceSess) continue
+      if (wouldCreateCycle(edge.target, edge.source)) continue
+
+      const targetPs =
+        (targetSess.paneKey ? psByPane.get(targetSess.paneKey) : undefined) ?? psBySessionId.get(edge.target)
+      const targetStartedAt =
+        typeof targetPs?.stateStartedAt === 'number' && Number.isFinite(targetPs.stateStartedAt)
+          ? targetPs.stateStartedAt
+          : targetSess.stateStartedAt
+
+      if (isHomeChatById.get(edge.target)) {
+        // Bot Home Chats are reused for independent human conversations; only bind during an active/recent handoff.
+        if (!edge.isOpenHandoff) {
+          const startedAfterHandoff = Boolean(
+            edge.lastAt > 0 && targetStartedAt && targetStartedAt > edge.lastAt + 60_000
+          )
+          const tooOld = Boolean(edge.lastAt > 0 && nowMs - edge.lastAt > DOCK_HOME_CHAT_RECENCY_MS)
+          if (startedAfterHandoff || tooOld) continue
+        }
+      } else if (
+        !edge.isOpenHandoff &&
+        edge.lastAt > 0 &&
+        targetStartedAt &&
+        targetStartedAt > edge.lastAt + DOCK_TOPIC_STALE_TURN_MS
+      ) {
+        continue
+      }
+
+      dockParentById.set(edge.target, {
+        source: sourceSess,
+        isOpenHandoff: edge.isOpenHandoff,
+        lastAt: edge.lastAt
+      })
+    }
+  }
+
   const activeDescendantsById = new Map<string, Set<string>>()
   for (const s of sessions) {
     const sid = bareSessionId(s.id)
@@ -1927,6 +2097,61 @@ export function applyWorktreeHierarchy(
     }
   }
 
+  // Propagate active cross-Bot handoff children to their source ONLY when the source is itself currently active
+  // (or waiting on an unanswered open handoff). When the source Bot has already finished (`done` / reviewed),
+  // NEVER pull it back into `working`; the child Bot stays visible as a top-level orphan in `working`.
+  if (dockParentById.size > 0) {
+    const isSessionActiveNow = (sid: string): boolean => {
+      const sess = sessionById.get(sid)
+      if (!sess) return false
+      return (
+        sess.rawState === 'working' ||
+        sess.rawState === 'blocked' ||
+        sess.rawState === 'waiting' ||
+        (directChildrenById.get(sid) ?? 0) > 0 ||
+        (activeDescendantsById.get(sid)?.size ?? 0) > 0
+      )
+    }
+
+    for (const [childSid, dock] of dockParentById.entries()) {
+      if (!isSessionActiveNow(childSid)) continue
+      const sourceSid = bareSessionId(dock.source.id)
+      const sourceIsLive = isSessionActiveNow(sourceSid) || dock.isOpenHandoff
+      if (!sourceIsLive) continue
+
+      const payloadIds = new Set<string>([childSid])
+      for (const nested of activeDescendantsById.get(childSid) ?? []) {
+        payloadIds.add(nested)
+      }
+
+      const visited = new Set<string>([childSid])
+      const queue: string[] = [sourceSid]
+      while (queue.length > 0) {
+        const ancId = queue.shift()!
+        if (visited.has(ancId)) continue
+        visited.add(ancId)
+        let desc = activeDescendantsById.get(ancId)
+        if (!desc) {
+          desc = new Set<string>()
+          activeDescendantsById.set(ancId, desc)
+        }
+        for (const pid of payloadIds) {
+          if (pid !== ancId) desc.add(pid)
+        }
+        for (const nextParent of parentIdsByChild.get(ancId) ?? []) {
+          if (!visited.has(nextParent)) queue.push(nextParent)
+        }
+        const nextDock = dockParentById.get(ancId)
+        if (nextDock) {
+          const nextDockSource = bareSessionId(nextDock.source.id)
+          if (!visited.has(nextDockSource) && (isSessionActiveNow(nextDockSource) || nextDock.isOpenHandoff)) {
+            queue.push(nextDockSource)
+          }
+        }
+      }
+    }
+  }
+
   return sessions.map((s) => {
     const sid = bareSessionId(s.id)
     const ps = (s.paneKey ? psByPane.get(s.paneKey) : undefined) ?? psBySessionId.get(sid)
@@ -1949,32 +2174,8 @@ export function applyWorktreeHierarchy(
     const ownerBotName = resolvedOwnerBotById.get(sid)
     const isBotChat = Boolean(botName)
     const activityTitle = (ps?.activity?.title || '').trim() || s.activityTitle || undefined
-    const botMeta = botName ? getBotMeta(botName) : undefined
-    const isHomeChat =
-      isBotChat &&
-      Boolean(
-        (botMeta?.homeChatId && bareSessionId(botMeta.homeChatId) === sid) ||
-          isHomeActivityTitle(activityTitle) ||
-          s.isHomeChat
-      )
-
-    // Real topic title resolution for multi-chat Bots:
-    // - Home Chat uses current-turn AI title override when available, falling back to concise "主聊天"
-    // - Topic chats display `worktree ps` `activity.title` (100% parity with `bot chats`), falling back to `bot chats` cache.
-    let resolvedTitle = s.title
-    if (isBotChat) {
-      if (isHomeChat) {
-        const overrideTitle = homeTitleOverrides.get(sid)?.trim()
-        resolvedTitle = overrideTitle && !isHomeActivityTitle(overrideTitle) ? overrideTitle : '主聊天'
-      } else if (activityTitle && activityTitle.toLowerCase() !== botName!.toLowerCase()) {
-        resolvedTitle = activityTitle
-      } else {
-        const cachedTitle = botMeta?.titlesById.get(sid)?.trim()
-        if (cachedTitle && !isHomeActivityTitle(cachedTitle) && cachedTitle.toLowerCase() !== botName!.toLowerCase()) {
-          resolvedTitle = cachedTitle
-        }
-      }
-    }
+    const isHomeChat = Boolean(isHomeChatById.get(sid))
+    const resolvedTitle = resolvedTitleById.get(sid) ?? s.title
 
     const prompt = (ps?.prompt ?? s.prompt ?? '').trim() || undefined
     const stateStartedAt =
@@ -2019,11 +2220,13 @@ export function applyWorktreeHierarchy(
       !launchTarget &&
       !hasUnrepliedUpstream
 
+    const dockParent = dockParentById.get(sid)?.source
     const resolvedParentSession =
       validPromptRequester ??
       launchTarget ??
       (hasLiveParent ? (parentSess ?? preambleCoordSess ?? runParentSess) : undefined) ??
       fallbackParentFromGraph ??
+      dockParent ??
       (!isBotChat && !isReopenedHumanTurnAfterClosedDispatch ? historicalRunParentBySession.get(sid) : undefined) ??
       (!isBotChat &&
       !isReopenedHumanTurnAfterClosedDispatch &&
@@ -2033,7 +2236,15 @@ export function applyWorktreeHierarchy(
     const parentSession =
       resolvedParentSession && bareSessionId(resolvedParentSession.id) !== sid ? resolvedParentSession : undefined
     const parentSessionId = parentSession?.id
-    const parentSessionTitle = labelForSession(parentSession)
+    const parentSessionTitle = (() => {
+      if (!parentSession) return undefined
+      if (dockParent && parentSession === dockParent) {
+        const pid = bareSessionId(parentSession.id)
+        const pTitle = resolvedTitleById.get(pid)?.trim()
+        if (pTitle && !isHomeChatById.get(pid)) return pTitle
+      }
+      return labelForSession(parentSession)
+    })()
 
     const activeChildSessions = [...(activeDescendantsById.get(sid) ?? [])]
       .map((cid) => sessionById.get(cid))
@@ -2187,21 +2398,115 @@ export function parsePendingQuestionPayload(rawPayload: unknown): NeedsYouQuesti
   return out
 }
 
-function resolveSessionDbPath(): string | null {
+function resolveOrcaDbPath(filename: string): string | null {
   const envDir = process.env.ORCA_USER_DATA_PATH?.trim()
   const candidates: string[] = []
-  if (envDir) candidates.push(path.join(envDir, 'agent-session-domain.db'))
+  if (envDir) candidates.push(path.join(envDir, filename))
   if (process.platform === 'darwin') {
-    candidates.push(path.join(homedir(), 'Library', 'Application Support', 'orca', 'agent-session-domain.db'))
+    candidates.push(path.join(homedir(), 'Library', 'Application Support', 'orca', filename))
   } else if (process.platform === 'win32' && process.env.APPDATA) {
-    candidates.push(path.join(process.env.APPDATA, 'orca', 'agent-session-domain.db'))
+    candidates.push(path.join(process.env.APPDATA, 'orca', filename))
   } else {
-    candidates.push(path.join(homedir(), '.config', 'orca', 'agent-session-domain.db'))
+    candidates.push(path.join(homedir(), '.config', 'orca', filename))
   }
   for (const p of candidates) {
     if (existsSync(p)) return p
   }
   return null
+}
+
+function resolveSessionDbPath(): string | null {
+  return resolveOrcaDbPath('agent-session-domain.db')
+}
+
+function resolveOrchestrationDbPath(): string | null {
+  return resolveOrcaDbPath('orchestration.db')
+}
+
+/**
+ * Strictly read-only lookup of cross-Bot handoff parent/child edges from Orca's native
+ * `orchestration.db` (`worker_dock_delegations` joined with `messages` / `bot_requests` / `bot_request_outcomes`).
+ * Gracefully degrades to `{ ok: true, rows: [] }` on older Orca versions lacking these tables.
+ */
+async function readWorkerDockDelegations(
+  sessionIds: readonly string[]
+): Promise<{ ok: boolean; rows: RawDockDelegation[] }> {
+  if (sessionIds.length === 0) return { ok: true, rows: [] }
+  const dbPath = resolveOrchestrationDbPath()
+  if (!dbPath) return { ok: true, rows: [] }
+  const bareIds = [...new Set(sessionIds.map((id) => bareSessionId(id)).filter(Boolean))]
+  if (bareIds.length === 0) return { ok: true, rows: [] }
+
+  const uri = toReadOnlySqliteFileUri(dbPath)
+  const script = [
+    'import json, sqlite3, sys',
+    'uri = sys.argv[1]',
+    'ids = json.loads(sys.argv[2])',
+    'con = sqlite3.connect(uri, uri=True, timeout=1.5)',
+    'tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type=\'table\'")}',
+    'if "worker_dock_delegations" not in tables:',
+    '    print("[]")',
+    '    sys.exit(0)',
+    'has_msg = "messages" in tables',
+    'has_br = "bot_requests" in tables',
+    'has_bro = "bot_request_outcomes" in tables',
+    'has_obr = "open_bot_requests" in tables',
+    'cols = ["d.source", "d.target", "d.last_at", "d.message_id"]',
+    'joins = []',
+    'if has_msg:',
+    '    cols.append("m.type")',
+    '    joins.append("LEFT JOIN messages m ON m.id = d.message_id")',
+    'else:',
+    '    cols.append("NULL")',
+    'if has_br:',
+    '    cols.append("br.purpose")',
+    '    joins.append("LEFT JOIN bot_requests br ON br.message_id = d.message_id")',
+    'else:',
+    '    cols.append("NULL")',
+    'if has_bro:',
+    '    cols.append("bro.outcome")',
+    '    joins.append("LEFT JOIN bot_request_outcomes bro ON bro.message_id = d.message_id")',
+    'else:',
+    '    cols.append("NULL")',
+    'if has_obr:',
+    '    cols.append("EXISTS(SELECT 1 FROM open_bot_requests obr WHERE obr.message_id = d.message_id)")',
+    'else:',
+    '    cols.append("0")',
+    'out = []',
+    'CHUNK = 400',
+    'for i in range(0, len(ids), CHUNK):',
+    '    chunk = ids[i:i+CHUNK]',
+    '    ph = ",".join("?" for _ in chunk)',
+    '    sql = f"SELECT {\', \'.join(cols)} FROM worker_dock_delegations d {\' \'.join(joins)} WHERE d.target IN ({ph}) ORDER BY d.last_at DESC LIMIT 200"',
+    '    for src, tgt, last_at, mid, mtype, purp, outcome, is_open in con.execute(sql, chunk):',
+    '        if src and tgt:',
+    '            out.append({"source": src, "target": tgt, "lastAt": int(last_at or 0), "messageId": mid or "", "msgType": mtype, "purpose": purp, "outcome": outcome, "isOpenRequest": bool(is_open)})',
+    'print(json.dumps(out, ensure_ascii=False))'
+  ].join('\n')
+
+  return new Promise((resolve) => {
+    execFile(
+      'python3',
+      ['-c', script, uri, JSON.stringify(bareIds)],
+      { timeout: 2000, maxBuffer: 2 * 1024 * 1024 },
+      (err, stdout) => {
+        if (err || !stdout?.trim()) {
+          resolve({ ok: false, rows: [] })
+          return
+        }
+        try {
+          const parsed = JSON.parse(stdout)
+          if (!Array.isArray(parsed)) {
+            resolve({ ok: false, rows: [] })
+            return
+          }
+          resolve({ ok: true, rows: parsed as RawDockDelegation[] })
+        } catch {
+          resolve({ ok: false, rows: [] })
+        }
+      }
+    )
+  })
 }
 
 /** Encodes a local filesystem path into a strict read-only SQLite URI (`?mode=ro`), including `#` and `?`. */
@@ -3028,6 +3333,7 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
   let cachedInbox: RawInboxMessage[] = []
   let cachedWorkers: RawWorkerRow[] = []
   let cachedRuns: RawRunRow[] = []
+  let cachedDockDelegations: RawDockDelegation[] = []
   let hasSlowBaseline = false
   let lastHadActiveOrchestration = false
   let cachedOrcaWindowId: number | null = null
@@ -3379,7 +3685,8 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
           cachedLaunchDelegations,
           botMetaCache,
           new Map(),
-          stickyRunCoordByRunId
+          stickyRunCoordByRunId,
+          cachedDockDelegations
         )
         rememberStickyRunCoords(fastEnriched, cachedWorkers)
         const fastWithBackfill = mergeBackfilledBotChats(
@@ -3419,6 +3726,7 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
       lastHadActiveOrchestration = hasActiveOrchNow
       const shouldFetchOrch = Boolean(options?.forceOrchestration) || hasActiveOrchNow
       const botsToRefresh = botsNeedingMetaRefresh(worktrees, nowMs, Boolean(options?.forceOrchestration))
+      const dockDelegationsPromise = readWorkerDockDelegations(sessions.map((s) => s.id))
 
       if (prefetchOrch) {
         let inboxRes = preInboxRes!
@@ -3471,6 +3779,11 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
         }
       }
 
+      const dockDelegationsRes = await dockDelegationsPromise
+      if (dockDelegationsRes.ok) {
+        cachedDockDelegations = dockDelegationsRes.rows
+      }
+
       hasSlowBaseline = true
 
       const initialEnriched = applyWorktreeHierarchy(
@@ -3483,7 +3796,8 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
         new Map(),
         botMetaCache,
         new Map(),
-        stickyRunCoordByRunId
+        stickyRunCoordByRunId,
+        cachedDockDelegations
       )
       const launchDelegations = new Map<string, ParsedDelegatedLaunchPrompt>()
       const probeQueue: { sid: string; sessionId: string; updatedAt: number; prompt: string; promptKey: string }[] = []
@@ -3548,7 +3862,8 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
         launchDelegations,
         botMetaCache,
         new Map(),
-        stickyRunCoordByRunId
+        stickyRunCoordByRunId,
+        cachedDockDelegations
       )
       rememberStickyRunCoords(finalEnriched, cachedWorkers)
       const finalWithBackfill = mergeBackfilledBotChats(

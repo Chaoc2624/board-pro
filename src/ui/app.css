@@ -1244,6 +1244,29 @@ html.dark .card.is-subtask.is-running-beam.is-current {
   background: var(--border-strong);
   pointer-events: none;
 }
+/* Level-2 nested subtasks (e.g. isolated workers under a cross-Bot handoff chat) */
+.subtask-tree-row.is-nested {
+  padding-left: 30px;
+}
+.subtask-tree-row.is-nested::before {
+  left: 20px;
+}
+.subtask-tree-row.is-nested::after {
+  left: 20px;
+  width: 8px;
+}
+.subtask-outer-trunk {
+  position: absolute;
+  left: 6px;
+  top: -2px;
+  bottom: -2px;
+  width: 1px;
+  background: var(--border-strong);
+  pointer-events: none;
+}
+.subtask-tree-row.is-bot-subtask .subtask-name {
+  font-weight: 600;
+}
 
 .subtask-tree-main {
   flex: 1 1 auto;

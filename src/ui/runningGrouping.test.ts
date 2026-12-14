@@ -977,3 +977,187 @@ describe('ui/runningGrouping — cardOpenInteraction 防冒泡白名单与 panel
     assert.equal(upstreamReview.statusTagHtml, '<span class="badge badge-neutral">交上游审</span>')
   })
 })
+
+describe('ui/runningGrouping — 跨 Bot Handoff 两层嵌套归组、抽屉二级缩进、孤立保底与孙子搜索展开', () => {
+  test('Bot A -> Bot B -> Workers 两层嵌套稳定 DFS 归组、抽屉二级缩进树线、平铺眉标与搜索命中孙子自动展开', () => {
+    const now = 1_797_281_900_000
+    const botA = makeWorkingCard({
+      id: 'chat:bot-a',
+      isBotChat: true,
+      botName: 'GrowthBot',
+      workspace: 'GrowthBot',
+      repo: 'Bots',
+      title: '如何用模板做出获奖级 UI 效果',
+      workingSinceAt: now - 2_000_000
+    })
+    const botB = makeWorkingCard({
+      id: 'chat:bot-b',
+      isBotChat: true,
+      botName: 'ShipBot',
+      workspace: 'ShipBot',
+      repo: 'Bots',
+      rawState: 'done',
+      waitingForChildren: true,
+      workingPhase: 'waiting_children',
+      activeChildCount: 2,
+      parentSessionId: 'chat:bot-a',
+      parentSessionTitle: '如何用模板做出获奖级 UI 效果',
+      title: 'GrowthBot: 批量迁移 6 个核心老站至无头内核',
+      workingSinceAt: now - 900_000
+    })
+    const worker1 = makeWorkingCard({
+      id: 'chat:worker-1',
+      parentSessionId: 'chat:bot-b',
+      parentSessionTitle: 'GrowthBot: 批量迁移 6 个核心老站至无头内核',
+      workspace: 'site-alpha',
+      repo: 'site-alpha',
+      title: 'site-alpha 迁移无头内核',
+      workingSinceAt: now - 400_000
+    })
+    const worker2 = makeWorkingCard({
+      id: 'chat:worker-2',
+      parentSessionId: 'chat:bot-b',
+      parentSessionTitle: 'GrowthBot: 批量迁移 6 个核心老站至无头内核',
+      workspace: 'site-beta',
+      repo: 'site-beta',
+      title: 'site-beta 迁移无头内核',
+      workingSinceAt: now - 350_000
+    })
+    const directSubOfA = makeWorkingCard({
+      id: 'chat:direct-a',
+      parentSessionId: 'chat:bot-a',
+      workspace: 'visual-auditor',
+      repo: 'visual-auditor',
+      title: '四站视觉巡检',
+      workingSinceAt: now - 100_000
+    })
+    const independentBot = makeWorkingCard({
+      id: 'chat:independent',
+      isBotChat: true,
+      botName: 'ShipBot',
+      workspace: 'ShipBot',
+      repo: 'Bots',
+      title: '移动端原生体验优化',
+      workingSinceAt: now - 300_000
+    })
+
+    // Deliberately pass out-of-order inputs (grandchild workers before Bot B) to verify DFS ordering!
+    const summary = buildRunningHierarchy(
+      [botA, worker1, botB, directSubOfA, worker2, independentBot],
+      { locale: 'zh' }
+    )
+
+    // 1. Top-level main count = 2 (Bot A + independentBot); Bot B + 2 workers + directSubOfA = 4 subtasks.
+    assert.equal(summary.mainCount, 2)
+    assert.equal(summary.subtaskCount, 4)
+    assert.equal(summary.totalCount, 6)
+    assert.deepEqual(
+      summary.groups.map((g) => g.card.id),
+      ['chat:bot-a', 'chat:independent']
+    )
+
+    const groupA = summary.groups[0]
+    assert.deepEqual(
+      groupA.children.map((c) => c.id),
+      ['chat:bot-b', 'chat:worker-1', 'chat:worker-2', 'chat:direct-a']
+    )
+    assert.deepEqual(
+      groupA.childNodes?.map((n) => ({ id: n.card.id, depth: n.depth, hasNested: n.hasNestedChildren })),
+      [
+        { id: 'chat:bot-b', depth: 1, hasNested: true },
+        { id: 'chat:worker-1', depth: 2, hasNested: false },
+        { id: 'chat:worker-2', depth: 2, hasNested: false },
+        { id: 'chat:direct-a', depth: 1, hasNested: false }
+      ]
+    )
+
+    // 2. Drawer HTML: Bot B at depth 1 with redundant parent Bot prefix stripped; workers at depth 2 with outer trunk because directSubOfA follows!
+    const drawerHtml = renderSubtaskTreeDrawer(botA.id, groupA.children, {
+      currentId: null,
+      compact: false,
+      now,
+      locale: 'zh',
+      childNodes: groupA.childNodes,
+      parentBotName: botA.botName,
+      isBusy: () => false,
+      resolveQuoteState: () => 'idle',
+      isCurrentConversation: () => false
+    })
+    assert.equal(RAW_KEY_PATTERN.test(drawerHtml), false)
+    assert.ok(drawerHtml.includes('class="subtask-tree-row is-bot-subtask is-waiting" data-subtask-row="1" data-subtask-depth="1"'))
+    assert.ok(drawerHtml.includes('<span class="subtask-name">ShipBot</span>'))
+    assert.ok(drawerHtml.includes('<div class="subtask-sub">批量迁移 6 个核心老站至无头内核</div>'))
+    assert.ok(drawerHtml.includes('class="subtask-tree-row is-nested has-outer-trunk" data-subtask-row="1" data-subtask-depth="2"'))
+    assert.ok(drawerHtml.includes('class="subtask-tree-row is-nested has-outer-trunk is-last" data-subtask-row="1" data-subtask-depth="2"'))
+    assert.ok(drawerHtml.includes('<span class="subtask-outer-trunk" aria-hidden="true"></span>'))
+    assert.ok(drawerHtml.includes('data-subtask-open="chat:bot-b"'))
+    assert.ok(drawerHtml.includes('data-subtask-open="chat:worker-1"'))
+    assert.ok(drawerHtml.includes('data-subtask-open="chat:worker-2"'))
+    assert.ok(drawerHtml.includes('data-action="quote" data-quote-btn="1" data-id="chat:bot-b"'))
+
+    // Compact mode keeps Bot name + concise title inline for cross-Bot rows so they stay scannable.
+    const compactDrawerHtml = renderSubtaskTreeDrawer(botA.id, [botB, worker1], {
+      currentId: null,
+      compact: true,
+      now,
+      locale: 'zh',
+      parentBotName: botA.botName,
+      isBusy: () => false,
+      resolveQuoteState: () => 'idle',
+      isCurrentConversation: () => false
+    })
+    assert.ok(compactDrawerHtml.includes('ShipBot · 批量迁移 6 个核心老站至无头内核'))
+    assert.equal(compactDrawerHtml.includes('subtask-outer-trunk'), false, 'no outer trunk when no depth-1 sibling follows')
+    assert.ok(compactDrawerHtml.includes('data-subtask-depth="2"'), 'auto-derives depth=2 even when childNodes is omitted')
+
+    // 3. Flat mode preserves exact direct parent eyebrows (Bot B -> Bot A, workers -> Bot B).
+    const flatBotB = summary.flatItems.find((i) => i.card.id === 'chat:bot-b')
+    const flatW1 = summary.flatItems.find((i) => i.card.id === 'chat:worker-1')
+    assert.equal(flatBotB?.isSubtask, true)
+    assert.equal(flatBotB?.parentShortTitle, '如何用模板做出获奖级 UI 效果')
+    assert.equal(flatW1?.isSubtask, true)
+    assert.ok(flatW1?.parentShortTitle?.includes('批量迁移'))
+
+    // 4. Search matching ONLY grandson worker2 preserves Bot A root and auto-expands!
+    const grandsonSearch = buildRunningHierarchy(
+      [botA, botB, worker1, worker2, directSubOfA, independentBot],
+      {
+        isFiltered: true,
+        matchingIds: new Set(['chat:worker-2']),
+        locale: 'zh'
+      }
+    )
+    assert.equal(grandsonSearch.mainCount, 1)
+    assert.equal(grandsonSearch.subtaskCount, 1)
+    assert.equal(grandsonSearch.groups[0].card.id, 'chat:bot-a')
+    assert.equal(grandsonSearch.groups[0].autoExpandForFilter, true)
+    assert.deepEqual(
+      grandsonSearch.groups[0].children.map((c) => c.id),
+      ['chat:worker-2']
+    )
+    assert.equal(grandsonSearch.groups[0].childNodes?.[0].depth, 1)
+
+    // 5. When parent Bot A leaves `working` (e.g. entered review/done), Bot B survives as top-level orphan with its workers grouped underneath!
+    const parentOfflineSummary = buildRunningHierarchy([botB, worker1, worker2, independentBot], { locale: 'zh' })
+    assert.equal(parentOfflineSummary.mainCount, 2)
+    assert.equal(parentOfflineSummary.subtaskCount, 2)
+    assert.equal(parentOfflineSummary.totalCount, 4)
+    const orphanBotBGroup = parentOfflineSummary.groups.find((g) => g.card.id === 'chat:bot-b')
+    assert.ok(orphanBotBGroup, 'Bot B must remain visible at top level when Bot A is not in working')
+    assert.equal(orphanBotBGroup.isOrphanSubtask, true)
+    assert.deepEqual(
+      orphanBotBGroup.children.map((c) => c.id),
+      ['chat:worker-1', 'chat:worker-2']
+    )
+    assert.deepEqual(
+      orphanBotBGroup.childNodes?.map((n) => n.depth),
+      [1, 1]
+    )
+
+    // 6. CSS guards for level-2 nested indentation & outer trunk line.
+    const __dirname = path.dirname(fileURLToPath(import.meta.url))
+    const css = readFileSync(path.join(__dirname, 'app.css'), 'utf8')
+    assert.ok(css.includes('.subtask-tree-row.is-nested'))
+    assert.ok(css.includes('.subtask-outer-trunk'))
+  })
+})

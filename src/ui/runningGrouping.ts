@@ -20,11 +20,23 @@ export type RunningViewMode = 'grouped' | 'flat'
 
 export const RUNNING_VIEW_MODE_PREF_KEY = 'running-view-mode-v1'
 
+export interface RunningSubtaskNode {
+  card: ReviewCard
+  /** Nesting depth inside the parent's drawer: 1 = direct child (e.g. cross-Bot handoff or direct worker), 2+ = nested descendant (e.g. Bot B's workers). */
+  depth: number
+  /** Direct parent card ID within the group (root ID for depth=1, intermediate child ID for depth>=2). */
+  parentId: string
+  /** True when at least one visible nested descendant follows immediately under this node. */
+  hasNestedChildren: boolean
+}
+
 export interface RunningGroup {
   /** Top-level main task card (or orphan running subtask when its parent is not in `working`). */
   card: ReviewCard
-  /** Deduplicated running child workers belonging to this top-level task. */
+  /** Deduplicated running child workers belonging to this top-level task in stable DFS tree order. */
   children: ReviewCard[]
+  /** Tree metadata aligned 1:1 with `children` for multi-level drawer indentation. */
+  childNodes?: RunningSubtaskNode[]
   /** True when `card` carries parent metadata whose parent session is not currently in `working`. */
   isOrphanSubtask: boolean
   /** True when search/workspace filtering matched child tasks so the drawer auto-expands to keep matches visible. */
@@ -200,14 +212,25 @@ export function resolveSubtaskDisplayName(
 /**
  * Optional clean secondary subtitle for a subtask row (only shown when the card also has a clean,
  * non-redundant semantic title; dirty path prompts are strictly suppressed).
+ * For cross-Bot handoff rows whose title starts with `<parentBotName>: `, strips that redundant prefix.
  */
 export function resolveSubtaskSecondaryLabel(
-  card: Pick<ReviewCard, 'workspace' | 'title' | 'agent'>,
+  card: Pick<ReviewCard, 'workspace' | 'title' | 'agent' | 'isBotChat' | 'botName'>,
   primaryName: string,
-  locale: Locale = getLocale()
+  locale: Locale = getLocale(),
+  parentBotName?: string
 ): string {
-  const semanticTitle = cleanSemanticTitle(card.title, locale)
+  let semanticTitle = cleanSemanticTitle(card.title, locale)
   if (!semanticTitle || isDirtyPromptTitle(semanticTitle)) return ''
+  const cleanParentBot = (parentBotName || '').trim()
+  if (card.isBotChat && cleanParentBot) {
+    const lowerTitle = semanticTitle.toLowerCase()
+    const lowerBot = cleanParentBot.toLowerCase()
+    if (lowerTitle.startsWith(`${lowerBot}:`) || lowerTitle.startsWith(`${lowerBot}：`)) {
+      const trimmed = semanticTitle.slice(cleanParentBot.length + 1).trim()
+      if (trimmed) semanticTitle = trimmed
+    }
+  }
   const normPrimary = primaryName.trim().toLowerCase()
   const normTitle = semanticTitle.trim().toLowerCase()
   if (normTitle === normPrimary) return ''
@@ -326,26 +349,18 @@ export function buildRunningHierarchy(
     resolveRootId(card.id)
   }
 
-  // 3. Partition into main roots, orphan subtask roots, and deduplicated children per root.
-  const childrenByRootId = new Map<string, ReviewCard[]>()
-  const childSeenByRootId = new Map<string, Set<string>>()
+  // 3. Partition into main roots, orphan subtask roots, and DFS-ordered nested children per root.
+  const directChildrenByParentId = new Map<string, ReviewCard[]>()
   const mainRoots: ReviewCard[] = []
   const orphanRoots: ReviewCard[] = []
 
   for (const card of uniqueCards) {
     const rootId = rootById.get(card.id) ?? null
     if (rootId) {
-      let seen = childSeenByRootId.get(rootId)
-      if (!seen) {
-        seen = new Set<string>()
-        childSeenByRootId.set(rootId, seen)
-      }
-      if (!seen.has(card.id)) {
-        seen.add(card.id)
-        const list = childrenByRootId.get(rootId) ?? []
-        list.push(card)
-        childrenByRootId.set(rootId, list)
-      }
+      const directParentId = directParentById.get(card.id) ?? rootId
+      const list = directChildrenByParentId.get(directParentId) ?? []
+      list.push(card)
+      directChildrenByParentId.set(directParentId, list)
       continue
     }
 
@@ -362,17 +377,76 @@ export function buildRunningHierarchy(
     }
   }
 
-  const baseGroups: Array<{ card: ReviewCard; children: ReviewCard[]; isOrphanSubtask: boolean }> = [
-    ...mainRoots.map((card) => ({
+  const collectDfsChildren = (rootId: string): { children: ReviewCard[]; childNodes: RunningSubtaskNode[] } => {
+    const children: ReviewCard[] = []
+    const childNodes: RunningSubtaskNode[] = []
+    const visited = new Set<string>([rootId])
+    const visit = (parentId: string, depth: number): void => {
+      const direct = directChildrenByParentId.get(parentId) ?? []
+      for (const ch of direct) {
+        if (visited.has(ch.id)) continue
+        visited.add(ch.id)
+        const nested = (directChildrenByParentId.get(ch.id) ?? []).filter((gc) => !visited.has(gc.id))
+        children.push(ch)
+        childNodes.push({
+          card: ch,
+          depth,
+          parentId,
+          hasNestedChildren: nested.length > 0
+        })
+        if (nested.length > 0) {
+          visit(ch.id, depth + 1)
+        }
+      }
+    }
+    visit(rootId, 1)
+    return { children, childNodes }
+  }
+
+  const deriveVisibleChildNodes = (
+    rootId: string,
+    visibleCards: readonly ReviewCard[]
+  ): RunningSubtaskNode[] => {
+    if (visibleCards.length === 0) return []
+    const visibleIds = new Set(visibleCards.map((c) => c.id))
+    const depthById = new Map<string, number>()
+    const parentByVisibleId = new Map<string, string>()
+    const hasNestedSet = new Set<string>()
+
+    for (const ch of visibleCards) {
+      const dp = directParentById.get(ch.id)
+      if (dp && visibleIds.has(dp) && depthById.has(dp)) {
+        depthById.set(ch.id, (depthById.get(dp) ?? 1) + 1)
+        parentByVisibleId.set(ch.id, dp)
+        hasNestedSet.add(dp)
+      } else {
+        depthById.set(ch.id, 1)
+        parentByVisibleId.set(ch.id, rootId)
+      }
+    }
+
+    return visibleCards.map((card) => ({
       card,
-      children: childrenByRootId.get(card.id) ?? [],
-      isOrphanSubtask: false
-    })),
-    ...orphanRoots.map((card) => ({
-      card,
-      children: childrenByRootId.get(card.id) ?? [],
-      isOrphanSubtask: true
+      depth: depthById.get(card.id) ?? 1,
+      parentId: parentByVisibleId.get(card.id) ?? rootId,
+      hasNestedChildren: hasNestedSet.has(card.id)
     }))
+  }
+
+  const baseGroups: Array<{
+    card: ReviewCard
+    children: ReviewCard[]
+    childNodes: RunningSubtaskNode[]
+    isOrphanSubtask: boolean
+  }> = [
+    ...mainRoots.map((card) => {
+      const { children, childNodes } = collectDfsChildren(card.id)
+      return { card, children, childNodes, isOrphanSubtask: false }
+    }),
+    ...orphanRoots.map((card) => {
+      const { children, childNodes } = collectDfsChildren(card.id)
+      return { card, children, childNodes, isOrphanSubtask: true }
+    })
   ]
 
   // 4. Build full flat metadata lookup (direct parent attribution for every card).
@@ -406,6 +480,7 @@ export function buildRunningHierarchy(
       groups.push({
         card: g.card,
         children: g.children,
+        childNodes: g.childNodes,
         isOrphanSubtask: g.isOrphanSubtask,
         autoExpandForFilter: false
       })
@@ -431,10 +506,11 @@ export function buildRunningHierarchy(
       }
 
       if (!parentMatched && matchedChildren.length > 0) {
-        // Preserve parent card when a subtask matches search/workspace filter, and auto-expand to surface the match.
+        // Preserve parent card when a subtask (including nested grandson workers) matches filter, and auto-expand.
         groups.push({
           card: g.card,
           children: matchedChildren,
+          childNodes: deriveVisibleChildNodes(g.card.id, matchedChildren),
           isOrphanSubtask: g.isOrphanSubtask,
           autoExpandForFilter: true
         })
@@ -442,6 +518,7 @@ export function buildRunningHierarchy(
         groups.push({
           card: g.card,
           children: matchedChildren,
+          childNodes: deriveVisibleChildNodes(g.card.id, matchedChildren),
           isOrphanSubtask: g.isOrphanSubtask,
           autoExpandForFilter: true
         })
@@ -449,6 +526,7 @@ export function buildRunningHierarchy(
         groups.push({
           card: g.card,
           children: g.children,
+          childNodes: g.childNodes,
           isOrphanSubtask: g.isOrphanSubtask,
           autoExpandForFilter: false
         })
@@ -592,6 +670,10 @@ export interface SubtaskTreeDrawerOptions {
   now?: number
   locale?: Locale
   expandedDetailIds?: ReadonlySet<string>
+  /** Optional pre-computed tree depth metadata from `buildRunningHierarchy`. Auto-derived when omitted. */
+  childNodes?: readonly RunningSubtaskNode[]
+  /** Optional parent Bot name used to strip redundant `<parentBotName>: ` prefix on cross-Bot subtask subtitles. */
+  parentBotName?: string
   isBusy: (cardId: string) => boolean
   resolveQuoteState: (cardId: string) => CardQuoteButtonState
   isCurrentConversation: (card: ReviewCard) => boolean
@@ -702,6 +784,71 @@ export function resolveWorkingCardTopState(
   }
 }
 
+function deriveFallbackDrawerNodes(
+  parentId: string,
+  children: readonly ReviewCard[]
+): RunningSubtaskNode[] {
+  const byId = new Map<string, ReviewCard>()
+  const byNorm = new Map<string, ReviewCard>()
+  for (const ch of children) {
+    byId.set(ch.id, ch)
+    const norm = normalizeId(ch.id)
+    if (norm && !byNorm.has(norm)) byNorm.set(norm, ch)
+  }
+
+  const directParentById = new Map<string, string>()
+  for (const ch of children) {
+    if (!ch.parentSessionId) continue
+    const hit = byId.get(ch.parentSessionId) ?? byNorm.get(normalizeId(ch.parentSessionId))
+    if (hit && hit.id !== ch.id) {
+      directParentById.set(ch.id, hit.id)
+    }
+  }
+  for (const ch of children) {
+    for (const rawCid of ch.childSessionIds ?? []) {
+      const hit = byId.get(rawCid) ?? byNorm.get(normalizeId(rawCid))
+      if (hit && hit.id !== ch.id && !directParentById.has(hit.id)) {
+        directParentById.set(hit.id, ch.id)
+      }
+    }
+  }
+
+  const nestedByParent = new Map<string, ReviewCard[]>()
+  const topLevel: ReviewCard[] = []
+  for (const ch of children) {
+    const dp = directParentById.get(ch.id)
+    if (dp && dp !== ch.id) {
+      const list = nestedByParent.get(dp) ?? []
+      list.push(ch)
+      nestedByParent.set(dp, list)
+    } else {
+      topLevel.push(ch)
+    }
+  }
+
+  const out: RunningSubtaskNode[] = []
+  const visited = new Set<string>()
+  const visit = (card: ReviewCard, depth: number, pId: string): void => {
+    if (visited.has(card.id)) return
+    visited.add(card.id)
+    const kids = (nestedByParent.get(card.id) ?? []).filter((k) => !visited.has(k.id))
+    out.push({
+      card,
+      depth,
+      parentId: pId,
+      hasNestedChildren: kids.length > 0
+    })
+    for (const k of kids) {
+      visit(k, depth + 1, card.id)
+    }
+  }
+  for (const top of topLevel) visit(top, 1, parentId)
+  for (const ch of children) {
+    if (!visited.has(ch.id)) visit(ch, 1, parentId)
+  }
+  return out
+}
+
 export function renderSubtaskTreeDrawer(
   parentId: string,
   children: readonly ReviewCard[],
@@ -711,11 +858,29 @@ export function renderSubtaskTreeDrawer(
   const locale = opts.locale ?? getLocale()
   const now = opts.now ?? Date.now()
   const drawerAria = esc(t('card.subtaskDrawerAria', undefined, locale))
+  const nodes: readonly RunningSubtaskNode[] =
+    opts.childNodes && opts.childNodes.length === children.length
+      ? opts.childNodes
+      : deriveFallbackDrawerNodes(parentId, children)
+  const visualDepths = nodes.map((n) => (n.depth >= 2 ? 2 : 1))
   let runningSheenIndex = 0
 
-  const rowsHtml = children
-    .map((child, idx) => {
-      const isLast = idx === children.length - 1
+  const rowsHtml = nodes
+    .map((node, idx) => {
+      const child = node.card
+      const visualDepth = visualDepths[idx]
+      const isNested = visualDepth >= 2
+      let hasLaterDepth1 = false
+      for (let j = idx + 1; j < visualDepths.length; j += 1) {
+        if (visualDepths[j] === 1) {
+          hasLaterDepth1 = true
+          break
+        }
+      }
+      const isLast = isNested
+        ? idx + 1 >= visualDepths.length || visualDepths[idx + 1] === 1
+        : !hasLaterDepth1
+      const hasOuterTrunk = isNested && hasLaterDepth1
       const isCurrent = opts.currentId === child.id
       const busy = opts.isBusy(child.id)
       const sinceMs = child.workingSinceAt || child.updatedAt || 0
@@ -724,8 +889,13 @@ export function renderSubtaskTreeDrawer(
       const elapsedMs = sinceMs > 0 ? Math.max(0, now - sinceMs) : 0
       const durationTier = !isWaiting && sinceMs > 0 ? resolveWorkingDurationTier(elapsedMs) : 'normal'
       const durText = sinceMs > 0 ? formatDuration(sinceMs, now, locale) : ''
-      const displayName = resolveSubtaskDisplayName(child, locale)
-      const secondaryLabel = opts.compact ? '' : resolveSubtaskSecondaryLabel(child, displayName, locale)
+      const baseDisplayName = resolveSubtaskDisplayName(child, locale)
+      const rawSecondary = resolveSubtaskSecondaryLabel(child, baseDisplayName, locale, opts.parentBotName)
+      const displayName =
+        opts.compact && child.isBotChat && rawSecondary
+          ? compactSnippet(`${baseDisplayName} · ${rawSecondary}`, 46)
+          : baseDisplayName
+      const secondaryLabel = opts.compact ? '' : rawSecondary
       const openTitle = t('card.subtaskOpenTitle', { name: displayName }, locale)
       const stepsSummary = summarizeTaskSteps(child.taskSteps)
       const detailPrompt = cleanCardPrompt(child.promptPreview)
@@ -787,6 +957,9 @@ export function renderSubtaskTreeDrawer(
       }
 
       const rowClasses = ['subtask-tree-row']
+      if (isNested) rowClasses.push('is-nested')
+      if (hasOuterTrunk) rowClasses.push('has-outer-trunk')
+      if (child.isBotChat) rowClasses.push('is-bot-subtask')
       if (isLast) rowClasses.push('is-last')
       if (isCurrent) rowClasses.push('is-current')
       if (busy) rowClasses.push('is-busy')
@@ -799,10 +972,12 @@ export function renderSubtaskTreeDrawer(
       const sheenAttrs = hasRunningSheen
         ? ` data-subtask-sheen="1" style="--beam-delay: ${resolveGroupedSubtaskSheenDelayMs(runningSheenIndex++)}ms;"`
         : ''
+      const outerTrunkHtml = hasOuterTrunk ? '<span class="subtask-outer-trunk" aria-hidden="true"></span>' : ''
 
       const hasStepsHit = Boolean(stepsHtml)
       return `
-        <div class="${rowClasses.join(' ')}" data-subtask-row="1" data-duration-tier="${durationTier}"${sheenAttrs}>
+        <div class="${rowClasses.join(' ')}" data-subtask-row="1" data-subtask-depth="${visualDepth}" data-duration-tier="${durationTier}"${sheenAttrs}>
+          ${outerTrunkHtml}
           <div class="subtask-tree-top">
             <div class="subtask-tree-main${hasStepsHit ? ' has-steps-hit' : ''}" role="button" tabindex="0" data-action="open" data-id="${esc(child.id)}" data-subtask-open="${esc(child.id)}" title="${esc(openTitle)}" aria-label="${esc(openTitle)}">
               <div class="subtask-tree-line">

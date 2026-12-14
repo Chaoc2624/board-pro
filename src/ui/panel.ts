@@ -143,6 +143,7 @@ import {
   toggleWorkingGroupExpanded,
   type RunningFlatItem,
   type RunningHierarchySummary,
+  type RunningSubtaskNode,
   type RunningViewMode
 } from './runningGrouping'
 import {
@@ -2291,6 +2292,7 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
 
 interface RenderWorkingCardOptions {
   children?: readonly ReviewCard[]
+  childNodes?: readonly RunningSubtaskNode[]
   isExpanded?: boolean
   autoExpandForFilter?: boolean
   animatingDrawer?: boolean
@@ -2380,6 +2382,8 @@ function renderWorkingCard(
         compact,
         animating: Boolean(opts.animatingDrawer),
         expandedDetailIds: expandedSubtaskDetailIds,
+        childNodes: opts.childNodes,
+        parentBotName: card.botName,
         isBusy: (cid) => busyIds.has(cid),
         resolveQuoteState: (cid) => resolveCardQuoteState(cid),
         isCurrentConversation: (ch) => isCardCurrentConversation(ch, board, optimisticFocus)
@@ -2714,6 +2718,7 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
             isWorkingGroupExpanded(card.id, autoExpand, expandedWorkingParentIds, filterCollapsedWorkingParentIds)
           return renderWorkingCard(card, currentId, {
             children,
+            childNodes: g?.childNodes,
             isExpanded,
             autoExpandForFilter: autoExpand,
             animatingDrawer: isExpanded && animateParentId === card.id,

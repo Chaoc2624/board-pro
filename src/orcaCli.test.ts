@@ -6,7 +6,8 @@ import {
   isTidyUpBotChat,
   parseAgentListRows,
   resolveAgentSessionKind,
-  type BotChatsMeta
+  type BotChatsMeta,
+  type RawDockDelegation
 } from './orcaCli'
 import type { LiveSession } from './protocol'
 
@@ -536,5 +537,369 @@ describe('CLI / PTY terminal session detection (zero false positives on structur
     assert.equal(enriched.find((s) => s.id === 'cli-explicit-kind')?.kind, 'terminal')
     assert.equal(enriched.find((s) => s.id === 'cli-by-pane-and-handle')?.kind, 'terminal')
     assert.equal(enriched.find((s) => s.id === 'chat-with-setup-terminal')?.kind, 'chat')
+  })
+})
+
+describe('Cross-Bot handoff parent resolution via worker_dock_delegations', () => {
+  const makeSession = (overrides: Partial<LiveSession> & Pick<LiveSession, 'id' | 'rawState'>): LiveSession => ({
+    kind: 'chat',
+    agent: 'antigravity',
+    worktreeId: 'folder:bot',
+    workspace: 'Bot',
+    repo: 'Bots',
+    paneKey: `structured-agent-session-${overrides.id}:p`,
+    title: 'Bot',
+    lastAssistantMessage: '',
+    updatedAt: 1_797_281_900_000,
+    ...overrides
+  })
+
+  test('links active cross-Bot handoff target and propagates nested workers without falsely marking delegatedReviewerName', () => {
+    const now = 1_797_281_900_000
+    const rawSessions: LiveSession[] = [
+      makeSession({
+        id: 'bot-a-main',
+        rawState: 'working',
+        worktreeId: 'folder:bot-a',
+        workspace: 'GrowthBot',
+        repo: 'Bots',
+        paneKey: 'structured-agent-session-bot-a-main:p1',
+        title: 'GrowthBot',
+        updatedAt: now - 5_000,
+        stateStartedAt: now - 1_200_000
+      }),
+      makeSession({
+        id: 'bot-b-handoff',
+        rawState: 'done',
+        worktreeId: 'folder:bot-b',
+        workspace: 'ShipBot',
+        repo: 'Bots',
+        paneKey: 'structured-agent-session-bot-b-handoff:p2',
+        title: 'ShipBot',
+        updatedAt: now - 3_000,
+        stateStartedAt: now - 600_000
+      }),
+      makeSession({
+        id: 'worker-site-1',
+        rawState: 'working',
+        worktreeId: 'wt-site-1',
+        workspace: 'migrate-site-1',
+        repo: 'demo-site-1',
+        paneKey: 'structured-agent-session-worker-site-1:w1',
+        title: '迁移站点 1 架构',
+        updatedAt: now - 1_000,
+        stateStartedAt: now - 300_000
+      }),
+      makeSession({
+        id: 'worker-site-2',
+        rawState: 'working',
+        worktreeId: 'wt-site-2',
+        workspace: 'migrate-site-2',
+        repo: 'demo-site-2',
+        paneKey: 'structured-agent-session-worker-site-2:w2',
+        title: '迁移站点 2 架构',
+        updatedAt: now - 1_000,
+        stateStartedAt: now - 300_000
+      }),
+      makeSession({
+        id: 'unrelated-bot-b',
+        rawState: 'working',
+        worktreeId: 'folder:bot-b',
+        workspace: 'ShipBot',
+        repo: 'Bots',
+        paneKey: 'structured-agent-session-unrelated-bot-b:p3',
+        title: 'ShipBot',
+        updatedAt: now - 2_000,
+        stateStartedAt: now - 100_000
+      })
+    ]
+
+    const worktrees = [
+      {
+        worktreeId: 'folder:bot-a',
+        bot: 'GrowthBot',
+        botHome: true,
+        repo: 'Bots',
+        displayName: 'GrowthBot',
+        agents: [
+          {
+            orcaSessionId: 'bot-a-main',
+            paneKey: 'structured-agent-session-bot-a-main:p1',
+            state: 'working',
+            activity: { title: '打造获奖级 UI 架构' }
+          }
+        ]
+      },
+      {
+        worktreeId: 'folder:bot-b',
+        bot: 'ShipBot',
+        botHome: true,
+        repo: 'Bots',
+        displayName: 'ShipBot',
+        agents: [
+          {
+            orcaSessionId: 'bot-b-handoff',
+            paneKey: 'structured-agent-session-bot-b-handoff:p2',
+            state: 'done',
+            activity: { title: 'GrowthBot: 批量迁移 6 个核心站至无头内核' },
+            prompt: '──── From: STRUCTWORKER_1 (worker_done) ──── Subject: site-3 done'
+          },
+          {
+            orcaSessionId: 'unrelated-bot-b',
+            paneKey: 'structured-agent-session-unrelated-bot-b:p3',
+            state: 'working',
+            activity: { title: '移动端原生改造' }
+          }
+        ]
+      },
+      {
+        worktreeId: 'wt-site-1',
+        bot: 'ShipBot',
+        botHome: false,
+        repo: 'demo-site-1',
+        displayName: 'migrate-site-1',
+        agents: [
+          {
+            orcaSessionId: 'worker-site-1',
+            paneKey: 'structured-agent-session-worker-site-1:w1',
+            parentPaneKey: 'structured-agent-session-bot-b-handoff:p2',
+            state: 'working'
+          }
+        ]
+      },
+      {
+        worktreeId: 'wt-site-2',
+        bot: 'ShipBot',
+        botHome: false,
+        repo: 'demo-site-2',
+        displayName: 'migrate-site-2',
+        agents: [
+          {
+            orcaSessionId: 'worker-site-2',
+            paneKey: 'structured-agent-session-worker-site-2:w2',
+            parentPaneKey: 'structured-agent-session-bot-b-handoff:p2',
+            state: 'working'
+          }
+        ]
+      }
+    ]
+
+    const dockDelegations: RawDockDelegation[] = [
+      {
+        source: 'bot-a-main',
+        target: 'bot-b-handoff',
+        lastAt: now - 900_000,
+        messageId: 'msg_handoff_1',
+        msgType: 'handoff',
+        purpose: 'handoff',
+        outcome: 'answered',
+        isOpenRequest: false
+      }
+    ]
+
+    const enriched = applyWorktreeHierarchy(
+      rawSessions,
+      worktrees,
+      [],
+      now,
+      [],
+      [],
+      new Map(),
+      new Map(),
+      new Map(),
+      new Map(),
+      dockDelegations
+    )
+
+    const botA = enriched.find((s) => s.id === 'bot-a-main')!
+    const botB = enriched.find((s) => s.id === 'bot-b-handoff')!
+    const w1 = enriched.find((s) => s.id === 'worker-site-1')!
+    const w2 = enriched.find((s) => s.id === 'worker-site-2')!
+    const unrelated = enriched.find((s) => s.id === 'unrelated-bot-b')!
+
+    assert.equal(botB.parentSessionId, 'bot-a-main')
+    assert.equal(botB.parentSessionTitle, '打造获奖级 UI 架构')
+    assert.equal(botB.delegatedReviewerName, undefined, 'answered cross-Bot handoff must not show upstream-review badge')
+    assert.equal(w1.parentSessionId, 'bot-b-handoff')
+    assert.equal(w2.parentSessionId, 'bot-b-handoff')
+    assert.equal(botB.activeChildCount, 2)
+    assert.ok(botA.activeChildSessionIds?.includes('bot-b-handoff'))
+    assert.ok(botA.activeChildSessionIds?.includes('worker-site-1'))
+    assert.ok(botA.activeChildSessionIds?.includes('worker-site-2'))
+    assert.equal(unrelated.parentSessionId, undefined, 'unrelated independent Bot chat must NEVER be merged')
+  })
+
+  test('does NOT pull finished parent Bot back into working, breaks mutual handoff cycles, and protects Bot Home Chats', () => {
+    const now = 1_797_281_900_000
+    const rawSessions: LiveSession[] = [
+      makeSession({
+        id: 'finished-bot-a',
+        rawState: 'done',
+        worktreeId: 'folder:bot-a',
+        workspace: 'GrowthBot',
+        repo: 'Bots',
+        paneKey: 'structured-agent-session-finished-bot-a:p1',
+        title: '已收尾的父对话',
+        updatedAt: now - 600_000
+      }),
+      makeSession({
+        id: 'running-bot-b',
+        rawState: 'working',
+        worktreeId: 'folder:bot-b',
+        workspace: 'ShipBot',
+        repo: 'Bots',
+        paneKey: 'structured-agent-session-running-bot-b:p2',
+        title: '仍在运行的子 Bot 对话',
+        updatedAt: now - 5_000,
+        stateStartedAt: now - 500_000
+      }),
+      makeSession({
+        id: 'mutual-a',
+        rawState: 'working',
+        worktreeId: 'folder:bot-a',
+        workspace: 'GrowthBot',
+        repo: 'Bots',
+        paneKey: 'structured-agent-session-mutual-a:p3',
+        title: '互发对话 A',
+        updatedAt: now - 4_000,
+        stateStartedAt: now - 200_000
+      }),
+      makeSession({
+        id: 'mutual-b',
+        rawState: 'working',
+        worktreeId: 'folder:bot-b',
+        workspace: 'ShipBot',
+        repo: 'Bots',
+        paneKey: 'structured-agent-session-mutual-b:p4',
+        title: '互发对话 B',
+        updatedAt: now - 4_000,
+        stateStartedAt: now - 200_000
+      }),
+      makeSession({
+        id: 'home-bot-b',
+        rawState: 'working',
+        worktreeId: 'folder:bot-b',
+        workspace: 'ShipBot',
+        repo: 'Bots',
+        paneKey: 'structured-agent-session-home-bot-b:p5',
+        title: '主聊天',
+        isHomeChat: true,
+        updatedAt: now - 1_000,
+        stateStartedAt: now - 30_000
+      }),
+      makeSession({
+        id: 'open-parent-a',
+        rawState: 'done',
+        worktreeId: 'folder:bot-a',
+        workspace: 'GrowthBot',
+        repo: 'Bots',
+        paneKey: 'structured-agent-session-open-parent-a:p6',
+        title: '等待未回复 handoff 的父对话',
+        updatedAt: now - 20_000
+      }),
+      makeSession({
+        id: 'open-child-b',
+        rawState: 'working',
+        worktreeId: 'folder:bot-b',
+        workspace: 'ShipBot',
+        repo: 'Bots',
+        paneKey: 'structured-agent-session-open-child-b:p7',
+        title: '刚接单尚未回复的子对话',
+        updatedAt: now - 5_000,
+        stateStartedAt: now - 15_000
+      })
+    ]
+
+    const dockDelegations: RawDockDelegation[] = [
+      // Finished parent + answered handoff -> child keeps parentSessionId for orphan attribution, but parent stays done (activeChildCount=0).
+      {
+        source: 'finished-bot-a',
+        target: 'running-bot-b',
+        lastAt: now - 550_000,
+        msgType: 'handoff',
+        purpose: 'handoff',
+        outcome: 'answered',
+        isOpenRequest: false
+      },
+      // Mutual handoff A -> B (older) and B -> A (newer): must keep ONLY B -> A (no cycle!).
+      {
+        source: 'mutual-a',
+        target: 'mutual-b',
+        lastAt: now - 300_000,
+        msgType: 'handoff',
+        purpose: 'handoff',
+        outcome: 'answered'
+      },
+      {
+        source: 'mutual-b',
+        target: 'mutual-a',
+        lastAt: now - 100_000,
+        msgType: 'handoff',
+        purpose: 'handoff',
+        outcome: 'answered'
+      },
+      // Stale handoff targeting a Bot Home Chat that later started a fresh human turn -> must NOT bind.
+      {
+        source: 'mutual-a',
+        target: 'home-bot-b',
+        lastAt: now - 7_200_000,
+        msgType: 'handoff',
+        purpose: 'handoff',
+        outcome: 'answered',
+        isOpenRequest: false
+      },
+      // Non-handoff purpose (`question`) -> must be ignored.
+      {
+        source: 'mutual-b',
+        target: 'home-bot-b',
+        lastAt: now - 10_000,
+        msgType: 'question',
+        purpose: 'question',
+        isOpenRequest: true
+      },
+      // Open unanswered handoff -> waiting parent keeps activeChildCount > 0.
+      {
+        source: 'open-parent-a',
+        target: 'open-child-b',
+        lastAt: now - 18_000,
+        msgType: 'handoff',
+        purpose: 'handoff',
+        outcome: null,
+        isOpenRequest: true
+      }
+    ]
+
+    const enriched = applyWorktreeHierarchy(
+      rawSessions,
+      [],
+      [],
+      now,
+      [],
+      [],
+      new Map(),
+      new Map(),
+      new Map(),
+      new Map(),
+      dockDelegations
+    )
+
+    const finishedA = enriched.find((s) => s.id === 'finished-bot-a')!
+    const runningB = enriched.find((s) => s.id === 'running-bot-b')!
+    const mutA = enriched.find((s) => s.id === 'mutual-a')!
+    const mutB = enriched.find((s) => s.id === 'mutual-b')!
+    const homeB = enriched.find((s) => s.id === 'home-bot-b')!
+    const openA = enriched.find((s) => s.id === 'open-parent-a')!
+    const openB = enriched.find((s) => s.id === 'open-child-b')!
+
+    assert.equal(finishedA.activeChildCount, 0, 'finished parent Bot must NOT be resurrected into working')
+    assert.equal(runningB.parentSessionId, 'finished-bot-a')
+
+    assert.equal(mutA.parentSessionId, 'mutual-b', 'newer direction B -> A wins')
+    assert.equal(mutB.parentSessionId, undefined, 'older reverse direction A -> B dropped to prevent cycle')
+
+    assert.equal(homeB.parentSessionId, undefined, 'Bot Home Chat with newer human turn must NOT stick to stale handoff')
+
+    assert.equal(openB.parentSessionId, 'open-parent-a')
+    assert.equal(openA.activeChildCount, 1, 'open unanswered handoff keeps waiting parent visible in working')
   })
 })
