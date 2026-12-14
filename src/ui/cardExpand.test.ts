@@ -11,7 +11,9 @@ import {
   PROMPT_COLLAPSED_MAX_LINES,
   REPLY_COLLAPSED_MAX_LINES,
   appendInlineCollapseButton,
+  clearCardExpandMeasurementCache,
   findFittingPrefix,
+  getCardExpandCacheStats,
   layoutCardInlineExpands,
   renderInlineExpandButton,
   resolveCardInlineExpandPlan,
@@ -568,5 +570,185 @@ describe('ui/cardExpand — 问最多 3 行 + 行尾内联 ... 展开全部统�
     const promptPinned = promptBox.children.find((c) => c.classList.contains('inline-collapse-row') && c.classList.contains('is-pinned'))
     assert.ok(promptPinned, 'overflowing prompt-only card must hoist collapse button to external pinned row')
     assert.equal(promptPinned.children[0], promptBtn)
+  })
+
+  test('layoutCardInlineExpands LRU 测量缓存：相同宽度与文本二次渲染 0 次二分回流、单批共享 getComputedStyle', () => {
+    clearCardExpandMeasurementCache()
+    let scrollReads = 0
+    let computedStyleCalls = 0
+
+    class MockText {
+      nodeValue: string
+      constructor(v: string) {
+        this.nodeValue = v
+      }
+    }
+
+    class MockEl {
+      tagName: string
+      className = ''
+      dataset: Record<string, string> = {}
+      clientWidth = 276
+      clientHeight = 0
+      children: (MockEl | MockText)[] = []
+      parentElement: MockEl | null = null
+      ownerDocument: { createElement: (t: string) => MockEl; createTextNode: (v: string) => MockText }
+      private _text = ''
+
+      constructor(tag: string, doc?: MockEl['ownerDocument']) {
+        this.tagName = tag.toUpperCase()
+        this.ownerDocument = doc ?? {
+          createElement: (t) => new MockEl(t, this.ownerDocument),
+          createTextNode: (v) => new MockText(v)
+        }
+      }
+      get textContent(): string {
+        if (this.children.length === 0) return this._text
+        return this.children.map((c) => (c instanceof MockText ? c.nodeValue : c.textContent)).join('')
+      }
+      set textContent(v: string) {
+        this._text = v
+        this.children = []
+      }
+      get scrollHeight(): number {
+        scrollReads += 1
+        let units = 0
+        for (const ch of this.textContent) {
+          units += /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/.test(ch) ? 2 : 1
+        }
+        const charsPerLine = Math.max(12, Math.floor((this.clientWidth / 12.5) * 2))
+        const lines = Math.max(1, Math.ceil(units / charsPerLine))
+        return lines * (this.dataset.inlinePrompt === '1' ? 17 : 18)
+      }
+      setAttribute(): void {}
+      get classList() {
+        const self = this
+        return {
+          contains(c: string) {
+            return self.className.split(/\s+/).filter(Boolean).includes(c)
+          },
+          add(...cs: string[]) {
+            const set = new Set(self.className.split(/\s+/).filter(Boolean))
+            for (const c of cs) set.add(c)
+            self.className = [...set].join(' ')
+          },
+          remove(...cs: string[]) {
+            const set = new Set(self.className.split(/\s+/).filter(Boolean))
+            for (const c of cs) set.delete(c)
+            self.className = [...set].join(' ')
+          }
+        }
+      }
+      appendChild<T extends MockEl | MockText>(ch: T): T {
+        if (ch instanceof MockEl) ch.parentElement = this
+        this.children.push(ch)
+        return ch
+      }
+      matches(sel: string): boolean {
+        const attrs = [...sel.matchAll(/\[([^=\]]+)(?:="([^"]*)")?\]/g)]
+        const clean = sel.replace(/\[[^\]]+\]/g, '')
+        const parts = clean.split('.').filter(Boolean)
+        if (clean.length > 0 && !clean.startsWith('.')) {
+          if (this.tagName !== parts.shift()!.toUpperCase()) return false
+        }
+        if (!parts.every((c) => this.classList.contains(c))) return false
+        for (const m of attrs) {
+          if (m[1].startsWith('data-')) {
+            const camel = m[1].slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase())
+            const val = this.dataset[camel]
+            if (val === undefined) return false
+            if (m[2] !== undefined && val !== m[2]) return false
+          }
+        }
+        return true
+      }
+      querySelector<T = MockEl>(sel: string): T | null {
+        for (const ch of this.children) {
+          if (!(ch instanceof MockEl)) continue
+          if (ch.matches(sel)) return ch as unknown as T
+          const nested = ch.querySelector<T>(sel)
+          if (nested) return nested
+        }
+        return null
+      }
+      querySelectorAll<T = MockEl>(sel: string): T[] {
+        const out: T[] = []
+        for (const ch of this.children) {
+          if (!(ch instanceof MockEl)) continue
+          if (ch.matches(sel)) out.push(ch as unknown as T)
+          out.push(...ch.querySelectorAll<T>(sel))
+        }
+        return out
+      }
+    }
+
+    const prevWindow = (globalThis as Record<string, unknown>).window
+    ;(globalThis as Record<string, unknown>).window = {
+      getComputedStyle(el: MockEl) {
+        computedStyleCalls += 1
+        return { lineHeight: el.dataset.inlinePrompt === '1' ? '17px' : '18px' }
+      }
+    }
+
+    const buildRoot = (width: number) => {
+      const root = new MockEl('div')
+      for (let i = 0; i < 12; i += 1) {
+        const card = root.appendChild(new MockEl('article', root.ownerDocument))
+        card.className = 'card'
+        card.dataset.cardId = `c:${i}`
+        const p = card.appendChild(new MockEl('div', root.ownerDocument))
+        p.className = 'card-prompt is-clamped is-inline-pending'
+        p.clientWidth = width
+        p.dataset.inlinePrompt = '1'
+        p.dataset.cardId = `c:${i}`
+        p.dataset.prefix = '问：'
+        p.dataset.rawText = `第 ${i} 号任务提问：请全面排查切已完成 Tab 时的强制同步回流并引入变高虚拟滚动与测量缓存，确保视觉精度 100% 不退化。`
+        p.dataset.truncated = '0'
+
+        const r = card.appendChild(new MockEl('div', root.ownerDocument))
+        r.className = 'preview-inline-body is-pending'
+        r.clientWidth = width
+        r.dataset.inlineReply = '1'
+        r.dataset.cardId = `c:${i}`
+        r.dataset.rawText = `第 ${i} 号任务回复：已完成变高虚拟滚动引擎、LRU 测量缓存与单批共享行高读取，切换已完成 Tab 与上下滚动均可稳定维持 60fps 零闪烁。`
+        r.dataset.truncated = '0'
+      }
+      return root
+    }
+
+    try {
+      // 首次冷缓存：12 张卡仅需 2 次 getComputedStyle（prompt + reply 各 1 次），并完成二分测量写入缓存
+      const root1 = buildRoot(276)
+      layoutCardInlineExpands(root1 as unknown as HTMLElement, { locale: 'zh' })
+      assert.equal(computedStyleCalls, 2, 'single batch must share getComputedStyle across cards')
+      assert.ok(scrollReads > 0, 'cold cache must measure via DOM')
+      const firstTexts = root1.querySelectorAll<MockEl>('[data-inline-reply="1"]').map((el) => el.textContent)
+
+      // 模拟切 Tab 离开再切回（全新 DOM 节点，但同宽度与同文本）-> 100% 命中缓存，0 次 scrollHeight 强制回流！
+      scrollReads = 0
+      computedStyleCalls = 0
+      const root2 = buildRoot(276)
+      layoutCardInlineExpands(root2 as unknown as HTMLElement, { locale: 'zh' })
+      assert.equal(scrollReads, 0, 'warm cache hit must trigger ZERO scrollHeight forced reflows')
+      const secondTexts = root2.querySelectorAll<MockEl>('[data-inline-reply="1"]').map((el) => el.textContent)
+      assert.deepEqual(secondTexts, firstTexts, 'cached output must match cold-measured output byte-for-byte')
+
+      const stats = getCardExpandCacheStats()
+      assert.ok(stats.overflowHits >= 24)
+      assert.ok(stats.fittedHits >= 12)
+
+      // 容器宽度变化（276 -> 340）必须自动失效旧宽并重测，不误用旧宽裁切结果
+      scrollReads = 0
+      const rootWide = buildRoot(340)
+      layoutCardInlineExpands(rootWide as unknown as HTMLElement, { locale: 'zh' })
+      assert.ok(scrollReads > 0, 'width change must re-measure cleanly')
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as Record<string, unknown>).window
+      } else {
+        ;(globalThis as Record<string, unknown>).window = prevWindow
+      }
+      clearCardExpandMeasurementCache()
+    }
   })
 })

@@ -21,6 +21,80 @@ const LEGACY_TITLE_PREFIX_RE =
   /^(?:\d{4}\s*[|｜]\s*)?(?:探索|优化|修复|新建|文档|重构|调研|测试|部署|排查|设计|开发|配置|讨论|咨询|分析|总结)\s*[|｜]\s*/
 const LEGACY_DATE_PREFIX_RE = /^\d{4}\s*[|｜]\s*/
 const TRANSCRIPT_MAX_CHARS = 8000
+const MAX_SESSION_FP_CACHE = 600
+
+interface CachedSessionSearchTokens {
+  prompt: string
+  reply: string
+  title: string
+  handoffSubject: string
+  strippedPrompt: string
+  promptCharLen: number
+  promptPrefix28: string
+  replyFingerprints: string[]
+  cleanTitle: string
+  titleLen: number
+  titleHead20: string
+}
+
+const sessionTokensCache = new Map<string, CachedSessionSearchTokens>()
+
+export function clearActiveChatProbeCacheForTests(): void {
+  sessionTokensCache.clear()
+}
+
+function getSessionSearchTokens(s: LiveSession): CachedSessionSearchTokens {
+  const prompt = s.prompt || ''
+  const reply = s.lastAssistantMessage || ''
+  const title = s.title || ''
+  const existing = sessionTokensCache.get(s.id)
+  if (existing && existing.prompt === prompt && existing.reply === reply && existing.title === title) {
+    sessionTokensCache.delete(s.id)
+    sessionTokensCache.set(s.id, existing)
+    return existing
+  }
+
+  let handoffSubject = ''
+  let strippedPrompt = ''
+  let promptCharLen = 0
+  let promptPrefix28 = ''
+  if (prompt.trim()) {
+    handoffSubject = extractHandoffSubject(prompt)
+    strippedPrompt = normalizeReadableText(prompt.replace(HANDOFF_HEADER_RE, ' '))
+    const promptChars = Array.from(strippedPrompt)
+    promptCharLen = promptChars.length
+    if (promptCharLen >= 6) {
+      promptPrefix28 = promptChars.slice(0, 28).join('')
+    }
+  }
+
+  const replyFingerprints = reply.trim() ? buildTextFingerprints(reply) : []
+  const cleanTitle = normalizeReadableText(stripLegacyPrefix(title) || title)
+  const titleChars = Array.from(cleanTitle)
+  const titleLen = titleChars.length
+  const titleHead20 = titleLen >= 8 ? titleChars.slice(0, 20).join('') : ''
+
+  const entry: CachedSessionSearchTokens = {
+    prompt,
+    reply,
+    title,
+    handoffSubject,
+    strippedPrompt,
+    promptCharLen,
+    promptPrefix28,
+    replyFingerprints,
+    cleanTitle,
+    titleLen,
+    titleHead20
+  }
+  if (sessionTokensCache.has(s.id)) sessionTokensCache.delete(s.id)
+  sessionTokensCache.set(s.id, entry)
+  if (sessionTokensCache.size > MAX_SESSION_FP_CACHE) {
+    const oldest = sessionTokensCache.keys().next().value
+    if (oldest !== undefined) sessionTokensCache.delete(oldest)
+  }
+  return entry
+}
 
 function normalizeWorkspaceKey(id: string | null | undefined): string {
   return (id || '').replace(/^folder:/i, '').trim().toLowerCase()
@@ -209,45 +283,39 @@ export function matchActiveSessionByTab(
 
     for (const s of candidates) {
       let score = 0
+      const tok = getSessionSearchTokens(s)
 
       // 1. Prompt / Handoff subject match against message outline & transcript.
-      if (s.prompt && s.prompt.trim()) {
-        const handoffSubject = extractHandoffSubject(s.prompt)
-        if (handoffSubject && handoffSubject.length >= 6 && normTranscript.includes(handoffSubject)) {
+      if (tok.handoffSubject && tok.handoffSubject.length >= 6 && normTranscript.includes(tok.handoffSubject)) {
+        score += 150
+      }
+      if (tok.promptCharLen >= 6) {
+        const prefix28 = tok.promptPrefix28
+        if (
+          lastPrompt &&
+          (lastPrompt === tok.strippedPrompt ||
+            lastPrompt.startsWith(prefix28) ||
+            (lastPrompt.length >= 10 && tok.strippedPrompt.startsWith(lastPrompt.slice(0, 28))))
+        ) {
+          score += 200
+        } else if (
+          normPrompts.some(
+            (p) =>
+              p === tok.strippedPrompt ||
+              p.startsWith(prefix28) ||
+              (p.length >= 10 && tok.strippedPrompt.startsWith(p.slice(0, 24)))
+          )
+        ) {
           score += 150
-        }
-
-        const strippedPrompt = normalizeReadableText(s.prompt.replace(HANDOFF_HEADER_RE, ' '))
-        const promptChars = Array.from(strippedPrompt)
-        if (promptChars.length >= 6) {
-          const prefix28 = promptChars.slice(0, 28).join('')
-          if (
-            lastPrompt &&
-            (lastPrompt === strippedPrompt ||
-              lastPrompt.startsWith(prefix28) ||
-              (lastPrompt.length >= 10 && strippedPrompt.startsWith(lastPrompt.slice(0, 28))))
-          ) {
-            score += 200
-          } else if (
-            normPrompts.some(
-              (p) =>
-                p === strippedPrompt ||
-                p.startsWith(prefix28) ||
-                (p.length >= 10 && strippedPrompt.startsWith(p.slice(0, 24)))
-            )
-          ) {
-            score += 150
-          } else if (prefix28.length >= 10 && normTranscript.includes(prefix28)) {
-            score += 110
-          }
+        } else if (prefix28.length >= 10 && normTranscript.includes(prefix28)) {
+          score += 110
         }
       }
 
       // 2. Last assistant reply fingerprints against rendered transcript text.
-      if (s.lastAssistantMessage && s.lastAssistantMessage.trim() && normTranscript.length >= 16) {
-        const replyFingerprints = buildTextFingerprints(s.lastAssistantMessage)
+      if (tok.replyFingerprints.length > 0 && normTranscript.length >= 16) {
         let replyHits = 0
-        for (const fp of replyFingerprints) {
+        for (const fp of tok.replyFingerprints) {
           if (normTranscript.includes(fp)) replyHits += 1
         }
         if (replyHits >= 2) {
@@ -258,11 +326,8 @@ export function matchActiveSessionByTab(
       }
 
       // 3. Title prefix match against first user prompt (common for auto-titled or untitled chats).
-      const cleanTitle = normalizeReadableText(stripLegacyPrefix(s.title) || s.title)
-      const titleLen = Array.from(cleanTitle).length
-      if (titleLen >= 8 && firstPrompt) {
-        const titleHead = Array.from(cleanTitle).slice(0, 20).join('')
-        if (firstPrompt.startsWith(titleHead) || firstPrompt.includes(cleanTitle)) {
+      if (tok.titleLen >= 8 && firstPrompt) {
+        if (firstPrompt.startsWith(tok.titleHead20) || firstPrompt.includes(tok.cleanTitle)) {
           score += 90
         }
       }

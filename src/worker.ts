@@ -406,6 +406,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     at: number
   } | null = null
   const ACTIVE_TAB_PROBE_MIN_INTERVAL_MS = 700
+  const ACTIVE_TAB_PROBE_IDLE_POLL_INTERVAL_MS = 20_000
   const PROBE_FOCUS_STICKY_MS = 15_000
   let openFocusSeq = 0
   let pendingOpenFocus: {
@@ -1153,13 +1154,15 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function syncActiveChatFromHost(opts?: {
     force?: boolean
     push?: boolean
+    minIntervalMs?: number
   }): Promise<string | null> {
     if (disposed || !cli.probeActiveChatTab) return focusedSessionId
     if (quoteInFlightCount > 0) return focusedSessionId
     const now = Date.now()
     if (pendingOpenFocus && now < pendingOpenFocus.expiresAt) return focusedSessionId
     if (activeTabProbeInFlight) return activeTabProbeInFlight
-    if (!opts?.force && now - lastActiveTabProbeAt < ACTIVE_TAB_PROBE_MIN_INTERVAL_MS) {
+    const minInterval = opts?.minIntervalMs ?? ACTIVE_TAB_PROBE_MIN_INTERVAL_MS
+    if (!opts?.force && now - lastActiveTabProbeAt < minInterval) {
       return focusedSessionId
     }
 
@@ -1453,14 +1456,22 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  async function buildSnapshot(store: PersistedReviewStore): Promise<BoardSnapshot> {
-    const fullSettings = await readSettings()
-    const built = buildCards(
-      store,
-      liveSessions,
-      fullSettings.hiddenWorkspaces,
-      getActiveNeedsYouItems()
-    )
+  async function buildSnapshot(
+    store: PersistedReviewStore,
+    prebuilt?: {
+      built: ReturnType<typeof buildCards>
+      fullSettings: Awaited<ReturnType<typeof readSettings>>
+    }
+  ): Promise<BoardSnapshot> {
+    const fullSettings = prebuilt?.fullSettings ?? (await readSettings())
+    const built =
+      prebuilt?.built ??
+      buildCards(
+        store,
+        liveSessions,
+        fullSettings.hiddenWorkspaces,
+        getActiveNeedsYouItems()
+      )
     const { archivedCards, workspaces, counts } = built
     const handoffs = cachedResume.handoffs
     const cards =
@@ -1539,7 +1550,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     )
     // User's own actions (reopen/unsnooze/reply/undo) update baseline quietly without triggering fake external arrival alerts.
     trackBucketArrivals(previewBuild.cards, Date.now(), { suppress: true })
-    const snapshot = await buildSnapshot(cachedStore)
+    const snapshot = await buildSnapshot(cachedStore, { built: previewBuild, fullSettings })
     latestSnapshot = snapshot
     lastPublishedDigest = snapshotSemanticDigest(snapshot)
     lastPersistedCacheDigest = snapshotCachePersistDigest(snapshot)
@@ -2095,12 +2106,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     const nextBuild = buildCards(cachedStore, liveSessions, fullSettings.hiddenWorkspaces, activeNeedsYou)
     trackBucketArrivals(nextBuild.cards, now)
 
-    const snapshot = await buildSnapshot(cachedStore)
+    const snapshot = await buildSnapshot(cachedStore, { built: nextBuild, fullSettings })
     latestSnapshot = snapshot
     const digest = snapshotSemanticDigest(snapshot)
-    const cacheDigest = snapshotCachePersistDigest(snapshot)
     const viewChanged = digest !== lastPublishedDigest
-    const cacheChanged = cacheDigest !== lastPersistedCacheDigest
+    // Semantic digest is strictly finer than cache digest: skip the second full JSON.stringify on idle unchanged polls.
+    const shouldCheckCacheDigest = viewChanged || stateDirty || !lastPersistedCacheDigest
+    const cacheDigest = shouldCheckCacheDigest ? snapshotCachePersistDigest(snapshot) : lastPersistedCacheDigest
+    const cacheChanged = shouldCheckCacheDigest && cacheDigest !== lastPersistedCacheDigest
 
     // ZERO-IDLE-WRITE INVARIANT:
     // Only persist store on semantic state changes, and only persist view cache on durable visual changes
@@ -2124,7 +2137,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     if (panelVisible && cli.probeActiveChatTab && !isTestAdapter) {
-      void syncActiveChatFromHost({ force: false, push: true })
+      const probeMinInterval =
+        viewChanged || stateDirty ? ACTIVE_TAB_PROBE_MIN_INTERVAL_MS : ACTIVE_TAB_PROBE_IDLE_POLL_INTERVAL_MS
+      void syncActiveChatFromHost({ force: false, push: true, minIntervalMs: probeMinInterval })
     }
 
     return snapshot

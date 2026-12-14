@@ -689,6 +689,28 @@ html.dark .tab-btn.is-unread-review.is-unread-danger:not(.active)::before {
 .scroll-pane::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 3px; }
 .scroll-pane::-webkit-scrollbar-track { background: transparent; }
 
+/* Variable-height virtual list container (zero extra gap between spacers & item window) */
+.vlist-viewport {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  min-width: 0;
+}
+.vlist-spacer {
+  flex-shrink: 0;
+  pointer-events: none;
+}
+.vlist-items {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex-shrink: 0;
+  min-width: 0;
+}
+.vlist-items[data-gap='6'] {
+  gap: 6px;
+}
+
 .subbar {
   display: flex;
   align-items: center;
@@ -760,6 +782,9 @@ html.dark .tab-btn.is-unread-review.is-unread-danger:not(.active)::before {
   border: 1px solid var(--border-strong);
   background: var(--surface);
   transition: border-color 160ms, background 160ms;
+}
+.card:not(.is-running-beam) {
+  contain: layout style;
 }
 
 .card.is-running-beam {
@@ -2285,11 +2310,13 @@ html.dark .card.is-flat-subtask.is-running-beam:not(.is-current) {
 .archived-item {
   display: flex;
   flex-direction: column;
+  flex-shrink: 0;
   gap: 5px;
   padding: 8px 9px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
   background: var(--surface-sub);
+  contain: layout style;
 }
 .archived-item.is-current {
   border-color: var(--green-border);

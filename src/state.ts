@@ -2722,6 +2722,110 @@ function bareId(id: string | null | undefined): string {
     .toLowerCase()
 }
 
+const MAX_CARD_DERIVED_CACHE = 1200
+
+interface PromptDerivedEntry {
+  preview: string
+  truncated: boolean
+}
+
+interface ReplyDerivedEntry {
+  preview: string
+  truncated: boolean
+  normHash: string
+}
+
+interface SnapReplyDerivedEntry {
+  preview: string
+  truncated: boolean
+}
+
+const promptDerivedCache = new Map<string, PromptDerivedEntry>()
+const replyDerivedCache = new Map<string, ReplyDerivedEntry>()
+const snapReplyDerivedCache = new Map<string, SnapReplyDerivedEntry>()
+let cardDerivedCacheHits = 0
+let cardDerivedCacheMisses = 0
+
+function lruCacheGet<V>(cache: Map<string, V>, key: string): V | undefined {
+  if (!cache.has(key)) return undefined
+  const val = cache.get(key)!
+  cache.delete(key)
+  cache.set(key, val)
+  return val
+}
+
+function lruCacheSet<V>(cache: Map<string, V>, key: string, value: V): void {
+  if (cache.has(key)) cache.delete(key)
+  cache.set(key, value)
+  if (cache.size > MAX_CARD_DERIVED_CACHE) {
+    const oldest = cache.keys().next().value
+    if (oldest !== undefined) cache.delete(oldest)
+  }
+}
+
+function getDerivedPromptPreview(prompt: string | null | undefined): PromptDerivedEntry {
+  if (!prompt) return { preview: '', truncated: false }
+  const cached = lruCacheGet(promptDerivedCache, prompt)
+  if (cached) {
+    cardDerivedCacheHits += 1
+    return cached
+  }
+  cardDerivedCacheMisses += 1
+  const preview = cleanPromptPreview(prompt, CARD_PROMPT_PREVIEW_MAX)
+  const entry: PromptDerivedEntry = {
+    preview,
+    truncated: isTruncatedPreviewText(preview, prompt)
+  }
+  lruCacheSet(promptDerivedCache, prompt, entry)
+  return entry
+}
+
+function getDerivedReplyPreview(reply: string | null | undefined): ReplyDerivedEntry {
+  if (!reply) return { preview: '', truncated: false, normHash: '' }
+  const cached = lruCacheGet(replyDerivedCache, reply)
+  if (cached) {
+    cardDerivedCacheHits += 1
+    return cached
+  }
+  cardDerivedCacheMisses += 1
+  const preview = compactReply(reply, CARD_REPLY_PREVIEW_MAX)
+  const entry: ReplyDerivedEntry = {
+    preview,
+    truncated: isTruncatedPreviewText(preview, reply),
+    normHash: normalizeReplyHash(reply)
+  }
+  lruCacheSet(replyDerivedCache, reply, entry)
+  return entry
+}
+
+function getDerivedSnapReply(rawPreview: string): SnapReplyDerivedEntry {
+  if (!rawPreview) return { preview: '', truncated: false }
+  const cached = lruCacheGet(snapReplyDerivedCache, rawPreview)
+  if (cached) {
+    cardDerivedCacheHits += 1
+    return cached
+  }
+  cardDerivedCacheMisses += 1
+  const entry: SnapReplyDerivedEntry = {
+    preview: compactReply(rawPreview, CARD_REPLY_PREVIEW_MAX),
+    truncated: isTruncatedPreviewText(rawPreview)
+  }
+  lruCacheSet(snapReplyDerivedCache, rawPreview, entry)
+  return entry
+}
+
+export function clearCardDerivedCacheForTests(): void {
+  promptDerivedCache.clear()
+  replyDerivedCache.clear()
+  snapReplyDerivedCache.clear()
+  cardDerivedCacheHits = 0
+  cardDerivedCacheMisses = 0
+}
+
+export function getCardDerivedCacheStats(): { hits: number; misses: number } {
+  return { hits: cardDerivedCacheHits, misses: cardDerivedCacheMisses }
+}
+
 export function buildCards(
   store: PersistedReviewStore,
   sessions: readonly LiveSession[],
@@ -2844,11 +2948,13 @@ export function buildCards(
     const waitingForChildren = bucket === 'working' && (activeChildCount > 0 || Boolean(rec?.waitingForChildren))
     const delegatedReviewerName =
       bucket === 'working' && !rec?.pendingHumanTurn ? s.delegatedReviewerName : undefined
-    const normHash = normalizeReplyHash(s.lastAssistantMessage)
-    const promptPreview = cleanPromptPreview(s.prompt, CARD_PROMPT_PREVIEW_MAX)
-    const replyPreview = compactReply(s.lastAssistantMessage, CARD_REPLY_PREVIEW_MAX)
-    const promptTruncated = isTruncatedPreviewText(promptPreview, s.prompt)
-    const replyTruncated = isTruncatedPreviewText(replyPreview, s.lastAssistantMessage)
+    const promptDerived = getDerivedPromptPreview(s.prompt)
+    const replyDerived = getDerivedReplyPreview(s.lastAssistantMessage)
+    const normHash = replyDerived.normHash
+    const promptPreview = promptDerived.preview
+    const replyPreview = replyDerived.preview
+    const promptTruncated = promptDerived.truncated
+    const replyTruncated = replyDerived.truncated
     const parentSess = s.parentSessionId ? sessionByBareId.get(bareId(s.parentSessionId)) : undefined
     const resolvedParentId = parentSess?.id
     const resolvedParentTitle =
@@ -2967,6 +3073,7 @@ export function buildCards(
     }
 
     const isArchivedSnap = Boolean(snap.archivedAt && snap.archivedAt > 0)
+    const snapReplyDerived = getDerivedSnapReply(snap.replyPreview)
     const snapCard: ReviewCard = {
       id: snap.id,
       kind: 'chat',
@@ -2985,9 +3092,9 @@ export function buildCards(
       isTurnSnapshot: true,
       sourceSessionId: snap.sessionId,
       title: snap.title || '历史回合',
-      replyPreview: compactReply(snap.replyPreview, CARD_REPLY_PREVIEW_MAX),
+      replyPreview: snapReplyDerived.preview,
       ...(snap.promptPreview ? { promptPreview: snap.promptPreview } : {}),
-      ...(isTruncatedPreviewText(snap.replyPreview) ? { replyTruncated: true } : {}),
+      ...(snapReplyDerived.truncated ? { replyTruncated: true } : {}),
       ...(snap.promptPreview && isTruncatedPreviewText(snap.promptPreview) ? { promptTruncated: true } : {}),
       ...(snap.replyHash ? { replyHash: snap.replyHash } : {}),
       updatedAt: snap.completedAt,

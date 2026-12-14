@@ -56,6 +56,14 @@ import {
   stripBackendTrailingEllipsis
 } from './cardExpand'
 import {
+  createTabScrollMemory,
+  DEFAULT_ESTIMATED_ITEM_HEIGHT,
+  DEFAULT_ITEM_GAP,
+  DEFAULT_OVERSCAN,
+  VIRTUAL_LIST_THRESHOLD,
+  VirtualListEngine
+} from './virtualList'
+import {
   createCardPointerGestureTracker,
   renderCardQuoteButton,
   renderDoneCardFooter,
@@ -174,7 +182,6 @@ interface ToastItem {
 
 const VIEW_CACHE_KEY = 'board-view-cache-v1'
 const HUB_VIEW_PREF_KEY = 'hub-preferred-view-v1'
-const DONE_PAGE_SIZE = 30
 
 // --- Runtime UI State ---
 let activeMode: SidebarMode = 'review'
@@ -182,7 +189,6 @@ let activeTab: ReviewBucket = 'review'
 let densityOverride: DensityMode | null = null
 let workspaceFilter = '__all__'
 let searchQuery = ''
-let doneLimit = DONE_PAGE_SIZE
 let showingArchivedDone = false
 let optimisticFocus: OptimisticFocusState | null = null
 let optimisticFocusTimer: number | null = null
@@ -212,6 +218,7 @@ const filterCollapsedWorkingParentIds = new Set<string>()
 let justExpandedWorkingParentId: string | null = null
 let userPickedTabManually = false
 let detailCache = new Map<string, { hash: string; text: string; prompt?: string; loading?: boolean }>()
+let detailCacheVersion = 0
 let openReplyCardId: string | null = null
 let replyDrafts = new Map<string, string>()
 let questionDrafts: QuestionDraftStore = new Map()
@@ -222,6 +229,34 @@ let lastReviewSubbarHtml = ''
 let lastListSubbarHtml = ''
 let lastListTailHtml = ''
 let lastStaticListHtml = ''
+let lastListRenderFingerprint = ''
+
+interface VirtualListSession {
+  listKey: string
+  cards: readonly ReviewCard[]
+  renderCard: (card: ReviewCard, index: number) => string
+  onCardInserted?: (el: HTMLElement) => void
+  gap: number
+  estimatedItemHeight: number
+  subbarNode: HTMLElement
+  viewportEl: HTMLElement
+  topSpacerEl: HTMLElement
+  itemsEl: HTMLElement
+  bottomSpacerEl: HTMLElement
+  lastRangeKey: string
+}
+
+const virtualListEngine = new VirtualListEngine({
+  threshold: VIRTUAL_LIST_THRESHOLD,
+  estimatedItemHeight: DEFAULT_ESTIMATED_ITEM_HEIGHT,
+  gap: DEFAULT_ITEM_GAP,
+  overscan: DEFAULT_OVERSCAN
+})
+const tabScrollMemory = createTabScrollMemory()
+let activeVirtualSession: VirtualListSession | null = null
+let virtualScrollRaf = 0
+let lastKnownListWidth = 300
+let pendingRestoreScrollTop: number | null = null
 let openDispatchTodoId: string | null = null
 let dispatchSelections = new Map<string, { workspaceId: string; agent: string }>()
 let toasts: ToastItem[] = []
@@ -676,18 +711,312 @@ function syncReviewListDom(
   layoutCardInlineExpands(reviewListEl)
 }
 
+function getCurrentReviewScrollKey(): string {
+  return activeTab === 'done' && showingArchivedDone ? 'done:archived' : activeTab
+}
+
+function deactivateVirtualList(): void {
+  if (virtualScrollRaf) {
+    window.cancelAnimationFrame(virtualScrollRaf)
+    virtualScrollRaf = 0
+  }
+  activeVirtualSession = null
+  lastListRenderFingerprint = ''
+}
+
+function hashFingerprintStep(hash: number, str: string): number {
+  let h = hash
+  for (let i = 0; i < str.length; i += 1) {
+    h ^= str.charCodeAt(i)
+    h = Math.imul(h, 0x01000193)
+  }
+  return h
+}
+
+function buildCardListFingerprint(
+  listKey: string,
+  subbarHtml: string,
+  cards: readonly ReviewCard[],
+  currentId: string | null,
+  extra = ''
+): string {
+  const density = getDensity()
+  const locale = getLocale()
+  const showLastReply = board?.settings?.showLastReply !== false ? '1' : '0'
+  const minuteBucket = Math.floor(Date.now() / 60_000)
+  const switcherSig = switcher
+    ? `${switcher.cardId}:${switcher.phase}:${switcher.draft.agent}:${switcher.draft.model || ''}:${switcher.draft.effort || ''}:${switcher.query}:${switcher.error || ''}`
+    : ''
+  const titlingSig = board?.titlingSessionIds?.length ? board.titlingSessionIds.join(',') : ''
+  let h = 0x811c9dc5
+  h = hashFingerprintStep(
+    h,
+    `${listKey}|${density}|${locale}|${showLastReply}|${currentId || ''}|${minuteBucket}|${detailCacheVersion}|${switcherSig}|${titlingSig}|${subbarHtml}|${extra}|`
+  )
+  for (let i = 0; i < cards.length; i += 1) {
+    const c = cards[i]
+    const quoteState = resolveCardQuoteState(c.id)
+    const stepsLen = c.taskSteps?.length ?? 0
+    const stepsOpen = stepsLen > 0 ? (taskStepsOpenOverride.get(c.id) ?? 'd') : ''
+    const isExp = expandedDetailIds.has(c.id) ? '1' : '0'
+    const isBusy = busyIds.has(c.id) ? '1' : '0'
+    const isResuming = resumingIds.has(c.id) ? '1' : '0'
+    const isCurConv = isCardCurrentConversation(c, board, optimisticFocus) ? '1' : '0'
+    const rowSig = `${c.id}\x1f${c.updatedAt}\x1f${c.completedAt || 0}\x1f${c.archivedAt || 0}\x1f${c.title}\x1f${c.replyHash || ''}\x1f${c.promptPreview?.length || 0}\x1f${c.replyPreview?.length || 0}\x1f${c.promptTruncated ? 1 : 0}\x1f${c.replyTruncated ? 1 : 0}\x1f${c.interruption?.kind || ''}\x1f${c.handoff?.toAgent || ''}\x1f${c.snooze?.untilAt || 0}\x1f${stepsLen}:${stepsOpen}\x1f${isExp}${isBusy}${isResuming}${isCurConv}${quoteState}\x1e`
+    h = hashFingerprintStep(h, rowSig)
+  }
+  return `${listKey}:${cards.length}:${(h >>> 0).toString(36)}`
+}
+
+function measureAndSyncVirtualHeights(session: VirtualListSession, rangeStart: number, rangeEnd: number, headerOffsetPx: number): void {
+  const measurements: Array<{ key: string; height: number }> = []
+  for (const child of Array.from(session.itemsEl.children) as HTMLElement[]) {
+    const rowCardId = resolveCardListRowId(child)
+    if (!rowCardId) continue
+    const rect = child.getBoundingClientRect()
+    if (rect.height > 0) {
+      measurements.push({ key: rowCardId, height: rect.height })
+    }
+  }
+  if (measurements.length === 0) return
+
+  const update = virtualListEngine.updateMeasuredHeights(measurements, {
+    scrollTop: reviewListEl.scrollTop,
+    headerOffsetPx
+  })
+  if (!update.changed) return
+
+  if (update.scrollAnchorDelta !== 0) {
+    reviewListEl.scrollTop = Math.max(0, reviewListEl.scrollTop + update.scrollAnchorDelta)
+  }
+
+  const totalCount = session.cards.length
+  const totalHeightPx = update.totalHeightPx
+  const topSpacerPx = rangeStart > 0 ? virtualListEngine.getOffset(rangeStart) : 0
+  const renderedSpan =
+    rangeEnd > rangeStart
+      ? virtualListEngine.getOffset(rangeEnd) - virtualListEngine.getOffset(rangeStart) - (rangeEnd < totalCount ? session.gap : 0)
+      : 0
+  const bottomSpacerPx = Math.max(0, totalHeightPx - topSpacerPx - renderedSpan)
+
+  session.topSpacerEl.style.height = `${topSpacerPx}px`
+  session.bottomSpacerEl.style.height = `${bottomSpacerPx}px`
+}
+
+function paintVirtualWindow(
+  session: VirtualListSession,
+  opts?: { forceRepaint?: boolean; targetScrollTop?: number }
+): void {
+  const headerOffsetPx = session.subbarNode.offsetHeight > 0 ? session.subbarNode.offsetHeight + 8 : 26
+  const viewportHeight = reviewListEl.clientHeight > 0 ? reviewListEl.clientHeight : 640
+  const scrollTop = opts?.targetScrollTop !== undefined ? opts.targetScrollTop : reviewListEl.scrollTop
+  const range = virtualListEngine.computeRange(scrollTop, viewportHeight, headerOffsetPx)
+  const rangeKey = `${range.start}:${range.end}`
+
+  if (!opts?.forceRepaint && session.lastRangeKey === rangeKey) {
+    return
+  }
+  session.lastRangeKey = rangeKey
+
+  session.topSpacerEl.style.height = `${range.topSpacerPx}px`
+  session.bottomSpacerEl.style.height = `${range.bottomSpacerPx}px`
+
+  const existingCards = new Map<string, HTMLElement>()
+  for (const child of Array.from(session.itemsEl.children) as HTMLElement[]) {
+    const rowCardId = resolveCardListRowId(child)
+    if (rowCardId) existingCards.set(rowCardId, child)
+  }
+
+  const desiredNodes: HTMLElement[] = []
+  const keepSet = new Set<HTMLElement>()
+  const insertedCards: HTMLElement[] = []
+
+  for (let i = range.start; i < range.end; i += 1) {
+    const card = session.cards[i]
+    const nextHtml = session.renderCard(card, i)
+    const existingEl = existingCards.get(card.id)
+    if (existingEl && cardRenderHtmlCache.get(existingEl) === nextHtml) {
+      desiredNodes.push(existingEl)
+      keepSet.add(existingEl)
+      continue
+    }
+    const freshEl = parseSingleHtmlElement(nextHtml)
+    cardRenderHtmlCache.set(freshEl, nextHtml)
+    desiredNodes.push(freshEl)
+    keepSet.add(freshEl)
+    insertedCards.push(freshEl)
+  }
+
+  for (const child of Array.from(session.itemsEl.children) as HTMLElement[]) {
+    if (!keepSet.has(child)) {
+      session.itemsEl.removeChild(child)
+    }
+  }
+
+  for (let i = 0; i < desiredNodes.length; i += 1) {
+    const node = desiredNodes[i]
+    const currentAtIdx = session.itemsEl.children[i] as HTMLElement | undefined
+    if (currentAtIdx !== node) {
+      session.itemsEl.insertBefore(node, currentAtIdx ?? null)
+    }
+  }
+
+  if (session.onCardInserted && insertedCards.length > 0) {
+    for (const el of insertedCards) session.onCardInserted(el)
+  }
+
+  if (insertedCards.length > 0 || opts?.forceRepaint) {
+    layoutCardInlineExpands(reviewListEl)
+  }
+
+  if (opts?.targetScrollTop !== undefined) {
+    reviewListEl.scrollTop = opts.targetScrollTop
+  }
+
+  measureAndSyncVirtualHeights(session, range.start, range.end, headerOffsetPx)
+}
+
+interface SyncCardListOptions {
+  virtualize?: boolean
+  estimatedItemHeight?: number
+  gap?: number
+  listKey?: string
+  renderFingerprint?: string
+  force?: boolean
+}
+
 /**
- * Incrementally patches `working` / `snoozed` / `done` card lists by `data-card-id`
- * so clicks, focus changes, and background polls never tear down unchanged card DOM nodes.
+ * Incrementally patches `working` / `snoozed` / `done` / `done:archived` card lists by `data-card-id`.
+ * Automatically engages variable-height virtual scrolling when `virtualize` is enabled and `cards.length > 24`,
+ * mounting only the visible viewport + overscan window (~12-18 cards) while preserving incremental DOM reuse.
  */
 function syncCardListDom(
   subbarHtml: string,
   cards: readonly ReviewCard[],
   renderCard: (card: ReviewCard, index: number) => string,
   tailHtml = '',
-  onCardInserted?: (el: HTMLElement) => void
+  onCardInserted?: (el: HTMLElement) => void,
+  listOpts?: SyncCardListOptions
 ): void {
   lastStaticListHtml = ''
+  const useVirtual = Boolean(listOpts?.virtualize && cards.length > VIRTUAL_LIST_THRESHOLD && !tailHtml)
+  const fp = listOpts?.renderFingerprint || ''
+
+  if (useVirtual) {
+    const listKey = listOpts?.listKey || activeTab
+    const gap = listOpts?.gap ?? DEFAULT_ITEM_GAP
+    const estimatedItemHeight = listOpts?.estimatedItemHeight ?? DEFAULT_ESTIMATED_ITEM_HEIGHT
+
+    if (
+      fp &&
+      !listOpts?.force &&
+      pendingRestoreScrollTop === null &&
+      fp === lastListRenderFingerprint &&
+      activeVirtualSession &&
+      activeVirtualSession.listKey === listKey &&
+      reviewListEl.contains(activeVirtualSession.viewportEl)
+    ) {
+      return
+    }
+
+    const measuredWidth = Math.round(reviewListEl.clientWidth)
+    if (measuredWidth > 0) lastKnownListWidth = measuredWidth
+    const layoutKey = `${listKey}:${getDensity()}:${lastKnownListWidth}`
+    virtualListEngine.setItems(
+      cards.map((c) => c.id),
+      { estimatedItemHeight, gap, layoutKey }
+    )
+
+    let subbarNode: HTMLElement
+    let viewportEl: HTMLElement
+    let topSpacerEl: HTMLElement
+    let itemsEl: HTMLElement
+    let bottomSpacerEl: HTMLElement
+
+    if (
+      activeVirtualSession &&
+      activeVirtualSession.listKey === listKey &&
+      reviewListEl.contains(activeVirtualSession.viewportEl)
+    ) {
+      if (lastListSubbarHtml === subbarHtml && reviewListEl.contains(activeVirtualSession.subbarNode)) {
+        subbarNode = activeVirtualSession.subbarNode
+      } else {
+        subbarNode = parseSingleHtmlElement(subbarHtml)
+        if (reviewListEl.contains(activeVirtualSession.subbarNode)) {
+          reviewListEl.replaceChild(subbarNode, activeVirtualSession.subbarNode)
+        } else {
+          reviewListEl.insertBefore(subbarNode, activeVirtualSession.viewportEl)
+        }
+        lastListSubbarHtml = subbarHtml
+      }
+      viewportEl = activeVirtualSession.viewportEl
+      topSpacerEl = activeVirtualSession.topSpacerEl
+      itemsEl = activeVirtualSession.itemsEl
+      bottomSpacerEl = activeVirtualSession.bottomSpacerEl
+    } else {
+      subbarNode = parseSingleHtmlElement(subbarHtml)
+      lastListSubbarHtml = subbarHtml
+      lastListTailHtml = ''
+
+      viewportEl = document.createElement('div')
+      viewportEl.className = 'vlist-viewport'
+      topSpacerEl = document.createElement('div')
+      topSpacerEl.className = 'vlist-spacer vlist-spacer-top'
+      topSpacerEl.setAttribute('aria-hidden', 'true')
+      itemsEl = document.createElement('div')
+      itemsEl.className = 'vlist-items'
+      if (gap !== DEFAULT_ITEM_GAP) itemsEl.dataset.gap = String(gap)
+      bottomSpacerEl = document.createElement('div')
+      bottomSpacerEl.className = 'vlist-spacer vlist-spacer-bottom'
+      bottomSpacerEl.setAttribute('aria-hidden', 'true')
+      viewportEl.appendChild(topSpacerEl)
+      viewportEl.appendChild(itemsEl)
+      viewportEl.appendChild(bottomSpacerEl)
+
+      reviewListEl.textContent = ''
+      reviewListEl.appendChild(subbarNode)
+      reviewListEl.appendChild(viewportEl)
+    }
+
+    const session: VirtualListSession = {
+      listKey,
+      cards,
+      renderCard,
+      onCardInserted,
+      gap,
+      estimatedItemHeight,
+      subbarNode,
+      viewportEl,
+      topSpacerEl,
+      itemsEl,
+      bottomSpacerEl,
+      lastRangeKey: ''
+    }
+    activeVirtualSession = session
+    lastListRenderFingerprint = fp
+
+    const restoreTop = pendingRestoreScrollTop
+    pendingRestoreScrollTop = null
+    paintVirtualWindow(session, {
+      forceRepaint: true,
+      ...(restoreTop !== null ? { targetScrollTop: restoreTop } : {})
+    })
+    return
+  }
+
+  // Non-virtualized path (<= 24 cards or working grouped view)
+  if (
+    fp &&
+    !listOpts?.force &&
+    pendingRestoreScrollTop === null &&
+    !activeVirtualSession &&
+    fp === lastListRenderFingerprint &&
+    reviewListEl.children.length > 0
+  ) {
+    return
+  }
+  deactivateVirtualList()
+
   let existingSubbar: HTMLElement | null = null
   let existingTail: HTMLElement | null = null
   const existingCards = new Map<string, HTMLElement>()
@@ -764,6 +1093,12 @@ function syncCardListDom(
     for (const el of insertedCards) onCardInserted(el)
   }
   layoutCardInlineExpands(reviewListEl)
+  lastListRenderFingerprint = fp
+
+  if (pendingRestoreScrollTop !== null) {
+    reviewListEl.scrollTop = pendingRestoreScrollTop
+    pendingRestoreScrollTop = null
+  }
 }
 
 function submitCardQuestionAnswers(cardId: string): void {
@@ -1625,40 +1960,40 @@ function renderArchivedCardsList(archivedCards: readonly ReviewCard[], currentId
       </div>`
   }
   return `<div class="archived-list">
-    ${archivedCards
-      .map((card) => {
-        const isTurnSnap = Boolean(card.isTurnSnapshot)
-        const isCurrent = !isTurnSnap && currentId === card.id
-        const busy = busyIds.has(card.id)
-        const rawTitle = stripLegacyTitlePrefix(card.title) || card.title
-        const cleanTitle = localizeSentinelText(rawTitle) || t('common.untitledChat')
-        const archivedTs = card.archivedAt || card.completedAt || card.updatedAt
-        return `
-          <article class="archived-item${isCurrent ? ' is-current' : ''}" data-card-id="${esc(card.id)}">
-            <div class="archived-item-head">
-              <div class="card-meta-main">
-                ${renderCardMetaTimeEl(archivedTs)}
-                <span class="card-meta-left">${esc(cardSourceLabel(card))} · ${esc(agentLabel(card.agent))}</span>
-              </div>
-              <div class="card-tags">
-                ${isTurnSnap ? `<span class="badge badge-neutral">${esc(t('card.badge.pastTurn'))}</span>` : ''}
-                ${isCurrent ? `<span class="badge badge-success"><i class="dot"></i>${esc(t('card.badge.current'))}</span>` : ''}
-                ${isCardCurrentConversation(card, board, optimisticFocus) ? '' : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })}
-              </div>
-            </div>
-            <div class="archived-title" data-full-title="${esc(cleanTitle)}" aria-label="${esc(cleanTitle)}">${esc(cleanTitle)}</div>
-            ${renderTaskStepsBlock(card)}
-            <div class="archived-item-foot">
-              <span></span>
-              <div class="archived-item-actions">
-                <button class="btn btn-xs btn-ghost" type="button" data-action="unarchive" data-id="${esc(card.id)}" ${busy ? 'disabled' : ''}>${esc(t('panel.review.unarchive'))}</button>
-                ${renderCardOpenButton(card.id, t('common.view'), { isCurrent, busy, extraClass: 'btn-xs btn-ghost' })}
-              </div>
-            </div>
-          </article>`
-      })
-      .join('')}
+    ${archivedCards.map((card) => renderArchivedCardItem(card, currentId)).join('')}
   </div>`
+}
+
+function renderArchivedCardItem(card: ReviewCard, currentId: string | null): string {
+  const isTurnSnap = Boolean(card.isTurnSnapshot)
+  const isCurrent = !isTurnSnap && currentId === card.id
+  const busy = busyIds.has(card.id)
+  const rawTitle = stripLegacyTitlePrefix(card.title) || card.title
+  const cleanTitle = localizeSentinelText(rawTitle) || t('common.untitledChat')
+  const archivedTs = card.archivedAt || card.completedAt || card.updatedAt
+  return `
+    <article class="archived-item${isCurrent ? ' is-current' : ''}" data-card-id="${esc(card.id)}">
+      <div class="archived-item-head">
+        <div class="card-meta-main">
+          ${renderCardMetaTimeEl(archivedTs)}
+          <span class="card-meta-left">${esc(cardSourceLabel(card))} · ${esc(agentLabel(card.agent))}</span>
+        </div>
+        <div class="card-tags">
+          ${isTurnSnap ? `<span class="badge badge-neutral">${esc(t('card.badge.pastTurn'))}</span>` : ''}
+          ${isCurrent ? `<span class="badge badge-success"><i class="dot"></i>${esc(t('card.badge.current'))}</span>` : ''}
+          ${isCardCurrentConversation(card, board, optimisticFocus) ? '' : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })}
+        </div>
+      </div>
+      <div class="archived-title" data-full-title="${esc(cleanTitle)}" aria-label="${esc(cleanTitle)}">${esc(cleanTitle)}</div>
+      ${renderTaskStepsBlock(card)}
+      <div class="archived-item-foot">
+        <span></span>
+        <div class="archived-item-actions">
+          <button class="btn btn-xs btn-ghost" type="button" data-action="unarchive" data-id="${esc(card.id)}" ${busy ? 'disabled' : ''}>${esc(t('panel.review.unarchive'))}</button>
+          ${renderCardOpenButton(card.id, t('common.view'), { isCurrent, busy, extraClass: 'btn-xs btn-ghost' })}
+        </div>
+      </div>
+    </article>`
 }
 
 function syncWorkingBeamPhase(el: HTMLElement, nowPerf = performance.now()): void {
@@ -1713,6 +2048,7 @@ function refreshLiveWorkingDurations(): void {
 
 function renderReviewView(opts?: { forceCardId?: string }): void {
   if (!board) {
+    deactivateVirtualList()
     lastReviewSubbarHtml = ''
     lastListSubbarHtml = ''
     lastListTailHtml = ''
@@ -1749,6 +2085,7 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
       done: { title: t('panel.review.empty.done.title'), desc: t('panel.review.empty.done.desc') }
     }
     const info = emptyMap[activeTab]
+    deactivateVirtualList()
     lastReviewSubbarHtml = ''
     lastListSubbarHtml = ''
     lastListTailHtml = ''
@@ -1765,6 +2102,7 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
   }
 
   if (activeTab === 'review') {
+    deactivateVirtualList()
     lastListSubbarHtml = ''
     lastListTailHtml = ''
     lastStaticListHtml = ''
@@ -1779,6 +2117,10 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
         }
       </div>`
     syncReviewListDom(subbar, bucketCards, currentId, opts?.forceCardId ?? null)
+    if (pendingRestoreScrollTop !== null) {
+      reviewListEl.scrollTop = pendingRestoreScrollTop
+      pendingRestoreScrollTop = null
+    }
     return
   }
 
@@ -1846,7 +2188,21 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
   if (activeTab === 'snoozed') {
     lastReviewSubbarHtml = ''
     const subbar = `<div class="subbar"><span>${esc(t('panel.review.subbar.snoozed', { count: bucketCards.length }))}</span></div>`
-    syncCardListDom(subbar, bucketCards, (c) => renderSnoozedCard(c, currentId))
+    const compact = getDensity() === 'compact'
+    syncCardListDom(
+      subbar,
+      bucketCards,
+      (c) => renderSnoozedCard(c, currentId),
+      '',
+      undefined,
+      {
+        virtualize: true,
+        estimatedItemHeight: compact ? 96 : 164,
+        listKey: 'snoozed',
+        renderFingerprint: buildCardListFingerprint('snoozed', subbar, bucketCards, currentId),
+        force: Boolean(opts?.forceCardId)
+      }
+    )
     return
   }
 
@@ -1859,18 +2215,41 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
     : `<button class="subbar-toggle${archivedCount === 0 ? ' is-muted' : ''}" type="button" data-action="toggle-archived" aria-pressed="false" title="${esc(t('panel.review.archivedToggleViewTitle'))}">${archiveIcon}<span>${archivedLbl} <span class="subbar-toggle-num">${archivedCount}</span></span></button>`
 
   if (showingArchivedDone) {
-    lastListSubbarHtml = ''
-    lastListTailHtml = ''
     const subbar = `
       <div class="subbar">
         <span>${esc(t('panel.review.subbar.archived', { count: archivedCount }))}</span>
         ${archivedToggleBtn}
       </div>`
-    const archivedHtml = subbar + renderArchivedCardsList(filteredArchived, currentId)
-    if (lastStaticListHtml !== archivedHtml) {
-      lastStaticListHtml = archivedHtml
-      reviewListEl.innerHTML = archivedHtml
+    if (filteredArchived.length <= VIRTUAL_LIST_THRESHOLD) {
+      deactivateVirtualList()
+      lastListSubbarHtml = ''
+      lastListTailHtml = ''
+      const archivedHtml = subbar + renderArchivedCardsList(filteredArchived, currentId)
+      if (lastStaticListHtml !== archivedHtml) {
+        lastStaticListHtml = archivedHtml
+        reviewListEl.innerHTML = archivedHtml
+      }
+      if (pendingRestoreScrollTop !== null) {
+        reviewListEl.scrollTop = pendingRestoreScrollTop
+        pendingRestoreScrollTop = null
+      }
+      return
     }
+    syncCardListDom(
+      subbar,
+      filteredArchived,
+      (c) => renderArchivedCardItem(c, currentId),
+      '',
+      undefined,
+      {
+        virtualize: true,
+        estimatedItemHeight: 96,
+        gap: 6,
+        listKey: 'done:archived',
+        renderFingerprint: buildCardListFingerprint('done:archived', subbar, filteredArchived, currentId),
+        force: Boolean(opts?.forceCardId)
+      }
+    )
     return
   }
 
@@ -1880,6 +2259,7 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
       ${archivedToggleBtn}
     </div>`
   if (bucketCards.length === 0) {
+    deactivateVirtualList()
     lastListSubbarHtml = ''
     lastListTailHtml = ''
     const desc =
@@ -1898,12 +2278,21 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
     }
     return
   }
-  const visibleDone = bucketCards.slice(0, doneLimit)
-  const hasMore = bucketCards.length > visibleDone.length
-  const moreBtn = hasMore
-    ? `<button class="btn" type="button" data-action="load-more-done">${esc(t('panel.review.loadMoreDone', { remaining: bucketCards.length - visibleDone.length }))}</button>`
-    : ''
-  syncCardListDom(subbar, visibleDone, (c) => renderDoneCard(c, currentId), moreBtn)
+  const compact = getDensity() === 'compact'
+  syncCardListDom(
+    subbar,
+    bucketCards,
+    (c) => renderDoneCard(c, currentId),
+    '',
+    undefined,
+    {
+      virtualize: true,
+      estimatedItemHeight: compact ? 96 : 168,
+      listKey: 'done',
+      renderFingerprint: buildCardListFingerprint('done', subbar, bucketCards, currentId),
+      force: Boolean(opts?.forceCardId)
+    }
+  )
 }
 
 // --- Worklog Mini View ---
@@ -2491,6 +2880,7 @@ async function toggleDetail(cardId: string): Promise<void> {
     ...(fallbackPrompt ? { prompt: fallbackPrompt } : {}),
     loading: true
   })
+  detailCacheVersion += 1
   renderReviewView({ forceCardId: cardId })
   try {
     const res = await orca.plugin.request('card.detail', { id: cardId })
@@ -2501,12 +2891,14 @@ async function toggleDetail(cardId: string): Promise<void> {
       text: nextText,
       ...(nextPrompt ? { prompt: nextPrompt } : {})
     })
+    detailCacheVersion += 1
   } catch {
     detailCache.set(cardId, {
       hash,
       text: card?.replyPreview || '',
       ...(fallbackPrompt ? { prompt: fallbackPrompt } : {})
     })
+    detailCacheVersion += 1
   }
   renderReviewView({ forceCardId: cardId })
 }
@@ -2576,7 +2968,14 @@ document.querySelectorAll<HTMLButtonElement>('.mode-btn').forEach((btn) => {
   btn.addEventListener('click', () => {
     const next = btn.dataset.mode as SidebarMode
     if (!next || next === activeMode) return
+    if (activeMode === 'review') {
+      tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
+      deactivateVirtualList()
+    }
     activeMode = next
+    if (next === 'review') {
+      pendingRestoreScrollTop = tabScrollMemory.get(getCurrentReviewScrollKey())
+    }
     renderActiveMode()
     if (next === 'worklog' && !worklog) void loadWorklog(false)
     if (next === 'todos' && !todos) void loadTodos(false)
@@ -2621,12 +3020,16 @@ refreshBtn.addEventListener('click', async () => {
 searchInput.addEventListener('input', () => {
   searchQuery = searchInput.value
   filterCollapsedWorkingParentIds.clear()
+  tabScrollMemory.reset(getCurrentReviewScrollKey())
+  pendingRestoreScrollTop = 0
   renderReviewView()
 })
 
 workspaceSelect.addEventListener('change', () => {
   workspaceFilter = workspaceSelect.value || '__all__'
   filterCollapsedWorkingParentIds.clear()
+  tabScrollMemory.reset(getCurrentReviewScrollKey())
+  pendingRestoreScrollTop = 0
   renderReviewView()
 })
 
@@ -2634,14 +3037,32 @@ document.querySelectorAll<HTMLButtonElement>('.tab-btn').forEach((btn) => {
   btn.addEventListener('click', () => {
     const next = btn.dataset.tab as ReviewBucket
     if (!next || next === activeTab) return
+    tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
     userPickedTabManually = true
     activeTab = next
     showingArchivedDone = false
-    doneLimit = DONE_PAGE_SIZE
+    pendingRestoreScrollTop = tabScrollMemory.get(getCurrentReviewScrollKey())
     void orca.storage.set(ACTIVE_TAB_PREF_KEY, next).catch(() => undefined)
     renderReviewView()
   })
 })
+
+reviewListEl.addEventListener(
+  'scroll',
+  () => {
+    if (activeMode === 'review') {
+      tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
+    }
+    if (!activeVirtualSession || virtualScrollRaf) return
+    virtualScrollRaf = window.requestAnimationFrame(() => {
+      virtualScrollRaf = 0
+      if (activeVirtualSession && activeMode === 'review') {
+        paintVirtualWindow(activeVirtualSession)
+      }
+    })
+  },
+  { passive: true }
+)
 
 // Worklog pills & AI Summary jump
 document.getElementById('wl-range-pills')?.addEventListener('click', async (ev) => {
@@ -2737,6 +3158,16 @@ reviewListEl.addEventListener('input', (ev) => {
       // Re-render only the list area so the search box keeps focus and its caret while typing.
       const listsEl = rsInput.closest('.rs-panel')?.querySelector<HTMLElement>('[data-rs-lists]')
       if (listsEl) listsEl.innerHTML = renderSwitcherLists(switcher, Date.now())
+      if (activeVirtualSession) {
+        const headerOffsetPx =
+          activeVirtualSession.subbarNode.offsetHeight > 0 ? activeVirtualSession.subbarNode.offsetHeight + 8 : 26
+        const range = virtualListEngine.computeRange(
+          reviewListEl.scrollTop,
+          reviewListEl.clientHeight > 0 ? reviewListEl.clientHeight : 640,
+          headerOffsetPx
+        )
+        measureAndSyncVirtualHeights(activeVirtualSession, range.start, range.end, headerOffsetPx)
+      }
     }
     return
   }
@@ -2952,13 +3383,10 @@ reviewListEl.addEventListener('click', (ev) => {
     void handleClearNonBlocking()
     return
   }
-  if (action === 'load-more-done') {
-    doneLimit += DONE_PAGE_SIZE
-    renderReviewView()
-    return
-  }
   if (action === 'toggle-archived') {
+    tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
     showingArchivedDone = !showingArchivedDone
+    pendingRestoreScrollTop = tabScrollMemory.get(getCurrentReviewScrollKey())
     renderReviewView()
     return
   }
@@ -3394,15 +3822,45 @@ async function boot(): Promise<void> {
     if (activeMode === 'todos') renderTodoView()
   })
 
-  // Keep inline `... 展开全部` truncation pixel-accurate when sidebar width or visibility changes.
+  // Keep inline `... 展开全部` truncation pixel-accurate when sidebar width or viewport height changes
+  // using ONE shared ResizeObserver on the list container (never per-card observers).
   if (typeof ResizeObserver !== 'undefined') {
     let inlineResizeRaf = 0
+    let lastObservedWidth = Math.round(reviewListEl.clientWidth)
+    let lastObservedHeight = Math.round(reviewListEl.clientHeight)
     const inlineResizeObserver = new ResizeObserver(() => {
       if (inlineResizeRaf) return
       inlineResizeRaf = window.requestAnimationFrame(() => {
         inlineResizeRaf = 0
-        if (activeMode === 'review' && !document.hidden) {
+        if (activeMode !== 'review' || document.hidden) return
+        const nextWidth = Math.round(reviewListEl.clientWidth)
+        const nextHeight = Math.round(reviewListEl.clientHeight)
+        const widthChanged = nextWidth > 0 && nextWidth !== lastObservedWidth
+        const heightChanged = nextHeight > 0 && nextHeight !== lastObservedHeight
+        if (!widthChanged && !heightChanged) return
+        if (nextWidth > 0) {
+          lastObservedWidth = nextWidth
+          lastKnownListWidth = nextWidth
+        }
+        if (nextHeight > 0) {
+          lastObservedHeight = nextHeight
+        }
+        if (widthChanged) {
           layoutCardInlineExpands(reviewListEl)
+          if (activeVirtualSession) {
+            const layoutKey = `${activeVirtualSession.listKey}:${getDensity()}:${lastKnownListWidth}`
+            virtualListEngine.setItems(
+              activeVirtualSession.cards.map((c) => c.id),
+              {
+                estimatedItemHeight: activeVirtualSession.estimatedItemHeight,
+                gap: activeVirtualSession.gap,
+                layoutKey
+              }
+            )
+            paintVirtualWindow(activeVirtualSession, { forceRepaint: true })
+          }
+        } else if (heightChanged && activeVirtualSession) {
+          paintVirtualWindow(activeVirtualSession)
         }
       })
     })

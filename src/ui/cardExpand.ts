@@ -212,6 +212,65 @@ export function appendInlineCollapseButton(mdHtml: string, btnHtml: string): str
   return `${html}<div class="inline-collapse-row">${btnHtml}</div>`
 }
 
+const MAX_EXPAND_CACHE_ENTRIES = 600
+const overflowMeasureCache = new Map<string, boolean>()
+const fittedPrefixMeasureCache = new Map<string, string>()
+const caseBOverflowMeasureCache = new Map<string, boolean>()
+const truncatedPromptEllipsisOverflowCache = new Map<string, boolean>()
+
+let cacheOverflowHits = 0
+let cacheOverflowMisses = 0
+let cacheFittedHits = 0
+let cacheFittedMisses = 0
+
+function lruGet<V>(cache: Map<string, V>, key: string): V | undefined {
+  if (!cache.has(key)) return undefined
+  const val = cache.get(key)!
+  cache.delete(key)
+  cache.set(key, val)
+  return val
+}
+
+function lruSet<V>(cache: Map<string, V>, key: string, value: V): void {
+  if (cache.has(key)) cache.delete(key)
+  cache.set(key, value)
+  if (cache.size > MAX_EXPAND_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value
+    if (oldest !== undefined) cache.delete(oldest)
+  }
+}
+
+export interface CardExpandCacheStats {
+  overflowHits: number
+  overflowMisses: number
+  fittedHits: number
+  fittedMisses: number
+  overflowCacheSize: number
+  fittedCacheSize: number
+}
+
+export function clearCardExpandMeasurementCache(): void {
+  overflowMeasureCache.clear()
+  fittedPrefixMeasureCache.clear()
+  caseBOverflowMeasureCache.clear()
+  truncatedPromptEllipsisOverflowCache.clear()
+  cacheOverflowHits = 0
+  cacheOverflowMisses = 0
+  cacheFittedHits = 0
+  cacheFittedMisses = 0
+}
+
+export function getCardExpandCacheStats(): CardExpandCacheStats {
+  return {
+    overflowHits: cacheOverflowHits,
+    overflowMisses: cacheOverflowMisses,
+    fittedHits: cacheFittedHits,
+    fittedMisses: cacheFittedMisses,
+    overflowCacheSize: overflowMeasureCache.size,
+    fittedCacheSize: fittedPrefixMeasureCache.size
+  }
+}
+
 function resolveLineHeightPx(el: HTMLElement, fallbackPx: number): number {
   try {
     const raw = window.getComputedStyle(el).lineHeight
@@ -227,7 +286,8 @@ function createInlineTailElement(
   doc: Document,
   cardId: string,
   withEllipsis: boolean,
-  locale: Locale
+  locale: Locale,
+  expandLabel?: string
 ): HTMLSpanElement {
   const tail = doc.createElement('span')
   tail.className = withEllipsis ? 'inline-expand-tail' : 'inline-expand-tail is-no-ellipsis'
@@ -244,7 +304,7 @@ function createInlineTailElement(
   btn.dataset.action = 'toggle-detail'
   btn.dataset.id = cardId
   btn.setAttribute('aria-expanded', 'false')
-  btn.textContent = t('card.replyExpand', undefined, locale)
+  btn.textContent = expandLabel ?? t('card.replyExpand', undefined, locale)
   tail.appendChild(btn)
   return tail
 }
@@ -252,22 +312,38 @@ function createInlineTailElement(
 function applyBinaryTrimmedInlineExpand(
   el: HTMLElement,
   opts: {
+    kind: 'prompt' | 'reply'
+    width: number
+    lineHeightPx: number
+    maxLines: number
     prefix: string
     rawText: string
     cardId: string
     maxHeightPx: number
     locale: Locale
+    expandLabel: string
+    bypassCache?: boolean
   }
 ): void {
   const doc = el.ownerDocument
+  const cacheKey = `${opts.kind}|${opts.width}|${opts.lineHeightPx}|${opts.maxLines}|${opts.locale}|${opts.expandLabel}|${opts.prefix}|${opts.rawText}`
+  const cachedFitted = opts.bypassCache ? undefined : lruGet(fittedPrefixMeasureCache, cacheKey)
+
   el.textContent = ''
-  let prefixNode: Text | null = null
   if (opts.prefix) {
-    prefixNode = doc.createTextNode(opts.prefix)
-    el.appendChild(prefixNode)
+    el.appendChild(doc.createTextNode(opts.prefix))
   }
+
+  if (cachedFitted !== undefined) {
+    cacheFittedHits += 1
+    el.appendChild(doc.createTextNode(cachedFitted))
+    el.appendChild(createInlineTailElement(doc, opts.cardId, true, opts.locale, opts.expandLabel))
+    return
+  }
+
+  cacheFittedMisses += 1
   const bodyNode = doc.createTextNode('')
-  const tailEl = createInlineTailElement(doc, opts.cardId, true, opts.locale)
+  const tailEl = createInlineTailElement(doc, opts.cardId, true, opts.locale, opts.expandLabel)
   el.appendChild(bodyNode)
   el.appendChild(tailEl)
 
@@ -276,10 +352,7 @@ function applyBinaryTrimmedInlineExpand(
     return el.scrollHeight <= opts.maxHeightPx
   })
   bodyNode.nodeValue = fitted
-  // Ensure prefixNode stays referenced cleanly (no unused warning)
-  if (prefixNode && !prefixNode.nodeValue) {
-    prefixNode.nodeValue = opts.prefix
-  }
+  lruSet(fittedPrefixMeasureCache, cacheKey, fitted)
 }
 
 function pinCollapseButtonIfOverflowing(container: HTMLElement, scrollEl: HTMLElement | null): void {
@@ -313,13 +386,23 @@ function pinCollapseButtonIfOverflowing(container: HTMLElement, scrollEl: HTMLEl
  * - renders double ellipses
  * - overlaps/clips characters
  * - wraps onto line N+1
+ *
+ * Uses bounded LRU measurement caches keyed by `(kind, width, lineHeight, maxLines, locale, buttonLabel, text)`
+ * and shares per-batch computed line-height reads so repeat renders / tab switches / virtual scroll revisits
+ * incur ZERO binary-search forced reflows.
  */
 export function layoutCardInlineExpands(
   root: HTMLElement,
-  opts?: { force?: boolean; locale?: Locale }
+  opts?: { force?: boolean; locale?: Locale; cards?: readonly HTMLElement[] }
 ): void {
   const locale = opts?.locale ?? getLocale()
-  const cards = Array.from(root.querySelectorAll<HTMLElement>('article.card[data-card-id]'))
+  const expandLabel = t('card.replyExpand', undefined, locale)
+  const cards = opts?.cards ? Array.from(opts.cards) : Array.from(root.querySelectorAll<HTMLElement>('article.card[data-card-id]'))
+  if (cards.length === 0) return
+
+  let batchPromptLineHeight: number | null = null
+  let batchReplyLineHeight: number | null = null
+  const bypassCache = Boolean(opts?.force)
 
   for (const cardEl of cards) {
     // Keep Collapse pinned outside scroll viewports (zero character overlap) for both long replies and prompt-only cards.
@@ -343,7 +426,7 @@ export function layoutCardInlineExpands(
     if (width <= 0) continue
 
     const sig = `${width}:${locale}`
-    if (!opts?.force && cardEl.dataset.inlineLayoutSig === sig) continue
+    if (!bypassCache && cardEl.dataset.inlineLayoutSig === sig) continue
 
     const cardId = cardEl.dataset.cardId || measureHost.dataset.cardId || ''
 
@@ -353,15 +436,30 @@ export function layoutCardInlineExpands(
     let promptLineHeight = 17
     let promptPrefix = ''
     let rawPrompt = ''
+    let promptWidth = width
     if (promptEl) {
       promptPrefix = promptEl.dataset.prefix || ''
       rawPrompt = promptEl.dataset.rawText || ''
       promptTruncated = promptEl.dataset.truncated === '1'
-      promptEl.classList.remove('is-clamped', 'is-inline-pending')
-      promptEl.textContent = `${promptPrefix}${rawPrompt}`
-      promptLineHeight = resolveLineHeightPx(promptEl, 17)
-      const promptMaxHeight = promptLineHeight * PROMPT_COLLAPSED_MAX_LINES + 3
-      promptVisualOverflow = promptEl.scrollHeight > promptMaxHeight
+      promptWidth = Math.round(promptEl.clientWidth) || width
+      if (batchPromptLineHeight === null) {
+        batchPromptLineHeight = resolveLineHeightPx(promptEl, 17)
+      }
+      promptLineHeight = batchPromptLineHeight
+      const promptOverflowKey = `p|${promptWidth}|${promptLineHeight}|${PROMPT_COLLAPSED_MAX_LINES}|${promptPrefix}|${rawPrompt}`
+      const cachedPromptOv = bypassCache ? undefined : lruGet(overflowMeasureCache, promptOverflowKey)
+      if (cachedPromptOv !== undefined) {
+        cacheOverflowHits += 1
+        promptVisualOverflow = cachedPromptOv
+        promptEl.classList.remove('is-clamped', 'is-inline-pending')
+      } else {
+        cacheOverflowMisses += 1
+        promptEl.classList.remove('is-clamped', 'is-inline-pending')
+        promptEl.textContent = `${promptPrefix}${rawPrompt}`
+        const promptMaxHeight = promptLineHeight * PROMPT_COLLAPSED_MAX_LINES + 3
+        promptVisualOverflow = promptEl.scrollHeight > promptMaxHeight
+        lruSet(overflowMeasureCache, promptOverflowKey, promptVisualOverflow)
+      }
     }
     const promptOverflows = promptVisualOverflow || promptTruncated
 
@@ -370,14 +468,29 @@ export function layoutCardInlineExpands(
     let replyTruncated = false
     let replyLineHeight = 18
     let rawReply = ''
+    let replyWidth = width
     if (replyEl) {
       rawReply = replyEl.dataset.rawText || ''
       replyTruncated = replyEl.dataset.truncated === '1'
-      replyEl.classList.remove('is-pending')
-      replyEl.textContent = rawReply
-      replyLineHeight = resolveLineHeightPx(replyEl, 18)
-      const replyMaxHeight = replyLineHeight * REPLY_COLLAPSED_MAX_LINES + 3
-      replyVisualOverflow = replyEl.scrollHeight > replyMaxHeight
+      replyWidth = Math.round(replyEl.clientWidth) || width
+      if (batchReplyLineHeight === null) {
+        batchReplyLineHeight = resolveLineHeightPx(replyEl, 18)
+      }
+      replyLineHeight = batchReplyLineHeight
+      const replyOverflowKey = `r|${replyWidth}|${replyLineHeight}|${REPLY_COLLAPSED_MAX_LINES}||${rawReply}`
+      const cachedReplyOv = bypassCache ? undefined : lruGet(overflowMeasureCache, replyOverflowKey)
+      if (cachedReplyOv !== undefined) {
+        cacheOverflowHits += 1
+        replyVisualOverflow = cachedReplyOv
+        replyEl.classList.remove('is-pending')
+      } else {
+        cacheOverflowMisses += 1
+        replyEl.classList.remove('is-pending')
+        replyEl.textContent = rawReply
+        const replyMaxHeight = replyLineHeight * REPLY_COLLAPSED_MAX_LINES + 3
+        replyVisualOverflow = replyEl.scrollHeight > replyMaxHeight
+        lruSet(overflowMeasureCache, replyOverflowKey, replyVisualOverflow)
+      }
     }
     const replyOverflows = replyVisualOverflow || replyTruncated
 
@@ -391,25 +504,41 @@ export function layoutCardInlineExpands(
 
     // 3. Apply prompt layout
     if (promptEl) {
+      const promptMaxHeight = promptLineHeight * PROMPT_COLLAPSED_MAX_LINES + 3
       if (plan.placement === 'prompt') {
         // Case C: no reply box, prompt > 3 lines -> inline `... 展开全部` at end of line 3
-        const promptMaxHeight = promptLineHeight * PROMPT_COLLAPSED_MAX_LINES + 3
         applyBinaryTrimmedInlineExpand(promptEl, {
+          kind: 'prompt',
+          width: promptWidth,
+          lineHeightPx: promptLineHeight,
+          maxLines: PROMPT_COLLAPSED_MAX_LINES,
           prefix: promptPrefix,
           rawText: rawPrompt,
           cardId,
           maxHeightPx: promptMaxHeight,
-          locale
+          locale,
+          expandLabel,
+          bypassCache
         })
       } else if (promptVisualOverflow) {
         promptEl.textContent = `${promptPrefix}${rawPrompt}`
         promptEl.classList.add('is-clamped')
       } else if (promptTruncated) {
-        const promptMaxHeight = promptLineHeight * PROMPT_COLLAPSED_MAX_LINES + 3
-        promptEl.textContent = `${promptPrefix}${trimForEllipsisJoin(rawPrompt)}...`
-        if (promptEl.scrollHeight > promptMaxHeight) {
+        const truncEllipsisKey = `${promptWidth}|${promptLineHeight}|${promptPrefix}|${rawPrompt}`
+        const cachedTruncOv = bypassCache ? undefined : lruGet(truncatedPromptEllipsisOverflowCache, truncEllipsisKey)
+        if (cachedTruncOv === true) {
           promptEl.textContent = `${promptPrefix}${rawPrompt}`
           promptEl.classList.add('is-clamped')
+        } else if (cachedTruncOv === false) {
+          promptEl.textContent = `${promptPrefix}${trimForEllipsisJoin(rawPrompt)}...`
+        } else {
+          promptEl.textContent = `${promptPrefix}${trimForEllipsisJoin(rawPrompt)}...`
+          const ov = promptEl.scrollHeight > promptMaxHeight
+          lruSet(truncatedPromptEllipsisOverflowCache, truncEllipsisKey, ov)
+          if (ov) {
+            promptEl.textContent = `${promptPrefix}${rawPrompt}`
+            promptEl.classList.add('is-clamped')
+          }
         }
       } else {
         promptEl.textContent = `${promptPrefix}${rawPrompt}`
@@ -422,28 +551,62 @@ export function layoutCardInlineExpands(
       if (plan.placement === 'reply') {
         if (!plan.showEllipsisBeforeButton) {
           // Case B: prompt > 3 lines, reply itself fits -> append inline `展开全部` without misleading `...`.
-          const doc = replyEl.ownerDocument
-          replyEl.textContent = ''
-          replyEl.appendChild(doc.createTextNode(rawReply))
-          replyEl.appendChild(createInlineTailElement(doc, cardId, false, locale))
-          // If adding the button pushed the 2-line reply onto line 3, trim a few trailing chars cleanly with `... `.
-          if (replyEl.scrollHeight > replyMaxHeight) {
+          const caseBKey = `${replyWidth}|${replyLineHeight}|${locale}|${expandLabel}|${rawReply}`
+          const cachedCaseBOv = bypassCache ? undefined : lruGet(caseBOverflowMeasureCache, caseBKey)
+          if (cachedCaseBOv === true) {
             applyBinaryTrimmedInlineExpand(replyEl, {
+              kind: 'reply',
+              width: replyWidth,
+              lineHeightPx: replyLineHeight,
+              maxLines: REPLY_COLLAPSED_MAX_LINES,
               prefix: '',
               rawText: rawReply,
               cardId,
               maxHeightPx: replyMaxHeight,
-              locale
+              locale,
+              expandLabel,
+              bypassCache
             })
+          } else {
+            const doc = replyEl.ownerDocument
+            replyEl.textContent = ''
+            replyEl.appendChild(doc.createTextNode(rawReply))
+            replyEl.appendChild(createInlineTailElement(doc, cardId, false, locale, expandLabel))
+            if (cachedCaseBOv === undefined) {
+              // If adding the button pushed the 2-line reply onto line 3, trim a few trailing chars cleanly with `... `.
+              const overflows = replyEl.scrollHeight > replyMaxHeight
+              lruSet(caseBOverflowMeasureCache, caseBKey, overflows)
+              if (overflows) {
+                applyBinaryTrimmedInlineExpand(replyEl, {
+                  kind: 'reply',
+                  width: replyWidth,
+                  lineHeightPx: replyLineHeight,
+                  maxLines: REPLY_COLLAPSED_MAX_LINES,
+                  prefix: '',
+                  rawText: rawReply,
+                  cardId,
+                  maxHeightPx: replyMaxHeight,
+                  locale,
+                  expandLabel,
+                  bypassCache
+                })
+              }
+            }
           }
         } else {
           // Case A: reply truncated visually or by backend -> exact binary-trimmed inline `... 展开全部`
           applyBinaryTrimmedInlineExpand(replyEl, {
+            kind: 'reply',
+            width: replyWidth,
+            lineHeightPx: replyLineHeight,
+            maxLines: REPLY_COLLAPSED_MAX_LINES,
             prefix: '',
             rawText: rawReply,
             cardId,
             maxHeightPx: replyMaxHeight,
-            locale
+            locale,
+            expandLabel,
+            bypassCache
           })
         }
       } else {
