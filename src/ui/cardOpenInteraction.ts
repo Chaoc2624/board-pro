@@ -20,6 +20,7 @@ export const CARD_OPEN_INTERACTIVE_SELECTOR = [
   '[contenteditable=""]',
   '[contenteditable="true"]',
   '[data-action]',
+  '[data-quote-btn]',
   '[data-copy-path]',
   '[data-other-row]',
   '[data-other-input]',
@@ -30,6 +31,7 @@ export const CARD_OPEN_INTERACTIVE_SELECTOR = [
   '.btn-row',
   '.btn-grid',
   '.card-head-actions',
+  '.card-quote-btn',
   '.card-footer-actions',
   '.split-btn',
   '.rs-panel',
@@ -301,4 +303,40 @@ export function renderSnoozedCardActionRow(card: Pick<ReviewCard, 'id'>, opts: {
           <button class="btn" type="button" data-action="complete" data-id="${idAttr}" ${disabledAttr}>${esc(t('card.action.markDone', undefined, locale))}</button>
         </div>
       </div>`
+}
+
+export type CardQuoteButtonState = 'idle' | 'quoting' | 'inserted' | 'copied'
+
+export interface CardQuoteButtonOptions {
+  state?: CardQuoteButtonState
+  busy?: boolean
+  locale?: Locale
+}
+
+/**
+ * Renders the compact inline Quote action button in a card's top-right eyebrow tags.
+ * Strictly locked to 20px height to guarantee 0px vertical layout shift across idle/inserted/copied states.
+ */
+export function renderCardQuoteButton(cardId: string, opts: CardQuoteButtonOptions = {}): string {
+  const locale = opts.locale ?? getLocale()
+  const state = opts.state ?? 'idle'
+  const idAttr = esc(cardId)
+  const disabledAttr = opts.busy || state === 'quoting' ? 'disabled' : ''
+  const quoteLabel = t('card.action.quote', undefined, locale)
+  const quoteTitle = t('card.action.quoteTitle', undefined, locale)
+
+  const classes = ['card-quote-btn']
+  if (state === 'quoting') classes.push('is-quoting')
+  else if (state === 'inserted') classes.push('is-quoted')
+  else if (state === 'copied') classes.push('is-copied')
+
+  if (state === 'inserted' || state === 'copied') {
+    const feedbackText =
+      state === 'inserted'
+        ? t('card.action.quoted', undefined, locale)
+        : t('card.action.quoteCopied', undefined, locale)
+    return `<button class="${classes.join(' ')}" type="button" data-action="quote" data-quote-btn="1" data-id="${idAttr}" title="${esc(feedbackText)}" aria-label="${esc(feedbackText)}" ${disabledAttr}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4 6.4 11.6 12.8 4.8" /></svg><span>${esc(feedbackText)}</span></button>`
+  }
+
+  return `<button class="${classes.join(' ')}" type="button" data-action="quote" data-quote-btn="1" data-id="${idAttr}" title="${esc(quoteTitle)}" aria-label="${esc(quoteLabel)}" ${disabledAttr}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 7.8h3.4v3.8H3.2V7.8Zm0 0c0-2.1 1.1-3.4 2.9-3.9M9.4 7.8h3.4v3.8H9.4V7.8Zm0 0c0-2.1 1.1-3.4 2.9-3.9" /></svg></button>`
 }

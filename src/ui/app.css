@@ -3590,3 +3590,73 @@ body.mode-hub .hub-header {
 .rs-done-ico { font-weight: 700; flex-shrink: 0; }
 .rs-handoff-line { font-size: 11px; color: var(--green); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rs-native-hint { font-size: 10.5px; color: var(--text-3); line-height: 1.4; }
+
+/* Inline one-click card quote button (locked 20px height -> 0px vertical layout shift) */
+.card-quote-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  height: 20px;
+  min-height: 20px;
+  max-height: 20px;
+  min-width: 20px;
+  padding: 0 4px;
+  margin: 0;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-3);
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 18px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  box-sizing: border-box;
+  transition: background 120ms, border-color 120ms, color 120ms, opacity 120ms;
+}
+.card-quote-btn svg {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.65;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.card-quote-btn:hover:not(:disabled) {
+  background: var(--hover);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.card-quote-btn:active:not(:disabled) {
+  background: var(--active);
+}
+.card-quote-btn:focus:not(:focus-visible) {
+  outline: none;
+  box-shadow: none;
+}
+.card-quote-btn:focus-visible {
+  outline: none;
+  border-color: var(--focus-ring);
+  box-shadow: 0 0 0 1px var(--focus-ring);
+}
+.card-quote-btn.is-quoting {
+  opacity: 0.55;
+  cursor: default;
+}
+.card-quote-btn.is-quoted {
+  padding: 0 5px;
+  color: var(--green);
+  background: var(--green-soft);
+  border-color: var(--green-border);
+}
+.card-quote-btn.is-copied {
+  padding: 0 5px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}

@@ -31,6 +31,10 @@ import {
   isAccessibilityPermissionError,
   parseFocusedElementFromTree
 } from './turnLocate'
+import {
+  insertQuoteIntoActiveChatComposer,
+  type InsertQuoteIntoComposerResult
+} from './quoteReference'
 
 export interface FocusNativeChatOptions {
   initialDelayMs?: number
@@ -109,6 +113,7 @@ export interface OrcaCliAdapter {
     session: Pick<LiveSession, 'id' | 'kind' | 'paneKey' | 'botName' | 'isHomeChat'>,
     title: string
   ): Promise<boolean>
+  insertTextIntoActiveChat?(text: string): Promise<InsertQuoteIntoComposerResult>
 }
 
 export interface BotChatsMeta {
@@ -4355,6 +4360,14 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
         syncCachedSessionTitle(botMetaCache, cachedWorktrees, session.id, clean, session.botName)
       }
       return ok
+    },
+
+    async insertTextIntoActiveChat(text: string): Promise<InsertQuoteIntoComposerResult> {
+      return insertQuoteIntoActiveChatComposer(text, {
+        runOrcaJson: (args, timeoutMs) => runOrcaJson(args, timeoutMs, tmpdir()),
+        sleep,
+        shouldRetryClickWithRestoreWindow
+      })
     }
   }
 }

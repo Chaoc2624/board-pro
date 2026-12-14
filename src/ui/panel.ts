@@ -51,12 +51,14 @@ import {
 } from './shared'
 import {
   createCardPointerGestureTracker,
+  renderCardQuoteButton,
   renderDoneCardFooter,
   renderDoneHeaderActions,
   renderNeedsYouCardFooter,
   renderReviewCardActionRow,
   renderSnoozedCardActionRow,
-  resolveCardOpenIdOnKeydown
+  resolveCardOpenIdOnKeydown,
+  type CardQuoteButtonState
 } from './cardOpenInteraction'
 import {
   createOptimisticFocus,
@@ -173,6 +175,8 @@ let todos: TodoSnapshot | null = null
 let worklogRange: WorklogRange = 'today'
 let busyIds = new Set<string>()
 let resumingIds = new Set<string>()
+const quotingCardIds = new Set<string>()
+const quoteFeedback = new Map<string, { state: 'inserted' | 'copied'; timer: number }>()
 // 「继续 ▾」switcher: at most one open at a time (like the reply composer); successes stay visible in place briefly.
 let switcher: SwitcherState | null = null
 const switchSuccess = new Map<string, SwitchSuccess>()
@@ -962,6 +966,7 @@ function renderNeedsYouCard(card: ReviewCard, currentId: string | null): string 
           ${card.itemNumber ? `<span class="badge badge-neutral">#${card.itemNumber}</span>` : ''}
           ${isCurrent ? `<span class="badge badge-success"><i class="dot"></i>${esc(t('card.badge.current'))}</span>` : ''}
           ${isNew ? `<span class="badge badge-warning">${esc(t('card.badge.new'))}</span>` : ''}
+          ${renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })}
         </div>
       </div>
       <div class="card-title wrap" aria-label="${esc(card.title)}">${esc(card.title)}</div>
@@ -1077,6 +1082,79 @@ function renderTaskStepsBlock(card: ReviewCard): string {
 function isCardRetitling(cardId: string): boolean {
   const ids = board?.titlingSessionIds
   return Boolean(ids && ids.length > 0 && ids.includes(cardId))
+}
+
+function resolveCardQuoteState(cardId: string): CardQuoteButtonState {
+  if (quotingCardIds.has(cardId)) return 'quoting'
+  const fb = quoteFeedback.get(cardId)
+  return fb ? fb.state : 'idle'
+}
+
+function setCardQuoteFeedback(cardId: string, state: 'inserted' | 'copied'): void {
+  const prev = quoteFeedback.get(cardId)
+  if (prev) window.clearTimeout(prev.timer)
+  const timer = window.setTimeout(() => {
+    if (quoteFeedback.get(cardId)?.timer === timer) {
+      quoteFeedback.delete(cardId)
+      renderReviewView({ forceCardId: cardId })
+    }
+  }, 1800)
+  quoteFeedback.set(cardId, { state, timer })
+  renderReviewView({ forceCardId: cardId })
+}
+
+async function handleQuoteCard(id: string): Promise<void> {
+  if (quotingCardIds.has(id)) return
+  const prev = quoteFeedback.get(id)
+  if (prev) {
+    window.clearTimeout(prev.timer)
+    quoteFeedback.delete(id)
+  }
+  quotingCardIds.add(id)
+  renderReviewView({ forceCardId: id })
+  try {
+    const res = await orca.plugin.request('card.quote', { id })
+    quotingCardIds.delete(id)
+    if (!res.ok) {
+      renderReviewView({ forceCardId: id })
+      pushToast(res.message || t('toast.quoteFailed'), {
+        tone: 'danger',
+        ttlMs: 3200,
+        replaceId: 'card-quote-fallback'
+      })
+      return
+    }
+    if (res.mode === 'inserted') {
+      // Inline button feedback only — no redundant bottom toast on direct insert success.
+      setCardQuoteFeedback(id, 'inserted')
+      return
+    }
+    const text = res.text || ''
+    const copied = Boolean(res.clipboardWritten) || (text ? await copyTextToClipboard(text) : false)
+    if (copied) {
+      setCardQuoteFeedback(id, 'copied')
+      pushToast(t('toast.quoteCopiedFallback'), {
+        tone: 'neutral',
+        ttlMs: 3200,
+        replaceId: 'card-quote-fallback'
+      })
+    } else {
+      renderReviewView({ forceCardId: id })
+      pushToast(t('common.copyFailedClipboard'), {
+        tone: 'warning',
+        ttlMs: 3200,
+        replaceId: 'card-quote-fallback'
+      })
+    }
+  } catch (err) {
+    quotingCardIds.delete(id)
+    renderReviewView({ forceCardId: id })
+    pushToast(err instanceof Error ? err.message : t('toast.quoteFailed'), {
+      tone: 'danger',
+      ttlMs: 3200,
+      replaceId: 'card-quote-fallback'
+    })
+  }
 }
 
 function renderCardMetaTimeEl(timestampMs: number): string {
@@ -1248,6 +1326,7 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
           ${card.needsDecision ? `<span class="badge badge-danger"><i class="dot"></i>${esc(t('card.badge.needsDecision'))}</span>` : renderInterruptionBadge(card)}
           ${isCurrent ? `<span class="badge badge-success"><i class="dot"></i>${esc(t('card.badge.current'))}</span>` : ''}
           ${isNew ? `<span class="badge badge-warning">${esc(t('card.badge.new'))}</span>` : ''}
+          ${renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })}
         </div>
       </div>
       ${renderCardTitleEl(card)}
@@ -1359,6 +1438,7 @@ function renderWorkingCard(
           ${showMetaDuration ? `<span class="card-time" data-live-since="${sinceMs}"></span>` : ''}
           ${isCurrent ? `<span class="badge badge-success"><i class="dot"></i>${esc(t('card.badge.current'))}</span>` : ''}
           ${statusTag}
+          ${renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })}
         </div>
       </div>
       ${renderCardTitleEl(card)}
@@ -1398,6 +1478,7 @@ function renderSnoozedCard(card: ReviewCard, currentId: string | null): string {
           <span class="card-time">${esc(snoozeDesc)}</span>
           ${renderInterruptionBadge(card)}
           <span class="badge badge-neutral">${esc(t('card.badge.snoozed'))}</span>
+          ${renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })}
         </div>
       </div>
       ${renderCardTitleEl(card)}
@@ -1436,6 +1517,7 @@ function renderDoneCard(card: ReviewCard, currentId: string | null): string {
         <div class="card-tags">
           ${isTurnSnap ? `<span class="badge badge-neutral">${esc(t('card.badge.pastTurn'))}</span>` : ''}
           ${renderInterruptionBadge(card)}
+          ${renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })}
           ${renderDoneHeaderActions(card, { busy })}
         </div>
       </div>
@@ -1476,6 +1558,7 @@ function renderArchivedCardsList(archivedCards: readonly ReviewCard[], currentId
               <div class="card-tags">
                 ${isTurnSnap ? `<span class="badge badge-neutral">${esc(t('card.badge.pastTurn'))}</span>` : ''}
                 ${isCurrent ? `<span class="badge badge-success"><i class="dot"></i>${esc(t('card.badge.current'))}</span>` : ''}
+                ${renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })}
               </div>
             </div>
             <div class="archived-title" data-full-title="${esc(cleanTitle)}" aria-label="${esc(cleanTitle)}">${esc(cleanTitle)}</div>
@@ -2769,6 +2852,11 @@ reviewListEl.addEventListener('click', (ev) => {
     else if (action === 'rs-model') {
       updateSwitcher(chooseSwitcherModel({ ...switcher, query: '' }, btn.dataset.agent || '', btn.dataset.model || ''))
     } else updateSwitcher(chooseSwitcherEffort(switcher, btn.dataset.effort || ''))
+    return
+  }
+  if (action === 'quote') {
+    ev.stopPropagation()
+    void handleQuoteCard(id)
     return
   }
   if (action === 'complete') {

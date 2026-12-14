@@ -383,6 +383,18 @@ export interface ReplyDetailResult {
   error?: string
 }
 
+export type CardQuoteMode = 'inserted' | 'clipboard'
+
+export interface CardQuoteResult {
+  ok: boolean
+  mode?: CardQuoteMode
+  text?: string
+  /** True when the worker already copied `text` to the host clipboard during fallback. */
+  clipboardWritten?: boolean
+  fallbackReason?: string
+  message?: string
+}
+
 export type WorklogKind = 'session' | 'decision' | 'todo'
 export type WorklogSource = 'live' | 'completed' | 'history'
 
@@ -674,6 +686,10 @@ declare module 'orca' {
     'card.detail': {
       input: { id: string }
       output: ReplyDetailResult
+    }
+    'card.quote': {
+      input: { id: string }
+      output: CardQuoteResult
     }
     'board.clearNonBlocking': {
       input: { sessionIds: string[] }

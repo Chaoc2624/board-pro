@@ -13,6 +13,7 @@ import type {
   ActionResult,
   BoardSettingsView,
   BoardSnapshot,
+  CardQuoteResult,
   ClearNonBlockingResult,
   CommandRoomSnapshot,
   DensityMode,
@@ -71,6 +72,7 @@ import {
   type TranscriptMessage
 } from './titler'
 import { formatTurnLocateFallback, pickTurnSearchSnippet } from './turnLocate'
+import { formatCardQuoteReference, writeTextToSystemClipboard } from './quoteReference'
 import { bareSessionId, createOrcaCliAdapter, type ListSessionsOptions, type OrcaCliAdapter } from './orcaCli'
 import {
   serializeQuestionAnswerEntries,
@@ -3017,6 +3019,56 @@ export default function activate(orca: OrcaWorkerApi): void {
       putCachedReplyDetail(id, replyHash, res.text)
     }
     return { ...res, cached: false }
+  })
+
+  // Lock-free card quote: formats compact reference and inserts into active native chat composer (with clipboard fallback).
+  orca.panels.handle('card.quote', async ({ id }): Promise<CardQuoteResult> => {
+    await ensureStoreLoaded()
+    if (refreshedAt === 0 && liveSessions.length === 0 && liveNeedsYouItems.length === 0) {
+      await refreshInternal({ track: 'slow', push: false })
+    }
+    const snap = latestSnapshot ?? (await buildSnapshot(cachedStore))
+    const card =
+      snap.cards.find((c) => c.id === id) ??
+      snap.archivedCards?.find((c) => c.id === id)
+    if (!card) {
+      return { ok: false, message: t('worker.err.cardMissing') }
+    }
+
+    const quoteText = formatCardQuoteReference(card, { locale: getLocale() })
+    if (cli.insertTextIntoActiveChat) {
+      try {
+        const res = await cli.insertTextIntoActiveChat(quoteText)
+        if (res.ok && res.mode === 'inserted') {
+          return { ok: true, mode: 'inserted', text: res.text || quoteText }
+        }
+        return {
+          ok: true,
+          mode: 'clipboard',
+          text: res.text || quoteText,
+          clipboardWritten: Boolean(res.clipboardWritten),
+          ...(res.reason ? { fallbackReason: res.reason } : {})
+        }
+      } catch (err) {
+        const clipboardWritten = await writeTextToSystemClipboard(quoteText).catch(() => false)
+        return {
+          ok: true,
+          mode: 'clipboard',
+          text: quoteText,
+          clipboardWritten,
+          fallbackReason: err instanceof Error ? err.message : 'insert_exception'
+        }
+      }
+    }
+
+    const clipboardWritten = await writeTextToSystemClipboard(quoteText).catch(() => false)
+    return {
+      ok: true,
+      mode: 'clipboard',
+      text: quoteText,
+      clipboardWritten,
+      fallbackReason: 'composer_not_found'
+    }
   })
 
   orca.panels.handle('worklog.get', async (input): Promise<WorklogSnapshot> => {
