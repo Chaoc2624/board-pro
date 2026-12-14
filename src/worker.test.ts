@@ -2945,3 +2945,159 @@ test('new blank chat / workspace-less screen never falsely binds focusedSessionI
 
   await worker.deactivate()
 })
+
+test('Bot card.open resists null workspace.changed & routine null polls, and AX probe requires 2 consecutive null frames before clearing focus', async () => {
+  const botSession: LiveSession = {
+    id: 'bot-growth-1',
+    kind: 'chat',
+    agent: 'antigravity',
+    workspace: '增长老师',
+    worktreeId: 'bot:增长老师',
+    repo: 'Bots',
+    paneKey: 'pane-bot-1',
+    isBotChat: true,
+    botName: '增长老师',
+    title: '网站增长周任务执行效果与长尾词扩展',
+    prompt: 'Google OAuth default-on and deploy/launch guardrails ready',
+    lastAssistantMessage: '两项任务已全部完成，实测通过并结单。',
+    rawState: 'done',
+    updatedAt: 1_797_110_000_000,
+    activeChildCount: 0,
+    hasLiveParent: false
+  }
+  const repoSession: LiveSession = {
+    id: 'repo-perf-2',
+    kind: 'chat',
+    agent: 'antigravity',
+    workspace: 'feat-perf',
+    worktreeId: 'wt-feat-perf',
+    repo: 'board-pro',
+    paneKey: 'pane-repo-2',
+    title: '大列表虚拟滚动改造',
+    prompt: '排查虚拟列表滚动跳动',
+    lastAssistantMessage: '已定位并修复虚拟列表滚动锚点。',
+    rawState: 'done',
+    updatedAt: 1_797_109_000_000,
+    activeChildCount: 0,
+    hasLiveParent: false
+  }
+
+  let hostCtx: { workspaceId: string; branch: string; displayName: string; terminals: { id: string; title?: string }[] } | null = null
+  let probeMode: 'bot' | 'blank' = 'bot'
+  let releaseNativeFocus!: () => void
+  let nativeFocusStarted!: () => void
+  const nativeFocusStartedPromise = new Promise<void>((r) => {
+    nativeFocusStarted = r
+  })
+  const nativeFocusGate = new Promise<void>((r) => {
+    releaseNativeFocus = r
+  })
+
+  const stub: OrcaCliAdapter = {
+    async listSessions() {
+      return [botSession, repoSession]
+    },
+    async listNeedsYouItems() {
+      return []
+    },
+    async answerNeedsYouItem() {
+      return { ok: true }
+    },
+    async focusSession() {
+      return { ok: true }
+    },
+    async focusBotChat() {
+      return { ok: true }
+    },
+    async focusNativeChatTab() {
+      nativeFocusStarted()
+      await nativeFocusGate
+      return { ok: true }
+    },
+    async sendReply() {
+      return { ok: true }
+    },
+    async readLatestReply() {
+      return { ok: true, text: '' }
+    },
+    async probeActiveChatTab() {
+      if (probeMode === 'blank') {
+        return { kind: 'blank' }
+      }
+      return {
+        kind: 'chat_content',
+        messagePrompts: ['Google OAuth default-on and deploy/launch guardrails ready'],
+        transcriptText: '两项任务已全部完成，实测通过并结单。'
+      }
+    }
+  }
+
+  workerModule.__setCliAdapterForTests(stub)
+  const host = mockHost({
+    settings: { language: 'zh', seedExistingDoneOnFirstRun: false },
+    results: {
+      'workspace.readContext': () => hostCtx,
+      'workspace.list': {
+        workspaces: [
+          { id: 'wt-feat-perf', kind: 'worktree', name: 'feat-perf', project: 'board-pro', path: '/tmp/feat-perf', branch: 'main', hostId: 'local' }
+        ],
+        truncated: false
+      },
+      'workspace.open': { opened: true }
+    }
+  })
+
+  const worker = await mountWorker(workerModule, { host })
+  await worker.request('board.get', { refresh: true, track: 'slow' })
+
+  // 1. Click Bot review card -> focusedSessionId locks onto bot-growth-1
+  const openBot = await worker.request('card.open', { id: 'bot-growth-1' })
+  assert.equal(openBot.ok, true)
+  assert.equal(openBot.snapshot?.focusedSessionId, 'bot-growth-1')
+
+  // 2. Orca asynchronously emits `workspace.changed({ context: null })` for Bot view -> MUST NOT flicker to null!
+  hostCtx = null
+  await worker.emit('workspace.changed', { context: null })
+  assert.equal((await worker.request('board.get', {})).focusedSessionId, 'bot-growth-1')
+
+  // 3. Routine poll while on Bot view (`workspace.readContext` returns null) -> MUST stay sticky on bot-growth-1!
+  const polled = await worker.request('board.get', { refresh: true })
+  assert.equal(polled.focusedSessionId, 'bot-growth-1')
+
+  // 4. Transient single blank AX probe during settle window MUST NOT drop `● 当前`!
+  probeMode = 'blank'
+  const syncDuringGrace = await worker.request('panel.syncActiveChat', { force: true })
+  assert.equal(syncDuringGrace.focusedSessionId, 'bot-growth-1')
+
+  // 5. Switch to repo card: while `focusNativeChatTab` is still in flight, a `workspace.changed` + blank AX probe
+  //    MUST NOT race ahead and blank out `focusedSessionId`.
+  hostCtx = { workspaceId: 'wt-feat-perf', branch: 'main', displayName: 'feat-perf', terminals: [] }
+  const openRepoPromise = worker.request('card.open', { id: 'repo-perf-2' })
+  await nativeFocusStartedPromise
+  await worker.emit('workspace.changed', { context: hostCtx })
+  const syncWhileInFlight = await worker.request('panel.syncActiveChat', { force: true })
+  assert.equal(syncWhileInFlight.focusedSessionId, 'repo-perf-2')
+  releaseNativeFocus()
+  const openRepo = await openRepoPromise
+  assert.equal(openRepo.ok, true)
+  assert.equal(openRepo.snapshot?.focusedSessionId, 'repo-perf-2')
+
+  // 6. Outside open-focus grace: switch focus via AX probe to bot-growth-1, then verify 1 transient blank probe
+  //    keeps focus steady while 2 consecutive blank probes genuinely clear it to null.
+  hostCtx = null
+  await worker.emit('workspace.changed', { context: null })
+  assert.equal((await worker.request('board.get', {})).focusedSessionId, null)
+
+  probeMode = 'bot'
+  const matched = await worker.request('panel.syncActiveChat', { force: true })
+  assert.equal(matched.focusedSessionId, 'bot-growth-1')
+
+  probeMode = 'blank'
+  const blank1 = await worker.request('panel.syncActiveChat', { force: true })
+  assert.equal(blank1.focusedSessionId, 'bot-growth-1', 'single transient blank AX probe must not blink badge off')
+
+  const blank2 = await worker.request('panel.syncActiveChat', { force: true })
+  assert.equal(blank2.focusedSessionId, null, 'two consecutive blank AX probes confirm user left chat')
+
+  await worker.deactivate()
+})

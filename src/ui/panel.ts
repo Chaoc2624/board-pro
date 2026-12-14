@@ -33,6 +33,7 @@ import {
   formatTodoDate,
   formatWorklogOrigin,
   isUserViewingReviewTab,
+  normalizeId,
   odometerHtml,
   projectColorVar,
   renderInlineMarkdown,
@@ -63,6 +64,15 @@ import {
   VIRTUAL_LIST_THRESHOLD,
   VirtualListEngine
 } from './virtualList'
+import {
+  captureScrollAnchorFromRects,
+  computeScrollAnchorResult,
+  computeVirtualTopInsertDelta,
+  createPointerFocusScrollGuard,
+  SCROLL_TOP_PIN_THRESHOLD_PX,
+  type CapturedScrollAnchor,
+  type CardRectLike
+} from './scrollAnchor'
 import {
   createCardPointerGestureTracker,
   renderCardQuoteButton,
@@ -125,6 +135,7 @@ import {
   renderRunningSubbar,
   renderSubtaskTreeDrawer,
   RUNNING_VIEW_MODE_PREF_KEY,
+  toggleSubtaskDetailExpanded,
   toggleWorkingGroupExpanded,
   type RunningFlatItem,
   type RunningHierarchySummary,
@@ -177,6 +188,7 @@ import { createLatestRequestTracker, createSearchDebouncer, createSubmitGuard } 
 import {
   createCardExitController,
   shouldAnimateCardExit,
+  shouldElementAnimateExit,
   type CardExitContext
 } from './cardExitTransition'
 import {
@@ -283,6 +295,7 @@ let runningViewMode: RunningViewMode = 'grouped'
 let userPickedRunningViewManually = false
 const expandedWorkingParentIds = new Set<string>()
 const filterCollapsedWorkingParentIds = new Set<string>()
+const expandedSubtaskDetailIds = new Set<string>()
 let justExpandedWorkingParentId: string | null = null
 let userPickedTabManually = false
 let detailCache = new Map<string, { hash: string; text: string; prompt?: string; loading?: boolean }>()
@@ -321,10 +334,12 @@ const virtualListEngine = new VirtualListEngine({
   overscan: DEFAULT_OVERSCAN
 })
 const tabScrollMemory = createTabScrollMemory()
+const pointerFocusScrollGuard = createPointerFocusScrollGuard()
 let activeVirtualSession: VirtualListSession | null = null
 let virtualScrollRaf = 0
 let lastKnownListWidth = 300
 let pendingRestoreScrollTop: number | null = null
+let newPendingAboveCount = 0
 let openDispatchTodoId: string | null = null
 let dispatchSelections = new Map<string, { workspaceId: string; agent: string }>()
 let toasts: ToastItem[] = []
@@ -688,12 +703,28 @@ function parseSingleHtmlElement(html: string): HTMLElement {
   return tpl.content.firstElementChild as HTMLElement
 }
 
+function resolveCardSessionKey(
+  card: Pick<ReviewCard, 'id' | 'kind' | 'itemChatId' | 'isTurnSnapshot'>
+): string {
+  if (card.isTurnSnapshot) return ''
+  return normalizeId(card.kind === 'item' && card.itemChatId ? card.itemChatId : card.id)
+}
+
+function resolveCardRowSessionKey(el: HTMLElement | null | undefined): string {
+  if (!el) return ''
+  const direct = (el.dataset?.sessionKey || '').trim()
+  if (direct) return direct
+  const nested = el.querySelector<HTMLElement>('[data-session-key]')
+  if (nested?.dataset?.sessionKey) return nested.dataset.sessionKey.trim()
+  return normalizeId(resolveCardListRowId(el))
+}
+
 function reconcileLiveDomOrder(
   desiredNodes: readonly HTMLElement[],
   container: HTMLElement = reviewListEl
 ): void {
   const liveChildren = (Array.from(container.children) as HTMLElement[]).filter(
-    (c) => !cardExitController.isExitingElement(c)
+    (c) => !cardExitController.isExitingElement(c) && !c.classList.contains('new-above-pill')
   )
   for (let i = 0; i < desiredNodes.length; i += 1) {
     const node = desiredNodes[i]
@@ -712,12 +743,12 @@ function transitionReviewListToEmpty(
   leadingSubbarHtml?: string
 ): void {
   if (allowExitAnimation) {
-    const exitingCandidates: Array<{ cardId: string; el: HTMLElement }> = []
+    const exitingCandidates: Array<{ cardId: string; sessionKey?: string; el: HTMLElement }> = []
     for (const child of Array.from(reviewListEl.children) as HTMLElement[]) {
       if (cardExitController.isExitingElement(child)) continue
       const rowCardId = resolveCardListRowId(child)
       if (rowCardId) {
-        exitingCandidates.push({ cardId: rowCardId, el: child })
+        exitingCandidates.push({ cardId: rowCardId, sessionKey: resolveCardRowSessionKey(child), el: child })
       }
     }
     if (exitingCandidates.length > 0) {
@@ -749,6 +780,95 @@ function transitionReviewListToEmpty(
   if (lastStaticListHtml !== finalHtml) {
     lastStaticListHtml = finalHtml
     reviewListEl.innerHTML = finalHtml
+  }
+}
+
+function replaceChildInPlace(parent: HTMLElement, fresh: HTMLElement, existing: HTMLElement): void {
+  if (typeof parent.replaceChild === 'function') {
+    parent.replaceChild(fresh, existing)
+    return
+  }
+  parent.insertBefore(fresh, existing)
+  parent.removeChild(existing)
+}
+
+function captureDomListScrollAnchor(): CapturedScrollAnchor {
+  if (typeof reviewListEl.getBoundingClientRect !== 'function') {
+    return { mode: 'top', scrollTop: reviewListEl.scrollTop || 0, prevIds: [] }
+  }
+  const containerRect = reviewListEl.getBoundingClientRect()
+  const cards: CardRectLike[] = []
+  for (const child of Array.from(reviewListEl.children) as HTMLElement[]) {
+    if (cardExitController.isExitingElement(child) || child.classList.contains('new-above-pill')) continue
+    const cardId = resolveCardListRowId(child)
+    if (!cardId || typeof child.getBoundingClientRect !== 'function') continue
+    const rect = child.getBoundingClientRect()
+    cards.push({ cardId, top: rect.top, bottom: rect.bottom })
+  }
+  return captureScrollAnchorFromRects(reviewListEl.scrollTop, containerRect.top, cards)
+}
+
+function syncNewAboveBannerDom(): void {
+  const existing = reviewListEl.querySelector<HTMLButtonElement>('button.new-above-pill')
+  if (activeTab !== 'review' || newPendingAboveCount <= 0 || reviewListEl.scrollTop <= SCROLL_TOP_PIN_THRESHOLD_PX) {
+    newPendingAboveCount = 0
+    existing?.remove()
+    return
+  }
+  const label = t('panel.review.newAboveBanner', { count: newPendingAboveCount })
+  if (existing) {
+    if (existing.textContent !== label) existing.textContent = label
+    return
+  }
+  const pill = document.createElement('button')
+  pill.className = 'new-above-pill'
+  pill.type = 'button'
+  pill.dataset.action = 'scroll-review-top'
+  pill.textContent = label
+  reviewListEl.insertBefore(pill, reviewListEl.firstChild)
+}
+
+function applyDomListScrollAnchor(
+  anchor: CapturedScrollAnchor,
+  nextCardIds: readonly string[],
+  opts?: { trackNewPendingAbove?: boolean }
+): void {
+  if (pendingRestoreScrollTop !== null) return
+  if (anchor.mode === 'top') {
+    if (reviewListEl.scrollTop !== anchor.scrollTop) {
+      reviewListEl.scrollTop = anchor.scrollTop
+    }
+    if (opts?.trackNewPendingAbove) {
+      newPendingAboveCount = 0
+      syncNewAboveBannerDom()
+    }
+    return
+  }
+
+  if (typeof reviewListEl.getBoundingClientRect !== 'function') return
+  const containerRect = reviewListEl.getBoundingClientRect()
+  let nextAnchorTop: number | null = null
+  if (anchor.cardId) {
+    for (const child of Array.from(reviewListEl.children) as HTMLElement[]) {
+      if (cardExitController.isExitingElement(child)) continue
+      if (resolveCardListRowId(child) === anchor.cardId && typeof child.getBoundingClientRect === 'function') {
+        nextAnchorTop = child.getBoundingClientRect().top
+        break
+      }
+    }
+  }
+  const res = computeScrollAnchorResult(anchor, nextCardIds, nextAnchorTop, containerRect.top)
+  if (res.scrollDelta !== 0) {
+    reviewListEl.scrollTop = Math.max(0, reviewListEl.scrollTop + res.scrollDelta)
+  } else if (!res.anchorSurvived && reviewListEl.scrollTop !== anchor.scrollTop) {
+    reviewListEl.scrollTop = Math.max(0, anchor.scrollTop)
+  }
+
+  if (opts?.trackNewPendingAbove) {
+    if (res.newAboveCount > 0) {
+      newPendingAboveCount += res.newAboveCount
+    }
+    syncNewAboveBannerDom()
   }
 }
 
@@ -790,6 +910,8 @@ function syncReviewListDom(
     return
   }
 
+  const scrollAnchor = captureDomListScrollAnchor()
+
   if (board) {
     const allCardIds = new Set(board.cards.map((c) => c.id))
     pruneStaleQuestionDrafts(questionDrafts, allCardIds, focusedCardId)
@@ -798,11 +920,15 @@ function syncReviewListDom(
   let existingSubbar: HTMLElement | null = null
   const existingCards = new Map<string, HTMLElement>()
   for (const child of Array.from(reviewListEl.children) as HTMLElement[]) {
-    if (cardExitController.isExitingElement(child)) continue
+    if (cardExitController.isExitingElement(child) || child.classList.contains('new-above-pill')) continue
     if (child.classList.contains('subbar') && !existingSubbar) {
       existingSubbar = child
     } else if (child.tagName === 'ARTICLE' && child.dataset.cardId) {
-      existingCards.set(child.dataset.cardId, child)
+      if (existingCards.has(child.dataset.cardId)) {
+        reviewListEl.removeChild(child)
+      } else {
+        existingCards.set(child.dataset.cardId, child)
+      }
     }
   }
 
@@ -811,15 +937,26 @@ function syncReviewListDom(
     subbarNode = existingSubbar
   } else {
     subbarNode = parseSingleHtmlElement(subbarHtml)
+    if (existingSubbar && existingSubbar.parentElement === reviewListEl) {
+      replaceChildInPlace(reviewListEl, subbarNode, existingSubbar)
+    }
     lastReviewSubbarHtml = subbarHtml
   }
 
   const desiredNodes: HTMLElement[] = [subbarNode]
   const keepSet = new Set<HTMLElement>([subbarNode])
+  const nextCardIds = new Set<string>()
+  const nextSessionKeys = new Set<string>()
 
   for (const card of bucketCards) {
+    nextCardIds.add(card.id)
+    const sessionKey = resolveCardSessionKey(card)
+    if (sessionKey) nextSessionKeys.add(sessionKey)
     if (cardExitController.isExiting(card.id)) {
       cardExitController.cancelCard(card.id)
+    }
+    if (sessionKey && cardExitController.isExitingSession(sessionKey)) {
+      cardExitController.cancelSession(sessionKey)
     }
     const existingEl = existingCards.get(card.id)
     if (patchMode === 'preserve_card' && card.id === focusedCardId && existingEl) {
@@ -847,15 +984,27 @@ function syncReviewListDom(
 
     const freshEl = parseSingleHtmlElement(nextHtml)
     cardRenderHtmlCache.set(freshEl, nextHtml)
+    // In-place replacement prevents container height collapse & scrollTop clamping during card refresh.
+    if (existingEl && existingEl.parentElement === reviewListEl) {
+      replaceChildInPlace(reviewListEl, freshEl, existingEl)
+    }
     desiredNodes.push(freshEl)
     keepSet.add(freshEl)
   }
 
-  const removedCards: Array<{ cardId: string; el: HTMLElement }> = []
+  const removedCards: Array<{ cardId: string; sessionKey?: string; el: HTMLElement }> = []
   for (const child of Array.from(reviewListEl.children) as HTMLElement[]) {
-    if (keepSet.has(child) || cardExitController.isExitingElement(child)) continue
-    if (allowExitAnimation && child.tagName === 'ARTICLE' && child.dataset.cardId) {
-      removedCards.push({ cardId: child.dataset.cardId, el: child })
+    if (keepSet.has(child) || cardExitController.isExitingElement(child) || child.classList.contains('new-above-pill')) {
+      continue
+    }
+    const rowCardId = child.tagName === 'ARTICLE' ? child.dataset.cardId : undefined
+    const rowSessionKey = rowCardId ? resolveCardRowSessionKey(child) : ''
+    if (
+      allowExitAnimation &&
+      rowCardId &&
+      shouldElementAnimateExit(rowCardId, rowSessionKey, nextCardIds, nextSessionKeys)
+    ) {
+      removedCards.push({ cardId: rowCardId, sessionKey: rowSessionKey, el: child })
     } else {
       reviewListEl.removeChild(child)
     }
@@ -872,6 +1021,11 @@ function syncReviewListDom(
     }
   }
   layoutCardInlineExpands(reviewListEl)
+  applyDomListScrollAnchor(
+    scrollAnchor,
+    bucketCards.map((c) => c.id),
+    { trackNewPendingAbove: true }
+  )
 }
 
 function getCurrentReviewScrollKey(): string {
@@ -990,7 +1144,13 @@ function paintVirtualWindow(
   for (const child of Array.from(session.itemsEl.children) as HTMLElement[]) {
     if (cardExitController.isExitingElement(child)) continue
     const rowCardId = resolveCardListRowId(child)
-    if (rowCardId) existingCards.set(rowCardId, child)
+    if (rowCardId) {
+      if (existingCards.has(rowCardId)) {
+        session.itemsEl.removeChild(child)
+      } else {
+        existingCards.set(rowCardId, child)
+      }
+    }
   }
 
   const desiredNodes: HTMLElement[] = []
@@ -999,8 +1159,12 @@ function paintVirtualWindow(
 
   for (let i = range.start; i < range.end; i += 1) {
     const card = session.cards[i]
+    const sessionKey = resolveCardSessionKey(card)
     if (cardExitController.isExiting(card.id)) {
       cardExitController.cancelCard(card.id)
+    }
+    if (sessionKey && cardExitController.isExitingSession(sessionKey)) {
+      cardExitController.cancelSession(sessionKey)
     }
     const nextHtml = session.renderCard(card, i)
     const existingEl = existingCards.get(card.id)
@@ -1011,6 +1175,9 @@ function paintVirtualWindow(
     }
     const freshEl = parseSingleHtmlElement(nextHtml)
     cardRenderHtmlCache.set(freshEl, nextHtml)
+    if (existingEl && existingEl.parentElement === session.itemsEl) {
+      replaceChildInPlace(session.itemsEl, freshEl, existingEl)
+    }
     desiredNodes.push(freshEl)
     keepSet.add(freshEl)
     insertedCards.push(freshEl)
@@ -1018,12 +1185,20 @@ function paintVirtualWindow(
 
   // Only animate cards genuinely removed from `session.cards` (never cards merely scrolled out of the virtual window).
   const sessionCardIds = opts?.allowExitAnimation ? new Set(session.cards.map((c) => c.id)) : null
-  const removedCards: Array<{ cardId: string; el: HTMLElement }> = []
+  const sessionKeys = opts?.allowExitAnimation
+    ? new Set(session.cards.map((c) => resolveCardSessionKey(c)).filter(Boolean))
+    : null
+  const removedCards: Array<{ cardId: string; sessionKey?: string; el: HTMLElement }> = []
   for (const child of Array.from(session.itemsEl.children) as HTMLElement[]) {
     if (keepSet.has(child) || cardExitController.isExitingElement(child)) continue
     const rowCardId = sessionCardIds ? resolveCardListRowId(child) : null
-    if (rowCardId && sessionCardIds && !sessionCardIds.has(rowCardId)) {
-      removedCards.push({ cardId: rowCardId, el: child })
+    const rowSessionKey = rowCardId ? resolveCardRowSessionKey(child) : ''
+    if (
+      rowCardId &&
+      sessionCardIds &&
+      shouldElementAnimateExit(rowCardId, rowSessionKey, sessionCardIds, sessionKeys)
+    ) {
+      removedCards.push({ cardId: rowCardId, sessionKey: rowSessionKey, el: child })
     } else {
       session.itemsEl.removeChild(child)
     }
@@ -1097,10 +1272,51 @@ function syncCardListDom(
     const measuredWidth = Math.round(reviewListEl.clientWidth)
     if (measuredWidth > 0) lastKnownListWidth = measuredWidth
     const layoutKey = `${listKey}:${getDensity()}:${lastKnownListWidth}`
-    virtualListEngine.setItems(
-      cards.map((c) => c.id),
-      { estimatedItemHeight, gap, layoutKey }
-    )
+    const nextIds = cards.map((c) => c.id)
+
+    // Preserve visual reading anchor when new cards are prepended above an already-scrolled virtual list.
+    let virtualAnchorCardId: string | null = null
+    let prevVirtualIds: string[] = []
+    let prevVirtualAnchorOffset = 0
+    if (
+      pendingRestoreScrollTop === null &&
+      activeVirtualSession &&
+      activeVirtualSession.listKey === listKey &&
+      reviewListEl.scrollTop > SCROLL_TOP_PIN_THRESHOLD_PX
+    ) {
+      prevVirtualIds = activeVirtualSession.cards.map((c) => c.id)
+      const headerOff = activeVirtualSession.subbarNode.offsetHeight > 0 ? activeVirtualSession.subbarNode.offsetHeight + 8 : 26
+      const prevRange = virtualListEngine.computeRange(reviewListEl.scrollTop, reviewListEl.clientHeight || 640, headerOff)
+      const relTop = Math.max(0, reviewListEl.scrollTop - headerOff)
+      for (let idx = prevRange.start; idx < prevRange.end; idx += 1) {
+        const id = prevVirtualIds[idx]
+        if (!id) continue
+        const off = virtualListEngine.getOffset(idx)
+        if (off + virtualListEngine.getItemHeight(id) > relTop + 4) {
+          virtualAnchorCardId = id
+          prevVirtualAnchorOffset = off
+          break
+        }
+      }
+    }
+
+    virtualListEngine.setItems(nextIds, { estimatedItemHeight, gap, layoutKey })
+
+    let virtualAdjustedScrollTop: number | undefined
+    if (virtualAnchorCardId) {
+      const nextIdx = nextIds.indexOf(virtualAnchorCardId)
+      const nextOffset = nextIdx >= 0 ? virtualListEngine.getOffset(nextIdx) : null
+      const comp = computeVirtualTopInsertDelta(
+        prevVirtualIds,
+        nextIds,
+        virtualAnchorCardId,
+        prevVirtualAnchorOffset,
+        nextOffset
+      )
+      if (comp.scrollDelta !== 0) {
+        virtualAdjustedScrollTop = Math.max(0, reviewListEl.scrollTop + comp.scrollDelta)
+      }
+    }
 
     let subbarNode: HTMLElement
     let viewportEl: HTMLElement
@@ -1120,7 +1336,7 @@ function syncCardListDom(
       } else {
         subbarNode = parseSingleHtmlElement(subbarHtml)
         if (reviewListEl.contains(activeVirtualSession.subbarNode)) {
-          reviewListEl.replaceChild(subbarNode, activeVirtualSession.subbarNode)
+          replaceChildInPlace(reviewListEl, subbarNode, activeVirtualSession.subbarNode)
         } else {
           reviewListEl.insertBefore(subbarNode, activeVirtualSession.viewportEl)
         }
@@ -1173,7 +1389,7 @@ function syncCardListDom(
     activeVirtualSession = session
     lastListRenderFingerprint = fp
 
-    const restoreTop = pendingRestoreScrollTop
+    const restoreTop = pendingRestoreScrollTop ?? virtualAdjustedScrollTop ?? null
     pendingRestoreScrollTop = null
     paintVirtualWindow(session, {
       forceRepaint: true,
@@ -1194,6 +1410,7 @@ function syncCardListDom(
   ) {
     return
   }
+  const scrollAnchor = captureDomListScrollAnchor()
   deactivateVirtualList()
 
   let existingSubbar: HTMLElement | null = null
@@ -1208,7 +1425,11 @@ function syncCardListDom(
     } else {
       const rowCardId = resolveCardListRowId(child)
       if (rowCardId) {
-        existingCards.set(rowCardId, child)
+        if (existingCards.has(rowCardId)) {
+          reviewListEl.removeChild(child)
+        } else {
+          existingCards.set(rowCardId, child)
+        }
       }
     }
   }
@@ -1218,17 +1439,28 @@ function syncCardListDom(
     subbarNode = existingSubbar
   } else {
     subbarNode = parseSingleHtmlElement(subbarHtml)
+    if (existingSubbar && existingSubbar.parentElement === reviewListEl) {
+      replaceChildInPlace(reviewListEl, subbarNode, existingSubbar)
+    }
     lastListSubbarHtml = subbarHtml
   }
 
   const desiredNodes: HTMLElement[] = [subbarNode]
   const keepSet = new Set<HTMLElement>([subbarNode])
   const insertedCards: HTMLElement[] = []
+  const nextCardIds = new Set<string>()
+  const nextSessionKeys = new Set<string>()
 
   for (let i = 0; i < cards.length; i += 1) {
     const card = cards[i]
+    nextCardIds.add(card.id)
+    const sessionKey = resolveCardSessionKey(card)
+    if (sessionKey) nextSessionKeys.add(sessionKey)
     if (cardExitController.isExiting(card.id)) {
       cardExitController.cancelCard(card.id)
+    }
+    if (sessionKey && cardExitController.isExitingSession(sessionKey)) {
+      cardExitController.cancelSession(sessionKey)
     }
     const nextHtml = renderCard(card, i)
     const existingEl = existingCards.get(card.id)
@@ -1239,6 +1471,9 @@ function syncCardListDom(
     }
     const freshEl = parseSingleHtmlElement(nextHtml)
     cardRenderHtmlCache.set(freshEl, nextHtml)
+    if (existingEl && existingEl.parentElement === reviewListEl) {
+      replaceChildInPlace(reviewListEl, freshEl, existingEl)
+    }
     desiredNodes.push(freshEl)
     keepSet.add(freshEl)
     insertedCards.push(freshEl)
@@ -1258,12 +1493,13 @@ function syncCardListDom(
     lastListTailHtml = ''
   }
 
-  const removedCards: Array<{ cardId: string; el: HTMLElement }> = []
+  const removedCards: Array<{ cardId: string; sessionKey?: string; el: HTMLElement }> = []
   for (const child of Array.from(reviewListEl.children) as HTMLElement[]) {
     if (keepSet.has(child) || cardExitController.isExitingElement(child)) continue
     const rowCardId = allowExitAnimation ? resolveCardListRowId(child) : null
-    if (rowCardId) {
-      removedCards.push({ cardId: rowCardId, el: child })
+    const rowSessionKey = rowCardId ? resolveCardRowSessionKey(child) : ''
+    if (rowCardId && shouldElementAnimateExit(rowCardId, rowSessionKey, nextCardIds, nextSessionKeys)) {
+      removedCards.push({ cardId: rowCardId, sessionKey: rowSessionKey, el: child })
     } else {
       reviewListEl.removeChild(child)
     }
@@ -1283,6 +1519,11 @@ function syncCardListDom(
   if (pendingRestoreScrollTop !== null) {
     reviewListEl.scrollTop = pendingRestoreScrollTop
     pendingRestoreScrollTop = null
+  } else {
+    applyDomListScrollAnchor(
+      scrollAnchor,
+      cards.map((c) => c.id)
+    )
   }
 }
 
@@ -1614,7 +1855,7 @@ function renderNeedsYouCard(card: ReviewCard, currentId: string | null): string 
   }
 
   return `
-    <article class="${classes.join(' ')}" data-card-id="${esc(card.id)}" data-question-sig="${esc(questionSig)}"${renderWorkingCardOpenAttrs(card.id, isCurrent)}>
+    <article class="${classes.join(' ')}" data-card-id="${esc(card.id)}" data-session-key="${esc(resolveCardSessionKey(card))}" data-question-sig="${esc(questionSig)}"${renderWorkingCardOpenAttrs(card.id, isCurrent)}>
       <div class="card-meta">
         <div class="card-meta-main">
           ${renderCardMetaTimeEl(card.updatedAt || card.reviewSinceAt || 0)}
@@ -1996,7 +2237,7 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
   const reviewTs = card.reviewSinceAt || card.updatedAt
 
   return `
-    <article class="${classes.join(' ')}" data-card-id="${esc(card.id)}" data-question-sig="${esc(buildQuestionSignature(card.pendingQuestions, 0))}"${renderWorkingCardOpenAttrs(card.id, isCurrent)}>
+    <article class="${classes.join(' ')}" data-card-id="${esc(card.id)}" data-session-key="${esc(resolveCardSessionKey(card))}" data-question-sig="${esc(buildQuestionSignature(card.pendingQuestions, 0))}"${renderWorkingCardOpenAttrs(card.id, isCurrent)}>
       <div class="card-meta">
         <div class="card-meta-main">
           ${renderCardMetaTimeEl(reviewTs)}
@@ -2127,6 +2368,7 @@ function renderWorkingCard(
         currentId,
         compact,
         animating: Boolean(opts.animatingDrawer),
+        expandedDetailIds: expandedSubtaskDetailIds,
         isBusy: (cid) => busyIds.has(cid),
         resolveQuoteState: (cid) => resolveCardQuoteState(cid),
         isCurrentConversation: (ch) => isCardCurrentConversation(ch, board, optimisticFocus)
@@ -2134,7 +2376,7 @@ function renderWorkingCard(
     : ''
 
   return `
-    <article class="${classes.join(' ')}"${durationTier ? ` data-duration-tier="${durationTier}"` : ''} data-card-id="${esc(card.id)}"${renderWorkingCardOpenAttrs(card.id, isCurrent)}>
+    <article class="${classes.join(' ')}"${durationTier ? ` data-duration-tier="${durationTier}"` : ''} data-card-id="${esc(card.id)}" data-session-key="${esc(resolveCardSessionKey(card))}"${renderWorkingCardOpenAttrs(card.id, isCurrent)}>
       ${flatEyebrowHtml}
       <div class="card-meta">
         <div class="card-meta-main">
@@ -2173,7 +2415,7 @@ function renderSnoozedCard(card: ReviewCard, currentId: string | null): string {
   const snoozeTs = card.updatedAt || card.snooze?.snoozedAt || 0
 
   return `
-    <article class="${classes.join(' ')}" data-card-id="${esc(card.id)}"${renderWorkingCardOpenAttrs(card.id, isCurrent)}>
+    <article class="${classes.join(' ')}" data-card-id="${esc(card.id)}" data-session-key="${esc(resolveCardSessionKey(card))}"${renderWorkingCardOpenAttrs(card.id, isCurrent)}>
       <div class="card-meta">
         <div class="card-meta-main">
           ${renderCardMetaTimeEl(snoozeTs)}
@@ -2213,7 +2455,7 @@ function renderDoneCard(card: ReviewCard, currentId: string | null): string {
   const doneTs = card.completedAt || card.updatedAt
 
   return `
-    <article class="${classes.join(' ')}" data-card-id="${esc(card.id)}"${renderWorkingCardOpenAttrs(card.id, isCurrent)}>
+    <article class="${classes.join(' ')}" data-card-id="${esc(card.id)}" data-session-key="${esc(resolveCardSessionKey(card))}"${renderWorkingCardOpenAttrs(card.id, isCurrent)}>
       <div class="card-meta">
         <div class="card-meta-main">
           ${renderCardMetaTimeEl(doneTs)}
@@ -2257,7 +2499,7 @@ function renderArchivedCardItem(card: ReviewCard, currentId: string | null): str
   const cleanTitle = localizeSentinelText(rawTitle) || t('common.untitledChat')
   const archivedTs = card.archivedAt || card.completedAt || card.updatedAt
   return `
-    <article class="archived-item${isCurrent ? ' is-current' : ''}" data-card-id="${esc(card.id)}">
+    <article class="archived-item${isCurrent ? ' is-current' : ''}" data-card-id="${esc(card.id)}" data-session-key="${esc(resolveCardSessionKey(card))}">
       <div class="archived-item-head">
         <div class="card-meta-main">
           ${renderCardMetaTimeEl(archivedTs)}
@@ -3409,6 +3651,7 @@ document.querySelectorAll<HTMLButtonElement>('.tab-btn').forEach((btn) => {
     userPickedTabManually = true
     activeTab = next
     showingArchivedDone = false
+    newPendingAboveCount = 0
     pendingRestoreScrollTop = tabScrollMemory.get(getCurrentReviewScrollKey())
     void orca.storage.set(ACTIVE_TAB_PREF_KEY, next).catch(() => undefined)
     renderReviewView()
@@ -3418,8 +3661,17 @@ document.querySelectorAll<HTMLButtonElement>('.tab-btn').forEach((btn) => {
 reviewListEl.addEventListener(
   'scroll',
   () => {
+    const guardTop = pointerFocusScrollGuard.getRestoreScrollTop(document.activeElement as HTMLElement | null, Date.now())
+    if (guardTop !== null && reviewListEl.scrollTop !== guardTop) {
+      reviewListEl.scrollTop = guardTop
+      return
+    }
     if (activeMode === 'review') {
       tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
+      if (activeTab === 'review' && newPendingAboveCount > 0 && reviewListEl.scrollTop <= SCROLL_TOP_PIN_THRESHOLD_PX) {
+        newPendingAboveCount = 0
+        syncNewAboveBannerDom()
+      }
     }
     if (!activeVirtualSession || virtualScrollRaf) return
     virtualScrollRaf = window.requestAnimationFrame(() => {
@@ -3431,6 +3683,21 @@ reviewListEl.addEventListener(
   },
   { passive: true }
 )
+
+reviewListEl.addEventListener(
+  'wheel',
+  () => {
+    pointerFocusScrollGuard.disarm()
+  },
+  { passive: true }
+)
+
+reviewListEl.addEventListener('focusin', (ev) => {
+  const restoreTop = pointerFocusScrollGuard.getRestoreScrollTop(ev.target as HTMLElement | null, Date.now())
+  if (restoreTop !== null && reviewListEl.scrollTop !== restoreTop) {
+    reviewListEl.scrollTop = restoreTop
+  }
+})
 
 // Worklog pills & AI Summary jump
 document.getElementById('wl-range-pills')?.addEventListener('click', async (ev) => {
@@ -3573,6 +3840,7 @@ reviewListEl.addEventListener('input', (ev) => {
 })
 
 reviewListEl.addEventListener('keydown', (ev) => {
+  pointerFocusScrollGuard.disarm()
   if (ev.isComposing || isImeComposing || ev.keyCode === 229) return
 
   const sliderEl = (ev.target as HTMLElement).closest<HTMLElement>('[data-rs-slider]')
@@ -3637,6 +3905,7 @@ reviewListEl.addEventListener('keydown', (ev) => {
 })
 
 reviewListEl.addEventListener('pointerdown', (ev) => {
+  pointerFocusScrollGuard.arm(reviewListEl.scrollTop, ev.target as HTMLElement | null, Date.now())
   cardPointerTracker.onPointerDown(ev)
   const sliderEl = (ev.target as HTMLElement).closest<HTMLElement>('[data-rs-slider]')
   if (!sliderEl || ev.button !== 0) return
@@ -3730,6 +3999,17 @@ reviewListEl.addEventListener('click', (ev) => {
   const action = btn.dataset.action
   const id = btn.dataset.id || ''
 
+  if (action === 'scroll-review-top') {
+    ev.stopPropagation()
+    newPendingAboveCount = 0
+    syncNewAboveBannerDom()
+    if (typeof reviewListEl.scrollTo === 'function') {
+      reviewListEl.scrollTo({ top: 0, behavior: 'smooth' })
+    } else {
+      reviewListEl.scrollTop = 0
+    }
+    return
+  }
   if (action === 'clear-non-blocking') {
     void handleClearNonBlocking()
     return
@@ -3770,6 +4050,12 @@ reviewListEl.addEventListener('click', (ev) => {
       filterCollapsedWorkingParentIds
     )
     justExpandedWorkingParentId = nowExpanded ? id : null
+    renderReviewView()
+    return
+  }
+  if (action === 'toggle-subtask-detail') {
+    ev.stopPropagation()
+    toggleSubtaskDetailExpanded(id, expandedSubtaskDetailIds)
     renderReviewView()
     return
   }

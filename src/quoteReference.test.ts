@@ -1229,4 +1229,45 @@ describe('activeChatProbe & isCardCurrentConversation — 当前打开会话识�
     assert.equal(sync2.ok, true)
     assert.equal(sync2.focusedSessionId, 'chat:bot-tab-b')
   })
+
+  test('matchActiveSessionByTab strips [Image N] prompt placeholders so image-prefixed chats match AX message outline', () => {
+    const imgSession: LiveSession = {
+      id: 'chat:bot-img-1',
+      kind: 'chat',
+      agent: 'antigravity',
+      rawState: 'working',
+      worktreeId: 'bot:Echo',
+      workspace: 'Echo',
+      repo: 'Bots',
+      paneKey: 'pane-img-1',
+      title: '视频截帧引用与引用按钮交互问题',
+      prompt: '[Image 1] 还发现问题，比如说从待审切换到进行中会丢失当前状态',
+      lastAssistantMessage: '',
+      updatedAt: 1_797_111_000_000,
+      isBotChat: true,
+      botName: 'Echo'
+    }
+    const otherSession: LiveSession = {
+      id: 'chat:bot-other-2',
+      kind: 'chat',
+      agent: 'antigravity',
+      rawState: 'done',
+      worktreeId: 'bot:Echo',
+      workspace: 'Echo',
+      repo: 'Bots',
+      paneKey: 'pane-other-2',
+      title: '无关会话',
+      prompt: '检查首页按钮间距',
+      lastAssistantMessage: '已核对完成。',
+      updatedAt: 1_797_110_000_000,
+      isBotChat: true,
+      botName: 'Echo'
+    }
+    const matched = matchActiveSessionByTab([imgSession, otherSession], null, null, {
+      kind: 'chat_content',
+      messagePrompts: ['核验商店自动索引', '还发现问题，比如说从待审切换到进行中会丢失当前状态'],
+      transcriptText: '正在排查中'
+    })
+    assert.equal(matched, 'chat:bot-img-1')
+  })
 })

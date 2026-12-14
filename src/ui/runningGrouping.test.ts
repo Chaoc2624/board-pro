@@ -20,6 +20,7 @@ import {
   resolveSubtaskDisplayName,
   resolveSubtaskSecondaryLabel,
   RUNNING_VIEW_MODE_PREF_KEY,
+  toggleSubtaskDetailExpanded,
   toggleWorkingGroupExpanded
 } from './runningGrouping'
 
@@ -604,11 +605,78 @@ describe('ui/runningGrouping — cardOpenInteraction 防冒泡白名单与 panel
       'card.subtaskParentEyebrow',
       'card.subtaskOrphanEyebrow',
       'card.subtaskOpenTitle',
-      'card.subtaskDrawerAria'
+      'card.subtaskDrawerAria',
+      'card.subtaskDetailBtn',
+      'card.subtaskDetailExpandAria',
+      'card.subtaskDetailCollapseAria',
+      'panel.review.newAboveBanner'
     ] as const
     for (const k of requiredKeys) {
       assert.ok(en[k] && en[k].trim().length > 0, `missing en key: ${k}`)
       assert.ok(zh[k] && zh[k].trim().length > 0, `missing zh key: ${k}`)
     }
+  })
+
+  test('归组子任务行支持点击进度胶囊（2/6 ▾）原地展开完整步骤清单与任务正文，绝不误触发跳会话', () => {
+    const sub = makeWorkingCard({
+      id: 'chat:sub-detail',
+      workspace: 'feat-perf-virtual-scroll-v089',
+      title: '性能优化子任务',
+      promptPreview: 'Board Pro 全插件性能深度剖析与「已完成」大列表虚拟滚动改造 — Phase 1',
+      taskSteps: [
+        { title: '剖析前后端性能并固化基线数据', status: 'done' },
+        { title: '实现变高虚拟滚动独立模块', status: 'done' },
+        { title: '优化 cardExpand 缓存与防回流', status: 'in_progress' },
+        { title: '接入主面板与样式隔离', status: 'pending' },
+        { title: '补齐单测与运行压测对比', status: 'pending' },
+        { title: '通过五项门禁并提交隔离分支', status: 'pending' }
+      ]
+    })
+
+    const expanded = new Set<string>()
+    // 折叠态：步骤胶囊为可点击按钮（data-action="toggle-subtask-detail"），不渲染详情面板
+    const collapsedHtml = renderSubtaskTreeDrawer('chat:p1', [sub], {
+      currentId: null,
+      compact: false,
+      locale: 'zh',
+      expandedDetailIds: expanded,
+      isBusy: () => false,
+      resolveQuoteState: () => 'idle',
+      isCurrentConversation: () => false
+    })
+    assert.ok(collapsedHtml.includes('data-action="toggle-subtask-detail"'))
+    assert.ok(collapsedHtml.includes('aria-expanded="false"'))
+    assert.ok(collapsedHtml.includes('>2/6</span>'))
+    assert.equal(collapsedHtml.includes('class="subtask-detail-panel"'), false)
+
+    // 切换展开态：展示 6 条步骤清单（含状态图标）与完整任务正文
+    assert.equal(toggleSubtaskDetailExpanded(sub.id, expanded), true)
+    const expandedHtml = renderSubtaskTreeDrawer('chat:p1', [sub], {
+      currentId: null,
+      compact: false,
+      locale: 'zh',
+      expandedDetailIds: expanded,
+      isBusy: () => false,
+      resolveQuoteState: () => 'idle',
+      isCurrentConversation: () => false
+    })
+    assert.equal(RAW_KEY_PATTERN.test(expandedHtml), false)
+    assert.ok(expandedHtml.includes('aria-expanded="true"'))
+    assert.ok(expandedHtml.includes('class="subtask-detail-panel"'))
+    assert.ok(expandedHtml.includes('剖析前后端性能并固化基线数据'))
+    assert.ok(expandedHtml.includes('优化 cardExpand 缓存与防回流'))
+    assert.ok(expandedHtml.includes('通过五项门禁并提交隔离分支'))
+    assert.ok(expandedHtml.includes('Board Pro 全插件性能深度剖析与「已完成」大列表虚拟滚动改造'))
+
+    // 再次点击收起
+    assert.equal(toggleSubtaskDetailExpanded(sub.id, expanded), false)
+    assert.equal(expanded.has(sub.id), false)
+
+    // panel.ts 必须处理 toggle-subtask-detail 并阻止冒泡
+    const uiDir = path.dirname(fileURLToPath(import.meta.url))
+    const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
+    const idx = panelSrc.indexOf("action === 'toggle-subtask-detail'")
+    assert.ok(idx >= 0)
+    assert.ok(panelSrc.slice(idx, idx + 160).includes('ev.stopPropagation()'))
   })
 })

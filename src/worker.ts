@@ -408,13 +408,24 @@ export default function activate(orca: OrcaWorkerApi): void {
   const ACTIVE_TAB_PROBE_MIN_INTERVAL_MS = 700
   const ACTIVE_TAB_PROBE_IDLE_POLL_INTERVAL_MS = 20_000
   const PROBE_FOCUS_STICKY_MS = 15_000
+  const OPEN_FOCUS_SETTLE_GRACE_MS = 2500
+  const NULL_PROBE_CLEAR_THRESHOLD = 2
   let openFocusSeq = 0
+  let activeOpenFocusSeq: number | null = null
+  let consecutiveNullProbeCount = 0
   let pendingOpenFocus: {
     sessionId: string
     worktreeId: string
     workspace: string
     fromWorkspaceId: string | null
     fromWorkspace: string | null
+    expiresAt: number
+  } | null = null
+  let settledOpenFocusGrace: {
+    sessionId: string
+    worktreeId: string | null
+    workspace: string | null
+    isBotChat: boolean
     expiresAt: number
   } | null = null
   const PENDING_OPEN_FOCUS_WINDOW_MS = 3000
@@ -1053,6 +1064,35 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  function recordSettledOpenFocus(
+    sessionId: string | null,
+    worktreeId: string | null,
+    workspace: string | null,
+    isBotChat: boolean
+  ): void {
+    consecutiveNullProbeCount = 0
+    if (!sessionId) {
+      settledOpenFocusGrace = null
+      return
+    }
+    const now = Date.now()
+    settledOpenFocusGrace = {
+      sessionId,
+      worktreeId,
+      workspace,
+      isBotChat,
+      expiresAt: now + OPEN_FOCUS_SETTLE_GRACE_MS
+    }
+    if (isBotChat) {
+      lastProbeMatchedSession = {
+        id: sessionId,
+        worktreeId,
+        workspace,
+        at: now
+      }
+    }
+  }
+
   function reconcileFocusedSession(
     nextWorkspace: string | null,
     nextWorkspaceId: string | null,
@@ -1060,6 +1100,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     source: 'poll' | 'event' = 'poll'
   ): void {
     const now = Date.now()
+    if (settledOpenFocusGrace && now >= settledOpenFocusGrace.expiresAt) {
+      settledOpenFocusGrace = null
+    }
     if (pendingOpenFocus) {
       if (now >= pendingOpenFocus.expiresAt) {
         pendingOpenFocus = null
@@ -1076,11 +1119,19 @@ export default function activate(orca: OrcaWorkerApi): void {
             terminals
           )
           focusedSessionId = pendingOpenFocus.sessionId
-          pendingOpenFocus = null
+          // Keep pendingOpenFocus alive while `card.open` is still focusing the native chat tab so
+          // a `workspace.changed` AX probe cannot race ahead and read the old/blank tab before click completes.
+          if (activeOpenFocusSeq === null) {
+            pendingOpenFocus = null
+          }
           return
         }
         if (source === 'poll') {
           // Ignore lagging poll focus while an explicit `card.open` switch is still converging.
+          return
+        }
+        if (!nextWorkspaceId && !nextWorkspace && activeOpenFocusSeq !== null) {
+          // Bot view open emits an asynchronous null workspace context before `focusBotChat` settles.
           return
         }
         const isStaleOriginWorkspace =
@@ -1113,17 +1164,47 @@ export default function activate(orca: OrcaWorkerApi): void {
         : []
 
     if (source === 'event') {
+      if (
+        !nextWorkspaceId &&
+        !nextWorkspace &&
+        settledOpenFocusGrace &&
+        settledOpenFocusGrace.isBotChat &&
+        now < settledOpenFocusGrace.expiresAt &&
+        focusedSessionId === settledOpenFocusGrace.sessionId &&
+        liveSessions.some((s) => s.id === settledOpenFocusGrace!.sessionId)
+      ) {
+        // Expected asynchronous `workspace.changed({ context: null })` emitted right after `focusBotChat`
+        // switches to a Bot view (Orca reports null workspace context on Bot pages). Keep focus steady.
+        return
+      }
       lastProbeMatchedSession = null
+      if (
+        settledOpenFocusGrace &&
+        ((!nextWorkspaceId && !nextWorkspace) ||
+          !sessionMatchesWorkspace(
+            {
+              worktreeId: settledOpenFocusGrace.worktreeId || '',
+              workspace: settledOpenFocusGrace.workspace || ''
+            },
+            nextWorkspaceId,
+            nextWorkspace
+          ) ||
+          addedTerminalIds.length > 0)
+      ) {
+        settledOpenFocusGrace = null
+      }
+      if (!sameWorkspace || addedTerminalIds.length > 0) {
+        consecutiveNullProbeCount = 0
+      }
     } else if (
       !nextWorkspaceId &&
       !nextWorkspace &&
-      cli.probeActiveChatTab &&
       lastProbeMatchedSession &&
       now - lastProbeMatchedSession.at < PROBE_FOCUS_STICKY_MS &&
       liveSessions.some((s) => s.id === lastProbeMatchedSession!.id)
     ) {
-      // On Bot chat views where Orca's `workspace.readContext` returns null, keep the live AX-verified
-      // focus stable across routine polls instead of flickering; the next probe will clear it if left.
+      // On Bot chat views where Orca's `workspace.readContext` returns null, keep the verified
+      // Bot focus stable across routine polls instead of flickering; the next probe will clear it if left.
       return
     }
 
@@ -1158,6 +1239,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   }): Promise<string | null> {
     if (disposed || !cli.probeActiveChatTab) return focusedSessionId
     if (quoteInFlightCount > 0) return focusedSessionId
+    if (activeOpenFocusSeq !== null) return focusedSessionId
     const now = Date.now()
     if (pendingOpenFocus && now < pendingOpenFocus.expiresAt) return focusedSessionId
     if (activeTabProbeInFlight) return activeTabProbeInFlight
@@ -1176,7 +1258,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       try {
         const probeRes = await cli.probeActiveChatTab!()
         if (disposed || quoteInFlightCount > 0) return focusedSessionId
-        if (pendingOpenFocus && Date.now() < pendingOpenFocus.expiresAt) return focusedSessionId
+        if (activeOpenFocusSeq !== null) return focusedSessionId
+        const finishNow = Date.now()
+        if (pendingOpenFocus && finishNow < pendingOpenFocus.expiresAt) return focusedSessionId
         // Discard stale probe if the user already switched workspaces while AX query ran.
         if (focusedWorkspaceKey !== probeWsKey) return focusedSessionId
         if (probeRes.kind === 'unknown') return focusedSessionId
@@ -1191,24 +1275,66 @@ export default function activate(orca: OrcaWorkerApi): void {
           ? liveSessions.find((s) => s.id === nextSessionId) ?? null
           : null
 
+        if (!matchedSession) {
+          // Guard against transient empty/mid-transition AX snapshots clearing the active `● 当前` badge.
+          if (
+            settledOpenFocusGrace &&
+            finishNow < settledOpenFocusGrace.expiresAt &&
+            focusedSessionId === settledOpenFocusGrace.sessionId
+          ) {
+            return focusedSessionId
+          }
+          // When the native pane still displays a live chat (`chat_content`, NOT blank/non_chat) and
+          // our currently focused session is actively working with a short reply/prompt (e.g. "A" / "好的"),
+          // do not blink `● 当前` off just because the new turn has too few fingerprint characters yet.
+          if (probeRes.kind === 'chat_content' && focusedSessionId !== null) {
+            const curFocused = liveSessions.find((s) => s.id === focusedSessionId)
+            if (curFocused && curFocused.rawState === 'working') {
+              const promptLen = (curFocused.prompt || '').replace(/\[(?:Image|Attachment|File)(?:\s*#?\d+)?\]/gi, '').trim().length
+              if (promptLen < 12 || (curFocused.lastAssistantMessage || '').trim().length < 16) {
+                return focusedSessionId
+              }
+            }
+          }
+          if (focusedSessionId !== null) {
+            consecutiveNullProbeCount += 1
+            if (consecutiveNullProbeCount < NULL_PROBE_CLEAR_THRESHOLD) {
+              return focusedSessionId
+            }
+          }
+          consecutiveNullProbeCount = 0
+          const changed = focusedSessionId !== null
+          focusedSessionId = null
+          lastProbeMatchedSession = null
+          if (changed && opts?.push !== false && refreshedAt > 0) {
+            await pushTransientSnapshot()
+          }
+          return focusedSessionId
+        }
+
+        consecutiveNullProbeCount = 0
+        if (
+          !opts?.force &&
+          settledOpenFocusGrace &&
+          finishNow < settledOpenFocusGrace.expiresAt &&
+          focusedSessionId === settledOpenFocusGrace.sessionId &&
+          matchedSession.id !== settledOpenFocusGrace.sessionId
+        ) {
+          // Do not snap focus back to the previous tab if a routine probe raced with Orca's tab animation.
+          return focusedSessionId
+        }
+
         let changed = nextSessionId !== focusedSessionId
         focusedSessionId = nextSessionId
-        if (matchedSession) {
-          lastProbeMatchedSession = {
-            id: matchedSession.id,
-            worktreeId: matchedSession.worktreeId || null,
-            workspace: matchedSession.workspace || null,
-            at: Date.now()
-          }
-        } else {
-          lastProbeMatchedSession = null
+        lastProbeMatchedSession = {
+          id: matchedSession.id,
+          worktreeId: matchedSession.worktreeId || null,
+          workspace: matchedSession.workspace || null,
+          at: finishNow
         }
         // Align focused workspace when host `workspace.readContext` is null/stale on a Bot chat view,
         // so `resolveCurrentCardId` / `isCardCurrentConversation` never reject the exact matched card.
-        if (
-          matchedSession &&
-          !sessionMatchesWorkspace(matchedSession, focusedWorkspaceId, focusedWorkspace)
-        ) {
+        if (!sessionMatchesWorkspace(matchedSession, focusedWorkspaceId, focusedWorkspace)) {
           setExplicitFocusWorkspace(matchedSession.worktreeId || null, matchedSession.workspace || null)
           changed = true
         }
@@ -2463,6 +2589,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     pendingOpenFocus = null
     focusedSessionId = session.id
     setExplicitFocusWorkspace(session.worktreeId, session.workspace)
+    recordSettledOpenFocus(
+      session.id,
+      session.worktreeId || null,
+      session.workspace || null,
+      isRealBotSession(session)
+    )
     activeArrivalReviewMap.delete(session.id)
     activeArrivalWorkingMap.delete(session.id)
     const snapshot = await buildSnapshot(cachedStore)
@@ -2548,252 +2680,275 @@ export default function activate(orca: OrcaWorkerApi): void {
   // Keep `card.open` lock-free so slow UI focus never blocks user mutations.
   orca.panels.handle('card.open', async ({ id }, context): Promise<ActionResult> => {
     const reqSeq = ++openFocusSeq
+    activeOpenFocusSeq = reqSeq
     cancelPendingSidebarRestore()
-    if (refreshedAt === 0 && liveSessions.length === 0 && liveNeedsYouItems.length === 0) {
-      await refreshInternal({ track: 'slow', push: false })
-    }
-    const needsYouItem = liveNeedsYouItems.find((item) => item.id === id)
-    if (needsYouItem) {
-      const targetChatId = needsYouItem.chatId || ''
-      const matchedSession = targetChatId
-        ? liveSessions.find((s) => bareSessionId(s.id) === bareSessionId(targetChatId))
-        : liveSessions.find((s) => s.isBotChat && s.botName === needsYouItem.botName && s.isHomeChat) ??
-          liveSessions.find((s) => s.isBotChat && s.botName === needsYouItem.botName)
-      const openChatId = targetChatId || matchedSession?.id || ''
-      if (openChatId) {
-        const focused = await cli.focusBotChat(needsYouItem.botName, openChatId)
-        if (reqSeq !== openFocusSeq) return { ok: true }
-        if (focused.ok) {
-          scheduleRestoreBoardProSidebar(reqSeq, context)
-          pendingOpenFocus = null
-          activeArrivalReviewMap.delete(needsYouItem.id)
-          focusedSessionId = matchedSession?.id ?? openChatId
-          setExplicitFocusWorkspace(matchedSession?.worktreeId ?? `bot:${needsYouItem.botName}`, needsYouItem.botName)
-          const snapshot = await buildSnapshot(cachedStore)
-          latestSnapshot = snapshot
-          const digest = snapshotSemanticDigest(snapshot)
-          if (digest !== lastPublishedDigest) {
-            lastPublishedDigest = digest
-            orca.panels.post('board.changed', snapshot)
+    try {
+      if (refreshedAt === 0 && liveSessions.length === 0 && liveNeedsYouItems.length === 0) {
+        await refreshInternal({ track: 'slow', push: false })
+      }
+      const needsYouItem = liveNeedsYouItems.find((item) => item.id === id)
+      if (needsYouItem) {
+        const targetChatId = needsYouItem.chatId || ''
+        const matchedSession = targetChatId
+          ? liveSessions.find((s) => bareSessionId(s.id) === bareSessionId(targetChatId))
+          : liveSessions.find((s) => s.isBotChat && s.botName === needsYouItem.botName && s.isHomeChat) ??
+            liveSessions.find((s) => s.isBotChat && s.botName === needsYouItem.botName)
+        const openChatId = targetChatId || matchedSession?.id || ''
+        if (openChatId) {
+          pendingOpenFocus = {
+            sessionId: matchedSession?.id ?? openChatId,
+            worktreeId: matchedSession?.worktreeId ?? `bot:${needsYouItem.botName}`,
+            workspace: needsYouItem.botName,
+            fromWorkspaceId: focusedWorkspaceId,
+            fromWorkspace: focusedWorkspace,
+            expiresAt: Date.now() + PENDING_OPEN_FOCUS_WINDOW_MS
           }
+          const focused = await cli.focusBotChat(needsYouItem.botName, openChatId)
+          if (reqSeq !== openFocusSeq) return { ok: true }
+          if (focused.ok) {
+            scheduleRestoreBoardProSidebar(reqSeq, context)
+            pendingOpenFocus = null
+            activeArrivalReviewMap.delete(needsYouItem.id)
+            const nextId = matchedSession?.id ?? openChatId
+            const nextWt = matchedSession?.worktreeId ?? `bot:${needsYouItem.botName}`
+            focusedSessionId = nextId
+            setExplicitFocusWorkspace(nextWt, needsYouItem.botName)
+            recordSettledOpenFocus(nextId, nextWt, needsYouItem.botName, true)
+            const snapshot = await buildSnapshot(cachedStore)
+            latestSnapshot = snapshot
+            const digest = snapshotSemanticDigest(snapshot)
+            if (digest !== lastPublishedDigest) {
+              lastPublishedDigest = digest
+              orca.panels.post('board.changed', snapshot)
+            }
+            return { ok: true, snapshot }
+          }
+          orca.log(`focusBotChat for item #${needsYouItem.number} failed: ${focused.error || 'failed'}`)
+        }
+        try {
+          const listed = await orca.host.call('workspace.list')
+          const target = listed.workspaces.find((w) => w.name === needsYouItem.botName)
+          if (target) {
+            await orca.host.call('workspace.open', { workspaceId: target.id })
+            if (reqSeq !== openFocusSeq) return { ok: true }
+            scheduleRestoreBoardProSidebar(reqSeq, context)
+            pendingOpenFocus = null
+            activeArrivalReviewMap.delete(needsYouItem.id)
+            const nextId = matchedSession?.id ?? null
+            focusedSessionId = nextId
+            setExplicitFocusWorkspace(target.id, needsYouItem.botName)
+            recordSettledOpenFocus(nextId, target.id, needsYouItem.botName, true)
+            const snapshot = await buildSnapshot(cachedStore)
+            latestSnapshot = snapshot
+            return {
+              ok: true,
+              snapshot
+            }
+          }
+        } catch (err) {
+          orca.log(`workspace.open for item #${needsYouItem.number} failed: ${(err as Error).message}`)
+        }
+        if (reqSeq === openFocusSeq) {
+          pendingOpenFocus = null
+        }
+        return { ok: false, message: t('worker.err.openBotFailed', { bot: needsYouItem.botName }) }
+      }
+
+      let session = liveSessions.find((s) => s.id === id)
+      let turnSnap: CompletedTurnSnapshot | undefined
+      if (!session) {
+        await ensureStoreLoaded()
+        turnSnap = cachedStore.turnSnapshots?.[id]
+        if (turnSnap) {
+          session =
+            liveSessions.find((s) => bareSessionId(s.id) === bareSessionId(turnSnap!.sessionId)) ?? {
+              id: turnSnap.sessionId,
+              kind: 'chat',
+              agent: turnSnap.agent,
+              rawState: 'done',
+              worktreeId: turnSnap.worktreeId,
+              workspace: turnSnap.workspace,
+              repo: turnSnap.repo,
+              paneKey: '',
+              title: turnSnap.title,
+              lastAssistantMessage: turnSnap.replyPreview,
+              updatedAt: turnSnap.completedAt,
+              ...(turnSnap.isBotChat ? { isBotChat: true } : {}),
+              ...(turnSnap.botName ? { botName: turnSnap.botName } : {})
+            }
+        }
+      }
+      if (!session) return { ok: false, message: t('worker.err.chatMissing') }
+
+      pendingOpenFocus = {
+        sessionId: session.id,
+        worktreeId: session.worktreeId,
+        workspace: session.workspace,
+        fromWorkspaceId: focusedWorkspaceId,
+        fromWorkspace: focusedWorkspace,
+        expiresAt: Date.now() + PENDING_OPEN_FOCUS_WINDOW_MS
+      }
+
+      const buildTurnLocateOutcome = async (
+        openedSession: LiveSession,
+        chatTabFocused: boolean
+      ): Promise<ActionResult> => {
+        if (reqSeq !== openFocusSeq) return { ok: true }
+        const snapshot = await markOpenedFocus(openedSession, reqSeq)
+        if (!turnSnap) {
           return { ok: true, snapshot }
         }
-        orca.log(`focusBotChat for item #${needsYouItem.number} failed: ${focused.error || 'failed'}`)
+
+        let transcript: TranscriptMessage[] | undefined
+        if (cli.readSessionTranscript) {
+          try {
+            transcript = await Promise.race<TranscriptMessage[] | undefined>([
+              cli.readSessionTranscript(turnSnap.sessionId),
+              new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 3500))
+            ])
+          } catch (err) {
+            orca.log(`readSessionTranscript for turn locate failed: ${(err as Error).message}`)
+          }
+        }
+
+        const snippet = pickTurnSearchSnippet({
+          promptPreview: turnSnap.promptPreview,
+          replyPreview: turnSnap.replyPreview,
+          title: turnSnap.title,
+          turnFingerprint: turnSnap.turnFingerprint,
+          transcript
+        })
+        const query = snippet?.query || ''
+
+        const makeFallback = (reason: string): TurnLocateFallback => ({
+          message: formatTurnLocateFallback(turnSnap!.completedAt, query),
+          ...(query ? { copyText: query } : {}),
+          reason
+        })
+
+        if (!chatTabFocused) {
+          return { ok: true, snapshot, locateFallback: makeFallback('chat_not_focused') }
+        }
+        if (!query) {
+          return { ok: true, snapshot, locateFallback: makeFallback('empty_query') }
+        }
+        if (!cli.locateTurnInActiveChat) {
+          return { ok: true, snapshot, locateFallback: makeFallback('locator_unavailable') }
+        }
+
+        try {
+          const loc = await cli.locateTurnInActiveChat({
+            query,
+            chatHint: turnSnap.title
+          })
+          if (loc.ok && loc.matched) {
+            return { ok: true, snapshot }
+          }
+          orca.log(
+            `locateTurnInActiveChat degraded (${turnSnap.id}, reason=${loc.reason || 'unknown'}): ${loc.detail || loc.matchText || ''}`
+          )
+          return { ok: true, snapshot, locateFallback: makeFallback(loc.reason || 'no_results') }
+        } catch (err) {
+          orca.log(`locateTurnInActiveChat threw (${turnSnap.id}): ${(err as Error).message}`)
+          return { ok: true, snapshot, locateFallback: makeFallback('locator_error') }
+        }
       }
+
+      // Only real Bot Home chats go through `focusBotChat` (NEVER non-BotHome child worktrees!).
+      const isRealBotChat = isRealBotSession(session)
+      if (isRealBotChat && session.botName) {
+        const botFocused = await cli.focusBotChat(session.botName, session.id)
+        if (reqSeq !== openFocusSeq) return { ok: true }
+        if (botFocused.ok) {
+          scheduleRestoreBoardProSidebar(reqSeq, context)
+          return buildTurnLocateOutcome(session, true)
+        }
+        orca.log(`focusBotChat fallback (${session.botName}/${session.id}): ${botFocused.error || 'failed'}`)
+      }
+      if (session.kind === 'terminal') {
+        const focused = await cli.focusSession(session)
+        if (reqSeq !== openFocusSeq) return { ok: true }
+        if (focused.ok) {
+          if (turnSnap) {
+            return buildTurnLocateOutcome(session, false)
+          }
+          const snapshot = await markOpenedFocus(session, reqSeq)
+          return { ok: true, snapshot }
+        }
+      }
+      let openedWorkspace = false
       try {
         const listed = await orca.host.call('workspace.list')
-        const target = listed.workspaces.find((w) => w.name === needsYouItem.botName)
+        if (reqSeq !== openFocusSeq) return { ok: true }
+        const target =
+          listed.workspaces.find((w) => w.id === session.worktreeId || w.id === `folder:${session.worktreeId}`) ??
+          listed.workspaces.find(
+            (w) => w.name === session.workspace && Boolean(session.repo) && w.project === session.repo
+          ) ??
+          listed.workspaces.find((w) => w.name === session.workspace)
         if (target) {
           await orca.host.call('workspace.open', { workspaceId: target.id })
           if (reqSeq !== openFocusSeq) return { ok: true }
-          scheduleRestoreBoardProSidebar(reqSeq, context)
-          pendingOpenFocus = null
-          activeArrivalReviewMap.delete(needsYouItem.id)
-          focusedSessionId = matchedSession?.id ?? null
-          setExplicitFocusWorkspace(target.id, needsYouItem.botName)
-          const snapshot = await buildSnapshot(cachedStore)
-          latestSnapshot = snapshot
-          return {
-            ok: true,
-            snapshot
+          openedWorkspace = true
+          if (isRealBotChat) {
+            scheduleRestoreBoardProSidebar(reqSeq, context)
           }
         }
       } catch (err) {
-        orca.log(`workspace.open for item #${needsYouItem.number} failed: ${(err as Error).message}`)
-      }
-      return { ok: false, message: t('worker.err.openBotFailed', { bot: needsYouItem.botName }) }
-    }
-
-    let session = liveSessions.find((s) => s.id === id)
-    let turnSnap: CompletedTurnSnapshot | undefined
-    if (!session) {
-      await ensureStoreLoaded()
-      turnSnap = cachedStore.turnSnapshots?.[id]
-      if (turnSnap) {
-        session =
-          liveSessions.find((s) => bareSessionId(s.id) === bareSessionId(turnSnap!.sessionId)) ?? {
-            id: turnSnap.sessionId,
-            kind: 'chat',
-            agent: turnSnap.agent,
-            rawState: 'done',
-            worktreeId: turnSnap.worktreeId,
-            workspace: turnSnap.workspace,
-            repo: turnSnap.repo,
-            paneKey: '',
-            title: turnSnap.title,
-            lastAssistantMessage: turnSnap.replyPreview,
-            updatedAt: turnSnap.completedAt,
-            ...(turnSnap.isBotChat ? { isBotChat: true } : {}),
-            ...(turnSnap.botName ? { botName: turnSnap.botName } : {})
-          }
-      }
-    }
-    if (!session) return { ok: false, message: t('worker.err.chatMissing') }
-
-    pendingOpenFocus = {
-      sessionId: session.id,
-      worktreeId: session.worktreeId,
-      workspace: session.workspace,
-      fromWorkspaceId: focusedWorkspaceId,
-      fromWorkspace: focusedWorkspace,
-      expiresAt: Date.now() + PENDING_OPEN_FOCUS_WINDOW_MS
-    }
-
-    const buildTurnLocateOutcome = async (
-      openedSession: LiveSession,
-      chatTabFocused: boolean
-    ): Promise<ActionResult> => {
-      if (reqSeq !== openFocusSeq) return { ok: true }
-      const snapshot = await markOpenedFocus(openedSession, reqSeq)
-      if (!turnSnap) {
-        return { ok: true, snapshot }
+        orca.log(`workspace.open failed: ${(err as Error).message}`)
       }
 
-      let transcript: TranscriptMessage[] | undefined
-      if (cli.readSessionTranscript) {
-        try {
-          transcript = await Promise.race<TranscriptMessage[] | undefined>([
-            cli.readSessionTranscript(turnSnap.sessionId),
-            new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 3500))
-          ])
-        } catch (err) {
-          orca.log(`readSessionTranscript for turn locate failed: ${(err as Error).message}`)
-        }
-      }
-
-      const snippet = pickTurnSearchSnippet({
-        promptPreview: turnSnap.promptPreview,
-        replyPreview: turnSnap.replyPreview,
-        title: turnSnap.title,
-        turnFingerprint: turnSnap.turnFingerprint,
-        transcript
-      })
-      const query = snippet?.query || ''
-
-      const makeFallback = (reason: string): TurnLocateFallback => ({
-        message: formatTurnLocateFallback(turnSnap!.completedAt, query),
-        ...(query ? { copyText: query } : {}),
-        reason
-      })
-
-      if (!chatTabFocused) {
-        return { ok: true, snapshot, locateFallback: makeFallback('chat_not_focused') }
-      }
-      if (!query) {
-        return { ok: true, snapshot, locateFallback: makeFallback('empty_query') }
-      }
-      if (!cli.locateTurnInActiveChat) {
-        return { ok: true, snapshot, locateFallback: makeFallback('locator_unavailable') }
-      }
-
-      try {
-        const loc = await cli.locateTurnInActiveChat({
-          query,
-          chatHint: turnSnap.title
-        })
-        if (loc.ok && loc.matched) {
-          return { ok: true, snapshot }
-        }
-        orca.log(
-          `locateTurnInActiveChat degraded (${turnSnap.id}, reason=${loc.reason || 'unknown'}): ${loc.detail || loc.matchText || ''}`
+      if (session.kind === 'chat') {
+        const candidateTitles = [session.activityTitle, session.title].filter(
+          (t, i, arr): t is string => Boolean(t && t.trim()) && arr.indexOf(t) === i
         )
-        return { ok: true, snapshot, locateFallback: makeFallback(loc.reason || 'no_results') }
-      } catch (err) {
-        orca.log(`locateTurnInActiveChat threw (${turnSnap.id}): ${(err as Error).message}`)
-        return { ok: true, snapshot, locateFallback: makeFallback('locator_error') }
+        for (let i = 0; i < candidateTitles.length; i += 1) {
+          if (reqSeq !== openFocusSeq) return { ok: true }
+          const candidate = candidateTitles[i]
+          const tabFocus = await cli.focusNativeChatTab(
+            candidate,
+            openedWorkspace && i === 0 ? { initialDelayMs: 180 } : undefined
+          )
+          if (reqSeq !== openFocusSeq) return { ok: true }
+          if (tabFocus.ok) {
+            return buildTurnLocateOutcome(session, true)
+          }
+          orca.log(`focusNativeChatTab fallback (${candidate}): ${tabFocus.error || 'not found'}`)
+        }
       }
-    }
 
-    // Only real Bot Home chats go through `focusBotChat` (NEVER non-BotHome child worktrees!).
-    const isRealBotChat = isRealBotSession(session)
-    if (isRealBotChat && session.botName) {
-      const botFocused = await cli.focusBotChat(session.botName, session.id)
-      if (reqSeq !== openFocusSeq) return { ok: true }
-      if (botFocused.ok) {
-        scheduleRestoreBoardProSidebar(reqSeq, context)
-        return buildTurnLocateOutcome(session, true)
+      if (openedWorkspace) {
+        if (reqSeq !== openFocusSeq) return { ok: true }
+        if (turnSnap) {
+          return buildTurnLocateOutcome(session, false)
+        }
+        const snapshot = await markOpenedFocus(session, reqSeq)
+        return {
+          ok: true,
+          snapshot
+        }
       }
-      orca.log(`focusBotChat fallback (${session.botName}/${session.id}): ${botFocused.error || 'failed'}`)
-    }
-    if (session.kind === 'terminal') {
-      const focused = await cli.focusSession(session)
+      const fallback = await cli.focusSession(session)
       if (reqSeq !== openFocusSeq) return { ok: true }
-      if (focused.ok) {
+      if (fallback.ok) {
+        if (isRealBotChat) {
+          scheduleRestoreBoardProSidebar(reqSeq, context)
+        }
         if (turnSnap) {
           return buildTurnLocateOutcome(session, false)
         }
         const snapshot = await markOpenedFocus(session, reqSeq)
         return { ok: true, snapshot }
       }
-    }
-    let openedWorkspace = false
-    try {
-      const listed = await orca.host.call('workspace.list')
-      if (reqSeq !== openFocusSeq) return { ok: true }
-      const target =
-        listed.workspaces.find((w) => w.id === session.worktreeId || w.id === `folder:${session.worktreeId}`) ??
-        listed.workspaces.find(
-          (w) => w.name === session.workspace && Boolean(session.repo) && w.project === session.repo
-        ) ??
-        listed.workspaces.find((w) => w.name === session.workspace)
-      if (target) {
-        await orca.host.call('workspace.open', { workspaceId: target.id })
-        if (reqSeq !== openFocusSeq) return { ok: true }
-        openedWorkspace = true
-        if (isRealBotChat) {
-          scheduleRestoreBoardProSidebar(reqSeq, context)
-        }
+      if (reqSeq === openFocusSeq) {
+        pendingOpenFocus = null
       }
-    } catch (err) {
-      orca.log(`workspace.open failed: ${(err as Error).message}`)
-    }
-
-    if (session.kind === 'chat') {
-      const candidateTitles = [session.activityTitle, session.title].filter(
-        (t, i, arr): t is string => Boolean(t && t.trim()) && arr.indexOf(t) === i
-      )
-      for (let i = 0; i < candidateTitles.length; i += 1) {
-        if (reqSeq !== openFocusSeq) return { ok: true }
-        const candidate = candidateTitles[i]
-        const tabFocus = await cli.focusNativeChatTab(
-          candidate,
-          openedWorkspace && i === 0 ? { initialDelayMs: 180 } : undefined
-        )
-        if (reqSeq !== openFocusSeq) return { ok: true }
-        if (tabFocus.ok) {
-          return buildTurnLocateOutcome(session, true)
-        }
-        orca.log(`focusNativeChatTab fallback (${candidate}): ${tabFocus.error || 'not found'}`)
+      return fallback
+    } finally {
+      if (activeOpenFocusSeq === reqSeq) {
+        activeOpenFocusSeq = null
       }
     }
-
-    if (openedWorkspace) {
-      if (reqSeq !== openFocusSeq) return { ok: true }
-      if (turnSnap) {
-        return buildTurnLocateOutcome(session, false)
-      }
-      const snapshot = await markOpenedFocus(session, reqSeq)
-      return {
-        ok: true,
-        snapshot
-      }
-    }
-    const fallback = await cli.focusSession(session)
-    if (reqSeq !== openFocusSeq) return { ok: true }
-    if (fallback.ok) {
-      if (isRealBotChat) {
-        scheduleRestoreBoardProSidebar(reqSeq, context)
-      }
-      if (turnSnap) {
-        return buildTurnLocateOutcome(session, false)
-      }
-      const snapshot = await markOpenedFocus(session, reqSeq)
-      return { ok: true, snapshot }
-    }
-    if (reqSeq === openFocusSeq) {
-      pendingOpenFocus = null
-    }
-    return fallback
   })
 
   orca.panels.handle('card.reply', async ({ id, text }): Promise<ActionResult> => {

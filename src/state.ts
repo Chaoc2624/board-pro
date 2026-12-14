@@ -2915,8 +2915,12 @@ export function buildCards(
     wsMap.set(item.botName, ws)
   }
 
+  const seenSessionBareIds = new Set<string>()
   for (const s of sessions) {
     if (isWorkspaceHidden(s.workspace, hiddenWorkspaces)) continue
+    const sessionBare = bareId(s.id)
+    if (sessionBare && seenSessionBareIds.has(sessionBare)) continue
+    if (sessionBare) seenSessionBareIds.add(sessionBare)
     const rec = store.records[s.id]
     const activeChildCount = s.activeChildCount ?? 0
     const bucket: ReviewBucket = rec

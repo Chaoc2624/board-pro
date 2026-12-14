@@ -3,7 +3,9 @@ import type { LiveSession, NeedsYouItem } from './protocol'
 import {
   INTERRUPTION_RECENCY_WINDOW_MS,
   OPEN_DISPATCH_INTERRUPTION_WINDOW_MS,
+  applyTaskStepsLookupToCache,
   applyWorktreeHierarchy,
+  type TaskStepsCacheEntry,
   detectSessionInterruption,
   extractSessionIdFromPaneKey,
   extractStructuredFromAskText,
@@ -3846,5 +3848,93 @@ describe('review state machine', () => {
         `bucket "${bucket}" order must remain stable under updatedAt jitter`
       )
     }
+  })
+
+  test('buildCards strictly deduplicates duplicate session bare IDs and applyTaskStepsLookupToCache preserves steps on SQLite failure', () => {
+    const t0 = 1_797_100_000_000
+    const dupA = session({
+      id: 'orca_session_id:dup-growth-1',
+      workspace: '增长老师',
+      isBotChat: true,
+      botName: '增长老师',
+      title: '网站增长周任务执行效果与长尾词扩展',
+      updatedAt: t0,
+      taskSteps: [
+        { title: '步骤 1', status: 'done' },
+        { title: '步骤 2', status: 'done' }
+      ]
+    })
+    const dupB = session({
+      id: 'dup-growth-1',
+      workspace: '增长老师',
+      isBotChat: true,
+      botName: '增长老师',
+      title: '网站增长周任务执行效果与长尾词扩展',
+      updatedAt: t0
+    })
+    const other = session({
+      id: 'feat-other-2',
+      workspace: 'feat-perf',
+      title: '性能优化任务',
+      updatedAt: t0 - 1000
+    })
+
+    const built = buildCards(emptyStore(), [dupA, dupB, other], [])
+    const reviewCards = built.cards.filter((c) => c.bucket === 'review')
+    assert.equal(reviewCards.length, 2, 'duplicate bare session IDs must never emit 2 cards')
+    assert.equal(built.counts.review, 2)
+    assert.equal(reviewCards[0].id, 'orca_session_id:dup-growth-1')
+    assert.equal(reviewCards[0].taskSteps?.length, 2)
+
+    // Verify taskStepsCache preservation on transient SQLite query failure/timeout
+    const cache = new Map<string, TaskStepsCacheEntry>()
+    const updatedAtByBare = new Map([['dup-growth-1', t0]])
+    const rawStateByBare = new Map([['dup-growth-1', 'done' as const]])
+    const validEntry = {
+      steps: [
+        { title: '1', status: 'done' as const },
+        { title: '2', status: 'done' as const },
+        { title: '3', status: 'done' as const },
+        { title: '4', status: 'done' as const }
+      ]
+    }
+
+    assert.equal(
+      applyTaskStepsLookupToCache(
+        cache,
+        ['orca_session_id:dup-growth-1'],
+        { ok: true, entries: new Map([['dup-growth-1', validEntry]]) },
+        updatedAtByBare,
+        rawStateByBare
+      ),
+      true
+    )
+    assert.equal(cache.get('dup-growth-1')?.entry?.steps.length, 4)
+
+    // Transient SQLite lock / timeout (`ok: false`) MUST NOT wipe cached 4/4 steps to null
+    assert.equal(
+      applyTaskStepsLookupToCache(
+        cache,
+        ['orca_session_id:dup-growth-1'],
+        { ok: false, entries: new Map() },
+        updatedAtByBare,
+        rawStateByBare
+      ),
+      false
+    )
+    assert.equal(cache.get('dup-growth-1')?.entry?.steps.length, 4)
+
+    // Genuine successful query returning no steps (`ok: true`, empty map) clears cache cleanly
+    assert.equal(
+      applyTaskStepsLookupToCache(
+        cache,
+        ['orca_session_id:dup-growth-1'],
+        { ok: true, entries: new Map() },
+        updatedAtByBare,
+        rawStateByBare
+      ),
+      true
+    )
+    assert.equal(cache.get('dup-growth-1')?.entry, null)
   })
 })

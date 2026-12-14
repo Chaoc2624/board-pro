@@ -680,10 +680,41 @@ html.dark .tab-btn.is-unread-review.is-unread-danger:not(.active)::before {
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
+  overflow-anchor: none;
   padding: 8px 10px 56px;
   display: flex;
   flex-direction: column;
   gap: 8px;
+  position: relative;
+}
+
+.new-above-pill {
+  position: sticky;
+  top: 2px;
+  align-self: center;
+  z-index: 12;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 10px;
+  margin-bottom: -4px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-border);
+  background: var(--surface);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.16);
+  transition: background 120ms var(--ease), transform 100ms var(--ease);
+}
+.new-above-pill:hover {
+  background: var(--accent-soft);
+}
+.new-above-pill:active {
+  transform: scale(0.97);
 }
 
 .scroll-pane::-webkit-scrollbar { width: 6px; height: 6px; }
@@ -1087,9 +1118,16 @@ html.dark .card.is-running-beam[data-duration-tier='critical'] {
 .subtask-tree-row {
   position: relative;
   display: flex;
-  align-items: center;
+  flex-direction: column;
+  align-items: stretch;
   gap: 4px;
   padding-left: 16px;
+  min-width: 0;
+}
+.subtask-tree-top {
+  display: flex;
+  align-items: center;
+  gap: 4px;
   min-width: 0;
 }
 /* Vertical & horizontal tree guide lines */
@@ -1203,6 +1241,75 @@ html.dark .subtask-tree-row[data-duration-tier='critical'] .subtask-dot.is-runni
   font-variant-numeric: tabular-nums;
   line-height: 15px;
   color: var(--text-2);
+}
+.subtask-steps-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 17px;
+  padding: 0 4px 0 5px;
+  margin: 0;
+  cursor: pointer;
+  transition: background 120ms var(--ease), border-color 120ms var(--ease), color 120ms var(--ease);
+}
+.subtask-steps-btn:hover,
+.subtask-steps-btn.is-expanded {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+.subtask-steps-btn.is-info-only {
+  font-family: var(--sans);
+  font-size: 10px;
+}
+.subtask-detail-chevron {
+  width: 10px;
+  height: 10px;
+  flex-shrink: 0;
+}
+.subtask-detail-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0 2px 3px 2px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-sub);
+  cursor: default;
+}
+.subtask-detail-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.subtask-detail-steps-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10.5px;
+  color: var(--text-2);
+}
+.subtask-detail-steps-list {
+  margin: 0;
+  padding: 2px 0 0;
+  border-top: 1px dashed var(--border);
+}
+.subtask-detail-prompt {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-2);
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  max-height: 112px;
+  overflow-y: auto;
+  user-select: text;
+}
+.subtask-detail-prompt-prefix {
+  color: var(--text-3);
+  font-weight: 500;
 }
 .subtask-dur {
   flex-shrink: 0;

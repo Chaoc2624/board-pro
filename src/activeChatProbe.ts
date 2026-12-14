@@ -126,6 +126,7 @@ function normalizeReadableText(raw: string | null | undefined): string {
   return (raw || '')
     .replace(/```[^\n\r]*\r?\n?/g, ' ')
     .replace(/~~~[^\n\r]*\r?\n?/g, ' ')
+    .replace(/\[(?:Image|Attachment|File)(?:\s*#?\d+)?\]/gi, ' ')
     .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .replace(/^[ \t]*(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)]\s+)/gm, '')
@@ -295,7 +296,10 @@ export function matchActiveSessionByTab(
           lastPrompt &&
           (lastPrompt === tok.strippedPrompt ||
             lastPrompt.startsWith(prefix28) ||
-            (lastPrompt.length >= 10 && tok.strippedPrompt.startsWith(lastPrompt.slice(0, 28))))
+            (lastPrompt.length >= 10 &&
+              (tok.strippedPrompt.startsWith(lastPrompt.slice(0, 28)) ||
+                tok.strippedPrompt.includes(lastPrompt.slice(0, 24)) ||
+                lastPrompt.includes(prefix28))))
         ) {
           score += 200
         } else if (
@@ -303,7 +307,10 @@ export function matchActiveSessionByTab(
             (p) =>
               p === tok.strippedPrompt ||
               p.startsWith(prefix28) ||
-              (p.length >= 10 && tok.strippedPrompt.startsWith(p.slice(0, 24)))
+              (p.length >= 10 &&
+                (tok.strippedPrompt.startsWith(p.slice(0, 24)) ||
+                  tok.strippedPrompt.includes(p.slice(0, 24)) ||
+                  p.includes(prefix28)))
           )
         ) {
           score += 150

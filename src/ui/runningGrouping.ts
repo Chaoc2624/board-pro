@@ -4,6 +4,7 @@ import { getLocale, localizeSentinelText, t, type Locale } from '../i18n/index'
 import type { CardQuoteButtonState } from './cardOpenInteraction'
 import {
   agentLabel,
+  cleanCardPrompt,
   compactSnippet,
   esc,
   formatDuration,
@@ -553,12 +554,42 @@ export function renderSubtaskQuoteButton(cardId: string, opts: SubtaskQuoteButto
   return `<button class="${classes.join(' ')}" type="button" data-action="quote" data-quote-btn="1" data-id="${idAttr}" title="${esc(quoteTitle)}" aria-label="${esc(quoteLabel)}" ${disabledAttr}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 7.8h3.4v3.8H3.2V7.8Zm0 0c0-2.1 1.1-3.4 2.9-3.9M9.4 7.8h3.4v3.8H9.4V7.8Zm0 0c0-2.1 1.1-3.4 2.9-3.9" /></svg></button>`
 }
 
+export function toggleSubtaskDetailExpanded(cardId: string, expandedIds: Set<string>): boolean {
+  if (expandedIds.has(cardId)) {
+    expandedIds.delete(cardId)
+    return false
+  }
+  expandedIds.add(cardId)
+  return true
+}
+
+function renderSubtaskStepStatusIcon(status: string): string {
+  if (status === 'done') {
+    return `<svg class="task-step-ico is-done" viewBox="0 0 14 14" aria-hidden="true"><path d="M3.2 7.3 5.8 9.9 10.8 4.4" /></svg>`
+  }
+  if (status === 'in_progress') {
+    return `<svg class="task-step-ico is-in_progress" viewBox="0 0 14 14" aria-hidden="true"><circle cx="7" cy="7" r="4.6" class="ring" /><circle cx="7" cy="7" r="2.1" class="core" /></svg>`
+  }
+  if (status === 'failed') {
+    return `<svg class="task-step-ico is-failed" viewBox="0 0 14 14" aria-hidden="true"><path d="M4.2 4.2 9.8 9.8M9.8 4.2 4.2 9.8" /></svg>`
+  }
+  if (status === 'skipped') {
+    return `<svg class="task-step-ico is-skipped" viewBox="0 0 14 14" aria-hidden="true"><path d="M3.8 7h6.4" /></svg>`
+  }
+  return `<svg class="task-step-ico is-pending" viewBox="0 0 14 14" aria-hidden="true"><circle cx="7" cy="7" r="4.3" /></svg>`
+}
+
+function renderSubtaskDetailChevron(expanded: boolean): string {
+  return `<svg class="chevron-icon subtask-detail-chevron${expanded ? ' is-expanded' : ''}" viewBox="0 0 14 14" aria-hidden="true"><path d="M3.25 5.25 7 9l3.75-3.75" /></svg>`
+}
+
 export interface SubtaskTreeDrawerOptions {
   currentId: string | null
   compact: boolean
   animating?: boolean
   now?: number
   locale?: Locale
+  expandedDetailIds?: ReadonlySet<string>
   isBusy: (cardId: string) => boolean
   resolveQuoteState: (cardId: string) => CardQuoteButtonState
   isCurrentConversation: (card: ReviewCard) => boolean
@@ -566,7 +597,8 @@ export interface SubtaskTreeDrawerOptions {
 
 /**
  * Renders the indented, compact tree drawer inside an expanded parent working card.
- * Clicking a subtask row opens that child worker directly without bubbling to the parent card.
+ * Clicking a subtask row opens that child worker directly without bubbling to the parent card,
+ * while clicking the step badge (`2/6 ▾`) or detail trigger expands the full step checklist & task prompt inline.
  */
 export function renderSubtaskTreeDrawer(
   parentId: string,
@@ -593,9 +625,26 @@ export function renderSubtaskTreeDrawer(
       const secondaryLabel = opts.compact ? '' : resolveSubtaskSecondaryLabel(child, displayName, locale)
       const openTitle = t('card.subtaskOpenTitle', { name: displayName }, locale)
       const stepsSummary = summarizeTaskSteps(child.taskSteps)
-      const stepsHtml = stepsSummary
-        ? `<span class="subtask-steps" title="${esc(stepsSummary.currentStep?.title || `${stepsSummary.done}/${stepsSummary.total}`)}">${stepsSummary.done}/${stepsSummary.total}</span>`
-        : ''
+      const detailPrompt = cleanCardPrompt(child.promptPreview)
+      const hasSteps = Boolean(stepsSummary && child.taskSteps && child.taskSteps.length > 0)
+      const hasDetailContent = hasSteps || Boolean(detailPrompt)
+      const isDetailExpanded = hasDetailContent && Boolean(opts.expandedDetailIds?.has(child.id))
+
+      const detailToggleAria = t(
+        isDetailExpanded ? 'card.subtaskDetailCollapseAria' : 'card.subtaskDetailExpandAria',
+        undefined,
+        locale
+      )
+      let stepsHtml = ''
+      if (stepsSummary) {
+        const stepTooltip = stepsSummary.currentStep?.title
+          ? `${stepsSummary.done}/${stepsSummary.total} · ${stepsSummary.currentStep.title} (${detailToggleAria})`
+          : detailToggleAria
+        stepsHtml = `<button class="subtask-steps subtask-steps-btn${isDetailExpanded ? ' is-expanded' : ''}" type="button" data-action="toggle-subtask-detail" data-id="${esc(child.id)}" aria-expanded="${isDetailExpanded}" aria-label="${esc(detailToggleAria)}" title="${esc(stepTooltip)}"><span>${stepsSummary.done}/${stepsSummary.total}</span>${renderSubtaskDetailChevron(isDetailExpanded)}</button>`
+      } else if (detailPrompt) {
+        stepsHtml = `<button class="subtask-steps subtask-steps-btn is-info-only${isDetailExpanded ? ' is-expanded' : ''}" type="button" data-action="toggle-subtask-detail" data-id="${esc(child.id)}" aria-expanded="${isDetailExpanded}" aria-label="${esc(detailToggleAria)}" title="${esc(detailToggleAria)}"><span>${esc(t('card.subtaskDetailBtn', undefined, locale))}</span>${renderSubtaskDetailChevron(isDetailExpanded)}</button>`
+      }
+
       const durHtml =
         sinceMs > 0
           ? `<span class="subtask-dur" data-live-since="${sinceMs}" title="${esc(durText ? t('card.elapsedTitle', { dur: durText }, locale) : '')}">${esc(durText)}</span>`
@@ -609,26 +658,55 @@ export function renderSubtaskTreeDrawer(
             locale
           })
 
+      let detailPanelHtml = ''
+      if (isDetailExpanded) {
+        const stepsListHtml =
+          hasSteps && stepsSummary && child.taskSteps
+            ? `<div class="subtask-detail-steps">
+                <div class="subtask-detail-steps-head">
+                  <span class="task-steps-count">${esc(t('card.taskStepsLabel', undefined, locale))} <span class="task-steps-num">${stepsSummary.done}/${stepsSummary.total}</span></span>
+                  <span class="task-steps-track" aria-hidden="true"><span class="task-steps-fill" style="width:${stepsSummary.percent}%"></span></span>
+                </div>
+                <ul class="task-steps-list subtask-detail-steps-list" role="list">
+                  ${child.taskSteps
+                    .map(
+                      (st) =>
+                        `<li class="task-step-row is-${esc(st.status)}">${renderSubtaskStepStatusIcon(st.status)}<span class="task-step-title">${esc(st.title)}</span></li>`
+                    )
+                    .join('')}
+                </ul>
+              </div>`
+            : ''
+        const promptHtml = detailPrompt
+          ? `<div class="subtask-detail-prompt"><span class="subtask-detail-prompt-prefix">${esc(t('card.taskPrefix', undefined, locale))}</span>${esc(detailPrompt)}</div>`
+          : ''
+        detailPanelHtml = `<div class="subtask-detail-panel" data-subtask-detail="${esc(child.id)}">${stepsListHtml}${promptHtml}</div>`
+      }
+
       const rowClasses = ['subtask-tree-row']
       if (isLast) rowClasses.push('is-last')
       if (isCurrent) rowClasses.push('is-current')
       if (busy) rowClasses.push('is-busy')
       if (isWaiting) rowClasses.push('is-waiting')
+      if (isDetailExpanded) rowClasses.push('is-detail-expanded')
 
       const dotClass = isWaiting ? 'subtask-dot is-waiting' : 'subtask-dot is-running'
 
       return `
         <div class="${rowClasses.join(' ')}" data-subtask-row="1" data-duration-tier="${durationTier}">
-          <div class="subtask-tree-main" role="button" tabindex="0" data-action="open" data-id="${esc(child.id)}" data-subtask-open="${esc(child.id)}" title="${esc(openTitle)}" aria-label="${esc(openTitle)}">
-            <div class="subtask-tree-line">
-              <i class="${dotClass}" aria-hidden="true"></i>
-              <span class="subtask-name">${esc(displayName)}</span>
-              ${stepsHtml}
-              ${durHtml}
+          <div class="subtask-tree-top">
+            <div class="subtask-tree-main" role="button" tabindex="0" data-action="open" data-id="${esc(child.id)}" data-subtask-open="${esc(child.id)}" title="${esc(openTitle)}" aria-label="${esc(openTitle)}">
+              <div class="subtask-tree-line">
+                <i class="${dotClass}" aria-hidden="true"></i>
+                <span class="subtask-name">${esc(displayName)}</span>
+                ${stepsHtml}
+                ${durHtml}
+              </div>
+              ${secondaryLabel && !isDetailExpanded ? `<div class="subtask-sub">${esc(secondaryLabel)}</div>` : ''}
             </div>
-            ${secondaryLabel ? `<div class="subtask-sub">${esc(secondaryLabel)}</div>` : ''}
+            ${quoteBtnHtml}
           </div>
-          ${quoteBtnHtml}
+          ${detailPanelHtml}
         </div>`
     })
     .join('')

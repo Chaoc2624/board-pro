@@ -13,6 +13,7 @@ import {
   createCardExitController,
   resolveCardExitDurationMs,
   shouldAnimateCardExit,
+  shouldElementAnimateExit,
   type CardExitContext,
   type CardExitTimerAdapter,
   type ExitContainerLike,
@@ -366,5 +367,66 @@ describe('cardExitTransition — lifecycle, rollback cancel, cap & reduced motio
     assert.ok(panelSrc.includes('cardExitController.animateRemovedCards(session.itemsEl, removedCards, { viewport: reviewListEl })'))
     assert.ok(panelSrc.includes('allowExitAnimation: allowExitAnimation && reusingVirtualSession'))
     assert.ok(cssSrc.includes(".vlist-items[data-gap='6'] > .archived-item.is-card-exiting"))
+  })
+
+  test('anti-ghost guard: shouldElementAnimateExit blocks exit animation for same cardId or same sessionKey, and cancelSession detaches exiting ghosts', () => {
+    const nextCardIds = new Set(['chat:bot-growth-1', 'chat:repo-2'])
+    const nextSessionKeys = new Set(['bot-growth-1', 'repo-2'])
+
+    // Same cardId still present (in-place update or duplicate DOM node) -> MUST NEVER play exit animation
+    assert.equal(shouldElementAnimateExit('chat:bot-growth-1', 'bot-growth-1', nextCardIds, nextSessionKeys), false)
+    // Different cardId (`item:99`) sharing the same sessionKey (`bot-growth-1`) -> MUST NEVER coexist with live card
+    assert.equal(shouldElementAnimateExit('item:99', 'bot-growth-1', nextCardIds, nextSessionKeys), false)
+    // Truly departed cardId & sessionKey -> allowed to play exit animation
+    assert.equal(shouldElementAnimateExit('chat:old-3', 'old-3', nextCardIds, nextSessionKeys), true)
+    assert.equal(shouldElementAnimateExit('', 'old-3', nextCardIds, nextSessionKeys), false)
+
+    // Controller cancels exiting ghost by sessionKey when the same session re-enters under a different cardId
+    const container = new MockContainer()
+    const el1 = makeMockCardEl('item:99')
+    const el2 = makeMockCardEl('chat:other-2')
+    container.append(el1)
+    container.append(el2)
+
+    const timers = createFakeTimers()
+    const ctrl = createCardExitController({ isReducedMotion: () => false, timers: timers.adapter })
+    let allDoneCalls = 0
+    ctrl.animateRemovedCards(
+      container,
+      [
+        { cardId: 'item:99', sessionKey: 'bot-growth-1', el: el1 },
+        { cardId: 'chat:other-2', sessionKey: 'other-2', el: el2 }
+      ],
+      { onAllDone: () => { allDoneCalls += 1 } }
+    )
+    assert.equal(ctrl.isExitingSession('bot-growth-1'), true)
+    assert.equal(el1.attrs['data-exiting-session-key'], 'bot-growth-1')
+
+    assert.equal(ctrl.cancelSession('bot-growth-1'), true)
+    assert.equal(ctrl.isExitingSession('bot-growth-1'), false)
+    assert.equal(ctrl.isExiting('item:99'), false)
+    assert.equal(ctrl.isExitingSession('other-2'), true)
+    assert.equal(container.children.length, 1)
+    assert.equal(container.children[0], el2)
+
+    timers.flushAll()
+    assert.equal(container.children.length, 0)
+    assert.equal(ctrl.activeCount(), 0)
+    assert.equal(allDoneCalls, 1)
+
+    // Wiring invariants across all 3 list reconcilers in panel.ts
+    const panelSrc = readFileSync(path.join(UI_DIR, 'panel.ts'), 'utf8')
+    const guardMatches = panelSrc.match(/shouldElementAnimateExit\(/g) ?? []
+    assert.ok(guardMatches.length >= 3, 'all 3 list reconcilers must gate exits with shouldElementAnimateExit')
+    const cancelSessionMatches = panelSrc.match(/cardExitController\.cancelSession\(/g) ?? []
+    assert.ok(cancelSessionMatches.length >= 3, 'all 3 list reconcilers must cancel same-session exiting ghosts')
+    assert.ok(
+      panelSrc.includes('replaceChildInPlace(session.itemsEl, freshEl, existingEl)'),
+      'paintVirtualWindow must replace updated cards in place'
+    )
+    assert.ok(
+      panelSrc.includes('data-session-key="${esc(resolveCardSessionKey(card))}"'),
+      'rendered cards must carry data-session-key for session-level deduplication'
+    )
   })
 })

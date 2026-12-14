@@ -101,6 +101,29 @@ export interface CardExitControllerOptions {
 export interface RemovedCardCandidate {
   cardId: string
   el: ExitElementLike
+  /** Normalized conversation/session key so an exiting card never coexists with a live card of the same session. */
+  sessionKey?: string
+}
+
+/**
+ * Pure guard ensuring an element only animates out when BOTH its cardId AND its conversation/session key
+ * have genuinely left the current view. Prevents in-place updates, duplicate DOM nodes, or item<->session
+ * ID handovers from ever spawning a 240ms exiting ghost alongside the live card.
+ */
+export function shouldElementAnimateExit(
+  rowCardId: string | null | undefined,
+  rowSessionKey: string | null | undefined,
+  nextCardIds: ReadonlySet<string>,
+  nextSessionKeys?: ReadonlySet<string> | null
+): boolean {
+  const cleanCardId = (rowCardId || '').trim()
+  if (!cleanCardId) return false
+  if (nextCardIds.has(cleanCardId)) return false
+  const cleanSessionKey = (rowSessionKey || '').trim()
+  if (cleanSessionKey && nextSessionKeys && nextSessionKeys.has(cleanSessionKey)) {
+    return false
+  }
+  return true
 }
 
 export interface AnimateRemovedCardsResult {
@@ -115,8 +138,10 @@ export interface CardExitController {
     opts?: { onAllDone?: () => void; viewport?: ExitContainerLike }
   ): AnimateRemovedCardsResult
   cancelCard(cardId: string): boolean
+  cancelSession(sessionKey: string): boolean
   cancelAll(): void
   isExiting(cardId: string): boolean
+  isExitingSession(sessionKey: string): boolean
   isExitingElement(el: unknown): boolean
   activeCount(): number
 }
@@ -171,6 +196,7 @@ export function isElementVisibleInContainer(
 
 interface ActiveExitEntry {
   cardId: string
+  sessionKey?: string
   el: ExitElementLike
   container: ExitContainerLike
   timer: ReturnType<typeof setTimeout>
@@ -187,6 +213,7 @@ export function createCardExitController(options: CardExitControllerOptions = {}
   }
 
   const activeByCardId = new Map<string, ActiveExitEntry>()
+  const activeBySessionKey = new Map<string, Set<ActiveExitEntry>>()
   const activeElements = new Set<ExitElementLike>()
   const batchCallbacks = new Map<number, { remaining: number; onAllDone: () => void }>()
   let batchSeq = 0
@@ -206,6 +233,13 @@ export function createCardExitController(options: CardExitControllerOptions = {}
     if (activeByCardId.get(entry.cardId) === entry) {
       activeByCardId.delete(entry.cardId)
     }
+    if (entry.sessionKey) {
+      const bucket = activeBySessionKey.get(entry.sessionKey)
+      if (bucket) {
+        bucket.delete(entry)
+        if (bucket.size === 0) activeBySessionKey.delete(entry.sessionKey)
+      }
+    }
     activeElements.delete(entry.el)
     removeElementSafely(entry.el, entry.container)
     settleBatch(entry.batchId, invokeCallback)
@@ -224,7 +258,7 @@ export function createCardExitController(options: CardExitControllerOptions = {}
       const reduced = checkReducedMotion()
       const durationMs = resolveCardExitDurationMs(reduced)
       const viewportContainer = opts?.viewport ?? container
-      const eligible: Array<{ cardId: string; el: ExitElementLike; height: number }> = []
+      const eligible: Array<{ cardId: string; sessionKey?: string; el: ExitElementLike; height: number }> = []
       const immediateRemove: ExitElementLike[] = []
 
       for (const item of removed) {
@@ -238,7 +272,8 @@ export function createCardExitController(options: CardExitControllerOptions = {}
           immediateRemove.push(item.el)
           continue
         }
-        eligible.push({ cardId: item.cardId, el: item.el, height: measuredHeight })
+        const cleanSessionKey = (item.sessionKey || '').trim() || undefined
+        eligible.push({ cardId: item.cardId, sessionKey: cleanSessionKey, el: item.el, height: measuredHeight })
       }
 
       for (const el of immediateRemove) {
@@ -254,11 +289,19 @@ export function createCardExitController(options: CardExitControllerOptions = {}
         batchCallbacks.set(batchId, { remaining: eligible.length, onAllDone: opts.onAllDone })
       }
 
-      eligible.forEach(({ cardId, el, height }, idx) => {
-        // Cancel any previous ghost for the same cardId before registering the new exit.
+      eligible.forEach(({ cardId, sessionKey, el, height }, idx) => {
+        // Cancel any previous ghost for the same cardId or sessionKey before registering the new exit.
         const prev = activeByCardId.get(cardId)
         if (prev && prev.el !== el) {
           detachEntry(prev, false)
+        }
+        if (sessionKey) {
+          const prevSessionEntries = activeBySessionKey.get(sessionKey)
+          if (prevSessionEntries) {
+            for (const other of [...prevSessionEntries]) {
+              if (other.el !== el) detachEntry(other, false)
+            }
+          }
         }
 
         const staggerMs = reduced ? 0 : computeExitStaggerMs(idx)
@@ -276,8 +319,13 @@ export function createCardExitController(options: CardExitControllerOptions = {}
 
         // Detach active-card identity so queries / reconciliation never mistake an exiting ghost for a live card.
         delete el.dataset.cardId
+        delete el.dataset.sessionKey
         el.removeAttribute('data-card-id')
+        el.removeAttribute('data-session-key')
         el.setAttribute('data-exiting-card-id', cardId)
+        if (sessionKey) {
+          el.setAttribute('data-exiting-session-key', sessionKey)
+        }
         el.setAttribute('data-card-exiting', '1')
         el.setAttribute('inert', '')
         el.setAttribute('aria-hidden', 'true')
@@ -296,6 +344,7 @@ export function createCardExitController(options: CardExitControllerOptions = {}
         const totalWaitMs = durationMs + staggerMs + cleanupBufferMs
         const entry: ActiveExitEntry = {
           cardId,
+          sessionKey,
           el,
           container,
           batchId,
@@ -304,6 +353,14 @@ export function createCardExitController(options: CardExitControllerOptions = {}
           }, totalWaitMs)
         }
         activeByCardId.set(cardId, entry)
+        if (sessionKey) {
+          let bucket = activeBySessionKey.get(sessionKey)
+          if (!bucket) {
+            bucket = new Set()
+            activeBySessionKey.set(sessionKey, bucket)
+          }
+          bucket.add(entry)
+        }
         activeElements.add(el)
       })
 
@@ -320,10 +377,22 @@ export function createCardExitController(options: CardExitControllerOptions = {}
       return true
     },
 
+    cancelSession(sessionKey: string): boolean {
+      const clean = (sessionKey || '').trim()
+      if (!clean) return false
+      const bucket = activeBySessionKey.get(clean)
+      if (!bucket || bucket.size === 0) return false
+      for (const entry of [...bucket]) {
+        detachEntry(entry, false)
+      }
+      return true
+    },
+
     cancelAll(): void {
       batchCallbacks.clear()
       const entries = [...activeByCardId.values()]
       activeByCardId.clear()
+      activeBySessionKey.clear()
       activeElements.clear()
       for (const entry of entries) {
         timers.clearTimeout(entry.timer)
@@ -333,6 +402,11 @@ export function createCardExitController(options: CardExitControllerOptions = {}
 
     isExiting(cardId: string): boolean {
       return activeByCardId.has(cardId)
+    },
+
+    isExitingSession(sessionKey: string): boolean {
+      const clean = (sessionKey || '').trim()
+      return Boolean(clean && (activeBySessionKey.get(clean)?.size ?? 0) > 0)
     },
 
     isExitingElement(el: unknown): boolean {

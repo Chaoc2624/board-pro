@@ -2378,19 +2378,56 @@ export function shouldHideStaleCompletedSteps(
   })
 }
 
+export interface TaskStepsLookupBatchResult {
+  ok: boolean
+  entries: Map<string, TaskStepsLookupEntry>
+}
+
+export interface TaskStepsCacheEntry {
+  updatedAt: number
+  rawState: RawAgentState
+  entry: TaskStepsLookupEntry | null
+}
+
+/**
+ * Updates `taskStepsCache` strictly when the SQLite batch query succeeded (`lookup.ok === true`).
+ * When a transient SQLite lock or subprocess timeout occurs (`lookup.ok === false`), existing
+ * cached task steps are preserved intact instead of being wiped to `null` (which caused cards to
+ * flicker between showing `任务 4/4` and hiding it across consecutive polls).
+ */
+export function applyTaskStepsLookupToCache(
+  cache: Map<string, TaskStepsCacheEntry>,
+  queriedIds: readonly string[],
+  lookup: TaskStepsLookupBatchResult,
+  updatedAtByBare: ReadonlyMap<string, number>,
+  rawStateByBare: ReadonlyMap<string, RawAgentState>
+): boolean {
+  if (!lookup.ok) return false
+  for (const id of queriedIds) {
+    const bare = bareSessionId(id)
+    if (!bare) continue
+    cache.set(bare, {
+      updatedAt: updatedAtByBare.get(bare) ?? 0,
+      rawState: rawStateByBare.get(bare) ?? 'done',
+      entry: lookup.entries.get(bare) ?? null
+    })
+  }
+  return true
+}
+
 /**
  * Single batched read-only SQLite query fetching the latest step-tool call, latest turn anchor/outcome,
  * and latest real user prompt position per session_id across all requested sessions (zero extra subprocess spawns).
  */
 async function readTaskStepsForSessions(
   sessionIds: readonly string[]
-): Promise<Map<string, TaskStepsLookupEntry>> {
+): Promise<TaskStepsLookupBatchResult> {
   const result = new Map<string, TaskStepsLookupEntry>()
-  if (sessionIds.length === 0) return result
+  if (sessionIds.length === 0) return { ok: true, entries: result }
   const dbPath = resolveSessionDbPath()
-  if (!dbPath) return result
+  if (!dbPath) return { ok: false, entries: result }
   const bareIds = [...new Set(sessionIds.map((id) => bareSessionId(id)).filter(Boolean))]
-  if (bareIds.length === 0) return result
+  if (bareIds.length === 0) return { ok: true, entries: result }
 
   const uri = toReadOnlySqliteFileUri(dbPath)
   const script = [
@@ -2534,9 +2571,10 @@ async function readTaskStepsForSessions(
       { timeout: 2500, maxBuffer: 6 * 1024 * 1024 },
       (err, stdout) => {
         if (err || !stdout?.trim()) {
-          resolve(result)
+          resolve({ ok: false, entries: result })
           return
         }
+        let ok = false
         try {
           const parsed = JSON.parse(stdout) as {
             steps?: Record<string, [string | null, string | null, number | null, number | null, number | null, string]>
@@ -2602,10 +2640,11 @@ async function readTaskStepsForSessions(
               })
             }
           }
+          ok = true
         } catch {
           // ignore parse error
         }
-        resolve(result)
+        resolve({ ok, entries: result })
       }
     )
   })
@@ -2851,10 +2890,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
     string,
     { updatedAt: number; promptKey: string; parsed: ParsedDelegatedLaunchPrompt | null }
   >()
-  const taskStepsCache = new Map<
-    string,
-    { updatedAt: number; rawState: RawAgentState; entry: TaskStepsLookupEntry | null }
-  >()
+  const taskStepsCache = new Map<string, TaskStepsCacheEntry>()
   const botMetaCache = new Map<string, BotChatsMeta>()
   const stickyRunCoordByRunId = new Map<string, string>()
   const itemDetailCache = new Map<string, { item?: RawBotItemRow; events: readonly RawBotItemEvent[] }>()
@@ -3095,13 +3131,12 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
     }
 
     for (const s of list) {
-      if (s.isBackfilledBotChat) continue
       const bare = bareSessionId(s.id)
       if (!bare) continue
       liveBareIds.add(bare)
       updatedAtByBare.set(bare, s.updatedAt || 0)
       rawStateByBare.set(bare, s.rawState)
-      if (s.rawState === 'waiting' || s.rawState === 'blocked') {
+      if (!s.isBackfilledBotChat && (s.rawState === 'waiting' || s.rawState === 'blocked')) {
         waitingIds.push(s.id)
       }
       if (s.kind === 'chat') {
@@ -3122,25 +3157,17 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
       if (!liveBareIds.has(cachedBare)) taskStepsCache.delete(cachedBare)
     }
 
-    const [pendingMap, freshStepsMap] = await Promise.all([
+    const [pendingMap, freshStepsRes] = await Promise.all([
       waitingIds.length > 0 ? readPendingQuestionsForSessions(waitingIds) : Promise.resolve(new Map<string, NeedsYouQuestion[]>()),
-      stepQueryIds.length > 0 ? readTaskStepsForSessions(stepQueryIds) : Promise.resolve(new Map<string, TaskStepsLookupEntry>())
+      stepQueryIds.length > 0
+        ? readTaskStepsForSessions(stepQueryIds)
+        : Promise.resolve<TaskStepsLookupBatchResult>({ ok: true, entries: new Map() })
     ])
 
-    for (const id of stepQueryIds) {
-      const bare = bareSessionId(id)
-      if (!bare) continue
-      taskStepsCache.set(bare, {
-        updatedAt: updatedAtByBare.get(bare) ?? 0,
-        rawState: rawStateByBare.get(bare) ?? 'done',
-        entry: freshStepsMap.get(bare) ?? null
-      })
-    }
+    applyTaskStepsLookupToCache(taskStepsCache, stepQueryIds, freshStepsRes, updatedAtByBare, rawStateByBare)
 
     return list.map((s) => {
-      if (s.isBackfilledBotChat) return s
       const bare = bareSessionId(s.id)
-      const qs = pendingMap.get(bare)
       const cachedStep = s.kind === 'chat' ? taskStepsCache.get(bare)?.entry : null
       const taskSteps =
         cachedStep &&
@@ -3159,6 +3186,10 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
         )
           ? cachedStep.steps
           : undefined
+      if (s.isBackfilledBotChat) {
+        return taskSteps ? { ...s, taskSteps } : s
+      }
+      const qs = pendingMap.get(bare)
       const ps = (s.paneKey ? psByPane.get(s.paneKey) : undefined) ?? psBySid.get(bare)
       const effectiveOutcome = ps?.mainAgent?.outcome || cachedStep?.turnOutcome || null
       const effectiveTurnState = ps?.mainAgent?.state || cachedStep?.turnState || null
