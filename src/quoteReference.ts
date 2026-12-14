@@ -1,18 +1,21 @@
-// Card one-click quote reference formatter, native chat composer safety inspector, and macOS paste-append injector.
+// Card one-click single-line `@` quote reference formatter, native chat composer safety inspector, and macOS paste-append injector.
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { getLocale, interruptionLabel, localizeSentinelText, t, type Locale } from './i18n/index'
+import { getLocale, localizeSentinelText, t, type Locale } from './i18n/index'
 import type { ReviewCard } from './protocol'
 import { findNativeChatAnchorInTree, parseFocusedElementFromTree } from './turnLocate'
 
-export const QUOTE_SUMMARY_MAX_CHARS = 128
-export const QUOTE_TITLE_MAX_CHARS = 80
+export const QUOTE_SHORT_ID_LEN = 8
+export const QUOTE_SHORT_TITLE_MAX_CHARS = 16
 export const ORCA_APP_BUNDLE_ID = 'com.stablyai.orca'
 export const QUOTE_COMPUTER_SESSION_ID = 'board-pro-card-quote'
 
 const LEGACY_TITLE_PREFIX_RE =
   /^(?:\d{4}\s*[|｜]\s*)?(?:探索|优化|修复|新建|文档|重构|调研|测试|部署|排查|设计|开发|配置|讨论|咨询|分析|总结)\s*[|｜]\s*/
 const LEGACY_DATE_PREFIX_RE = /^\d{4}\s*[|｜]\s*/
+const PLACEHOLDER_TITLE_RE = /^(?:untitled(?:\s+(?:chat|task|session))?|未命名(?:对话|任务|会话)?)$/i
+const PLACEHOLDER_WORKSPACE_RE = /^(?:未分组工作区|Ungrouped Workspace|独立会话|Standalone Session)$/i
+const PLACEHOLDER_REPO_RE = /^(?:Bots|未分组项目|Ungrouped Project)$/i
 const COMPOSER_PLACEHOLDER_RE = /^(?:有问题尽管问|Ask anything|Type a message|发消息|输入消息)/i
 const FORBIDDEN_COMPOSER_NODE_RE = /(?:在聊天中查找|在对话中查找|Find in chat|搜索|Search|筛选|Filter)/i
 const FORBIDDEN_ANCESTOR_RE =
@@ -20,7 +23,6 @@ const FORBIDDEN_ANCESTOR_RE =
 
 export interface FormatQuoteOptions {
   locale?: Locale
-  maxSummaryChars?: number
   maxTitleChars?: number
 }
 
@@ -103,198 +105,169 @@ function stripLegacyTitlePrefixLocal(raw: string): string {
   return s
 }
 
-function truncateChars(text: string, maxChars: number): string {
-  const chars = Array.from(text)
+function splitGraphemes(text: string): string[] {
+  if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
+    const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+    return Array.from(segmenter.segment(text), (s) => s.segment)
+  }
+  return Array.from(text)
+}
+
+function truncateShortTitle(text: string, maxChars: number): string {
+  const chars = splitGraphemes(text)
   if (chars.length <= maxChars) return text
-  if (maxChars <= 1) return chars.slice(0, maxChars).join('')
-  return `${chars.slice(0, maxChars - 1).join('').trimEnd()}…`
+  if (maxChars <= 0) return ''
+  return `${chars.slice(0, maxChars).join('').trimEnd()}...`
 }
 
-function normalizeInlineMeta(raw: string | null | undefined, maxChars?: number): string {
-  const clean = (raw || '')
+function normalizeInlineMeta(raw: string | null | undefined): string {
+  return (raw || '')
     .replace(/[\r\n\t]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
-  if (!clean) return ''
-  return maxChars ? truncateChars(clean, maxChars) : clean
-}
-
-function cleanBareSessionId(id: string | null | undefined): string {
-  return (id || '')
-    .replace(/^chat:/i, '')
-    .replace(/^orca_session_id:/i, '')
-    .trim()
-}
-
-function formatOrcaSessionRef(id: string | null | undefined): string {
-  const bare = cleanBareSessionId(id)
-  if (!bare) return ''
-  return `orca_session_id:${bare}`
 }
 
 /**
- * Strips markdown noise, flattens line breaks & excess whitespace into a compact single-line summary,
- * and truncates cleanly at `maxChars` Unicode characters (default 128, within 100–140 chars).
+ * Strips `orca_session_id:`, `chat:`, and `turn:` prefixes and extracts up to `length` (default 8)
+ * non-whitespace characters as a compact short session ID (e.g. `850f4af1`).
  */
-export function sanitizeQuoteSummary(raw: string | null | undefined, maxChars = QUOTE_SUMMARY_MAX_CHARS): string {
-  const input = (raw || '').trim()
-  if (!input) return ''
-  if (/^NO_REPLY$/i.test(input)) return ''
-
-  const cleaned = input
-    // Remove fenced code block delimiters while keeping inner text readable.
-    .replace(/```[^\n\r]*\r?\n?/g, ' ')
-    .replace(/~~~[^\n\r]*\r?\n?/g, ' ')
-    // Replace markdown images/links with readable text.
-    .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-    // Strip leading markdown block markers line-by-line.
-    .replace(/^[ \t]*(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)]\s+)/gm, '')
-    // Strip common inline emphasis/code delimiters.
-    .replace(/(\*\*|__|~~|`)/g, '')
-    // Collapse all line breaks, tabs, and repeated spaces into a single space.
-    .replace(/[\r\n\t]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-
-  if (!cleaned || /^NO_REPLY$/i.test(cleaned)) return ''
-  return truncateChars(cleaned, maxChars)
-}
-
-/** Extracts the highest-signal single-line summary from a ReviewCard (empty string if none). */
-export function extractCardQuoteSummary(
-  card: Pick<ReviewCard, 'kind' | 'needsDecision' | 'itemQuestions' | 'itemContext' | 'pendingQuestions' | 'replyPreview' | 'promptPreview' | 'interruption'>,
-  maxChars = QUOTE_SUMMARY_MAX_CHARS
-): string {
-  const candidates: (string | undefined)[] =
-    card.kind === 'item'
-      ? [card.itemQuestions?.[0]?.prompt, card.itemContext, card.replyPreview]
-      : [
-          card.needsDecision ? card.pendingQuestions?.[0]?.prompt : undefined,
-          card.replyPreview,
-          card.promptPreview,
-          card.interruption?.detail
-        ]
-
-  for (const cand of candidates) {
-    const clean = sanitizeQuoteSummary(cand, maxChars)
-    if (clean) return clean
+export function extractShortSessionId(id: string | null | undefined, length = QUOTE_SHORT_ID_LEN): string {
+  let bare = (id || '').trim()
+  while (/^(?:turn:|orca_session_id:|chat:)/i.test(bare)) {
+    bare = bare.replace(/^(?:turn:|orca_session_id:|chat:)/i, '').trim()
   }
-  return ''
-}
-
-/** Resolves a concise localized status label for the quote metadata line. */
-export function formatQuoteCardStatus(
-  card: Pick<ReviewCard, 'kind' | 'bucket' | 'needsDecision' | 'interruption' | 'workingPhase' | 'waitingForChildren' | 'isTurnSnapshot'>,
-  locale: Locale = getLocale()
-): string {
-  if (card.kind === 'item') {
-    return t('quote.status.needsYou', undefined, locale)
-  }
-  if (card.bucket === 'working') {
-    if (card.workingPhase === 'waiting_children' || card.waitingForChildren) {
-      return t('quote.status.waitingChildren', undefined, locale)
-    }
-    return t('quote.status.working', undefined, locale)
-  }
-  if (card.bucket === 'snoozed') {
-    return t('quote.status.snoozed', undefined, locale)
-  }
-  if (card.bucket === 'done') {
-    return card.isTurnSnapshot
-      ? t('quote.status.pastTurn', undefined, locale)
-      : t('quote.status.done', undefined, locale)
-  }
-  // bucket === 'review'
-  if (card.needsDecision) {
-    return t('quote.status.needsDecision', undefined, locale)
-  }
-  const base = t('quote.status.review', undefined, locale)
-  if (card.interruption) {
-    const reason = interruptionLabel(card.interruption.kind, locale) || card.interruption.label
-    if (reason) {
-      return locale === 'zh' ? `${base}·${reason}` : `${base} · ${reason}`
-    }
-  }
-  return base
+  const compact = bare.replace(/\s+/g, '')
+  if (!compact || length <= 0) return ''
+  return Array.from(compact).slice(0, length).join('')
 }
 
 /**
- * Formats a ReviewCard into a compact 1–2 line reference string ready to insert into an Orca chat composer.
- * Preserves machine-readable identifiers (`Bot:<name>`, `chat:<bareId>`, `session:orca_session_id:<id>`, `item:<n>`)
- * across locales and omits the summary line completely when no summary is available.
+ * Cleans legacy prefixes/whitespace/newlines, returns `''` for empty or placeholder ("untitled") titles,
+ * and truncates to `maxChars` user-visible characters (default 16) with trailing `...`.
+ */
+export function formatQuoteShortTitle(
+  raw: string | null | undefined,
+  locale: Locale = getLocale(),
+  maxChars = QUOTE_SHORT_TITLE_MAX_CHARS
+): string {
+  const stripped = stripLegacyTitlePrefixLocal(raw || '') || (raw || '')
+  const localized = localizeSentinelText(stripped, locale)
+  const clean = normalizeInlineMeta(localized)
+  if (!clean || PLACEHOLDER_TITLE_RE.test(clean)) return ''
+  return truncateShortTitle(clean, maxChars)
+}
+
+function resolveItemNumber(card: Pick<ReviewCard, 'id' | 'itemNumber'>): number | null {
+  if (typeof card.itemNumber === 'number' && Number.isFinite(card.itemNumber) && card.itemNumber > 0) {
+    return Math.floor(card.itemNumber)
+  }
+  const m = /^item:(\d+)$/i.exec((card.id || '').trim())
+  return m ? Number(m[1]) : null
+}
+
+function resolveWorkspaceLabel(
+  card: Pick<ReviewCard, 'workspace' | 'repo' | 'title'>,
+  locale: Locale,
+  maxTitleChars: number
+): string {
+  const rawWorkspace = normalizeInlineMeta(card.workspace)
+  if (rawWorkspace && !PLACEHOLDER_WORKSPACE_RE.test(rawWorkspace)) {
+    return rawWorkspace
+  }
+  const rawRepo = normalizeInlineMeta(card.repo)
+  if (rawRepo && !PLACEHOLDER_REPO_RE.test(rawRepo)) {
+    return rawRepo
+  }
+  const shortTitle = formatQuoteShortTitle(card.title, locale, maxTitleChars)
+  if (shortTitle) return shortTitle
+  return (
+    normalizeInlineMeta(localizeSentinelText(card.workspace || card.repo || '', locale)) ||
+    t('common.workspaceFallback', undefined, locale)
+  )
+}
+
+function formatBotQuoteLine(
+  card: Pick<ReviewCard, 'botName' | 'workspace' | 'title'>,
+  sessionId: string | null | undefined,
+  locale: Locale,
+  maxTitleChars: number
+): string {
+  const botName = normalizeInlineMeta(card.botName || localizeSentinelText(card.workspace || '', locale))
+  const shortTitle = formatQuoteShortTitle(card.title, locale, maxTitleChars)
+  const shortId = extractShortSessionId(sessionId)
+  const idPart = shortId ? `(#${shortId})` : ''
+
+  if (!botName) {
+    const fallbackLabel = shortTitle || t('common.untitledChat', undefined, locale)
+    return idPart ? `@${fallbackLabel} ${idPart} ` : `@${fallbackLabel} `
+  }
+
+  if (shortTitle) {
+    if (locale === 'zh') {
+      return idPart ? `@${botName}「${shortTitle}」${idPart} ` : `@${botName}「${shortTitle}」 `
+    }
+    return idPart ? `@${botName} "${shortTitle}" ${idPart} ` : `@${botName} "${shortTitle}" `
+  }
+
+  return idPart ? `@${botName} ${idPart} ` : `@${botName} `
+}
+
+function formatWorkspaceQuoteLine(
+  card: Pick<ReviewCard, 'workspace' | 'repo' | 'title'>,
+  sessionId: string | null | undefined,
+  locale: Locale,
+  maxTitleChars: number
+): string {
+  const label = resolveWorkspaceLabel(card, locale, maxTitleChars)
+  const shortId = extractShortSessionId(sessionId)
+  return shortId ? `@${label} (#${shortId}) ` : `@${label} `
+}
+
+/**
+ * Formats a ReviewCard into a strictly single-line native `@` mention string with a single trailing space
+ * so the user can keep typing immediately after inserting.
+ *
+ * - Workspace / Worker: `@<workspace> (#<shortId>) `
+ * - Bot chat (ZH):      `@<botName>「<shortTitle>」(#<shortId>) `
+ * - Bot chat (EN):      `@<botName> "<shortTitle>" (#<shortId>) `
+ * - Needs you (ZH):     `@事项#<n>「<shortTitle>」 `
+ * - Needs you (EN):     `@item#<n> "<shortTitle>" `
  */
 export function formatCardQuoteReference(card: ReviewCard, opts: FormatQuoteOptions = {}): string {
   const locale = opts.locale ?? getLocale()
-  const maxSummaryChars = opts.maxSummaryChars ?? QUOTE_SUMMARY_MAX_CHARS
-  const maxTitleChars = opts.maxTitleChars ?? QUOTE_TITLE_MAX_CHARS
-
-  const strippedTitle = stripLegacyTitlePrefixLocal(card.title) || card.title
-  const localizedTitle = localizeSentinelText(strippedTitle, locale)
-  const title = normalizeInlineMeta(localizedTitle, maxTitleChars) || t('common.untitledChat', undefined, locale)
-
-  const prefix = t('quote.prefix', undefined, locale)
-  const workspaceLabel = t('quote.workspaceLabel', undefined, locale)
-  const statusLabel = t('quote.statusLabel', undefined, locale)
-  const summaryLabel = t('quote.summaryLabel', undefined, locale)
-  const statusText = formatQuoteCardStatus(card, locale)
-
-  const metaParts: string[] = [`${prefix}: ${title}`]
+  const maxTitleChars = opts.maxTitleChars ?? QUOTE_SHORT_TITLE_MAX_CHARS
   const effectiveSessionId = card.isTurnSnapshot && card.sourceSessionId ? card.sourceSessionId : card.id
 
+  let line: string
   if (card.kind === 'item') {
-    const botName = normalizeInlineMeta(card.botName)
-    const workspaceName = normalizeInlineMeta(localizeSentinelText(card.workspace || card.repo || '', locale))
-    if (botName) {
-      metaParts.push(`Bot:${botName}`)
-    } else if (workspaceName) {
-      metaParts.push(`${workspaceLabel}:${workspaceName}`)
-    }
-
-    const itemToken =
-      typeof card.itemNumber === 'number' && card.itemNumber > 0
-        ? `item:${card.itemNumber}`
-        : card.id.startsWith('item:')
-          ? card.id
-          : `item:${normalizeInlineMeta(card.itemUid || card.id)}`
-    metaParts.push(itemToken)
-
-    if (card.itemChatId) {
-      const bareChat = cleanBareSessionId(card.itemChatId)
-      if (bareChat) {
-        if (botName || card.isBotChat) {
-          metaParts.push(`chat:${bareChat}`)
-        } else {
-          metaParts.push(`session:${formatOrcaSessionRef(card.itemChatId)}`)
-        }
+    const itemNumber = resolveItemNumber(card)
+    if (itemNumber !== null) {
+      const itemPrefix = t('quote.itemPrefix', undefined, locale)
+      const shortTitle = formatQuoteShortTitle(card.title, locale, maxTitleChars)
+      if (shortTitle) {
+        line =
+          locale === 'zh'
+            ? `@${itemPrefix}#${itemNumber}「${shortTitle}」 `
+            : `@${itemPrefix}#${itemNumber} "${shortTitle}" `
+      } else {
+        line = `@${itemPrefix}#${itemNumber} `
       }
+    } else {
+      const fallbackSessionId = card.itemChatId || card.itemUid || effectiveSessionId
+      line =
+        card.isBotChat || Boolean(card.botName)
+          ? formatBotQuoteLine(card, fallbackSessionId, locale, maxTitleChars)
+          : formatWorkspaceQuoteLine(card, fallbackSessionId, locale, maxTitleChars)
     }
   } else if (card.isBotChat || Boolean(card.botName)) {
-    const botName = normalizeInlineMeta(card.botName || localizeSentinelText(card.workspace || '', locale))
-    if (botName) {
-      metaParts.push(`Bot:${botName}`)
-    }
-    const bareChat = cleanBareSessionId(effectiveSessionId)
-    if (bareChat) {
-      metaParts.push(`chat:${bareChat}`)
-    }
+    line = formatBotQuoteLine(card, effectiveSessionId, locale, maxTitleChars)
   } else {
-    const workspaceName = normalizeInlineMeta(localizeSentinelText(card.workspace || card.repo || '', locale))
-    if (workspaceName) {
-      metaParts.push(`${workspaceLabel}:${workspaceName}`)
-    }
-    const sessionRef = formatOrcaSessionRef(effectiveSessionId)
-    if (sessionRef) {
-      metaParts.push(`session:${sessionRef}`)
-    }
+    line = formatWorkspaceQuoteLine(card, effectiveSessionId, locale, maxTitleChars)
   }
 
-  metaParts.push(`${statusLabel}:${statusText}`)
-  const headerLine = `[${metaParts.join(' | ')}]`
-
-  const summary = extractCardQuoteSummary(card, maxSummaryChars)
-  if (!summary) return headerLine
-  return `${headerLine}\n${summaryLabel}: ${summary}`
+  // Final single-line guard: never emit line breaks under any input.
+  const singleLine = line.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trimStart()
+  return singleLine.endsWith(' ') ? singleLine : `${singleLine} `
 }
 
 // --- Native Chat Composer Safety Inspector (AX Tree) ---
@@ -442,19 +415,31 @@ export function inspectNativeComposerInTree(treeText: string): NativeComposerTar
   }
 }
 
+function normalizeSingleLineQuotePayload(quoteText: string): string {
+  const hasTrailingSpace = /\s$/.test(quoteText || '')
+  const core = (quoteText || '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!core) return ''
+  return hasTrailingSpace ? `${core} ` : core
+}
+
 /**
- * Builds the exact payload to append into the composer at cursor end.
- * When existing text is present and does not end with a newline, prefixes `\n` so user draft text
- * is never overwritten or jammed onto the same line.
+ * Builds the exact single-line inline payload to append into the composer at cursor end.
+ * Never prefixes `\n` — if existing user draft text does not end with whitespace, prefixes a single space
+ * so inline mentions flow naturally mid-sentence without expanding composer height.
  */
 export function buildComposerPastePayload(quoteText: string, existingValue: string | null): string {
+  const payload = normalizeSingleLineQuotePayload(quoteText)
+  if (!payload) return ''
   if (!existingValue || existingValue.trim().length === 0) {
-    return quoteText
+    return payload
   }
-  if (/\r?\n$/.test(existingValue)) {
-    return quoteText
+  if (/\s$/.test(existingValue)) {
+    return payload
   }
-  return `\n${quoteText}`
+  return ` ${payload}`
 }
 
 function isPermissionDeniedError(err: string | null | undefined): boolean {
@@ -578,8 +563,9 @@ export async function insertQuoteIntoActiveChatComposer(
     steps
   })
 
-  const cleanText = (quoteText || '').trim()
-  if (!cleanText) {
+  const singleLineText = normalizeSingleLineQuotePayload(quoteText)
+  const clipboardText = singleLineText.trim()
+  if (!clipboardText) {
     return {
       ok: false,
       mode: 'clipboard',
@@ -611,12 +597,12 @@ export async function insertQuoteIntoActiveChatComposer(
     detail?: string
   ): Promise<InsertQuoteIntoComposerResult> => {
     const t0 = now()
-    const clipboardWritten = await writeClipboard(cleanText).catch(() => false)
+    const clipboardWritten = await writeClipboard(clipboardText).catch(() => false)
     recordStep('clipboard-fallback', t0)
     return {
       ok: false,
       mode: 'clipboard',
-      text: cleanText,
+      text: clipboardText,
       clipboardWritten,
       reason,
       ...(detail ? { detail } : {}),
@@ -866,8 +852,8 @@ export async function insertQuoteIntoActiveChatComposer(
     recordStep('caret-settle-sleep', tCaretSleep)
   }
 
-  // 6. Paste exact payload (Unicode + multi-line safe) via `orca computer paste-text` — NEVER send Enter/Return!
-  const payload = buildComposerPastePayload(cleanText, effectiveExistingValue)
+  // 6. Paste exact single-line inline payload (Unicode safe) via `orca computer paste-text` — NEVER send Enter/Return!
+  const payload = buildComposerPastePayload(singleLineText, effectiveExistingValue)
 
   const pasteRes = await runTimed(
     'paste-text',
@@ -891,7 +877,7 @@ export async function insertQuoteIntoActiveChatComposer(
   return {
     ok: true,
     mode: 'inserted',
-    text: cleanText,
+    text: singleLineText,
     timings: buildTimings()
   }
 }

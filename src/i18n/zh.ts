@@ -605,18 +605,7 @@ export const zh: Record<MessageKey, string> = {
   'worker.cmd.refreshSummary': '待审 {review}，进行中 {working}，暂缓 {snoozed}',
 
   // Card quote reference formatting
-  'quote.prefix': '引用任务',
-  'quote.workspaceLabel': '工作区',
-  'quote.statusLabel': '状态',
-  'quote.summaryLabel': '摘要',
-  'quote.status.needsYou': '待拍板',
-  'quote.status.needsDecision': '待拍板',
-  'quote.status.review': '待审',
-  'quote.status.working': '进行中',
-  'quote.status.waitingChildren': '等待子任务',
-  'quote.status.snoozed': '稍后',
-  'quote.status.done': '已处理',
-  'quote.status.pastTurn': '已处理·历史回合',
+  'quote.itemPrefix': '事项',
 
   // Turn locate fallback
   'turnLocate.prefixAt': '这是 {hm} 的旧任务',

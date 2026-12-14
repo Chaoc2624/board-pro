@@ -7,14 +7,15 @@ import { DEFAULT_LOCALE, setLocale, t } from './i18n/index'
 import type { OrcaCliAdapter } from './orcaCli'
 import type { LiveSession, NeedsYouItem, ReviewCard } from './protocol'
 import {
-  QUOTE_SUMMARY_MAX_CHARS,
+  QUOTE_SHORT_ID_LEN,
+  QUOTE_SHORT_TITLE_MAX_CHARS,
   buildComposerPastePayload,
   buildPbcopyEnv,
-  extractCardQuoteSummary,
+  extractShortSessionId,
   formatCardQuoteReference,
+  formatQuoteShortTitle,
   insertQuoteIntoActiveChatComposer,
-  inspectNativeComposerInTree,
-  sanitizeQuoteSummary
+  inspectNativeComposerInTree
 } from './quoteReference'
 import {
   CARD_OPEN_INTERACTIVE_SELECTOR,
@@ -137,76 +138,125 @@ afterEach(() => {
   workerModule.__setStartupBootInTestsForTests(false)
 })
 
-describe('quoteReference — 引用文本拼装、清洗、截断与中英文 i18n', () => {
-  test('Bot 聊天卡：生成紧凑 2 行格式（中/英文），保留 Bot:<name> 与 chat:<bareId>', () => {
+describe('quoteReference — 方案 A 单行原生 `@` 风格、8 位短 ID、16 字截断与中英文 i18n', () => {
+  test('代码工作区 / Worker 会话卡：中英统一 `@<workspace> (#<8位短ID>) `，优先用干净工作区名，绝不带入脏路径标题', () => {
+    const workerCard = makeCard({
+      id: 'orca_session_id:850f4af1-608c-488e-bc66-ef338a6d030a',
+      isBotChat: false,
+      botName: undefined,
+      workspace: 'halo-web-upgrade',
+      repo: 'halo-web',
+      bucket: 'working',
+      title: 'Read /workspace/repo/skills/deploy/SKILL.md in full and execute all migration steps',
+      replyPreview: '第一行摘要\n第二行摘要'
+    })
+
+    const zhOut = formatCardQuoteReference(workerCard, { locale: 'zh' })
+    const enOut = formatCardQuoteReference(workerCard, { locale: 'en' })
+    assert.equal(zhOut, '@halo-web-upgrade (#850f4af1) ')
+    assert.equal(enOut, '@halo-web-upgrade (#850f4af1) ')
+    assert.equal(zhOut.includes('\n'), false)
+    assert.equal(zhOut.includes('SKILL.md'), false)
+    assert.equal(zhOut.includes('摘要'), false)
+    assert.equal(RAW_KEY_PATTERN.test(zhOut), false)
+    assert.equal(RAW_KEY_PATTERN.test(enOut), false)
+
+    // No sessionId -> omit (#shortId) parentheses
+    const noIdCard = makeCard({
+      id: 'chat:   ',
+      workspace: 'halo-web-upgrade',
+      repo: 'halo-web',
+      title: '随意长标题'
+    })
+    assert.equal(formatCardQuoteReference(noIdCard, { locale: 'zh' }), '@halo-web-upgrade ')
+    assert.equal(formatCardQuoteReference(noIdCard, { locale: 'en' }), '@halo-web-upgrade ')
+
+    // Missing workspace & repo -> fallback to cleaned <=16 char short title
+    const noWorkspaceCard = makeCard({
+      id: 'chat:99ab12cd-0000-4000-8000-000000000001',
+      workspace: '',
+      repo: '',
+      title: '1215 | 开发 | 实现 Board Pro 单行原生引用并验证全流程'
+    })
+    const fallbackOut = formatCardQuoteReference(noWorkspaceCard, { locale: 'zh' })
+    assert.equal(fallbackOut, '@实现 Board Pro 单行原... (#99ab12cd) ')
+    assert.equal(fallbackOut.includes('\n'), false)
+  })
+
+  test('Bot 聊天卡：中英双语模板、16 字可见字符截断、8 位短 ID 与无标题/无 ID 兜底', () => {
     const botCard = makeCard({
-      id: 'chat:7551e58d-608c-488e',
+      id: 'chat:7551e58d-608c-488e-bc66-ef338a6d030a',
       isBotChat: true,
-      botName: 'Echo',
-      workspace: 'Echo',
+      botName: 'Orbit',
+      workspace: 'Orbit',
       repo: 'Bots',
       bucket: 'review',
-      title: '排查同步延迟',
+      title: 'Board iOS应用原生化架构设计与评审方案',
       replyPreview: '已定位到轮询锁冲突，建议拆分读写队列并补齐回归单测。'
     })
 
     const zhOut = formatCardQuoteReference(botCard, { locale: 'zh' })
-    assert.equal(
-      zhOut,
-      '[引用任务: 排查同步延迟 | Bot:Echo | chat:7551e58d-608c-488e | 状态:待审]\n摘要: 已定位到轮询锁冲突，建议拆分读写队列并补齐回归单测。'
-    )
+    assert.equal(zhOut, '@Orbit「Board iOS应用原生化架构...」(#7551e58d) ')
+    assert.equal(zhOut.includes('\n'), false)
+    assert.equal(zhOut.includes('摘要'), false)
     assert.equal(RAW_KEY_PATTERN.test(zhOut), false)
 
     const enOut = formatCardQuoteReference(botCard, { locale: 'en' })
-    assert.equal(
-      enOut,
-      '[Quoted Task: 排查同步延迟 | Bot:Echo | chat:7551e58d-608c-488e | Status:Pending]\nSummary: 已定位到轮询锁冲突，建议拆分读写队列并补齐回归单测。'
-    )
+    assert.equal(enOut, '@Orbit "Board iOS应用原生化架构..." (#7551e58d) ')
+    assert.equal(enOut.includes('\n'), false)
+    assert.equal(enOut.includes('Summary'), false)
     assert.equal(RAW_KEY_PATTERN.test(enOut), false)
-  })
 
-  test('普通代码仓库会话卡：保留工作区与 session:orca_session_id:<id>（中/英文）', () => {
-    const repoCard = makeCard({
-      id: 'chat:ee763fc1-b6d7',
-      isBotChat: false,
-      botName: undefined,
-      workspace: 'feat-card-quote-v084',
-      repo: 'orca-review-board-local',
-      bucket: 'working',
-      title: '1214 | 开发 | 卡片一键引用',
-      replyPreview: '',
-      promptPreview: '为 Board Pro 所有状态卡片增加一键引用到当前聊天输入框的能力'
+    // Short title <= 16 chars -> keep verbatim without ellipsis
+    const exactShortBot = makeCard({
+      id: 'chat:7551e58d-608c-488e-bc66-ef338a6d030a',
+      isBotChat: true,
+      botName: '🇺🇸DemoBot',
+      workspace: '🇺🇸DemoBot',
+      title: '排查同步延迟'
     })
+    assert.equal(formatCardQuoteReference(exactShortBot, { locale: 'zh' }), '@🇺🇸DemoBot「排查同步延迟」(#7551e58d) ')
+    assert.equal(formatCardQuoteReference(exactShortBot, { locale: 'en' }), '@🇺🇸DemoBot "排查同步延迟" (#7551e58d) ')
 
-    const zhOut = formatCardQuoteReference(repoCard, { locale: 'zh' })
-    assert.equal(
-      zhOut,
-      '[引用任务: 卡片一键引用 | 工作区:feat-card-quote-v084 | session:orca_session_id:ee763fc1-b6d7 | 状态:进行中]\n摘要: 为 Board Pro 所有状态卡片增加一键引用到当前聊天输入框的能力'
-    )
+    // Empty / untitled title -> omit title part completely
+    for (const emptyTitle of ['', '   ', 'Untitled', 'Untitled Chat', '未命名对话']) {
+      const untitledBot = makeCard({
+        id: 'chat:7551e58d-608c-488e',
+        isBotChat: true,
+        botName: 'Echo',
+        title: emptyTitle
+      })
+      assert.equal(formatCardQuoteReference(untitledBot, { locale: 'zh' }), '@Echo (#7551e58d) ')
+      assert.equal(formatCardQuoteReference(untitledBot, { locale: 'en' }), '@Echo (#7551e58d) ')
+    }
 
-    const enOut = formatCardQuoteReference(repoCard, { locale: 'en' })
-    assert.equal(
-      enOut,
-      '[Quoted Task: 卡片一键引用 | Workspace:feat-card-quote-v084 | session:orca_session_id:ee763fc1-b6d7 | Status:Working]\nSummary: 为 Board Pro 所有状态卡片增加一键引用到当前聊天输入框的能力'
-    )
+    // Missing sessionId on Bot card -> omit (#shortId)
+    const noIdBot = makeCard({
+      id: '',
+      isBotChat: true,
+      botName: 'Echo',
+      title: '排查同步延迟'
+    })
+    assert.equal(formatCardQuoteReference(noIdBot, { locale: 'zh' }), '@Echo「排查同步延迟」 ')
+    assert.equal(formatCardQuoteReference(noIdBot, { locale: 'en' }), '@Echo "排查同步延迟" ')
   })
 
-  test('Needs you 事项卡：保留 item:<n> 与关联 chat:<bareId>，提取核心待拍板问题', () => {
+  test('Needs you 拍板事项卡：中英双语 `@事项#N` / `@item#N`、16 字截断与无 itemNumber 回退', () => {
     const itemCard = makeCard({
-      id: 'item:209',
+      id: 'item:216',
       kind: 'item',
       bucket: 'review',
       needsDecision: true,
       isBotChat: true,
       botName: 'Echo',
       workspace: 'Echo',
-      title: '是否合并 v0.8.4 到公开仓',
-      itemNumber: 209,
-      itemChatId: 'chat:9988aa',
+      title: 'Board iOS应用原生化架构升级拍板',
+      itemNumber: 216,
+      itemChatId: 'chat:9988aabb-ccdd-eeff',
       itemContext: '背景：本地测试已通过，等待确认是否直接发版。',
       itemQuestions: [
         {
-          prompt: '确认采用方案 A（直填原生输入框 + 剪贴板兜底）吗？',
+          prompt: '确认采用方案 A 吗？',
           options: [{ label: '确认方案 A' }, { label: '暂缓' }]
         }
       ],
@@ -214,23 +264,55 @@ describe('quoteReference — 引用文本拼装、清洗、截断与中英文 i1
     })
 
     const zhOut = formatCardQuoteReference(itemCard, { locale: 'zh' })
-    assert.equal(
-      zhOut,
-      '[引用任务: 是否合并 v0.8.4 到公开仓 | Bot:Echo | item:209 | chat:9988aa | 状态:待拍板]\n摘要: 确认采用方案 A（直填原生输入框 + 剪贴板兜底）吗？'
-    )
+    assert.equal(zhOut, '@事项#216「Board iOS应用原生化架构...」 ')
+    assert.equal(zhOut.includes('\n'), false)
+    assert.equal(RAW_KEY_PATTERN.test(zhOut), false)
 
     const enOut = formatCardQuoteReference(itemCard, { locale: 'en' })
-    assert.equal(
-      enOut,
-      '[Quoted Task: 是否合并 v0.8.4 到公开仓 | Bot:Echo | item:209 | chat:9988aa | Status:Needs you]\nSummary: 确认采用方案 A（直填原生输入框 + 剪贴板兜底）吗？'
-    )
+    assert.equal(enOut, '@item#216 "Board iOS应用原生化架构..." ')
+    assert.equal(enOut.includes('\n'), false)
+    assert.equal(RAW_KEY_PATTERN.test(enOut), false)
+
+    // Needs you with empty title -> omit title brackets
+    const untitledItem = makeCard({
+      id: 'item:216',
+      kind: 'item',
+      itemNumber: 216,
+      title: 'Untitled Chat'
+    })
+    assert.equal(formatCardQuoteReference(untitledItem, { locale: 'zh' }), '@事项#216 ')
+    assert.equal(formatCardQuoteReference(untitledItem, { locale: 'en' }), '@item#216 ')
+
+    // Needs you without itemNumber -> fallback to Bot card or Workspace card format
+    const itemNoNumBot = makeCard({
+      id: 'item:uid-only',
+      kind: 'item',
+      itemNumber: undefined,
+      itemChatId: 'chat:11223344-5566-7788',
+      isBotChat: true,
+      botName: 'Echo',
+      title: '发版确认'
+    })
+    assert.equal(formatCardQuoteReference(itemNoNumBot, { locale: 'zh' }), '@Echo「发版确认」(#11223344) ')
+
+    const itemNoNumWs = makeCard({
+      id: 'item:uid-only',
+      kind: 'item',
+      itemNumber: undefined,
+      itemChatId: 'orca_session_id:abcdef12-9999',
+      isBotChat: false,
+      botName: undefined,
+      workspace: 'feat-quote-v086',
+      title: '发版确认'
+    })
+    assert.equal(formatCardQuoteReference(itemNoNumWs, { locale: 'en' }), '@feat-quote-v086 (#abcdef12) ')
   })
 
-  test('历史回合快照卡：使用 sourceSessionId 生成机器可读标识，状态带历史回合标记', () => {
+  test('历史回合快照卡：优先使用 sourceSessionId 提取 8 位短 ID', () => {
     const snapCard = makeCard({
-      id: 'turn:chat:echo-home:fp-1',
+      id: 'turn:chat:7551e58d-608c-488e:fp-1',
       isTurnSnapshot: true,
-      sourceSessionId: 'chat:echo-home',
+      sourceSessionId: 'chat:7551e58d-608c-488e-bc66-ef338a6d030a',
       isBotChat: true,
       botName: 'Echo',
       bucket: 'done',
@@ -238,56 +320,40 @@ describe('quoteReference — 引用文本拼装、清洗、截断与中英文 i1
       replyPreview: '已通过全部门禁'
     })
 
-    const zhOut = formatCardQuoteReference(snapCard, { locale: 'zh' })
-    assert.ok(zhOut.includes('Bot:Echo | chat:echo-home | 状态:已处理·历史回合'))
-    const enOut = formatCardQuoteReference(snapCard, { locale: 'en' })
-    assert.ok(enOut.includes('Bot:Echo | chat:echo-home | Status:Done · Past turn'))
+    assert.equal(formatCardQuoteReference(snapCard, { locale: 'zh' }), '@Echo「旧回合审查结论」(#7551e58d) ')
+    assert.equal(formatCardQuoteReference(snapCard, { locale: 'en' }), '@Echo "旧回合审查结论" (#7551e58d) ')
   })
 
-  test('换行清洗、Markdown 噪音剥离与 100~140 字截断（Unicode 安全）', () => {
-    const noisy = [
-      '## 结论摘要',
-      '> - **重点1**：已完成 `src/quoteReference.ts` 的实现，详情见 [设计文档](https://example.com/spec)。',
-      '```ts',
-      'const ok = true',
-      '```',
-      '接下来会继续补充超过一百四十个字符的详细说明文字，用来验证截断逻辑是否严格落在 100~140 字符之间并且不会留下多余换行或制表符，同时包含表情 🚀✅ 确保代理对不被截断。'
-    ].join('\n\t')
+  test('extractShortSessionId 与 formatQuoteShortTitle：前缀剥离、换行清洗、Unicode/Emoji 截断与零换行保障', () => {
+    assert.equal(QUOTE_SHORT_ID_LEN, 8)
+    assert.equal(QUOTE_SHORT_TITLE_MAX_CHARS, 16)
+    assert.equal(extractShortSessionId('orca_session_id:850f4af1-608c-488e-bc66-ef338a6d030a'), '850f4af1')
+    assert.equal(extractShortSessionId('chat:7551e58d-608c-488e-bc66-ef338a6d030a'), '7551e58d')
+    assert.equal(extractShortSessionId('chat:orca_session_id:deadbeef-1234'), 'deadbeef')
+    assert.equal(extractShortSessionId('turn:chat:cafe1234-5678:fp-1'), 'cafe1234')
+    assert.equal(extractShortSessionId('short'), 'short')
+    assert.equal(extractShortSessionId('  chat:   '), '')
 
-    const cleaned = sanitizeQuoteSummary(noisy)
-    assert.equal(cleaned.includes('\n'), false)
-    assert.equal(cleaned.includes('\r'), false)
-    assert.equal(cleaned.includes('\t'), false)
-    assert.equal(cleaned.includes('**'), false)
-    assert.equal(cleaned.includes('```'), false)
-    assert.equal(cleaned.includes('https://example.com/spec'), false)
-    assert.ok(cleaned.includes('设计文档'))
-    assert.ok(cleaned.endsWith('…'))
-    const charLen = Array.from(cleaned).length
-    assert.equal(charLen, QUOTE_SUMMARY_MAX_CHARS)
-    assert.ok(charLen >= 100 && charLen <= 140)
-  })
+    // Emoji flag grapheme (`🇺🇸` = 1 visible char) + newlines never produce broken surrogate pairs or line breaks
+    const messyTitle = '  1215 | 修复 | 🇺🇸全球节点同步延迟\n\t排查与重构方案验证  '
+    const shortTitle = formatQuoteShortTitle(messyTitle, 'zh')
+    assert.equal(shortTitle.includes('\n'), false)
+    assert.equal(shortTitle.includes('\r'), false)
+    assert.equal(shortTitle.includes('\t'), false)
+    assert.equal(shortTitle, '🇺🇸全球节点同步延迟 排查与重构方...')
+    assert.equal(formatQuoteShortTitle('1234567890123456', 'en'), '1234567890123456')
+    assert.equal(formatQuoteShortTitle('12345678901234567', 'en'), '1234567890123456...')
 
-  test('空摘要或 NO_REPLY 严格省略第二行（绝不留下空「摘要: 」尾巴）', () => {
-    const emptyCard = makeCard({
-      replyPreview: '   \n\t  ',
-      promptPreview: '',
-      bucket: 'snoozed'
+    // Even multi-line workspace/botName inputs strictly produce a single line
+    const multiLineCard = makeCard({
+      id: 'chat:12345678-aaaa',
+      workspace: 'line1\nline2\r\n\tline3',
+      title: 'title1\ntitle2'
     })
-    const zhOut = formatCardQuoteReference(emptyCard, { locale: 'zh' })
-    assert.equal(zhOut.includes('\n'), false)
-    assert.equal(zhOut.includes('摘要:'), false)
-    assert.ok(zhOut.includes('状态:稍后'))
-
-    const noReplyCard = makeCard({
-      replyPreview: 'NO_REPLY',
-      promptPreview: undefined,
-      bucket: 'done'
-    })
-    const enOut = formatCardQuoteReference(noReplyCard, { locale: 'en' })
-    assert.equal(enOut.includes('\n'), false)
-    assert.equal(enOut.includes('Summary:'), false)
-    assert.equal(extractCardQuoteSummary(noReplyCard), '')
+    const out = formatCardQuoteReference(multiLineCard, { locale: 'zh' })
+    assert.equal(out.includes('\n'), false)
+    assert.equal(out.includes('\r'), false)
+    assert.equal(out, '@line1 line2 line3 (#12345678) ')
   })
 })
 
@@ -469,13 +535,15 @@ describe('quoteReference — AX 安全边界、不覆盖已有内容、禁发 En
     assert.equal(findBarRes.reason, 'composer_not_found')
   })
 
-  test('buildComposerPastePayload 保留已有用户输入并在需要时前置换行分隔', () => {
-    const quote = '[引用任务: A | Bot:Echo | chat:1 | 状态:待审]\n摘要: 已完成'
+  test('buildComposerPastePayload 行内智能空格衔接（绝不强制前置 \\n，保留末尾空格）', () => {
+    const quote = '@halo-web-upgrade (#850f4af1) '
     assert.equal(buildComposerPastePayload(quote, null), quote)
     assert.equal(buildComposerPastePayload(quote, ''), quote)
     assert.equal(buildComposerPastePayload(quote, '   '), quote)
-    assert.equal(buildComposerPastePayload(quote, '先看下这个：'), `\n${quote}`)
-    assert.equal(buildComposerPastePayload(quote, '先看下这个：\n'), quote)
+    assert.equal(buildComposerPastePayload(quote, '帮我看看'), ` ${quote}`)
+    assert.equal(buildComposerPastePayload(quote, '帮我看看 '), quote)
+    assert.equal(buildComposerPastePayload(quote, '第一行\n'), quote)
+    assert.equal(buildComposerPastePayload(quote, '帮我看看').includes('\n'), false)
 
     // macOS GUI workers often lack LANG -> buildPbcopyEnv forces UTF-8 so pbcopy never drops CJK text.
     const fromEmpty = buildPbcopyEnv({})
@@ -489,13 +557,13 @@ describe('quoteReference — AX 安全边界、不覆盖已有内容、禁发 En
     assert.equal(fromZh.LC_CTYPE, 'zh_CN.UTF-8')
   })
 
-  test('insertQuoteIntoActiveChatComposer：空输入框 3 步极速路径（免 list-windows、复用 click 快照校验焦点、跳过 Cmd+Down）', async () => {
+  test('insertQuoteIntoActiveChatComposer：空输入框 3 步极速路径（保留末尾单空格、免 list-windows、跳过 Cmd+Down）', async () => {
     const calls: string[][] = []
     let sleepCount = 0
     let resolvedWinId: number | null = null
 
     const res = await insertQuoteIntoActiveChatComposer(
-      '[引用任务: 极速路径 | Bot:Echo | chat:1 | 状态:待审]',
+      '@halo-web-upgrade (#850f4af1) ',
       {
         platform: 'darwin',
         sleep: async () => {
@@ -538,6 +606,7 @@ describe('quoteReference — AX 安全边界、不覆盖已有内容、禁发 En
 
     assert.equal(res.ok, true)
     assert.equal(res.mode, 'inserted')
+    assert.equal(res.text, '@halo-web-upgrade (#850f4af1) ')
     assert.equal(resolvedWinId, 3160)
     assert.equal(sleepCount, 0, 'fast path should require zero artificial sleeps')
     assert.deepEqual(
@@ -549,17 +618,17 @@ describe('quoteReference — AX 安全边界、不覆盖已有内容、禁发 En
     assert.ok(calls[1].includes('--window-id'))
     assert.ok(calls[1].includes('3160'))
     const pastedIdx = calls[2].indexOf('--text')
-    assert.equal(calls[2][pastedIdx + 1], '[引用任务: 极速路径 | Bot:Echo | chat:1 | 状态:待审]')
+    assert.equal(calls[2][pastedIdx + 1], '@halo-web-upgrade (#850f4af1) ')
     assert.ok(res.timings && res.timings.steps.length === 3)
   })
 
-  test('insertQuoteIntoActiveChatComposer：已有草稿时聚焦 composerIndex、光标移至末尾追加粘贴、严禁 Cmd+A 与 Enter/Return', async () => {
+  test('insertQuoteIntoActiveChatComposer：已有草稿时聚焦 composerIndex、行内空格追加（绝不前置 \\n）、严禁 Cmd+A 与 Enter/Return', async () => {
     const calls: string[][] = []
     const clipboardWrites: string[] = []
     let stateCallCount = 0
 
     const res = await insertQuoteIntoActiveChatComposer(
-      '[引用任务: 测试任务 | Bot:Echo | chat:1 | 状态:待审]\n摘要: 测试摘要',
+      '@Echo「排查同步延迟」(#7551e58d) ',
       {
         platform: 'darwin',
         cachedWindowId: 99,
@@ -608,8 +677,9 @@ describe('quoteReference — AX 安全边界、不覆盖已有内容、禁发 En
     assert.ok(calls[5].includes('CmdOrCtrl+Down'))
     const pastedIdx = calls[6].indexOf('--text')
     assert.ok(pastedIdx >= 0)
-    // Existing draft present in post-focus tree -> prefixed with `\n` so user input is never overwritten.
-    assert.ok(calls[6][pastedIdx + 1].startsWith('\n[引用任务: 测试任务'))
+    // Existing draft present in post-focus tree without trailing whitespace -> prefixed with a single space, NEVER `\n`.
+    assert.equal(calls[6][pastedIdx + 1], ' @Echo「排查同步延迟」(#7551e58d) ')
+    assert.equal(calls[6][pastedIdx + 1].includes('\n'), false)
 
     // Hard safety redline: NEVER press Return/Enter, NEVER press Cmd+A (select all overwrite).
     for (const cmd of calls) {
@@ -620,8 +690,9 @@ describe('quoteReference — AX 安全边界、不覆盖已有内容、禁发 En
     }
   })
 
-  test('insertQuoteIntoActiveChatComposer：非 macOS / 无窗口 / 无权限 / 焦点未落入输入框 / paste 失败均平滑降级写入剪贴板', async () => {
-    const sampleQuote = '[Quoted Task: Demo | Bot:Echo | chat:1 | Status:Pending]'
+  test('insertQuoteIntoActiveChatComposer：非 macOS / 无窗口 / 无权限 / 焦点未落入输入框 / paste 失败均平滑降级写入干净单行剪贴板文本', async () => {
+    const sampleQuote = '@Echo "Demo" (#7551e58d) '
+    const expectedClipboard = '@Echo "Demo" (#7551e58d)'
 
     // 1. Non-macOS platform
     let copied: string[] = []
@@ -640,7 +711,7 @@ describe('quoteReference — AX 安全边界、不覆盖已有内容、禁发 En
     assert.equal(rLinux.mode, 'clipboard')
     assert.equal(rLinux.reason, 'unsupported_platform')
     assert.equal(rLinux.clipboardWritten, true)
-    assert.deepEqual(copied, [sampleQuote])
+    assert.deepEqual(copied, [expectedClipboard])
 
     // 2. Accessibility permission denied
     copied = []
@@ -656,7 +727,7 @@ describe('quoteReference — AX 安全边界、不覆盖已有内容、禁发 En
     assert.equal(rPerm.mode, 'clipboard')
     assert.equal(rPerm.reason, 'permission_denied')
     assert.equal(rPerm.clipboardWritten, true)
-    assert.deepEqual(copied, [sampleQuote])
+    assert.deepEqual(copied, [expectedClipboard])
 
     // 3. Focus stays inside plugin panel after click -> MUST abort before hotkey/paste and copy to clipboard.
     copied = []
@@ -707,7 +778,7 @@ describe('quoteReference — AX 安全边界、不覆盖已有内容、禁发 En
     assert.equal(rPasteFail.mode, 'clipboard')
     assert.equal(rPasteFail.reason, 'paste_failed')
     assert.equal(rPasteFail.clipboardWritten, true)
-    assert.deepEqual(copied, [sampleQuote])
+    assert.deepEqual(copied, [expectedClipboard])
   })
 })
 
@@ -792,8 +863,8 @@ describe('worker card.quote RPC integration', () => {
     const okRes = await worker.request('card.quote', { id: 'chat:bot-quote-1' })
     assert.equal(okRes.ok, true)
     assert.equal(okRes.mode, 'inserted')
-    assert.ok(okRes.text?.includes('[引用任务: 上线验收检查 | Bot:Echo | chat:bot-quote-1 | 状态:待审]'))
-    assert.ok(okRes.text?.includes('\n摘要: 已完成静态校验与单测验证。'))
+    assert.equal(okRes.text, '@Echo「上线验收检查」(#bot-quot) ')
+    assert.equal(okRes.text?.includes('\n'), false)
 
     // 2. Fallback to clipboard on Needs you item card (English)
     await worker.request('settings.setLanguage', { language: 'en' })
@@ -803,8 +874,8 @@ describe('worker card.quote RPC integration', () => {
     assert.equal(fbRes.mode, 'clipboard')
     assert.equal(fbRes.clipboardWritten, true)
     assert.equal(fbRes.fallbackReason, 'composer_not_found')
-    assert.ok(fbRes.text?.includes('[Quoted Task: 选择发版窗口 | Bot:Echo | item:55 | chat:bot-quote-decision-2 | Status:Needs you]'))
-    assert.ok(fbRes.text?.includes('\nSummary: 今晚 21:00 还是明早 10:00 发布？'))
+    assert.equal(fbRes.text, '@item#55 "选择发版窗口"')
+    assert.equal(fbRes.text?.includes('\n'), false)
 
     // 3. Missing card returns graceful error without throwing
     const missRes = await worker.request('card.quote', { id: 'chat:does-not-exist' })

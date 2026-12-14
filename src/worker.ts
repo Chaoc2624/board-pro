@@ -3154,6 +3154,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     const quoteText = formatCardQuoteReference(card, { locale: getLocale() })
+    const clipboardText = quoteText.trim()
     if (cli.insertTextIntoActiveChat) {
       quoteInFlightCount += 1
       try {
@@ -3164,16 +3165,16 @@ export default function activate(orca: OrcaWorkerApi): void {
         return {
           ok: true,
           mode: 'clipboard',
-          text: res.text || quoteText,
+          text: (res.text || clipboardText).trim(),
           clipboardWritten: Boolean(res.clipboardWritten),
           ...(res.reason ? { fallbackReason: res.reason } : {})
         }
       } catch (err) {
-        const clipboardWritten = await writeTextToSystemClipboard(quoteText).catch(() => false)
+        const clipboardWritten = await writeTextToSystemClipboard(clipboardText).catch(() => false)
         return {
           ok: true,
           mode: 'clipboard',
-          text: quoteText,
+          text: clipboardText,
           clipboardWritten,
           fallbackReason: err instanceof Error ? err.message : 'insert_exception'
         }
@@ -3182,11 +3183,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
 
-    const clipboardWritten = await writeTextToSystemClipboard(quoteText).catch(() => false)
+    const clipboardWritten = await writeTextToSystemClipboard(clipboardText).catch(() => false)
     return {
       ok: true,
       mode: 'clipboard',
-      text: quoteText,
+      text: clipboardText,
       clipboardWritten,
       fallbackReason: 'composer_not_found'
     }

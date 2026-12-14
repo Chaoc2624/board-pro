@@ -603,18 +603,7 @@ export const en = {
   'worker.cmd.refreshSummary': 'Pending {review}, Working {working}, Snoozed {snoozed}',
 
   // Card quote reference formatting
-  'quote.prefix': 'Quoted Task',
-  'quote.workspaceLabel': 'Workspace',
-  'quote.statusLabel': 'Status',
-  'quote.summaryLabel': 'Summary',
-  'quote.status.needsYou': 'Needs you',
-  'quote.status.needsDecision': 'Needs decision',
-  'quote.status.review': 'Pending',
-  'quote.status.working': 'Working',
-  'quote.status.waitingChildren': 'Waiting on subtasks',
-  'quote.status.snoozed': 'Snoozed',
-  'quote.status.done': 'Done',
-  'quote.status.pastTurn': 'Done · Past turn',
+  'quote.itemPrefix': 'item',
 
   // Turn locate fallback
   'turnLocate.prefixAt': 'Past task from {hm}',
