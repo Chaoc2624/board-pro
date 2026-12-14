@@ -121,6 +121,8 @@ export const en = {
   'card.badge.pastTurn': 'Past',
   'card.badge.snoozed': 'Snoozed',
   'card.badge.subtask': 'Subtask',
+  'card.badge.cli': 'CLI',
+  'card.badge.cliTitle': 'Command-line terminal session',
   'card.badge.running': 'Running',
   'card.badge.waitingChildren': 'Wait {count}',
   'card.badge.inUpstreamReview': 'In review',

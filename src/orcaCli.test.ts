@@ -2,8 +2,10 @@ import { assert, describe, test } from 'orca/testing'
 import {
   applyWorktreeHierarchy,
   createOrcaCliAdapter,
+  isCliTerminalPaneKey,
   isTidyUpBotChat,
   parseAgentListRows,
+  resolveAgentSessionKind,
   type BotChatsMeta
 } from './orcaCli'
 import type { LiveSession } from './protocol'
@@ -368,5 +370,171 @@ describe('Tidy-up internal Bot chat filtering across live fast/slow tracks', () 
     const fastSessions = await cli.listSessions({ track: 'fast' })
     const fastIds = fastSessions.map((s) => s.id).sort()
     assert.deepEqual(fastIds, ['offline-valid-bot-topic', 'slow-fast-bg-topic', 'slow-fast-home'])
+  })
+})
+
+describe('CLI / PTY terminal session detection (zero false positives on structured chats)', () => {
+  const TAB_LEAF_PANE = '057085df-1fc4-4aea-bf78-a218feb4e1ad:500ed6d2-4650-4af0-8045-a7bbca28ce6f'
+  const STRUCTURED_PANE =
+    'structured-agent-session-b88d00b5-50e4-4a80-aa0d-a040ad7822e0:d09f75d0-9682-4b3c-a5ae-db4302800171'
+
+  test('isCliTerminalPaneKey matches only real terminal/PTY pane keys and never structured or placeholder panes', () => {
+    assert.equal(isCliTerminalPaneKey(TAB_LEAF_PANE), true)
+    assert.equal(isCliTerminalPaneKey('terminal:057085df-1fc4-4aea-bf78-a218feb4e1ad'), true)
+    assert.equal(isCliTerminalPaneKey('pty:worker-1'), true)
+    assert.equal(isCliTerminalPaneKey('shell:main'), true)
+
+    // Structured chats, Bot panes, background chats, empty strings, and plain test placeholders must stay false.
+    assert.equal(isCliTerminalPaneKey(STRUCTURED_PANE), false)
+    assert.equal(isCliTerminalPaneKey('agent_session_background:bg-1'), false)
+    assert.equal(isCliTerminalPaneKey('bot:nova:1'), false)
+    assert.equal(isCliTerminalPaneKey('pane-1'), false)
+    assert.equal(isCliTerminalPaneKey(''), false)
+    assert.equal(isCliTerminalPaneKey(null), false)
+  })
+
+  test('resolveAgentSessionKind classifies real CLI/PTY signals while shielding structured chat subtasks', () => {
+    assert.equal(resolveAgentSessionKind({ rawKind: 'terminal', paneKey: '' }), 'terminal')
+    assert.equal(resolveAgentSessionKind({ rawKind: 'pty', paneKey: '' }), 'terminal')
+    assert.equal(resolveAgentSessionKind({ rawKind: 'shell', paneKey: '' }), 'terminal')
+    assert.equal(resolveAgentSessionKind({ rawKind: 'chat', paneKey: TAB_LEAF_PANE }), 'terminal')
+    assert.equal(resolveAgentSessionKind({ rawKind: 'chat', paneKey: 'terminal:abc' }), 'terminal')
+    assert.equal(resolveAgentSessionKind({ rawKind: 'chat', paneKey: '', hasPtyWorkerHandle: true }), 'terminal')
+    assert.equal(resolveAgentSessionKind({ rawKind: 'chat', paneKey: '', structuredHostOwned: false }), 'terminal')
+
+    // Structured-agent-session chat MUST remain 'chat' even if workspace also has setup terminals or undefined structuredHostOwned.
+    assert.equal(
+      resolveAgentSessionKind({
+        rawKind: 'chat',
+        paneKey: STRUCTURED_PANE,
+        structuredHostOwned: undefined,
+        hasPtyWorkerHandle: true
+      }),
+      'chat'
+    )
+    assert.equal(
+      resolveAgentSessionKind({ rawKind: 'chat', paneKey: STRUCTURED_PANE, structuredHostOwned: true }),
+      'chat'
+    )
+    assert.equal(
+      resolveAgentSessionKind({ rawKind: 'chat', paneKey: '', isBotChat: true, structuredHostOwned: false }),
+      'chat'
+    )
+    // Sleeping structured chats report `structuredHostOwned: undefined`; never mislabel as terminal.
+    assert.equal(
+      resolveAgentSessionKind({ rawKind: 'chat', paneKey: '', structuredHostOwned: undefined }),
+      'chat'
+    )
+  })
+
+  test('parseAgentListRows and applyWorktreeHierarchy classify terminal workers without mislabeling structured chats sharing a setup PTY', () => {
+    const now = Date.now()
+    const { sessions } = parseAgentListRows({
+      agents: [
+        {
+          orcaSessionId: 'cli-explicit-kind',
+          kind: 'terminal',
+          agent: 'codex',
+          state: 'working',
+          worktreeId: 'wt-cli-1',
+          workspace: 'cli-worker-codex',
+          repo: 'demo-repo',
+          paneKey: TAB_LEAF_PANE,
+          title: 'codex cli subtask',
+          updatedAt: now
+        },
+        {
+          orcaSessionId: 'cli-by-pane-and-handle',
+          kind: 'chat',
+          agent: 'claude',
+          state: 'working',
+          worktreeId: 'wt-cli-2',
+          workspace: 'cli-worker-pty',
+          repo: 'demo-repo',
+          paneKey: '',
+          title: 'pty worker',
+          updatedAt: now
+        },
+        {
+          orcaSessionId: 'chat-with-setup-terminal',
+          kind: 'chat',
+          agent: 'antigravity',
+          state: 'working',
+          worktreeId: 'wt-chat-1',
+          workspace: 'feat-stage-v2',
+          repo: 'demo-repo',
+          paneKey: STRUCTURED_PANE,
+          title: 'Structured chat subtask',
+          updatedAt: now
+        }
+      ]
+    })
+
+    assert.equal(sessions.find((s) => s.id === 'cli-explicit-kind')?.kind, 'terminal')
+    assert.equal(sessions.find((s) => s.id === 'chat-with-setup-terminal')?.kind, 'chat')
+
+    const enriched = applyWorktreeHierarchy(
+      sessions,
+      [
+        {
+          worktreeId: 'wt-cli-2',
+          repo: 'demo-repo',
+          displayName: 'cli-worker-pty',
+          agents: [
+            {
+              orcaSessionId: 'cli-by-pane-and-handle',
+              paneKey: TAB_LEAF_PANE,
+              state: 'working',
+              structuredHostOwned: false
+            }
+          ]
+        },
+        {
+          worktreeId: 'wt-chat-1',
+          repo: 'demo-repo',
+          displayName: 'feat-stage-v2',
+          agents: [
+            {
+              orcaSessionId: 'chat-with-setup-terminal',
+              paneKey: STRUCTURED_PANE,
+              state: 'working',
+              structuredHostOwned: true
+            }
+          ]
+        }
+      ],
+      [],
+      now,
+      [
+        {
+          dispatchId: 'ctx_cli_pty',
+          taskId: 'task_cli_pty',
+          runId: 'run_cli',
+          workerState: 'ready',
+          dispatchStatus: 'dispatched',
+          agentTerminalHandle: 'term_507a366f-58fe-4b1f-9dd2-2aff419edae1',
+          resource: {
+            terminalHandle: 'term_507a366f-58fe-4b1f-9dd2-2aff419edae1',
+            endpointIncarnation: 'pty:cli-by-pane-and-handle'
+          }
+        },
+        {
+          dispatchId: 'ctx_struct',
+          taskId: 'task_struct',
+          runId: 'run_struct',
+          workerState: 'ready',
+          dispatchStatus: 'dispatched',
+          agentTerminalHandle: 'structworker_11b528cd-6483-4b8e-a3df-466f3eb7b947',
+          resource: {
+            terminalHandle: 'structworker_11b528cd-6483-4b8e-a3df-466f3eb7b947',
+            endpointIncarnation: 'structured:chat-with-setup-terminal'
+          }
+        }
+      ]
+    )
+
+    assert.equal(enriched.find((s) => s.id === 'cli-explicit-kind')?.kind, 'terminal')
+    assert.equal(enriched.find((s) => s.id === 'cli-by-pane-and-handle')?.kind, 'terminal')
+    assert.equal(enriched.find((s) => s.id === 'chat-with-setup-terminal')?.kind, 'chat')
   })
 })

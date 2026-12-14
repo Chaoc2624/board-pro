@@ -664,4 +664,56 @@ describe('ui/cardOpenInteraction — 已完成与暂缓卡片按钮精简', () =
     assert.equal(html.includes('>查看<'), false)
     assert.equal(html.includes('cols-3'), false)
   })
+
+  test('命令行微徽标 (.cli-badge) 在平铺卡片标题与归组子行内均为静态非拦截展示，点击正常跳转打开', () => {
+    const flatCliCard = makeClickableCard('term:flat-cli-1')
+    const cardTitle = makeChild(flatCliCard, { tag: 'div', classes: ['card-title'] })
+    const titleText = makeChild(cardTitle, { tag: 'span', classes: ['title-text'] })
+    const cardCliBadge = makeChild(titleText, {
+      tag: 'span',
+      classes: ['cli-badge', 'is-card-title'],
+      dataset: { cliBadge: '1' }
+    })
+    const cardCliGlyph = makeChild(cardCliBadge, { tag: 'span', classes: ['cli-badge-glyph'] })
+
+    // 平铺卡片标题里的 CLI 徽标不得阻断卡片点击打开
+    assert.equal(isCardOpenInteractiveTarget(cardCliBadge), false)
+    assert.equal(isCardOpenInteractiveTarget(cardCliGlyph), false)
+    const tracker = createCardPointerGestureTracker()
+    tracker.onPointerDown({ button: 0, clientX: 24, clientY: 30, target: cardCliBadge })
+    assert.equal(
+      tracker.shouldOpenOnClick({ clientX: 24, clientY: 30, target: cardCliGlyph, selection: '' }),
+      true
+    )
+
+    // 归组子行里的 CLI 徽标位于 .subtask-open-head 内，点击命中该子任务的 data-action="open"，不误触发父卡或步骤/引用
+    const parentCard = makeClickableCard('chat:parent-1')
+    const drawer = makeChild(parentCard, {
+      tag: 'div',
+      classes: ['subtask-drawer'],
+      dataset: { subtaskDrawer: 'chat:parent-1' }
+    })
+    const row = makeChild(drawer, {
+      tag: 'div',
+      classes: ['subtask-tree-row'],
+      dataset: { subtaskRow: '1' }
+    })
+    const main = makeChild(row, {
+      tag: 'div',
+      classes: ['subtask-tree-main', 'has-steps-hit'],
+      dataset: { action: 'open', id: 'term:sub-cli-1', subtaskOpen: 'term:sub-cli-1' }
+    })
+    const line = makeChild(main, { tag: 'div', classes: ['subtask-tree-line'] })
+    const openHead = makeChild(line, { tag: 'span', classes: ['subtask-open-head'] })
+    const subCliBadge = makeChild(openHead, {
+      tag: 'span',
+      classes: ['cli-badge', 'is-subtask'],
+      dataset: { cliBadge: '1' }
+    })
+
+    // 不误冒泡打开父卡，精准归属子任务 open
+    assert.equal(isCardOpenInteractiveTarget(subCliBadge), true)
+    assert.equal(subCliBadge.closest('[data-action]')?.dataset.action, 'open')
+    assert.equal(subCliBadge.closest('[data-action]')?.dataset.id, 'term:sub-cli-1')
+  })
 })

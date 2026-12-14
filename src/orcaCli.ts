@@ -280,6 +280,51 @@ export function extractSessionIdFromPaneKey(paneKey: string | null | undefined):
   return m ? m[1].toLowerCase() : ''
 }
 
+const STRUCTURED_AGENT_PANE_PREFIX = 'structured-agent-session-'
+const CLI_TERMINAL_PANE_PREFIX_RE = /^(?:terminal|pty|shell):/i
+const CLI_TERMINAL_LEAF_PAIR_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const CLI_TERMINAL_RAW_KINDS = new Set(['terminal', 'pty', 'shell', 'cli'])
+const CLI_TERMINAL_HANDLE_RE = /^term_/i
+const CLI_TERMINAL_INCARNATION_RE = /^(?:pty|terminal):/i
+
+/** Returns true only when `paneKey` matches an Orca CLI/PTY terminal pane (`terminal:`/`pty:`/`shell:` or `<tabId>:<leafId>` UUID pair). */
+export function isCliTerminalPaneKey(paneKey: string | null | undefined): boolean {
+  const clean = (paneKey || '').trim()
+  if (!clean) return false
+  if (clean.toLowerCase().startsWith(STRUCTURED_AGENT_PANE_PREFIX)) return false
+  return CLI_TERMINAL_PANE_PREFIX_RE.test(clean) || CLI_TERMINAL_LEAF_PAIR_RE.test(clean)
+}
+
+export function isCliTerminalRawKind(rawKind: string | null | undefined): boolean {
+  const clean = (rawKind || '').trim().toLowerCase()
+  return Boolean(clean && CLI_TERMINAL_RAW_KINDS.has(clean))
+}
+
+export interface ResolveAgentSessionKindInput {
+  rawKind?: string | null
+  paneKey?: string | null
+  isBotChat?: boolean
+  structuredHostOwned?: boolean | null
+  hasPtyWorkerHandle?: boolean
+}
+
+/**
+ * Classifies whether opening a session lands in a CLI/PTY terminal (`'terminal'`) vs native structured chat (`'chat'`).
+ * Strictly ignores workspace-level auxiliary setup terminals (`liveTerminalCount` / `hasAttachedPty`) so normal
+ * `structured-agent-session-*` chat subtasks are never mislabeled.
+ */
+export function resolveAgentSessionKind(input: ResolveAgentSessionKindInput): 'chat' | 'terminal' {
+  if (isCliTerminalRawKind(input.rawKind)) return 'terminal'
+  if (input.isBotChat) return 'chat'
+  const cleanPane = (input.paneKey || '').trim()
+  if (cleanPane.toLowerCase().startsWith(STRUCTURED_AGENT_PANE_PREFIX)) return 'chat'
+  if (isCliTerminalPaneKey(cleanPane)) return 'terminal'
+  if (input.hasPtyWorkerHandle) return 'terminal'
+  if (input.structuredHostOwned === false) return 'terminal'
+  return 'chat'
+}
+
 /** Detects `orca computer click` refusing a chat tab/row whose long title ends with an ellipsis (`…`). */
 export function shouldRetryClickWithRestoreWindow(error: string | null | undefined): boolean {
   return Boolean(error && /(?:ellipsis|--restore-window)/i.test(error))
@@ -452,6 +497,7 @@ type RawPsAgent = {
   prompt?: string | null
   stateStartedAt?: number | null
   toolName?: string | null
+  structuredHostOwned?: boolean | null
   children?: RawPsChild[]
   activity?: { title?: string | null } | null
 }
@@ -1386,6 +1432,7 @@ export function applyWorktreeHierarchy(
 
   const handleToSession = new Map<string, LiveSession>()
   const supervisedWorkerIds = new Set<string>()
+  const ptyWorkerSessionIds = new Set<string>()
   const allWorkerRunIdsBySession = new Map<string, Set<string>>()
   const activeWorkerRunIdsBySession = new Map<string, Set<string>>()
   const openDispatchIdBySession = new Map<string, string>()
@@ -1447,7 +1494,14 @@ export function applyWorktreeHierarchy(
     }
     const termHandles = [w.agentTerminalHandle, w.resource?.terminalHandle, w.terminal]
     for (const th of termHandles) {
+      if (th && CLI_TERMINAL_HANDLE_RE.test(th.trim())) {
+        ptyWorkerSessionIds.add(sid)
+      }
       if (registerHandle(th, target)) added = true
+    }
+    const incarnation = (w.resource?.endpointIncarnation || '').trim()
+    if (incarnation && CLI_TERMINAL_INCARNATION_RE.test(incarnation)) {
+      ptyWorkerSessionIds.add(sid)
     }
     const dispatchIds = [
       w.dispatchId,
@@ -2014,9 +2068,18 @@ export function applyWorktreeHierarchy(
       openDispatchId
     })
 
+    const resolvedKind = resolveAgentSessionKind({
+      rawKind: s.kind,
+      paneKey,
+      isBotChat,
+      structuredHostOwned: ps?.structuredHostOwned,
+      hasPtyWorkerHandle: ptyWorkerSessionIds.has(sid)
+    })
+
     const { interruption: _dropPrevInterruption, ...sessionBase } = s
     return {
       ...sessionBase,
+      kind: resolvedKind,
       title: resolvedTitle,
       paneKey,
       activeChildCount,
@@ -2696,7 +2759,7 @@ export function parseAgentListRows(result: unknown): { sessions: LiveSession[]; 
     liveIds.add(bareSessionId(row.orcaSessionId))
     sessions.push({
       id: row.orcaSessionId,
-      kind: row.kind === 'terminal' ? 'terminal' : 'chat',
+      kind: resolveAgentSessionKind({ rawKind: row.kind, paneKey: row.paneKey }),
       agent: row.agent || 'agent',
       rawState: normalizeState(row.state),
       worktreeId: row.worktreeId || '',

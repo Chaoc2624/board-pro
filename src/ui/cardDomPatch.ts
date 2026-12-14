@@ -27,6 +27,7 @@ const SLOT_CLASSES = [
   'subtask-tree-top',
   'subtask-tree-line',
   'subtask-open-head',
+  'cli-badge',
   'subtask-parent-eyebrow',
   'card-footer-actions',
   'btn-row',

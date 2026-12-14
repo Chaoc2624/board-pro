@@ -1430,6 +1430,55 @@ html.dark .subtask-tree-row[data-duration-tier='critical'] .subtask-dot.is-runni
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* Compact monospace terminal indicator for CLI/PTY sessions (grouped subtask rows & card titles) */
+.cli-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(15, 23, 42, 0.06);
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  color: #334155;
+  white-space: nowrap;
+  user-select: none;
+  box-sizing: border-box;
+}
+.cli-badge-glyph {
+  color: #0f766e;
+  font-weight: 700;
+  letter-spacing: -0.04em;
+}
+.cli-badge-text {
+  font-family: var(--sans);
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0;
+}
+html.dark .cli-badge {
+  background: rgba(52, 211, 153, 0.1);
+  border-color: rgba(52, 211, 153, 0.24);
+  color: #cbd5e1;
+}
+html.dark .cli-badge-glyph {
+  color: #34d399;
+}
+.card-title .cli-badge,
+.archived-title .cli-badge {
+  height: 17px;
+  margin-right: 5px;
+  vertical-align: 1px;
+}
+.card-title.is-retitling .cli-badge {
+  vertical-align: middle;
+}
 /* Expanded step-toggle hit zone: fills blank space between subtask name & elapsed time without overlapping either */
 .subtask-steps-hit {
   position: relative;

@@ -83,6 +83,52 @@ export function agentLabel(agent: string, locale: Locale = getLocale()): string 
   return map[(agent || '').toLowerCase()] || agent || 'Agent'
 }
 
+const CLI_STRUCTURED_PANE_PREFIX = 'structured-agent-session-'
+const CLI_PANE_PREFIX_RE = /^(?:terminal|pty|shell):/i
+const CLI_PANE_LEAF_PAIR_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+export function isCliTerminalPaneKey(paneKey: string | null | undefined): boolean {
+  const clean = (paneKey || '').trim()
+  if (!clean) return false
+  if (clean.toLowerCase().startsWith(CLI_STRUCTURED_PANE_PREFIX)) return false
+  return CLI_PANE_PREFIX_RE.test(clean) || CLI_PANE_LEAF_PAIR_RE.test(clean)
+}
+
+/**
+ * Returns true when opening this card lands in a CLI/PTY terminal session rather than a native chat.
+ * Strictly ignores Bot Home chats, Needs-You decision items, and structured-agent-session chats.
+ */
+export function isCliTerminalCard(
+  card: Pick<ReviewCard, 'kind' | 'paneKey' | 'isBotChat'> | null | undefined
+): boolean {
+  if (!card || card.kind === 'item') return false
+  if (card.kind === 'terminal') return true
+  if (card.isBotChat) return false
+  return isCliTerminalPaneKey(card.paneKey)
+}
+
+export interface RenderCliSessionBadgeOptions {
+  locale?: Locale
+  variant?: 'subtask' | 'card'
+}
+
+/**
+ * Renders a compact, non-shrinking monospace `>_ 命令行` / `>_ CLI` indicator for CLI/PTY terminal sessions.
+ * Pure static `<span>` so it never intercepts clicks, preserves card/subtask hit zones, and obeys honest cursor rules.
+ */
+export function renderCliSessionBadge(
+  card: Pick<ReviewCard, 'kind' | 'paneKey' | 'isBotChat'> | null | undefined,
+  opts: RenderCliSessionBadgeOptions = {}
+): string {
+  if (!isCliTerminalCard(card)) return ''
+  const locale = opts.locale ?? getLocale()
+  const label = t('card.badge.cli', undefined, locale)
+  const tooltip = t('card.badge.cliTitle', undefined, locale)
+  const variantClass = opts.variant === 'card' ? ' is-card-title' : ' is-subtask'
+  return `<span class="cli-badge${variantClass}" data-cli-badge="1" title="${esc(tooltip)}" aria-label="${esc(tooltip)}"><span class="cli-badge-glyph" aria-hidden="true">&gt;_</span><span class="cli-badge-text">${esc(label)}</span></span>`
+}
+
 export function cardSourceLabel(
   card: Pick<ReviewCard, 'isBotChat' | 'botName' | 'workspace'>,
   locale: Locale = getLocale()
@@ -245,26 +291,28 @@ export function resolveSmartTitlePrefix(
 export function renderSmartTitleHtml(
   title: string,
   timestampMs: number,
-  opts?: { skipTime?: boolean; now?: number; locale?: Locale }
+  opts?: { skipTime?: boolean; now?: number; locale?: Locale; cliBadgeHtml?: string }
 ): string {
   const locale = opts?.locale ?? getLocale()
   const rawClean = stripLegacyTitlePrefix(title) || title
   const clean = localizeSentinelText(rawClean, locale) || t('common.untitledChat', undefined, locale)
   const prefix = resolveSmartTitlePrefix(title, timestampMs, opts)
-  if (!prefix) return `<span class="title-text">${esc(clean)}</span>`
-  return `<span class="title-time">${esc(prefix)}</span><span class="title-text">${esc(clean)}</span>`
+  const badgeHtml = opts?.cliBadgeHtml || ''
+  if (!prefix) return `<span class="title-text">${badgeHtml}${esc(clean)}</span>`
+  return `<span class="title-time">${esc(prefix)}</span><span class="title-text">${badgeHtml}${esc(clean)}</span>`
 }
 
 /** Renders the retitling skeleton state while preserving the left dynamic time prefix unchanged. */
 export function renderRetitlingTitleHtml(
   title: string,
   timestampMs: number,
-  opts?: { skipTime?: boolean; now?: number; locale?: Locale }
+  opts?: { skipTime?: boolean; now?: number; locale?: Locale; cliBadgeHtml?: string }
 ): string {
   const locale = opts?.locale ?? getLocale()
   const prefix = resolveSmartTitlePrefix(title, timestampMs, opts)
   const timeHtml = prefix ? `<span class="title-time">${esc(prefix)}</span>` : ''
-  return `${timeHtml}<span class="title-skeleton" role="status" aria-label="${esc(t('card.retitlingAria', undefined, locale))}"></span>`
+  const badgeHtml = opts?.cliBadgeHtml || ''
+  return `${timeHtml}${badgeHtml}<span class="title-skeleton" role="status" aria-label="${esc(t('card.retitlingAria', undefined, locale))}"></span>`
 }
 
 export interface TaskStepsSummary {

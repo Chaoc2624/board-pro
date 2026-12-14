@@ -9,6 +9,7 @@ import {
   esc,
   formatDuration,
   normalizeId,
+  renderCliSessionBadge,
   resolveWorkingDurationTier,
   stripLegacyTitlePrefix,
   summarizeTaskSteps
@@ -705,6 +706,7 @@ export function renderSubtaskTreeDrawer(
       if (isDetailExpanded) rowClasses.push('is-detail-expanded')
 
       const dotClass = isWaiting ? 'subtask-dot is-waiting' : 'subtask-dot is-running'
+      const cliBadgeHtml = renderCliSessionBadge(child, { locale, variant: 'subtask' })
       const hasRunningSheen = !isWaiting
       const sheenAttrs = hasRunningSheen
         ? ` data-subtask-sheen="1" style="--beam-delay: ${resolveGroupedSubtaskSheenDelayMs(runningSheenIndex++)}ms;"`
@@ -718,6 +720,7 @@ export function renderSubtaskTreeDrawer(
               <div class="subtask-tree-line">
                 <span class="subtask-open-head">
                   <i class="${dotClass}" aria-hidden="true"></i>
+                  ${cliBadgeHtml}
                   <span class="subtask-name">${esc(displayName)}</span>
                 </span>
                 ${stepsHtml}

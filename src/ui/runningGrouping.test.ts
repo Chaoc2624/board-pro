@@ -763,4 +763,90 @@ describe('ui/runningGrouping — cardOpenInteraction 防冒泡白名单与 panel
     assert.ok(cssSrc.includes('.subtask-quote-btn:active:not(:disabled) .subtask-quote-box'))
     assert.ok(cssSrc.includes('.subtask-quote-btn::after {\n  content: \'\';\n  position: absolute;\n  inset: -1px 0;\n}'))
   })
+
+  test('命令行子任务在归组子行标题前渲染防截断 >_ 命令行 / >_ CLI 徽标，普通原生聊天子任务保持干净无噪', () => {
+    const cliChild = makeWorkingCard({
+      id: 'term:sub-cli',
+      kind: 'terminal',
+      agent: 'codex',
+      workspace: 'very-long-cli-workflow-workspace-name-that-gets-truncated',
+      paneKey: '057085df-1fc4-4aea-bf78-a218feb4e1ad:500ed6d2-4650-4af0-8045-a7bbca28ce6f',
+      title: 'Codex CLI 子任务',
+      workingSinceAt: 1_700_000_000_000,
+      taskSteps: [
+        { title: '跑验证脚本', status: 'done' },
+        { title: '提交改动', status: 'in_progress' }
+      ]
+    })
+    const cliByPaneChild = makeWorkingCard({
+      id: 'chat:sub-cli-pane',
+      kind: 'chat',
+      agent: 'claude',
+      workspace: 'pty-fallback-worker',
+      paneKey: 'terminal:abc-123',
+      title: 'PTY 终端子工作流',
+      workingSinceAt: 1_700_000_000_000
+    })
+    const normalChatChild = makeWorkingCard({
+      id: 'chat:sub-normal',
+      kind: 'chat',
+      agent: 'antigravity',
+      workspace: 'mobile-ux-baseline',
+      paneKey: 'structured-agent-session-20644417-e4db-4856-a584-a849b22f6c00:48b37a1e-2df9-4ea6-a9fb-a910fa6bec10',
+      title: '普通原生图文子任务',
+      workingSinceAt: 1_700_000_000_000
+    })
+
+    for (const [locale, expectedText, expectedTip] of [
+      ['zh', '命令行', '命令行终端会话'],
+      ['en', 'CLI', 'Command-line terminal session']
+    ] as const) {
+      const html = renderSubtaskTreeDrawer('chat:p-cli', [cliChild, cliByPaneChild, normalChatChild], {
+        currentId: null,
+        compact: false,
+        now: 1_700_000_180_000,
+        locale,
+        expandedDetailIds: new Set<string>(),
+        isBusy: () => false,
+        resolveQuoteState: () => 'idle',
+        isCurrentConversation: () => false
+      })
+
+      assert.equal(RAW_KEY_PATTERN.test(html), false, `CLI subtask drawer leaked raw i18n key in ${locale}`)
+      const rows = html.split('<div class="subtask-tree-row')
+      assert.equal(rows.length, 4)
+
+      const rowCli = rows[1]
+      const rowCliByPane = rows[2]
+      const rowNormal = rows[3]
+
+      // 命令行子任务：状态圆点之后、标题文本之前渲染防截断徽标，确保长标题省略号不会挤掉徽标
+      assert.ok(rowCli.includes('class="cli-badge is-subtask"'))
+      assert.ok(rowCli.includes('data-cli-badge="1"'))
+      assert.ok(rowCli.includes(`title="${expectedTip}"`))
+      assert.ok(rowCli.includes(`>&gt;_</span><span class="cli-badge-text">${expectedText}</span>`))
+      assert.ok(rowCli.indexOf('subtask-dot') < rowCli.indexOf('class="cli-badge'))
+      assert.ok(rowCli.indexOf('class="cli-badge') < rowCli.indexOf('class="subtask-name"'))
+      // 保留 v0.8.12 步骤弹性热区与右侧全高引用盒
+      assert.ok(rowCli.includes('class="subtask-steps-hit"'))
+      assert.ok(rowCli.includes('class="subtask-quote-btn"'))
+
+      assert.ok(rowCliByPane.includes('class="cli-badge is-subtask"'))
+      assert.ok(rowCliByPane.includes(`>${expectedText}</span>`))
+
+      // 普通原生聊天子任务：零额外徽标，保持干净无噪
+      assert.equal(rowNormal.includes('cli-badge'), false)
+      assert.equal(rowNormal.includes('data-cli-badge'), false)
+    }
+
+    // 样式与原地 DOM patch 守护：.cli-badge 必须 flex-shrink: 0 且在 cardDomPatch 槽位表中注册防闪白
+    const uiDir = path.dirname(fileURLToPath(import.meta.url))
+    const cssSrc = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
+    const patchSrc = readFileSync(path.join(uiDir, 'cardDomPatch.ts'), 'utf8')
+    const cliRule = cssSrc.match(/\.cli-badge\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(cliRule.includes('flex-shrink: 0;'))
+    assert.ok(cliRule.includes('height: 16px;'))
+    assert.ok(cliRule.includes('white-space: nowrap;'))
+    assert.ok(patchSrc.includes("'cli-badge'"))
+  })
 })

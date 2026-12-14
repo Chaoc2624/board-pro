@@ -123,6 +123,8 @@ export const zh: Record<MessageKey, string> = {
   'card.badge.pastTurn': '旧回合',
   'card.badge.snoozed': '暂缓',
   'card.badge.subtask': '子任务',
+  'card.badge.cli': '命令行',
+  'card.badge.cliTitle': '命令行终端会话',
   'card.badge.running': '运行中',
   'card.badge.waitingChildren': '等 {count} 子任务',
   'card.badge.inUpstreamReview': '交上游审',

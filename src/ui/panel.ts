@@ -36,6 +36,7 @@ import {
   normalizeId,
   odometerHtml,
   projectColorVar,
+  renderCliSessionBadge,
   renderInlineMarkdown,
   renderRetitlingTitleHtml,
   renderSimpleMarkdown,
@@ -2103,7 +2104,8 @@ function renderCardTitleEl(
   timestampMs = 0,
   opts: { skipTime?: boolean } = { skipTime: true }
 ): string {
-  const titleOpts = { ...opts, skipTime: opts.skipTime ?? true }
+  const cliBadgeHtml = renderCliSessionBadge(card, { variant: 'card' })
+  const titleOpts = { ...opts, skipTime: opts.skipTime ?? true, cliBadgeHtml }
   if (isCardRetitling(card.id)) {
     return `<div class="card-title is-retitling" aria-label="${esc(t('card.retitlingAria'))}">${renderRetitlingTitleHtml(card.title, timestampMs, titleOpts)}</div>`
   }
@@ -2540,7 +2542,7 @@ function renderArchivedCardItem(card: ReviewCard, currentId: string | null): str
           }
         </div>
       </div>
-      <div class="archived-title" data-full-title="${esc(cleanTitle)}" aria-label="${esc(cleanTitle)}">${esc(cleanTitle)}</div>
+      <div class="archived-title" data-full-title="${esc(cleanTitle)}" aria-label="${esc(cleanTitle)}">${renderCliSessionBadge(card, { variant: 'card' })}${esc(cleanTitle)}</div>
       ${renderTaskStepsBlock(card)}
       <div class="archived-item-foot">
         <span></span>

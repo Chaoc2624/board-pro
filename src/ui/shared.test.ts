@@ -18,10 +18,12 @@ import {
   formatRelativeTime,
   formatTodoDate,
   formatWorklogOrigin,
+  isCliTerminalCard,
   isReviewCardActionRequired,
   isUserViewingReviewTab,
   odometerHtml,
   projectColorVar,
+  renderCliSessionBadge,
   renderRetitlingTitleHtml,
   renderSimpleMarkdown,
   renderSmartTitleHtml,
@@ -1126,5 +1128,73 @@ describe('ui/shared helpers', () => {
     assert.ok(cssSrc.includes(".card.is-running-beam[data-duration-tier='warm'] .card-time:not(.card-meta-time)"))
     assert.ok(cssSrc.includes(".card.is-running-beam[data-duration-tier='warn'] .card-time:not(.card-meta-time)"))
     assert.ok(cssSrc.includes(".card.is-running-beam[data-duration-tier='critical'] .card-time:not(.card-meta-time)"))
+  })
+
+  test('isCliTerminalCard and renderCliSessionBadge mark flat/standalone CLI cards in titles without mislabeling chat, Bot, or item cards', () => {
+    const cliCard = makeCard({
+      id: 'term:1',
+      kind: 'terminal',
+      paneKey: '057085df-1fc4-4aea-bf78-a218feb4e1ad:500ed6d2-4650-4af0-8045-a7bbca28ce6f',
+      title: 'codex-runner'
+    })
+    const cliPaneCard = makeCard({
+      id: 'chat:pty-1',
+      kind: 'chat',
+      paneKey: 'pty:worker-2',
+      title: 'pty-worker'
+    })
+    const structuredChatCard = makeCard({
+      id: 'chat:1',
+      kind: 'chat',
+      paneKey: 'structured-agent-session-b88d00b5-50e4-4a80-aa0d-a040ad7822e0:d09f75d0-9682-4b3c-a5ae-db4302800171',
+      title: 'normal-chat'
+    })
+    const botCard = makeCard({
+      id: 'chat:bot-1',
+      kind: 'chat',
+      isBotChat: true,
+      paneKey: 'terminal:should-ignore-bot',
+      title: '主聊天'
+    })
+    const itemCard = makeCard({
+      id: 'item:42',
+      kind: 'item',
+      paneKey: '',
+      title: 'Needs decision'
+    })
+
+    assert.equal(isCliTerminalCard(cliCard), true)
+    assert.equal(isCliTerminalCard(cliPaneCard), true)
+    assert.equal(isCliTerminalCard(structuredChatCard), false)
+    assert.equal(isCliTerminalCard(botCard), false)
+    assert.equal(isCliTerminalCard(itemCard), false)
+
+    const zhBadge = renderCliSessionBadge(cliCard, { locale: 'zh', variant: 'card' })
+    const enBadge = renderCliSessionBadge(cliCard, { locale: 'en', variant: 'card' })
+    assert.ok(zhBadge.includes('class="cli-badge is-card-title"'))
+    assert.ok(zhBadge.includes('title="命令行终端会话"'))
+    assert.ok(zhBadge.includes('>&gt;_</span><span class="cli-badge-text">命令行</span>'))
+    assert.ok(enBadge.includes('title="Command-line terminal session"'))
+    assert.ok(enBadge.includes('>&gt;_</span><span class="cli-badge-text">CLI</span>'))
+    assert.equal(renderCliSessionBadge(structuredChatCard, { locale: 'zh', variant: 'card' }), '')
+
+    // In card titles (flat subtask cards & normal workspace cards), CLI badge sits at the very start of .title-text
+    // so 2-line truncation never clips the badge.
+    const smartCli = renderSmartTitleHtml('超长命令行工作区任务标题', 0, {
+      skipTime: true,
+      locale: 'zh',
+      cliBadgeHtml: zhBadge
+    })
+    assert.ok(
+      smartCli.startsWith('<span class="title-text"><span class="cli-badge is-card-title"'),
+      `expected CLI badge at start of .title-text, got: ${smartCli}`
+    )
+    const retitlingCli = renderRetitlingTitleHtml('超长命令行工作区任务标题', 0, {
+      skipTime: true,
+      locale: 'zh',
+      cliBadgeHtml: zhBadge
+    })
+    assert.ok(retitlingCli.includes('class="cli-badge is-card-title"'))
+    assert.ok(retitlingCli.includes('class="title-skeleton"'))
   })
 })
