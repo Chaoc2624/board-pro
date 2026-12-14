@@ -176,6 +176,65 @@ export function isCurrentCardOpenBlocked(
   return false
 }
 
+/**
+ * Resolves whether `card` represents the exact conversation/chat currently viewed in Orca.
+ * Used to hide the self-referential Quote button on the currently open chat card:
+ * - Bot chat cards: matches normalized `card.id` against active session id (within focused workspace).
+ * - Repo workspace chat cards: matches normalized `card.id` against active session id (within focused workspace).
+ * - `Needs you` item cards: matches either `card.id` directly or normalized `card.itemChatId` against active session id.
+ * - Historical turn snapshots (`isTurnSnapshot: true`): always false so users can still quote past turns.
+ * - Unknown active conversation: conservatively returns false so Quote buttons are never hidden by mistake.
+ */
+export function isCardCurrentConversation(
+  card: Pick<ReviewCard, 'id' | 'kind' | 'itemChatId' | 'isTurnSnapshot' | 'worktreeId' | 'workspace'>,
+  snapshot: CurrentBoardSlice | null | undefined,
+  localFocus: LocalFocusInput,
+  now = Date.now()
+): boolean {
+  if (!snapshot || card.isTurnSnapshot) return false
+
+  const currentBoardCardId = resolveCurrentBoardCardId(snapshot, localFocus, now)
+  if (currentBoardCardId && currentBoardCardId === card.id) {
+    return true
+  }
+
+  // Determine the normalized active session id (preferring non-expired optimistic click focus).
+  let activeSessionNorm = ''
+  let fromOptimistic = false
+  if (localFocus && typeof localFocus === 'object') {
+    if (now < localFocus.expiresAt) {
+      const optCardId = findCardIdBySession(snapshot, localFocus.cardId)
+      if (optCardId) {
+        const allCards: readonly ReviewCard[] = [...snapshot.cards, ...(snapshot.archivedCards ?? [])]
+        const optCard = allCards.find((c) => c.id === optCardId)
+        activeSessionNorm = normalizeId(optCard?.itemChatId || optCard?.id || localFocus.cardId)
+        fromOptimistic = true
+      }
+    }
+  } else if (typeof localFocus === 'string' && localFocus.trim()) {
+    activeSessionNorm = normalizeId(localFocus)
+    fromOptimistic = true
+  }
+
+  if (!activeSessionNorm) {
+    activeSessionNorm = normalizeId(snapshot.focusedSessionId)
+  }
+  if (!activeSessionNorm) return false
+
+  const hasWsFocus = Boolean(snapshot.focusedWorkspaceId || snapshot.focusedWorkspace)
+  if (!fromOptimistic && hasWsFocus && !cardMatchesWorkspace(card, snapshot.focusedWorkspaceId, snapshot.focusedWorkspace)) {
+    return false
+  }
+
+  if (normalizeId(card.id) === activeSessionNorm) {
+    return true
+  }
+  if (card.kind === 'item' && card.itemChatId && normalizeId(card.itemChatId) === activeSessionNorm) {
+    return true
+  }
+  return false
+}
+
 export function renderWorkingCardOpenAttrs(cardId: string, _isCurrent: boolean): string {
   return ` data-card-open="${esc(cardId)}" role="button" tabindex="0"`
 }

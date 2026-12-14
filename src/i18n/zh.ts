@@ -156,6 +156,7 @@ export const zh: Record<MessageKey, string> = {
   'card.action.openToAnswer': '去对话选择回答 →',
   'card.action.quote': '引用',
   'card.action.quoteTitle': '引用到当前聊天输入框',
+  'card.action.quoting': '插入中…',
   'card.action.quoted': '已插入',
   'card.action.quoteCopied': '已复制',
   'card.pendingQ.compactPrefix': '待选：',

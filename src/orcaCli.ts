@@ -35,6 +35,11 @@ import {
   insertQuoteIntoActiveChatComposer,
   type InsertQuoteIntoComposerResult
 } from './quoteReference'
+import {
+  ACTIVE_TAB_PROBE_SESSION_ID,
+  parseActiveChatFromAxTree,
+  type ActiveChatTabProbeResult
+} from './activeChatProbe'
 
 export interface FocusNativeChatOptions {
   initialDelayMs?: number
@@ -114,6 +119,7 @@ export interface OrcaCliAdapter {
     title: string
   ): Promise<boolean>
   insertTextIntoActiveChat?(text: string): Promise<InsertQuoteIntoComposerResult>
+  probeActiveChatTab?(): Promise<ActiveChatTabProbeResult>
 }
 
 export interface BotChatsMeta {
@@ -2866,6 +2872,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
   let cachedRuns: RawRunRow[] = []
   let hasSlowBaseline = false
   let lastHadActiveOrchestration = false
+  let cachedOrcaWindowId: number | null = null
 
   async function tryClickNativeChat(
     title: string,
@@ -4366,8 +4373,59 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
       return insertQuoteIntoActiveChatComposer(text, {
         runOrcaJson: (args, timeoutMs) => runOrcaJson(args, timeoutMs, tmpdir()),
         sleep,
-        shouldRetryClickWithRestoreWindow
+        shouldRetryClickWithRestoreWindow,
+        cachedWindowId: cachedOrcaWindowId,
+        onWindowIdResolved: (winId) => {
+          cachedOrcaWindowId = winId
+        }
       })
+    },
+
+    async probeActiveChatTab(): Promise<ActiveChatTabProbeResult> {
+      if (process.platform !== 'darwin') {
+        return { kind: 'unknown', reason: 'unsupported_platform' }
+      }
+      const runProbe = async (windowId: number | null) =>
+        runOrcaJson(
+          [
+            'computer',
+            'get-app-state',
+            '--app',
+            ORCA_BUNDLE_ID,
+            ...(typeof windowId === 'number' ? ['--window-id', String(windowId)] : []),
+            '--session',
+            ACTIVE_TAB_PROBE_SESSION_ID,
+            '--no-screenshot',
+            '--json'
+          ],
+          5000,
+          tmpdir()
+        )
+
+      let res = await runProbe(cachedOrcaWindowId)
+      if (!res.ok && cachedOrcaWindowId !== null && !isAccessibilityPermissionError(res.error)) {
+        cachedOrcaWindowId = null
+        res = await runProbe(null)
+      }
+      if (!res.ok) {
+        return {
+          kind: 'unknown',
+          reason: isAccessibilityPermissionError(res.error) ? 'permission_denied' : 'probe_failed'
+        }
+      }
+      const snap = (res.result as {
+        snapshot?: {
+          treeText?: string
+          window?: { id?: number; isMinimized?: boolean; isOffscreen?: boolean }
+        }
+      } | null)?.snapshot
+      if (snap?.window && (snap.window.isMinimized || snap.window.isOffscreen)) {
+        return { kind: 'unknown', reason: 'window_hidden' }
+      }
+      if (typeof snap?.window?.id === 'number') {
+        cachedOrcaWindowId = snap.window.id
+      }
+      return parseActiveChatFromAxTree(snap?.treeText)
     }
   }
 }

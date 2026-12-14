@@ -73,6 +73,7 @@ import {
 } from './titler'
 import { formatTurnLocateFallback, pickTurnSearchSnippet } from './turnLocate'
 import { formatCardQuoteReference, writeTextToSystemClipboard } from './quoteReference'
+import { matchActiveSessionByTab } from './activeChatProbe'
 import { bareSessionId, createOrcaCliAdapter, type ListSessionsOptions, type OrcaCliAdapter } from './orcaCli'
 import {
   serializeQuestionAnswerEntries,
@@ -394,6 +395,17 @@ export default function activate(orca: OrcaWorkerApi): void {
   let focusedTerminalIds = new Set<string>()
   let focusedTerminalIdsSeeded = false
   let focusedSessionId: string | null = null
+  let quoteInFlightCount = 0
+  let activeTabProbeInFlight: Promise<string | null> | null = null
+  let lastActiveTabProbeAt = 0
+  let lastProbeMatchedSession: {
+    id: string
+    worktreeId: string | null
+    workspace: string | null
+    at: number
+  } | null = null
+  const ACTIVE_TAB_PROBE_MIN_INTERVAL_MS = 700
+  const PROBE_FOCUS_STICKY_MS = 15_000
   let openFocusSeq = 0
   let pendingOpenFocus: {
     sessionId: string
@@ -1098,6 +1110,21 @@ export default function activate(orca: OrcaWorkerApi): void {
         ? [...nextTerminalIds].filter((tid) => !prevTerminalIds.has(tid))
         : []
 
+    if (source === 'event') {
+      lastProbeMatchedSession = null
+    } else if (
+      !nextWorkspaceId &&
+      !nextWorkspace &&
+      cli.probeActiveChatTab &&
+      lastProbeMatchedSession &&
+      now - lastProbeMatchedSession.at < PROBE_FOCUS_STICKY_MS &&
+      liveSessions.some((s) => s.id === lastProbeMatchedSession!.id)
+    ) {
+      // On Bot chat views where Orca's `workspace.readContext` returns null, keep the live AX-verified
+      // focus stable across routine polls instead of flickering; the next probe will clear it if left.
+      return
+    }
+
     focusedWorkspace = nextWorkspace
     focusedWorkspaceId = nextWorkspaceId
     focusedWorkspaceKey = nextWsKey
@@ -1120,6 +1147,82 @@ export default function activate(orca: OrcaWorkerApi): void {
         focusedSessionId = null
       }
     }
+  }
+
+  async function syncActiveChatFromHost(opts?: {
+    force?: boolean
+    push?: boolean
+  }): Promise<string | null> {
+    if (disposed || !cli.probeActiveChatTab) return focusedSessionId
+    if (quoteInFlightCount > 0) return focusedSessionId
+    const now = Date.now()
+    if (pendingOpenFocus && now < pendingOpenFocus.expiresAt) return focusedSessionId
+    if (activeTabProbeInFlight) return activeTabProbeInFlight
+    if (!opts?.force && now - lastActiveTabProbeAt < ACTIVE_TAB_PROBE_MIN_INTERVAL_MS) {
+      return focusedSessionId
+    }
+
+    const probeWsKey = focusedWorkspaceKey
+    const probeWorkspaceId = focusedWorkspaceId
+    const probeWorkspaceName = focusedWorkspace
+    lastActiveTabProbeAt = now
+
+    let run: Promise<string | null> | null = null
+    run = (async (): Promise<string | null> => {
+      try {
+        const probeRes = await cli.probeActiveChatTab!()
+        if (disposed || quoteInFlightCount > 0) return focusedSessionId
+        if (pendingOpenFocus && Date.now() < pendingOpenFocus.expiresAt) return focusedSessionId
+        // Discard stale probe if the user already switched workspaces while AX query ran.
+        if (focusedWorkspaceKey !== probeWsKey) return focusedSessionId
+        if (probeRes.kind === 'unknown') return focusedSessionId
+
+        const nextSessionId = matchActiveSessionByTab(
+          liveSessions,
+          probeWorkspaceId,
+          probeWorkspaceName,
+          probeRes
+        )
+        const matchedSession = nextSessionId
+          ? liveSessions.find((s) => s.id === nextSessionId) ?? null
+          : null
+
+        let changed = nextSessionId !== focusedSessionId
+        focusedSessionId = nextSessionId
+        if (matchedSession) {
+          lastProbeMatchedSession = {
+            id: matchedSession.id,
+            worktreeId: matchedSession.worktreeId || null,
+            workspace: matchedSession.workspace || null,
+            at: Date.now()
+          }
+        } else {
+          lastProbeMatchedSession = null
+        }
+        // Align focused workspace when host `workspace.readContext` is null/stale on a Bot chat view,
+        // so `resolveCurrentCardId` / `isCardCurrentConversation` never reject the exact matched card.
+        if (
+          matchedSession &&
+          !sessionMatchesWorkspace(matchedSession, focusedWorkspaceId, focusedWorkspace)
+        ) {
+          setExplicitFocusWorkspace(matchedSession.worktreeId || null, matchedSession.workspace || null)
+          changed = true
+        }
+        if (changed && opts?.push !== false && refreshedAt > 0) {
+          await pushTransientSnapshot()
+        }
+        return focusedSessionId
+      } catch {
+        return focusedSessionId
+      } finally {
+        if (activeTabProbeInFlight === run) {
+          activeTabProbeInFlight = null
+        }
+      }
+    })()
+
+    activeTabProbeInFlight = run
+    return run
   }
 
   function getActiveNeedsYouItems(now = Date.now()): NeedsYouItem[] {
@@ -2019,6 +2122,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
 
+    if (panelVisible && cli.probeActiveChatTab && !isTestAdapter) {
+      void syncActiveChatFromHost({ force: false, push: true })
+    }
+
     return snapshot
   }
 
@@ -2131,10 +2238,21 @@ export default function activate(orca: OrcaWorkerApi): void {
       lastFocusRefreshAt = now
       consecutiveIdlePolls = 0
       enqueueCoalescedRefresh({ track: 'fast' })
+      void syncActiveChatFromHost({ force: true, push: true })
     } else if (!isTestAdapter) {
       scheduleNextPoll()
     }
+    if (shouldForce && cli.probeActiveChatTab) {
+      void syncActiveChatFromHost({ force: true, push: true })
+    }
     return { ok: true }
+  })
+
+  orca.panels.handle('panel.syncActiveChat', async (input) => {
+    const nextFocused = await readFocusedContext()
+    reconcileFocusedSession(nextFocused.workspace, nextFocused.workspaceId, nextFocused.terminals, 'poll')
+    const resolved = await syncActiveChatFromHost({ force: Boolean(input?.force), push: true })
+    return { ok: true, focusedSessionId: resolved }
   })
 
   orca.panels.handle('card.complete', async ({ id }): Promise<ActionResult> => {
@@ -3037,6 +3155,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     const quoteText = formatCardQuoteReference(card, { locale: getLocale() })
     if (cli.insertTextIntoActiveChat) {
+      quoteInFlightCount += 1
       try {
         const res = await cli.insertTextIntoActiveChat(quoteText)
         if (res.ok && res.mode === 'inserted') {
@@ -3058,6 +3177,8 @@ export default function activate(orca: OrcaWorkerApi): void {
           clipboardWritten,
           fallbackReason: err instanceof Error ? err.message : 'insert_exception'
         }
+      } finally {
+        quoteInFlightCount = Math.max(0, quoteInFlightCount - 1)
       }
     }
 
@@ -3482,6 +3603,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         .catch((err) => {
           orca.log(`workspace.changed snapshot error: ${(err as Error)?.message ?? String(err)}`)
         })
+    }
+    if (cli.probeActiveChatTab) {
+      void syncActiveChatFromHost({ force: true, push: true })
     }
     scheduleDebouncedRefresh({ track: 'fast' })
   })

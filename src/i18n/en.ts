@@ -154,6 +154,7 @@ export const en = {
   'card.action.openToAnswer': 'Open Chat to Answer →',
   'card.action.quote': 'Quote',
   'card.action.quoteTitle': 'Insert reference into active chat composer',
+  'card.action.quoting': 'Inserting…',
   'card.action.quoted': 'Inserted',
   'card.action.quoteCopied': 'Copied',
   'card.pendingQ.compactPrefix': 'Pick: ',

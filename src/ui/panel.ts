@@ -62,6 +62,7 @@ import {
 } from './cardOpenInteraction'
 import {
   createOptimisticFocus,
+  isCardCurrentConversation,
   isCurrentCardOpenBlocked,
   OPTIMISTIC_FOCUS_WINDOW_MS,
   reconcileOptimisticFocus,
@@ -966,7 +967,7 @@ function renderNeedsYouCard(card: ReviewCard, currentId: string | null): string 
           ${card.itemNumber ? `<span class="badge badge-neutral">#${card.itemNumber}</span>` : ''}
           ${isCurrent ? `<span class="badge badge-success"><i class="dot"></i>${esc(t('card.badge.current'))}</span>` : ''}
           ${isNew ? `<span class="badge badge-warning">${esc(t('card.badge.new'))}</span>` : ''}
-          ${renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })}
+          ${isCardCurrentConversation(card, board, optimisticFocus) ? '' : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })}
         </div>
       </div>
       <div class="card-title wrap" aria-label="${esc(card.title)}">${esc(card.title)}</div>
@@ -1326,7 +1327,7 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
           ${card.needsDecision ? `<span class="badge badge-danger"><i class="dot"></i>${esc(t('card.badge.needsDecision'))}</span>` : renderInterruptionBadge(card)}
           ${isCurrent ? `<span class="badge badge-success"><i class="dot"></i>${esc(t('card.badge.current'))}</span>` : ''}
           ${isNew ? `<span class="badge badge-warning">${esc(t('card.badge.new'))}</span>` : ''}
-          ${renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })}
+          ${isCardCurrentConversation(card, board, optimisticFocus) ? '' : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })}
         </div>
       </div>
       ${renderCardTitleEl(card)}
@@ -1438,7 +1439,7 @@ function renderWorkingCard(
           ${showMetaDuration ? `<span class="card-time" data-live-since="${sinceMs}"></span>` : ''}
           ${isCurrent ? `<span class="badge badge-success"><i class="dot"></i>${esc(t('card.badge.current'))}</span>` : ''}
           ${statusTag}
-          ${renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })}
+          ${isCardCurrentConversation(card, board, optimisticFocus) ? '' : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })}
         </div>
       </div>
       ${renderCardTitleEl(card)}
@@ -1478,7 +1479,7 @@ function renderSnoozedCard(card: ReviewCard, currentId: string | null): string {
           <span class="card-time">${esc(snoozeDesc)}</span>
           ${renderInterruptionBadge(card)}
           <span class="badge badge-neutral">${esc(t('card.badge.snoozed'))}</span>
-          ${renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })}
+          ${isCardCurrentConversation(card, board, optimisticFocus) ? '' : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })}
         </div>
       </div>
       ${renderCardTitleEl(card)}
@@ -1517,7 +1518,7 @@ function renderDoneCard(card: ReviewCard, currentId: string | null): string {
         <div class="card-tags">
           ${isTurnSnap ? `<span class="badge badge-neutral">${esc(t('card.badge.pastTurn'))}</span>` : ''}
           ${renderInterruptionBadge(card)}
-          ${renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })}
+          ${isCardCurrentConversation(card, board, optimisticFocus) ? '' : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })}
           ${renderDoneHeaderActions(card, { busy })}
         </div>
       </div>
@@ -1558,7 +1559,7 @@ function renderArchivedCardsList(archivedCards: readonly ReviewCard[], currentId
               <div class="card-tags">
                 ${isTurnSnap ? `<span class="badge badge-neutral">${esc(t('card.badge.pastTurn'))}</span>` : ''}
                 ${isCurrent ? `<span class="badge badge-success"><i class="dot"></i>${esc(t('card.badge.current'))}</span>` : ''}
-                ${renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })}
+                ${isCardCurrentConversation(card, board, optimisticFocus) ? '' : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })}
               </div>
             </div>
             <div class="archived-title" data-full-title="${esc(cleanTitle)}" aria-label="${esc(cleanTitle)}">${esc(cleanTitle)}</div>
@@ -3237,6 +3238,16 @@ async function boot(): Promise<void> {
     }
   })
 
+  // Lightweight throttled active-tab sync when pointer enters the panel after switching native chat tabs.
+  let lastPointerSyncAt = 0
+  document.addEventListener('pointerenter', () => {
+    if (document.hidden || quotingCardIds.size > 0) return
+    const now = Date.now()
+    if (now - lastPointerSyncAt < 1000) return
+    lastPointerSyncAt = now
+    void orca.plugin.request('panel.syncActiveChat', { force: false }).catch(() => undefined)
+  })
+
   // 3. Initial live fetch.
   try {
     const snap = await orca.plugin.request('board.get', { refresh: false })
@@ -3254,6 +3265,9 @@ async function boot(): Promise<void> {
   }
 
   void orca.plugin.request('panel.visibility', { visible: !document.hidden }).catch(() => undefined)
+  if (!document.hidden) {
+    void orca.plugin.request('panel.syncActiveChat', { force: true }).catch(() => undefined)
+  }
 }
 
 void boot()

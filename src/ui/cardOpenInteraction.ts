@@ -314,8 +314,8 @@ export interface CardQuoteButtonOptions {
 }
 
 /**
- * Renders the compact inline Quote action button in a card's top-right eyebrow tags.
- * Strictly locked to 20px height to guarantee 0px vertical layout shift across idle/inserted/copied states.
+ * Renders the secondary inline Quote action button in a card's top-right eyebrow tags.
+ * Strictly locked to 20px height to guarantee 0px vertical layout shift across idle/quoting/inserted/copied states.
  */
 export function renderCardQuoteButton(cardId: string, opts: CardQuoteButtonOptions = {}): string {
   const locale = opts.locale ?? getLocale()
@@ -330,6 +330,11 @@ export function renderCardQuoteButton(cardId: string, opts: CardQuoteButtonOptio
   else if (state === 'inserted') classes.push('is-quoted')
   else if (state === 'copied') classes.push('is-copied')
 
+  if (state === 'quoting') {
+    const quotingText = t('card.action.quoting', undefined, locale)
+    return `<button class="${classes.join(' ')}" type="button" data-action="quote" data-quote-btn="1" data-id="${idAttr}" title="${esc(quotingText)}" aria-label="${esc(quotingText)}" aria-busy="true" ${disabledAttr}><svg class="quote-spin" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.5" class="quote-spin-track" /><path d="M8 2.5a5.5 5.5 0 0 1 5.5 5.5" class="quote-spin-arc" /></svg><span>${esc(quotingText)}</span></button>`
+  }
+
   if (state === 'inserted' || state === 'copied') {
     const feedbackText =
       state === 'inserted'
@@ -338,5 +343,5 @@ export function renderCardQuoteButton(cardId: string, opts: CardQuoteButtonOptio
     return `<button class="${classes.join(' ')}" type="button" data-action="quote" data-quote-btn="1" data-id="${idAttr}" title="${esc(feedbackText)}" aria-label="${esc(feedbackText)}" ${disabledAttr}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4 6.4 11.6 12.8 4.8" /></svg><span>${esc(feedbackText)}</span></button>`
   }
 
-  return `<button class="${classes.join(' ')}" type="button" data-action="quote" data-quote-btn="1" data-id="${idAttr}" title="${esc(quoteTitle)}" aria-label="${esc(quoteLabel)}" ${disabledAttr}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 7.8h3.4v3.8H3.2V7.8Zm0 0c0-2.1 1.1-3.4 2.9-3.9M9.4 7.8h3.4v3.8H9.4V7.8Zm0 0c0-2.1 1.1-3.4 2.9-3.9" /></svg></button>`
+  return `<button class="${classes.join(' ')}" type="button" data-action="quote" data-quote-btn="1" data-id="${idAttr}" title="${esc(quoteTitle)}" aria-label="${esc(quoteLabel)}" ${disabledAttr}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 7.8h3.4v3.8H3.2V7.8Zm0 0c0-2.1 1.1-3.4 2.9-3.9M9.4 7.8h3.4v3.8H9.4V7.8Zm0 0c0-2.1 1.1-3.4 2.9-3.9" /></svg><span>${esc(quoteLabel)}</span></button>`
 }

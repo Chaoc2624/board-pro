@@ -635,6 +635,10 @@ declare module 'orca' {
       input: { visible: boolean; forceRefresh?: boolean }
       output: { ok: boolean }
     }
+    'panel.syncActiveChat': {
+      input: { force?: boolean } | undefined
+      output: { ok: boolean; focusedSessionId: string | null }
+    }
     'card.complete': {
       input: { id: string }
       output: ActionResult

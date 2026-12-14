@@ -45,6 +45,16 @@ export type QuoteInsertFallbackReason =
   | 'focus_not_confirmed'
   | 'paste_failed'
 
+export interface QuoteStepTiming {
+  name: string
+  ms: number
+}
+
+export interface QuoteInsertTimings {
+  totalMs: number
+  steps: QuoteStepTiming[]
+}
+
 export interface InsertQuoteIntoComposerResult {
   ok: boolean
   mode: 'inserted' | 'clipboard'
@@ -52,6 +62,7 @@ export interface InsertQuoteIntoComposerResult {
   clipboardWritten?: boolean
   reason?: QuoteInsertFallbackReason
   detail?: string
+  timings?: QuoteInsertTimings
 }
 
 export interface RunOrcaJsonLikeResult {
@@ -66,6 +77,12 @@ export interface InsertQuoteComposerDeps {
   sleep?: (ms: number) => Promise<void>
   writeClipboard?: (text: string) => Promise<boolean>
   shouldRetryClickWithRestoreWindow?: (error: string | null | undefined) => boolean
+  /** Optional cached Orca window id to skip the extra `list-windows` CLI call on hot clicks. */
+  cachedWindowId?: number | null
+  /** Callback invoked when a visible Orca window id is resolved or invalidated. */
+  onWindowIdResolved?: (windowId: number | null) => void
+  /** Monotonic millisecond clock for timing instrumentation (defaults to performance.now / Date.now). */
+  now?: () => number
 }
 
 interface AxLineNode {
@@ -504,18 +521,73 @@ export function writeTextToSystemClipboard(text: string): Promise<boolean> {
   })
 }
 
+interface AxSnapshotWindowMeta {
+  id?: number
+  isMinimized?: boolean
+  isOffscreen?: boolean
+}
+
+interface AxSnapshotResultPayload {
+  snapshot?: {
+    treeText?: string
+    window?: AxSnapshotWindowMeta
+    focusedElementId?: number | null
+  }
+}
+
+function isVisibleWindowMeta(win: AxSnapshotWindowMeta | null | undefined): boolean {
+  if (!win) return true
+  return !win.isMinimized && !win.isOffscreen
+}
+
+function extractSnapshotFromResult(result: unknown): {
+  treeText: string
+  window?: AxSnapshotWindowMeta
+  focusedElementId?: number | null
+} {
+  const snap = (result as AxSnapshotResultPayload | null)?.snapshot
+  return {
+    treeText: typeof snap?.treeText === 'string' ? snap.treeText : '',
+    window: snap?.window,
+    focusedElementId: typeof snap?.focusedElementId === 'number' ? snap.focusedElementId : null
+  }
+}
+
+function defaultNowMs(): number {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now()
+}
+
 /**
  * Plan A injector: inserts `quoteText` at the end of Orca's currently rendered native chat composer
  * without overwriting existing user input and strictly NEVER sending Enter/Return.
+ * Optimized to avoid redundant `list-windows`, second full AX scans, and unnecessary `Cmd+Down` on empty composers.
  * On any failure or unavailable target, falls back cleanly to clipboard copy.
  */
 export async function insertQuoteIntoActiveChatComposer(
   quoteText: string,
   deps: InsertQuoteComposerDeps
 ): Promise<InsertQuoteIntoComposerResult> {
+  const now = deps.now ?? defaultNowMs
+  const startedAt = now()
+  const steps: QuoteStepTiming[] = []
+  const recordStep = (name: string, stepStart: number): void => {
+    steps.push({ name, ms: Math.max(0, Math.round(now() - stepStart)) })
+  }
+  const buildTimings = (): QuoteInsertTimings => ({
+    totalMs: Math.max(0, Math.round(now() - startedAt)),
+    steps
+  })
+
   const cleanText = (quoteText || '').trim()
   if (!cleanText) {
-    return { ok: false, mode: 'clipboard', text: '', clipboardWritten: false, reason: 'empty_text' }
+    return {
+      ok: false,
+      mode: 'clipboard',
+      text: '',
+      clipboardWritten: false,
+      reason: 'empty_text',
+      timings: buildTimings()
+    }
   }
 
   const platform = deps.platform ?? process.platform
@@ -523,18 +595,32 @@ export async function insertQuoteIntoActiveChatComposer(
   const writeClipboard = deps.writeClipboard ?? writeTextToSystemClipboard
   const shouldRetryRestore = deps.shouldRetryClickWithRestoreWindow ?? defaultShouldRetryRestore
 
+  const runTimed = async (
+    name: string,
+    args: string[],
+    timeoutMs: number
+  ): Promise<RunOrcaJsonLikeResult> => {
+    const t0 = now()
+    const res = await deps.runOrcaJson(args, timeoutMs)
+    recordStep(name, t0)
+    return res
+  }
+
   const fallback = async (
     reason: QuoteInsertFallbackReason,
     detail?: string
   ): Promise<InsertQuoteIntoComposerResult> => {
+    const t0 = now()
     const clipboardWritten = await writeClipboard(cleanText).catch(() => false)
+    recordStep('clipboard-fallback', t0)
     return {
       ok: false,
       mode: 'clipboard',
       text: cleanText,
       clipboardWritten,
       reason,
-      ...(detail ? { detail } : {})
+      ...(detail ? { detail } : {}),
+      timings: buildTimings()
     }
   }
 
@@ -542,52 +628,106 @@ export async function insertQuoteIntoActiveChatComposer(
     return fallback('unsupported_platform')
   }
 
-  // 1. Locate a visible, non-minimized Orca window.
-  const winRes = await deps.runOrcaJson(
-    ['computer', 'list-windows', '--app', ORCA_APP_BUNDLE_ID, '--json'],
-    6000
-  )
-  if (!winRes.ok) {
-    return fallback(isPermissionDeniedError(winRes.error) ? 'permission_denied' : 'window_not_ready', winRes.error)
-  }
+  const makeWinArgs = (windowId: number | null): string[] => [
+    ...(typeof windowId === 'number' ? ['--window-id', String(windowId)] : []),
+    '--session',
+    QUOTE_COMPUTER_SESSION_ID
+  ]
 
-  const windows =
-    (winRes.result as { windows?: { id?: number; isMinimized?: boolean; isOffscreen?: boolean }[] } | null)?.windows ??
-    []
-  const targetWin = windows.find((w) => typeof w.id === 'number' && !w.isMinimized && !w.isOffscreen)
-  if (!targetWin || typeof targetWin.id !== 'number') {
-    return fallback('window_not_ready', 'No visible Orca window')
-  }
+  let activeWindowId: number | null =
+    typeof deps.cachedWindowId === 'number' && Number.isFinite(deps.cachedWindowId) ? deps.cachedWindowId : null
 
-  const winArgs = ['--window-id', String(targetWin.id), '--session', QUOTE_COMPUTER_SESSION_ID]
-
-  const readTree = async (): Promise<{ ok: boolean; treeText: string; error?: string }> => {
-    const snap = await deps.runOrcaJson(
-      ['computer', 'get-app-state', '--app', ORCA_APP_BUNDLE_ID, ...winArgs, '--no-screenshot', '--json'],
+  const readTree = async (
+    stepName: string,
+    windowId: number | null
+  ): Promise<{ ok: boolean; treeText: string; window?: AxSnapshotWindowMeta; error?: string }> => {
+    const snap = await runTimed(
+      stepName,
+      [
+        'computer',
+        'get-app-state',
+        '--app',
+        ORCA_APP_BUNDLE_ID,
+        ...makeWinArgs(windowId),
+        '--no-screenshot',
+        '--json'
+      ],
       8000
     )
     if (!snap.ok) {
       return { ok: false, treeText: '', error: snap.error }
     }
-    const treeText = (snap.result as { snapshot?: { treeText?: string } } | null)?.snapshot?.treeText || ''
-    return { ok: true, treeText }
+    const extracted = extractSnapshotFromResult(snap.result)
+    return { ok: true, treeText: extracted.treeText, window: extracted.window }
   }
 
-  // 2. Inspect AX tree & verify safe native chat composer target.
-  const initialSnap = await readTree()
+  const resolveVisibleWindowViaList = async (): Promise<{
+    ok: boolean
+    windowId: number | null
+    error?: string
+  }> => {
+    const winRes = await runTimed(
+      'list-windows',
+      ['computer', 'list-windows', '--app', ORCA_APP_BUNDLE_ID, '--json'],
+      6000
+    )
+    if (!winRes.ok) {
+      return { ok: false, windowId: null, error: winRes.error }
+    }
+    const windows =
+      (winRes.result as { windows?: AxSnapshotWindowMeta[] } | null)?.windows ?? []
+    const targetWin = windows.find((w) => typeof w.id === 'number' && !w.isMinimized && !w.isOffscreen)
+    if (!targetWin || typeof targetWin.id !== 'number') {
+      return { ok: false, windowId: null, error: 'No visible Orca window' }
+    }
+    return { ok: true, windowId: targetWin.id }
+  }
+
+  // 1. Direct AX snapshot (skips `list-windows` on hot path; falls back to `list-windows` only if stale/hidden).
+  let initialSnap = await readTree('get-app-state', activeWindowId)
+  const needsWindowRefresh =
+    (!initialSnap.ok && !isPermissionDeniedError(initialSnap.error)) ||
+    (initialSnap.ok && initialSnap.window && !isVisibleWindowMeta(initialSnap.window))
+
+  if (needsWindowRefresh) {
+    deps.onWindowIdResolved?.(null)
+    const listed = await resolveVisibleWindowViaList()
+    if (!listed.ok || listed.windowId === null) {
+      const errMsg = listed.error || initialSnap.error
+      return fallback(isPermissionDeniedError(errMsg) ? 'permission_denied' : 'window_not_ready', errMsg)
+    }
+    activeWindowId = listed.windowId
+    deps.onWindowIdResolved?.(activeWindowId)
+    initialSnap = await readTree('get-app-state-retry', activeWindowId)
+  }
+
   if (!initialSnap.ok) {
     return fallback(
       isPermissionDeniedError(initialSnap.error) ? 'permission_denied' : 'window_not_ready',
       initialSnap.error
     )
   }
+  if (initialSnap.window && !isVisibleWindowMeta(initialSnap.window)) {
+    deps.onWindowIdResolved?.(null)
+    return fallback('window_not_ready', 'No visible Orca window')
+  }
+  if (typeof initialSnap.window?.id === 'number') {
+    activeWindowId = initialSnap.window.id
+    deps.onWindowIdResolved?.(activeWindowId)
+  }
 
+  // 2. Verify safe native chat composer target (rejects plugin panel / sidebar / find bar).
   const composerInfo = inspectNativeComposerInTree(initialSnap.treeText)
   if (!composerInfo.safe || composerInfo.composerIndex === null) {
     return fallback('composer_not_found', composerInfo.reason)
   }
 
+  const winArgs = makeWinArgs(activeWindowId)
+
   // 3. Focus the verified native chat composer.
+  //    On an empty composer, `--click-count 2` forces synthetic mouse delivery (~745ms) instead of AXPress
+  //    which triggers Orca's ~1.5s `suspected_noop` retry loop when the AX tree stays unchanged;
+  //    when existing draft text is present, keep a single click so no word is ever selected.
   const clickArgs = [
     'computer',
     'click',
@@ -596,12 +736,13 @@ export async function insertQuoteIntoActiveChatComposer(
     ...winArgs,
     '--element-index',
     String(composerInfo.composerIndex),
+    ...(composerInfo.hasExistingContent ? [] : ['--click-count', '2']),
     '--no-screenshot',
     '--json'
   ]
-  let clickRes = await deps.runOrcaJson(clickArgs, 6000)
+  let clickRes = await runTimed('click-composer', clickArgs, 6000)
   if (!clickRes.ok && shouldRetryRestore(clickRes.error)) {
-    clickRes = await deps.runOrcaJson([...clickArgs, '--restore-window'], 6000)
+    clickRes = await runTimed('click-composer-restore', [...clickArgs, '--restore-window'], 6000)
   }
   if (!clickRes.ok) {
     return fallback(
@@ -610,57 +751,126 @@ export async function insertQuoteIntoActiveChatComposer(
     )
   }
 
-  await sleep(80)
+  // 4. Verify AX focus landed on the native chat composer:
+  //    Fast path A: `click` returned `focusedElementId === composerInfo.composerIndex` (or focused footer line
+  //    matching the already-verified safe composer index in a diff snapshot) -> 0 extra subprocesses, 0ms sleep.
+  //    Fast path B: `click` returned a full tree confirming focus on a safe native composer.
+  //    Fallback path: if focus hasn't converged yet or snapshot was omitted, wait 30ms and run one verification snapshot.
+  const checkFocusFromSnapshot = (
+    treeText: string,
+    focusedElementId: number | null | undefined,
+    allowDiffMatch: boolean
+  ): { confirmed: boolean; postComposer: NativeComposerTargetInfo; focusedDesc?: string } => {
+    const focused = treeText ? parseFocusedElementFromTree(treeText) : null
 
-  // 4. Re-verify AX focus landed on the native chat composer (never inside plugin panel/find bar/sidebar).
-  const focusSnap = await readTree()
-  if (!focusSnap.ok) {
-    return fallback(
-      isPermissionDeniedError(focusSnap.error) ? 'permission_denied' : 'focus_not_confirmed',
-      focusSnap.error
-    )
+    // If `click` returned a compact diff snapshot (no full tree) that explicitly confirms focus landed on
+    // the exact `composerInfo.composerIndex` we just validated in step 2, accept safely without re-scanning.
+    if (allowDiffMatch) {
+      const idMatchesVerifiedComposer =
+        focusedElementId === composerInfo.composerIndex ||
+        (Boolean(focused) &&
+          !focused!.inPluginPanel &&
+          !FORBIDDEN_COMPOSER_NODE_RE.test(focused!.description) &&
+          focused!.index === composerInfo.composerIndex &&
+          /^text entry area\b/i.test(focused!.description))
+      const treeShowsNoUnsafeFocus =
+        !focused || (!focused.inPluginPanel && !FORBIDDEN_COMPOSER_NODE_RE.test(focused.description))
+      if (idMatchesVerifiedComposer && treeShowsNoUnsafeFocus) {
+        // Also check if a full tree was included so we pick up any fresh `existingValue`.
+        const fullInfo = treeText ? inspectNativeComposerInTree(treeText) : null
+        return {
+          confirmed: true,
+          postComposer: fullInfo && fullInfo.safe ? fullInfo : composerInfo,
+          focusedDesc: focused?.description
+        }
+      }
+    }
+
+    if (!treeText) {
+      return {
+        confirmed: false,
+        postComposer: {
+          safe: false,
+          composerIndex: null,
+          chatReady: false,
+          existingValue: null,
+          hasExistingContent: false,
+          reason: 'chat_not_ready'
+        }
+      }
+    }
+    const postComposer = inspectNativeComposerInTree(treeText)
+    const focusMatchesComposer =
+      Boolean(focused) &&
+      !focused!.inPluginPanel &&
+      !FORBIDDEN_COMPOSER_NODE_RE.test(focused!.description) &&
+      (focused!.index === composerInfo.composerIndex ||
+        (postComposer.safe && focused!.index === postComposer.composerIndex) ||
+        /^text entry area\b/i.test(focused!.description))
+    return {
+      confirmed: Boolean(focusMatchesComposer && postComposer.safe),
+      postComposer,
+      focusedDesc: focused?.description
+    }
   }
-  const focused = parseFocusedElementFromTree(focusSnap.treeText)
-  const postFocusComposer = inspectNativeComposerInTree(focusSnap.treeText)
-  const focusMatchesComposer =
-    Boolean(focused) &&
-    !focused!.inPluginPanel &&
-    !FORBIDDEN_COMPOSER_NODE_RE.test(focused!.description) &&
-    (focused!.index === composerInfo.composerIndex ||
-      (postFocusComposer.safe && focused!.index === postFocusComposer.composerIndex) ||
-      /^text entry area\b/i.test(focused!.description))
 
-  if (!focusMatchesComposer || !postFocusComposer.safe) {
-    return fallback('focus_not_confirmed', focused?.description || 'Composer focus not confirmed')
+  const clickSnap = extractSnapshotFromResult(clickRes.result)
+  let focusCheck = checkFocusFromSnapshot(clickSnap.treeText, clickSnap.focusedElementId, true)
+
+  if (!focusCheck.confirmed) {
+    const tSleep = now()
+    await sleep(30)
+    recordStep('focus-settle-sleep', tSleep)
+    const focusSnap = await readTree('verify-focus-state', activeWindowId)
+    if (!focusSnap.ok) {
+      return fallback(
+        isPermissionDeniedError(focusSnap.error) ? 'permission_denied' : 'focus_not_confirmed',
+        focusSnap.error
+      )
+    }
+    focusCheck = checkFocusFromSnapshot(focusSnap.treeText, null, false)
   }
 
-  // 5. Move caret to the end of the composer (clears any selection; NEVER Cmd+A, NEVER Enter/Return).
-  const moveEndRes = await deps.runOrcaJson(
-    [
-      'computer',
-      'hotkey',
-      '--app',
-      ORCA_APP_BUNDLE_ID,
-      ...winArgs,
-      '--key',
-      'CmdOrCtrl+Down',
-      '--no-screenshot',
-      '--json'
-    ],
-    5000
-  )
-  if (!moveEndRes.ok && isPermissionDeniedError(moveEndRes.error)) {
-    return fallback('permission_denied', moveEndRes.error)
+  if (!focusCheck.confirmed) {
+    return fallback('focus_not_confirmed', focusCheck.focusedDesc || 'Composer focus not confirmed')
   }
 
-  await sleep(40)
-
-  // 6. Paste exact payload (Unicode + multi-line safe) via `orca computer paste-text` — NEVER send Enter/Return!
+  const postFocusComposer = focusCheck.postComposer
   const effectiveExistingValue =
     postFocusComposer.existingValue !== null ? postFocusComposer.existingValue : composerInfo.existingValue
+  const hasExistingDraft = Boolean(effectiveExistingValue && effectiveExistingValue.trim().length > 0)
+
+  // 5. Only move caret to end when composer already contains user draft text (NEVER Cmd+A, NEVER Enter/Return).
+  //    When composer is empty, skip `CmdOrCtrl+Down` completely to save an entire CLI subprocess (~500-670ms).
+  if (hasExistingDraft) {
+    const moveEndRes = await runTimed(
+      'move-caret-end',
+      [
+        'computer',
+        'hotkey',
+        '--app',
+        ORCA_APP_BUNDLE_ID,
+        ...winArgs,
+        '--key',
+        'CmdOrCtrl+Down',
+        '--no-screenshot',
+        '--json'
+      ],
+      5000
+    )
+    if (!moveEndRes.ok && isPermissionDeniedError(moveEndRes.error)) {
+      return fallback('permission_denied', moveEndRes.error)
+    }
+    const tCaretSleep = now()
+    await sleep(15)
+    recordStep('caret-settle-sleep', tCaretSleep)
+  }
+
+  // 6. Paste exact payload (Unicode + multi-line safe) via `orca computer paste-text` — NEVER send Enter/Return!
   const payload = buildComposerPastePayload(cleanText, effectiveExistingValue)
 
-  const pasteRes = await deps.runOrcaJson(
+  const pasteRes = await runTimed(
+    'paste-text',
     [
       'computer',
       'paste-text',
@@ -681,6 +891,7 @@ export async function insertQuoteIntoActiveChatComposer(
   return {
     ok: true,
     mode: 'inserted',
-    text: cleanText
+    text: cleanText,
+    timings: buildTimings()
   }
 }

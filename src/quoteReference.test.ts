@@ -24,6 +24,8 @@ import {
   resolveCardOpenIdOnKeydown,
   type ClosestCapableElement
 } from './ui/cardOpenInteraction'
+import { createOptimisticFocus, isCardCurrentConversation } from './ui/currentOpenGuard'
+import { matchActiveSessionByTab, parseActiveChatFromAxTree } from './activeChatProbe'
 import * as workerModule from './worker'
 
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url))
@@ -105,6 +107,24 @@ const SAMPLE_NATIVE_CHAT_WITH_DRAFT = [
   '\t\t\t\t121 container 对话',
   '\t\t\t338 container',
   '\t\t\t\t340 text entry area (settable) 有问题尽管问，@ 或 /, Value: 请结合下面任务帮我核对一下：',
+  '',
+  'The focused UI element is 340 text entry area (settable) 有问题尽管问，@ 或 /.'
+].join('\n')
+
+const SAMPLE_NATIVE_CHAT_FOCUSED_EMPTY = [
+  'App=com.stablyai.orca (pid 91145)',
+  'Window: "Orca", App: Orca.',
+  '',
+  '0 standard window Orca',
+  '\t1 container Orca',
+  '\t\t116 container',
+  '\t\t\t119 pop up button 聊天设置',
+  '\t\t452 container',
+  '\t\t\t120 container',
+  '\t\t\t\t121 container 对话',
+  '\t\t\t\t\t454 text 历史消息内容',
+  '\t\t\t338 container',
+  '\t\t\t\t340 text entry area (settable) 有问题尽管问，@ 或 /',
   '',
   'The focused UI element is 340 text entry area (settable) 有问题尽管问，@ 或 /.'
 ].join('\n')
@@ -301,14 +321,24 @@ describe('ui/cardOpenInteraction — 点击「引用」按钮防误触与 0px �
     assert.equal(resolveCardOpenIdOnKeydown({ key: ' ', target: quoteBtn }), null)
   })
 
-  test('renderCardQuoteButton 覆盖 idle / quoting / inserted / copied 状态且中英文零裸 key', () => {
+  test('renderCardQuoteButton 覆盖 idle / quoting / inserted / copied 状态且带图标+文字与中英文零裸 key', () => {
     for (const locale of ['en', 'zh'] as const) {
       const idleHtml = renderCardQuoteButton('chat:1', { state: 'idle', locale })
       assert.ok(idleHtml.includes('data-action="quote"'))
       assert.ok(idleHtml.includes('data-quote-btn="1"'))
       assert.ok(idleHtml.includes('class="card-quote-btn"'))
+      assert.ok(idleHtml.includes('<svg '))
+      assert.ok(idleHtml.includes(`<span>${locale === 'zh' ? '引用' : 'Quote'}</span>`))
       assert.equal(idleHtml.includes('disabled'), false)
       assert.equal(RAW_KEY_PATTERN.test(idleHtml), false)
+
+      const quotingHtml = renderCardQuoteButton('chat:1', { state: 'quoting', locale })
+      assert.ok(quotingHtml.includes('is-quoting'))
+      assert.ok(quotingHtml.includes('disabled'))
+      assert.ok(quotingHtml.includes('aria-busy="true"'))
+      assert.ok(quotingHtml.includes('class="quote-spin"'))
+      assert.ok(quotingHtml.includes(`<span>${locale === 'zh' ? '插入中…' : 'Inserting…'}</span>`))
+      assert.equal(RAW_KEY_PATTERN.test(quotingHtml), false)
 
       const insertedHtml = renderCardQuoteButton('chat:1', { state: 'inserted', locale })
       assert.ok(insertedHtml.includes('is-quoted'))
@@ -319,14 +349,10 @@ describe('ui/cardOpenInteraction — 点击「引用」按钮防误触与 0px �
       assert.ok(copiedHtml.includes('is-copied'))
       assert.ok(copiedHtml.includes(locale === 'zh' ? '已复制' : 'Copied'))
       assert.equal(RAW_KEY_PATTERN.test(copiedHtml), false)
-
-      const quotingHtml = renderCardQuoteButton('chat:1', { state: 'quoting', locale })
-      assert.ok(quotingHtml.includes('is-quoting'))
-      assert.ok(quotingHtml.includes('disabled'))
     }
   })
 
-  test('panel.ts 与 app.css 不变量：全 6 类卡片均接入引用按钮且严格锁定 20px 高度（0px 抖动）', () => {
+  test('panel.ts 与 app.css 不变量：全 6 类卡片均接入当前会话隐藏+引用按钮，按钮具备明确描边底色且严格锁定 20px 高度', () => {
     const panelSrc = readFileSync(path.join(SRC_DIR, 'ui', 'panel.ts'), 'utf8')
     const cssSrc = readFileSync(path.join(SRC_DIR, 'ui', 'app.css'), 'utf8')
 
@@ -344,13 +370,23 @@ describe('ui/cardOpenInteraction — 点击「引用」按钮防误触与 0px �
       assert.ok(start >= 0 && end > start, `expected ${fnName} before ${nextFnName}`)
       const body = panelSrc.slice(start, end)
       assert.ok(body.includes('renderCardQuoteButton('), `${fnName} must render quote button`)
+      assert.ok(body.includes('isCardCurrentConversation('), `${fnName} must hide quote button on current active chat`)
     }
+
+    // Immediate 0ms loading state before RPC call.
+    const handleIdx = panelSrc.indexOf('async function handleQuoteCard(')
+    const reqIdx = panelSrc.indexOf("orca.plugin.request('card.quote'", handleIdx)
+    const addQuotingIdx = panelSrc.indexOf('quotingCardIds.add(id)', handleIdx)
+    const renderLoadingIdx = panelSrc.indexOf('renderReviewView({ forceCardId: id })', handleIdx)
+    assert.ok(handleIdx >= 0 && addQuotingIdx > handleIdx && renderLoadingIdx > addQuotingIdx && reqIdx > renderLoadingIdx)
 
     const quoteRule = cssSrc.match(/\.card-quote-btn\s*\{[\s\S]*?\}/)?.[0] ?? ''
     assert.ok(quoteRule.includes('height: 20px;'))
     assert.ok(quoteRule.includes('min-height: 20px;'))
     assert.ok(quoteRule.includes('max-height: 20px;'))
     assert.ok(quoteRule.includes('white-space: nowrap;'))
+    assert.ok(quoteRule.includes('border: 1px solid var(--border-strong);'))
+    assert.ok(quoteRule.includes('background: var(--quote-btn-bg);'))
     assert.equal(/linear-gradient|radial-gradient/.test(quoteRule), false, 'no cheap AI-slop gradients')
   })
 })
@@ -453,33 +489,44 @@ describe('quoteReference — AX 安全边界、不覆盖已有内容、禁发 En
     assert.equal(fromZh.LC_CTYPE, 'zh_CN.UTF-8')
   })
 
-  test('insertQuoteIntoActiveChatComposer：聚焦 composerIndex、光标移至末尾追加粘贴、严禁 Cmd+A 与 Enter/Return', async () => {
+  test('insertQuoteIntoActiveChatComposer：空输入框 3 步极速路径（免 list-windows、复用 click 快照校验焦点、跳过 Cmd+Down）', async () => {
     const calls: string[][] = []
-    let clipboardWrites: string[] = []
-    let stateCallCount = 0
+    let sleepCount = 0
+    let resolvedWinId: number | null = null
 
     const res = await insertQuoteIntoActiveChatComposer(
-      '[引用任务: 测试任务 | Bot:Echo | chat:1 | 状态:待审]\n摘要: 测试摘要',
+      '[引用任务: 极速路径 | Bot:Echo | chat:1 | 状态:待审]',
       {
         platform: 'darwin',
-        sleep: async () => undefined,
-        writeClipboard: async (txt) => {
-          clipboardWrites.push(txt)
-          return true
+        sleep: async () => {
+          sleepCount += 1
+        },
+        writeClipboard: async () => true,
+        onWindowIdResolved: (id) => {
+          resolvedWinId = id
         },
         runOrcaJson: async (args) => {
           calls.push(args)
           const sub = args[1]
-          if (sub === 'list-windows') {
-            return { ok: true, result: { windows: [{ id: 88, isMinimized: false, isOffscreen: false }] } }
-          }
           if (sub === 'get-app-state') {
-            stateCallCount += 1
             return {
               ok: true,
               result: {
                 snapshot: {
-                  treeText: stateCallCount === 1 ? SAMPLE_SAFE_NATIVE_CHAT_TREE : SAMPLE_NATIVE_CHAT_WITH_DRAFT
+                  window: { id: 3160, isMinimized: false, isOffscreen: false },
+                  treeText: SAMPLE_SAFE_NATIVE_CHAT_TREE
+                }
+              }
+            }
+          }
+          if (sub === 'click') {
+            return {
+              ok: true,
+              result: {
+                snapshot: {
+                  window: { id: 3160, isMinimized: false, isOffscreen: false },
+                  focusedElementId: 340,
+                  treeText: 'No change in the accessibility tree since the previous snapshot.\n\nThe focused UI element is 340 text entry area (settable) 有问题尽管问，@ 或 /.'
                 }
               }
             }
@@ -491,21 +538,78 @@ describe('quoteReference — AX 安全边界、不覆盖已有内容、禁发 En
 
     assert.equal(res.ok, true)
     assert.equal(res.mode, 'inserted')
+    assert.equal(resolvedWinId, 3160)
+    assert.equal(sleepCount, 0, 'fast path should require zero artificial sleeps')
+    assert.deepEqual(
+      calls.map((c) => c[1]),
+      ['get-app-state', 'click', 'paste-text']
+    )
+    assert.ok(calls[1].includes('--click-count'))
+    assert.ok(calls[1].includes('2'))
+    assert.ok(calls[1].includes('--window-id'))
+    assert.ok(calls[1].includes('3160'))
+    const pastedIdx = calls[2].indexOf('--text')
+    assert.equal(calls[2][pastedIdx + 1], '[引用任务: 极速路径 | Bot:Echo | chat:1 | 状态:待审]')
+    assert.ok(res.timings && res.timings.steps.length === 3)
+  })
+
+  test('insertQuoteIntoActiveChatComposer：已有草稿时聚焦 composerIndex、光标移至末尾追加粘贴、严禁 Cmd+A 与 Enter/Return', async () => {
+    const calls: string[][] = []
+    const clipboardWrites: string[] = []
+    let stateCallCount = 0
+
+    const res = await insertQuoteIntoActiveChatComposer(
+      '[引用任务: 测试任务 | Bot:Echo | chat:1 | 状态:待审]\n摘要: 测试摘要',
+      {
+        platform: 'darwin',
+        cachedWindowId: 99,
+        sleep: async () => undefined,
+        writeClipboard: async (txt) => {
+          clipboardWrites.push(txt)
+          return true
+        },
+        runOrcaJson: async (args) => {
+          calls.push(args)
+          const sub = args[1]
+          if (sub === 'get-app-state') {
+            stateCallCount += 1
+            // Simulate stale cached window id 99 failing on first attempt -> triggers list-windows fallback.
+            if (stateCallCount === 1 && args.includes('99')) {
+              return { ok: false, error: 'Window 99 not found' }
+            }
+            return {
+              ok: true,
+              result: {
+                snapshot: {
+                  window: { id: 88, isMinimized: false, isOffscreen: false },
+                  treeText: stateCallCount === 2 ? SAMPLE_SAFE_NATIVE_CHAT_TREE : SAMPLE_NATIVE_CHAT_WITH_DRAFT
+                }
+              }
+            }
+          }
+          if (sub === 'list-windows') {
+            return { ok: true, result: { windows: [{ id: 88, isMinimized: false, isOffscreen: false }] } }
+          }
+          // Click returns empty tree to verify the fallback 2nd get-app-state focus verification path.
+          return { ok: true, result: {} }
+        }
+      }
+    )
+
+    assert.equal(res.ok, true)
+    assert.equal(res.mode, 'inserted')
     assert.equal(clipboardWrites.length, 0)
 
-    // Verify exact safe command sequence.
-    assert.equal(calls[0][1], 'list-windows')
-    assert.equal(calls[1][1], 'get-app-state')
-    assert.equal(calls[2][1], 'click')
-    assert.ok(calls[2].includes('340'))
-    assert.equal(calls[3][1], 'get-app-state')
-    assert.equal(calls[4][1], 'hotkey')
-    assert.ok(calls[4].includes('CmdOrCtrl+Down'))
-    assert.equal(calls[5][1], 'paste-text')
-    const pastedIdx = calls[5].indexOf('--text')
+    assert.deepEqual(
+      calls.map((c) => c[1]),
+      ['get-app-state', 'list-windows', 'get-app-state', 'click', 'get-app-state', 'hotkey', 'paste-text']
+    )
+    assert.ok(calls[3].includes('340'))
+    assert.ok(calls[5].includes('CmdOrCtrl+Down'))
+    const pastedIdx = calls[6].indexOf('--text')
     assert.ok(pastedIdx >= 0)
     // Existing draft present in post-focus tree -> prefixed with `\n` so user input is never overwritten.
-    assert.ok(calls[5][pastedIdx + 1].startsWith('\n[引用任务: 测试任务'))
+    assert.ok(calls[6][pastedIdx + 1].startsWith('\n[引用任务: 测试任务'))
 
     // Hard safety redline: NEVER press Return/Enter, NEVER press Cmd+A (select all overwrite).
     for (const cmd of calls) {
@@ -706,5 +810,352 @@ describe('worker card.quote RPC integration', () => {
     const missRes = await worker.request('card.quote', { id: 'chat:does-not-exist' })
     assert.equal(missRes.ok, false)
     assert.equal(missRes.message, t('worker.err.cardMissing', undefined, 'en'))
+  })
+})
+
+describe('activeChatProbe & isCardCurrentConversation — 当前打开会话识别与引用按钮隐藏', () => {
+  test('parseActiveChatFromAxTree 精准提取原生聊天消息大纲与正文，区分空白新聊天、非聊天页与插件面板隔离', () => {
+    const zhChatTree = [
+      '0 standard window Orca',
+      '\t1 container Orca',
+      '\t\t115 pop up button 聊天设置',
+      '\t\t118 container 对话',
+      '\t\t\t120 text 接口已核对：demo-cli 的 planTier 实时字段可以精准区分 enterprise / pro / free',
+      '\t\t\t436 button 消息来自 plugin:board-pro: 回复事项 #213',
+      '\t\t449 button 第 1 条消息，共 2 条：请帮我配置本地构建缓存并验证增量编译耗时',
+      '\t\t450 button 第 2 条消息，共 2 条：请同时兼容 macOS 和 Linux 环境',
+      '\t\t458 text entry area (settable) 有问题尽管问，@ 或 /',
+      '\t\t470 container Board Pro',
+      '\t\t\t480 button 第 1 条消息，共 1 条：插件面板里的假消息',
+      '\t\t\t481 text 插件面板干扰文本'
+    ].join('\n')
+    const parsedZh = parseActiveChatFromAxTree(zhChatTree)
+    assert.equal(parsedZh.kind, 'chat_content')
+    if (parsedZh.kind === 'chat_content') {
+      assert.deepEqual(parsedZh.messagePrompts, [
+        '请帮我配置本地构建缓存并验证增量编译耗时',
+        '请同时兼容 macOS 和 Linux 环境'
+      ])
+      assert.ok(parsedZh.transcriptText.includes('planTier'))
+      assert.ok(parsedZh.transcriptText.includes('回复事项 #213'))
+      assert.equal(parsedZh.transcriptText.includes('插件面板干扰文本'), false)
+    }
+
+    const blankChatTree = [
+      '0 standard window Orca',
+      '\t1 container Orca',
+      '\t\t115 pop up button 聊天设置',
+      '\t\t118 container 对话',
+      '\t\t458 text entry area (settable) 有问题尽管问，@ 或 /'
+    ].join('\n')
+    assert.deepEqual(parseActiveChatFromAxTree(blankChatTree), { kind: 'blank' })
+
+    const nonChatTree = [
+      '0 standard window Orca',
+      '\t1 container Orca',
+      '\t\t20 container Settings',
+      '\t\t\t21 text General Preferences'
+    ].join('\n')
+    assert.deepEqual(parseActiveChatFromAxTree(nonChatTree), { kind: 'non_chat' })
+
+    assert.equal(parseActiveChatFromAxTree('').kind, 'unknown')
+  })
+
+  test('matchActiveSessionByTab 通过消息大纲/助手回复/Handoff 主题精准匹配 Bot 与代码仓会话且跨工作区隔离', () => {
+    const sessions: LiveSession[] = [
+      {
+        id: 'chat:bot-home',
+        kind: 'chat',
+        agent: 'claude',
+        rawState: 'done',
+        worktreeId: 'folder:bot-1',
+        workspace: 'Orbit',
+        repo: 'Bots',
+        paneKey: 'pane:home',
+        isBotChat: true,
+        isHomeChat: true,
+        botName: 'Orbit',
+        title: '主聊天',
+        prompt: '今天有什么需要我处理的事项吗？',
+        lastAssistantMessage: '当前所有定时巡检都正常运行，没有阻塞告警。',
+        updatedAt: 100
+      },
+      {
+        id: 'chat:bot-cache',
+        kind: 'chat',
+        agent: 'claude',
+        rawState: 'working',
+        worktreeId: 'folder:bot-1',
+        workspace: 'Orbit',
+        repo: 'Bots',
+        paneKey: 'pane:cache',
+        isBotChat: true,
+        botName: 'Orbit',
+        title: '配置本地构建缓存并验证增量编译',
+        prompt: '──── From: PLUGIN:BOARD-PRO (plugin:board-pro) (handoff) ──── Subject: 回复事项 #213 针对事项 #213',
+        lastAssistantMessage: '接口已核对：`demo-cli` 的 `planTier` 实时字段可以精准区分 `enterprise` / `pro` / `free`',
+        updatedAt: 200
+      },
+      {
+        id: 'chat:repo-1',
+        kind: 'chat',
+        agent: 'codex',
+        rawState: 'working',
+        worktreeId: 'wt-repo-1',
+        workspace: 'feat-quote-ux-v085',
+        repo: 'board-pro',
+        paneKey: 'pane:r1',
+        title: '优化 Board Pro 一键引用体验',
+        prompt: '优化 Board Pro 一键引用体验并发布 v0.8.5',
+        lastAssistantMessage: '已完成 3 步提速优化与按钮视觉重做。',
+        updatedAt: 300
+      }
+    ]
+
+    // 1. Matches Bot side chat via Handoff subject + reply fingerprint
+    assert.equal(
+      matchActiveSessionByTab(sessions, 'folder:bot-1', 'Orbit', {
+        kind: 'chat_content',
+        messagePrompts: ['请帮我配置本地构建缓存并验证增量编译耗时', '请同时兼容 macOS 和 Linux 环境'],
+        transcriptText: '消息来自 plugin:board-pro: 回复事项 #213 接口已核对：demo-cli 的 planTier 实时字段可以精准区分 enterprise / pro / free'
+      }),
+      'chat:bot-cache'
+    )
+
+    // 2. Matches Bot home chat via last user prompt
+    assert.equal(
+      matchActiveSessionByTab(sessions, 'folder:bot-1', 'Orbit', {
+        kind: 'chat_content',
+        messagePrompts: ['今天有什么需要我处理的事项吗？'],
+        transcriptText: '当前所有定时巡检都正常运行，没有阻塞告警。'
+      }),
+      'chat:bot-home'
+    )
+
+    // 3. Matches repo workspace chat
+    assert.equal(
+      matchActiveSessionByTab(sessions, 'wt-repo-1', 'feat-quote-ux-v085', {
+        kind: 'chat_content',
+        messagePrompts: ['优化 Board Pro 一键引用体验并发布 v0.8.5'],
+        transcriptText: '已完成 3 步提速优化与按钮视觉重做。'
+      }),
+      'chat:repo-1'
+    )
+
+    // 4. High-confidence content match still succeeds when host workspace.readContext is null or lags behind a Bot/repo switch
+    assert.equal(
+      matchActiveSessionByTab(sessions, null, null, {
+        kind: 'chat_content',
+        messagePrompts: ['优化 Board Pro 一键引用体验并发布 v0.8.5'],
+        transcriptText: '已完成 3 步提速优化与按钮视觉重做。'
+      }),
+      'chat:repo-1'
+    )
+    // Weak/unmatched content when workspace focus is null never guesses blindly
+    assert.equal(
+      matchActiveSessionByTab(sessions, null, null, {
+        kind: 'chat_content',
+        messagePrompts: ['完全无关的另一段新对话内容'],
+        transcriptText: '这是一段未登记的临时对话回复文本。'
+      }),
+      null
+    )
+
+    // 5. Blank / non_chat / unknown always returns null
+    assert.equal(matchActiveSessionByTab(sessions, 'folder:bot-1', 'Orbit', { kind: 'blank' }), null)
+    assert.equal(matchActiveSessionByTab(sessions, 'folder:bot-1', 'Orbit', { kind: 'non_chat' }), null)
+    assert.equal(matchActiveSessionByTab(sessions, 'folder:bot-1', 'Orbit', { kind: 'unknown' }), null)
+  })
+
+  test('isCardCurrentConversation 覆盖 Bot 卡、普通仓库卡、Needs you 卡双命中、历史回合保留、切页切换与未知兜底', () => {
+    const botCard = makeCard({
+      id: 'chat:bot-active-1',
+      isBotChat: true,
+      botName: 'Echo',
+      worktreeId: 'folder:echo',
+      workspace: 'Echo'
+    })
+    const botOtherCard = makeCard({
+      id: 'chat:bot-other-2',
+      isBotChat: true,
+      botName: 'Echo',
+      worktreeId: 'folder:echo',
+      workspace: 'Echo'
+    })
+    const needsYouSameChat = makeCard({
+      id: 'item:55',
+      kind: 'item',
+      itemNumber: 55,
+      itemChatId: 'bot-active-1',
+      isBotChat: true,
+      botName: 'Echo',
+      worktreeId: 'folder:echo',
+      workspace: 'Echo'
+    })
+    const needsYouOtherChat = makeCard({
+      id: 'item:56',
+      kind: 'item',
+      itemNumber: 56,
+      itemChatId: 'bot-other-2',
+      isBotChat: true,
+      botName: 'Echo',
+      worktreeId: 'folder:echo',
+      workspace: 'Echo'
+    })
+    const repoCard = makeCard({
+      id: 'chat:repo-sess-9',
+      worktreeId: 'wt-repo',
+      workspace: 'feat-quote-ux-v085'
+    })
+    const turnSnapCard = makeCard({
+      id: 'turn:chat:bot-active-1:fp-1',
+      isTurnSnapshot: true,
+      sourceSessionId: 'chat:bot-active-1',
+      worktreeId: 'folder:echo',
+      workspace: 'Echo'
+    })
+
+    const snapOnBot1 = {
+      cards: [botCard, botOtherCard, needsYouSameChat, needsYouOtherChat, repoCard, turnSnapCard],
+      archivedCards: [],
+      focusedSessionId: 'orca_session_id:bot-active-1',
+      focusedWorkspaceId: 'folder:echo',
+      focusedWorkspace: 'Echo'
+    }
+
+    // Both the Bot chat card AND its linked Needs you card hide the Quote button simultaneously.
+    assert.equal(isCardCurrentConversation(botCard, snapOnBot1, null), true)
+    assert.equal(isCardCurrentConversation(needsYouSameChat, snapOnBot1, null), true)
+    // Other cards and historical turn snapshot keep Quote button.
+    assert.equal(isCardCurrentConversation(botOtherCard, snapOnBot1, null), false)
+    assert.equal(isCardCurrentConversation(needsYouOtherChat, snapOnBot1, null), false)
+    assert.equal(isCardCurrentConversation(repoCard, snapOnBot1, null), false)
+    assert.equal(isCardCurrentConversation(turnSnapCard, snapOnBot1, null), false)
+
+    // Switching active conversation to repo session restores Bot cards and hides repo card.
+    const snapOnRepo = {
+      ...snapOnBot1,
+      focusedSessionId: 'chat:repo-sess-9',
+      focusedWorkspaceId: 'wt-repo',
+      focusedWorkspace: 'feat-quote-ux-v085'
+    }
+    assert.equal(isCardCurrentConversation(botCard, snapOnRepo, null), false)
+    assert.equal(isCardCurrentConversation(needsYouSameChat, snapOnRepo, null), false)
+    assert.equal(isCardCurrentConversation(repoCard, snapOnRepo, null), true)
+
+    // Optimistic focus via clicking Needs you card hides both the item card and its linked chat card immediately.
+    const opt = createOptimisticFocus('item:56', 1000)
+    assert.equal(isCardCurrentConversation(needsYouOtherChat, snapOnBot1, opt, 1200), true)
+    assert.equal(isCardCurrentConversation(botOtherCard, snapOnBot1, opt, 1200), true)
+    assert.equal(isCardCurrentConversation(botCard, snapOnBot1, opt, 1200), false)
+
+    // Unknown active page fallback: never hide any card's Quote button.
+    const snapUnknown = {
+      ...snapOnBot1,
+      focusedSessionId: null
+    }
+    for (const c of snapUnknown.cards) {
+      assert.equal(isCardCurrentConversation(c, snapUnknown, null), false)
+    }
+  })
+
+  test('worker panel.syncActiveChat 实时同步当前活跃 Tab 并在切换后动态更新 focusedSessionId', async () => {
+    const t0 = Date.now() - 30_000
+    const sessions: LiveSession[] = [
+      {
+        id: 'chat:bot-tab-a',
+        kind: 'chat',
+        agent: 'claude',
+        rawState: 'done',
+        worktreeId: 'folder:echo',
+        workspace: 'Echo',
+        repo: 'Bots',
+        paneKey: 'pane:a',
+        isBotChat: true,
+        botName: 'Echo',
+        title: 'BoardPro',
+        prompt: '帮我检查 BoardPro 按钮样式',
+        lastAssistantMessage: '已核对完成 BoardPro 的按钮样式和高度锁定。',
+        updatedAt: t0
+      },
+      {
+        id: 'chat:bot-tab-b',
+        kind: 'chat',
+        agent: 'claude',
+        rawState: 'done',
+        worktreeId: 'folder:echo',
+        workspace: 'Echo',
+        repo: 'Bots',
+        paneKey: 'pane:b',
+        isBotChat: true,
+        botName: 'Echo',
+        title: '视频截帧引用与引用按钮交互问题',
+        prompt: '帮我排查视频截帧引用为何卡顿 3 秒',
+        lastAssistantMessage: '已定位到 6 次串行 CLI 子进程导致的延迟。',
+        updatedAt: t0
+      }
+    ]
+
+    let currentPrompt = '帮我检查 BoardPro 按钮样式'
+    let currentTranscript = '已核对完成 BoardPro 的按钮样式和高度锁定。'
+    const stubAdapter: OrcaCliAdapter = {
+      async listSessions() {
+        return sessions
+      },
+      async listNeedsYouItems() {
+        return []
+      },
+      async answerNeedsYouItem() {
+        return { ok: true }
+      },
+      async focusSession() {
+        return { ok: true }
+      },
+      async focusBotChat() {
+        return { ok: true }
+      },
+      async focusNativeChatTab() {
+        return { ok: true }
+      },
+      async sendReply() {
+        return { ok: true }
+      },
+      async readLatestReply() {
+        return { ok: true, text: '' }
+      },
+      async probeActiveChatTab() {
+        return {
+          kind: 'chat_content',
+          messagePrompts: [currentPrompt],
+          transcriptText: currentTranscript
+        }
+      }
+    }
+
+    workerModule.__setCliAdapterForTests(stubAdapter)
+    const host = mockHost({
+      settings: { language: 'zh', seedExistingDoneOnFirstRun: false },
+      results: {
+        'workspace.readContext': {
+          workspaceId: 'folder:echo',
+          branch: '',
+          displayName: 'Echo',
+          terminals: []
+        }
+      }
+    })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.request('board.get', { refresh: true, track: 'slow' })
+
+    const sync1 = await worker.request('panel.syncActiveChat', { force: true })
+    assert.equal(sync1.ok, true)
+    assert.equal(sync1.focusedSessionId, 'chat:bot-tab-a')
+
+    // User switches native tab inside the same Bot -> next sync updates focusedSessionId dynamically.
+    currentPrompt = '帮我排查视频截帧引用为何卡顿 3 秒'
+    currentTranscript = '已定位到 6 次串行 CLI 子进程导致的延迟。'
+    const sync2 = await worker.request('panel.syncActiveChat', { force: true })
+    assert.equal(sync2.ok, true)
+    assert.equal(sync2.focusedSessionId, 'chat:bot-tab-b')
   })
 })
