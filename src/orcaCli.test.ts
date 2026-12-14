@@ -1,9 +1,19 @@
 import { assert, describe, test } from 'orca/testing'
 import {
+  clearActiveChatProbeCacheForTests,
+  matchActiveSessionByTab,
+  type ActiveChatTabProbeResult
+} from './activeChatProbe'
+import {
+  STALLED_GRACE_WINDOW_MS,
   applyWorktreeHierarchy,
   createOrcaCliAdapter,
+  detectSessionInterruption,
   isCliTerminalPaneKey,
+  isOrcaWorkerPreamble,
   isTidyUpBotChat,
+  isWorkerActivelyRunning,
+  isWorkerDispatchClosed,
   parseAgentListRows,
   resolveAgentSessionKind,
   type BotChatsMeta,
@@ -901,5 +911,379 @@ describe('Cross-Bot handoff parent resolution via worker_dock_delegations', () =
 
     assert.equal(openB.parentSessionId, 'open-parent-a')
     assert.equal(openA.activeChildCount, 1, 'open unanswered handoff keeps waiting parent visible in working')
+  })
+})
+
+describe('Structured worker runtime liveness protection & same-worktree isolation', () => {
+  test('isWorkerDispatchClosed, isWorkerActivelyRunning and isOrcaWorkerPreamble distinguish live vs exited workers', () => {
+    // Exited/failed & released worker (real-world failed worker dispatch shape)
+    const exitedFailedWorker = {
+      dispatchId: 'ctx_exited_0001',
+      taskId: 'task_exited_0001',
+      runId: 'run_demo_0001',
+      workerState: 'failed',
+      dispatchStatus: 'failed',
+      terminalState: 'released',
+      resource: {
+        ownershipState: 'released',
+        releaseState: 'released',
+        endpointIncarnation: 'structured:aaaa0001-1111-4111-8111-111111111111'
+      },
+      projection: {
+        stage: { worker: 'failed', dispatch: 'failed', detail: 'process_exited', activity: 'unknown' },
+        outcome: 'failed',
+        liveness: { verdict: 'exited' }
+      }
+    }
+    assert.equal(isWorkerDispatchClosed(exitedFailedWorker), true)
+    assert.equal(isWorkerActivelyRunning(exitedFailedWorker), false)
+
+    // Actively running worker (ready + dispatched + in_progress + live + working activity)
+    const liveRunningWorker = {
+      dispatchId: 'ctx_active_0002',
+      taskId: 'task_active_0002',
+      runId: 'run_demo_0002',
+      workerState: 'ready',
+      dispatchStatus: 'dispatched',
+      terminalState: 'active',
+      resource: {
+        ownershipState: 'owned',
+        releaseState: 'not_requested',
+        endpointIncarnation: 'structured:bbbb0002-2222-4222-8222-222222222222'
+      },
+      projection: {
+        stage: { worker: 'ready', dispatch: 'dispatched', detail: 'input_accepted', activity: 'working' },
+        outcome: 'in_progress',
+        liveness: { verdict: 'live' }
+      }
+    }
+    assert.equal(isWorkerDispatchClosed(liveRunningWorker), false)
+    assert.equal(isWorkerActivelyRunning(liveRunningWorker), true)
+
+    // Open interrupted worker stays unclosed (for manual resume) but is NOT actively running
+    const interruptedOpenWorker = {
+      dispatchId: 'ctx_open_int',
+      dispatchStatus: 'open',
+      workerState: 'interrupted'
+    }
+    assert.equal(isWorkerDispatchClosed(interruptedOpenWorker), false)
+    assert.equal(isWorkerActivelyRunning(interruptedOpenWorker), false)
+
+    // Preamble recognition covers main-worktree short header and reordered lines without catching normal user chat
+    assert.equal(
+      isOrcaWorkerPreamble(
+        'You are working inside Orca, a multi-agent IDE. Your task ID is: task_exited_0001 === TASK === Read SKILL.md'
+      ),
+      true
+    )
+    assert.equal(
+      isOrcaWorkerPreamble(
+        "You are working inside Orca, a multi-agent IDE.\nYour Orca session ID is: orca_session_id:11111111-1111-4111-8111-111111111111\nYour coordinator's Orca session ID is: orca_session_id:22222222-2222-4222-8222-222222222222\nYour task ID is: task_abc123"
+      ),
+      true
+    )
+    assert.equal(isOrcaWorkerPreamble('帮我排查 demo-app 列表切换卡顿问题'), false)
+  })
+
+  test('same main worktree isolates exited red-dot worker, live blue-spinner worker with transient done flicker, and normal user chat strictly by orcaSessionId', () => {
+    const now = 1_797_282_400_000
+    const botId = '10000001-2222-4222-8222-111111111111'
+    const exitedWorkerId = 'aaaa0001-1111-4111-8111-111111111111'
+    const liveWorkerId = 'bbbb0002-2222-4222-8222-222222222222'
+    const humanChatId = '99999999-1111-4111-8111-111111111111'
+    const mainWorktreeId = 'repo-acme-0001::/workspace/acme-app'
+    const botPane = `structured-agent-session-${botId}:bot-leaf`
+
+    const sessions: LiveSession[] = [
+      {
+        id: botId,
+        kind: 'chat',
+        agent: 'antigravity',
+        rawState: 'done',
+        worktreeId: 'folder:bot-nova',
+        workspace: 'Nova',
+        repo: 'Bots',
+        paneKey: botPane,
+        title: 'Nova',
+        lastAssistantMessage: '已派发接力子任务。',
+        updatedAt: now - 10_000,
+        activeChildCount: 0,
+        hasLiveParent: false
+      },
+      {
+        id: exitedWorkerId,
+        kind: 'chat',
+        agent: 'antigravity',
+        rawState: 'done',
+        worktreeId: mainWorktreeId,
+        workspace: 'main',
+        repo: 'acme-app',
+        paneKey: `structured-agent-session-${exitedWorkerId}:leaf-1`,
+        title: 'Read /workspace/skills/workflow/SKILL.md in full, includin...',
+        lastAssistantMessage: '继续推进第二阶段 UI 渲染层改造。',
+        updatedAt: now - 300_000,
+        activeChildCount: 0,
+        hasLiveParent: false
+      },
+      {
+        // Live worker whose `agent list` transiently flickered to `done` right after emitting an interim narration!
+        id: liveWorkerId,
+        kind: 'chat',
+        agent: 'antigravity',
+        rawState: 'done',
+        worktreeId: mainWorktreeId,
+        workspace: 'main',
+        repo: 'acme-app',
+        paneKey: `structured-agent-session-${liveWorkerId}:leaf-2`,
+        title: 'Read /workspace/skills/workflow/SKILL.md in full, includin...',
+        lastAssistantMessage: '基础层 3 个文件已落地，现继续并行改造 UI 渲染层。',
+        taskSteps: [{ title: '改造 DigestViews.swift', status: 'in_progress' }],
+        updatedAt: now - 2_000,
+        activeChildCount: 0,
+        hasLiveParent: false
+      },
+      {
+        // Normal user-initiated conversation in the exact same `acme-app / main` worktree
+        id: humanChatId,
+        kind: 'chat',
+        agent: 'antigravity',
+        rawState: 'done',
+        worktreeId: mainWorktreeId,
+        workspace: 'main',
+        repo: 'acme-app',
+        paneKey: `structured-agent-session-${humanChatId}:leaf-3`,
+        title: '主分支排查日志',
+        lastAssistantMessage: '日志排查完成，根因已定位。',
+        updatedAt: now - 1_000,
+        activeChildCount: 0,
+        hasLiveParent: false
+      }
+    ]
+
+    const worktrees = [
+      {
+        worktreeId: 'folder:bot-nova',
+        repo: 'Bots',
+        bot: 'Nova',
+        botHome: true,
+        agents: [{ orcaSessionId: botId, paneKey: botPane, state: 'done' }]
+      },
+      {
+        worktreeId: mainWorktreeId,
+        repo: 'acme-app',
+        displayName: 'main',
+        agents: [
+          {
+            orcaSessionId: exitedWorkerId,
+            paneKey: `structured-agent-session-${exitedWorkerId}:leaf-1`,
+            parentPaneKey: botPane,
+            state: 'done',
+            prompt: '继续',
+            interrupted: false,
+            mainAgent: { state: 'done', outcome: 'interruption' },
+            activity: { status: 'failed', childOf: botPane, foldedChild: true }
+          },
+          {
+            orcaSessionId: liveWorkerId,
+            paneKey: `structured-agent-session-${liveWorkerId}:leaf-2`,
+            parentPaneKey: botPane,
+            state: 'done',
+            prompt:
+              'You are working inside Orca, a multi-agent IDE. Your task ID is: task_relay_0002 === TASK === Finish UI refactor',
+            interrupted: false,
+            mainAgent: { state: 'working', outcome: null },
+            activity: { status: 'running', childOf: botPane, foldedChild: true }
+          },
+          {
+            orcaSessionId: humanChatId,
+            paneKey: `structured-agent-session-${humanChatId}:leaf-3`,
+            parentPaneKey: null,
+            state: 'done',
+            prompt: '帮我查一下 acme-app 主分支的接口报错',
+            interrupted: false,
+            mainAgent: { state: 'done', outcome: 'success' }
+          }
+        ]
+      }
+    ]
+
+    const workers = [
+      {
+        dispatchId: 'ctx_exited_0001',
+        taskId: 'task_exited_0001',
+        runId: 'run_demo_0001',
+        workerState: 'failed',
+        dispatchStatus: 'failed',
+        terminalState: 'released',
+        agentTerminalHandle: 'structworker_aaaa0001-0041-45d2-9f3c-3b188accc950',
+        resource: {
+          ownershipState: 'released',
+          releaseState: 'released',
+          terminalHandle: 'structworker_aaaa0001-0041-45d2-9f3c-3b188accc950',
+          endpointIncarnation: `structured:${exitedWorkerId}`
+        },
+        projection: {
+          stage: { worker: 'failed', dispatch: 'failed', activity: 'unknown' },
+          outcome: 'failed',
+          liveness: { verdict: 'exited' }
+        }
+      },
+      {
+        dispatchId: 'ctx_relay_0002',
+        taskId: 'task_relay_0002',
+        runId: 'run_demo_0001',
+        workerState: 'ready',
+        dispatchStatus: 'dispatched',
+        terminalState: 'active',
+        agentTerminalHandle: 'structworker_bbbb0002-83b9-4630-9c36-465a4e088375',
+        resource: {
+          ownershipState: 'owned',
+          releaseState: 'not_requested',
+          terminalHandle: 'structworker_bbbb0002-83b9-4630-9c36-465a4e088375',
+          endpointIncarnation: `structured:${liveWorkerId}`
+        },
+        projection: {
+          stage: { worker: 'ready', dispatch: 'dispatched', activity: 'working' },
+          outcome: 'in_progress',
+          liveness: { verdict: 'live' }
+        }
+      }
+    ]
+
+    const enriched = applyWorktreeHierarchy(sessions, worktrees, [], now, workers)
+    const botRes = enriched.find((s) => s.id === botId)!
+    const exitedRes = enriched.find((s) => s.id === exitedWorkerId)!
+    const liveRes = enriched.find((s) => s.id === liveWorkerId)!
+    const humanRes = enriched.find((s) => s.id === humanChatId)!
+
+    // Live worker is locked to `working` (no false `stalled` interruption) and rolled up under parent Bot
+    assert.equal(liveRes.rawState, 'working')
+    assert.equal(liveRes.interruption, undefined)
+    assert.equal(liveRes.isSupervisedWorker, true)
+    assert.equal(liveRes.isDispatchedWorkerPrompt, true)
+    assert.equal(liveRes.hasLiveParent, true)
+    assert.equal(liveRes.parentSessionId, botId)
+    assert.equal(liveRes.openDispatchId, 'ctx_relay_0002')
+    assert.equal(botRes.activeChildCount, 1)
+
+    // Exited worker is closed & stays `done` without cross-contaminating live worker
+    assert.equal(exitedRes.rawState, 'done')
+    assert.equal(exitedRes.openDispatchId, undefined)
+    assert.equal(exitedRes.isSupervisedWorker, true)
+
+    // Normal user chat in the same `main` worktree is completely untouched
+    assert.equal(humanRes.rawState, 'done')
+    assert.equal(humanRes.isSupervisedWorker, undefined)
+    assert.equal(humanRes.isDispatchedWorkerPrompt, undefined)
+    assert.equal(humanRes.hasLiveParent, false)
+    assert.equal(humanRes.parentSessionId, undefined)
+
+    // Fast track (`trustRuntimeLiveness = false`) does NOT mask a genuine `done` transition with stale cached `worktree ps`
+    const fastEnriched = applyWorktreeHierarchy(
+      sessions,
+      worktrees,
+      [],
+      now,
+      workers,
+      [],
+      new Map(),
+      new Map(),
+      new Map(),
+      new Map(),
+      [],
+      false
+    )
+    assert.equal(fastEnriched.find((s) => s.id === liveWorkerId)?.rawState, 'done')
+
+    // Stalled checklist heuristic respects STALLED_GRACE_WINDOW_MS (no instant false positive right after narration)
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        lastAssistantMessage: '基础层 3 个文件已落地，现继续并行改造 UI 渲染层。',
+        taskSteps: [{ title: '改造 DigestViews.swift', status: 'in_progress' }],
+        updatedAt: now - (STALLED_GRACE_WINDOW_MS - 5_000),
+        now
+      }),
+      undefined
+    )
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        lastAssistantMessage: '基础层 3 个文件已落地，现继续并行改造 UI 渲染层。',
+        taskSteps: [{ title: '改造 DigestViews.swift', status: 'in_progress' }],
+        updatedAt: now - (STALLED_GRACE_WINDOW_MS + 5_000),
+        now
+      })?.kind,
+      'stalled'
+    )
+  })
+
+  test('matchActiveSessionByTab isolates two same-worktree workers with identical titles & preambles via task ID', () => {
+    clearActiveChatProbeCacheForTests()
+    const mainWorktreeId = 'repo-acme-0001::/workspace/acme-app'
+    const exitedWorkerId = 'aaaa0001-1111-4111-8111-111111111111'
+    const liveWorkerId = 'bbbb0002-2222-4222-8222-222222222222'
+    const sharedTitle = 'Read /workspace/skills/workflow/SKILL.md in full, includin...'
+
+    const sessions: LiveSession[] = [
+      {
+        id: exitedWorkerId,
+        kind: 'chat',
+        agent: 'antigravity',
+        rawState: 'done',
+        worktreeId: mainWorktreeId,
+        workspace: 'main',
+        repo: 'acme-app',
+        paneKey: `structured-agent-session-${exitedWorkerId}:leaf-1`,
+        title: sharedTitle,
+        prompt: '继续',
+        lastAssistantMessage: '继续推进第二阶段 UI 渲染层改造。',
+        updatedAt: 1_000,
+        activeChildCount: 0,
+        hasLiveParent: true
+      },
+      {
+        id: liveWorkerId,
+        kind: 'chat',
+        agent: 'antigravity',
+        rawState: 'working',
+        worktreeId: mainWorktreeId,
+        workspace: 'main',
+        repo: 'acme-app',
+        paneKey: `structured-agent-session-${liveWorkerId}:leaf-2`,
+        title: sharedTitle,
+        prompt:
+          'You are working inside Orca, a multi-agent IDE. Your task ID is: task_relay_0002 === TASK === Read /workspace/skills/workflow/SKILL.md in full',
+        lastAssistantMessage: '已完成 DigestViews.swift、FeedView.swift 和 ListView.swift 的主接线改造。',
+        updatedAt: 2_000,
+        activeChildCount: 0,
+        hasLiveParent: true
+      }
+    ]
+
+    const probe: ActiveChatTabProbeResult = {
+      kind: 'chat_content',
+      messagePrompts: [
+        'You are working inside Orca, a multi-agent IDE. Your task ID is: task_relay_0002 === TASK === Read /workspace/skills/workflow/SKILL.md in full'
+      ],
+      transcriptText: '已完成 DigestViews.swift、FeedView.swift 和 ListView.swift 的主接线改造。'
+    }
+
+    const fallback = new Map([
+      [
+        exitedWorkerId,
+        {
+          prompt:
+            'You are working inside Orca, a multi-agent IDE. Your task ID is: task_exited_0001 === TASK === Read /workspace/skills/workflow/SKILL.md in full',
+          reply: '基础层 3 个文件已落地，现继续并行改造 UI 渲染层。'
+        }
+      ]
+    ])
+
+    // Must match the live worker (task_relay_0002), NEVER cross-match the exited worker (task_exited_0001)
+    const matched = matchActiveSessionByTab(sessions, mainWorktreeId, 'main', probe, {
+      fallbackContentById: fallback
+    })
+    assert.equal(matched, liveWorkerId)
   })
 })

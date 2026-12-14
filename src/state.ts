@@ -1320,6 +1320,10 @@ function updateActiveTurnAndCaptureSnapshot(
   return { activeTurn, snapshotAdded }
 }
 
+function isManagedSubordinateWorker(s: LiveSession): boolean {
+  return !s.isBotChat && Boolean(s.hasLiveParent || s.isSupervisedWorker || s.isDispatchedWorkerPrompt)
+}
+
 function computeHumanTurnTracking(
   s: LiveSession,
   old: StoredSessionRecord | undefined,
@@ -1337,6 +1341,7 @@ function computeHumanTurnTracking(
   const promptChanged = Boolean(old?.lastPromptHash && promptHash && old.lastPromptHash !== promptHash)
   const isMailPrompt = Boolean(s.promptMailType)
   const isWorkerPrompt = Boolean(s.isDispatchedWorkerPrompt)
+  const isOpenDispatchedWorker = !s.isBotChat && Boolean(s.openDispatchId)
   const persistedDelegatedPrompt = Boolean(
     !promptChanged && old?.agentDelegatedPromptHash && promptHash && old.agentDelegatedPromptHash === promptHash
   )
@@ -1349,8 +1354,12 @@ function computeHumanTurnTracking(
     pendingHumanTurn = false
     humanPromptAt = null
   }
+  if ((isWorkerPrompt || isOpenDispatchedWorker) && !manualReopenAt) {
+    pendingHumanTurn = false
+    humanPromptAt = null
+  }
 
-  if (promptText && !isMailPrompt && !isWorkerPrompt && !isAgentDelegatedPrompt) {
+  if (promptText && !isMailPrompt && !isWorkerPrompt && !isAgentDelegatedPrompt && !isOpenDispatchedWorker) {
     const repeatFastTurn =
       Boolean(old) &&
       old!.lastRawState === 'done' &&
@@ -1727,9 +1736,14 @@ export function reconcileSessions(
     // From here on: s.rawState === 'done' AND activeChildren === 0.
 
     // Rule C: Subordinate worker or Bot/upstream-delegated turn -> reviewed by its Bot/coordinator.
-    // EXCEPTION: An abnormally interrupted subordinate worker MUST surface in `review` until the user explicitly completes or resumes it!
+    // EXCEPTION: A hard abnormal interruption (quota/network/cancelled/failed) on a subordinate worker surfaces in
+    // `review` until handled, while heuristic checklist `stalled` never overrides Rule C for managed workers.
+    const isManagedWorker = isManagedSubordinateWorker(s)
+    const hasHardSubordinateInterruption = Boolean(
+      hasUnackedInterruption && !(isManagedWorker && s.interruption?.kind === 'stalled')
+    )
     if (
-      !hasUnackedInterruption &&
+      !hasHardSubordinateInterruption &&
       isAgentReviewedTurn(s, humanPromptAt, pendingHumanTurn, manualReopenAt, Boolean(agentDelegatedPromptHash))
     ) {
       const cursor = makeAckCursorForSession(s, preservedCursor, options.now)

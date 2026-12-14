@@ -17,6 +17,8 @@ const PLUGIN_PANEL_HEADER_RE = /^(?:container|HTML 内容|web area)\s+(?:Orca\s+
 const TRANSCRIPT_CONTAINER_RE = /^container\s+(?:对话|Conversation)(?:\s|$)/i
 const HANDOFF_SUBJECT_RE = /\bSubject\s*:\s*([^\r\n]+)/i
 const HANDOFF_HEADER_RE = /^[-─—–━\s]*From:.*$/gim
+const WORKER_PREAMBLE_HEAD_RE = /^You are working inside Orca,\s*a multi-agent IDE\./i
+const WORKER_TASK_ID_RE = /\btask_[a-z0-9_-]{6,}\b/gi
 const LEGACY_TITLE_PREFIX_RE =
   /^(?:\d{4}\s*[|｜]\s*)?(?:探索|优化|修复|新建|文档|重构|调研|测试|部署|排查|设计|开发|配置|讨论|咨询|分析|总结)\s*[|｜]\s*/
 const LEGACY_DATE_PREFIX_RE = /^\d{4}\s*[|｜]\s*/
@@ -28,6 +30,7 @@ interface CachedSessionSearchTokens {
   reply: string
   title: string
   handoffSubject: string
+  workerTaskId: string
   strippedPrompt: string
   promptCharLen: number
   promptPrefix28: string
@@ -55,12 +58,15 @@ function getSessionSearchTokens(s: LiveSession): CachedSessionSearchTokens {
   }
 
   let handoffSubject = ''
+  let workerTaskId = ''
   let strippedPrompt = ''
   let promptCharLen = 0
   let promptPrefix28 = ''
   if (prompt.trim()) {
     handoffSubject = extractHandoffSubject(prompt)
-    strippedPrompt = normalizeReadableText(prompt.replace(HANDOFF_HEADER_RE, ' '))
+    workerTaskId = extractWorkerTaskId(prompt)
+    const promptForMatch = stripWorkerPreambleForMatch(prompt)
+    strippedPrompt = normalizeReadableText(promptForMatch.replace(HANDOFF_HEADER_RE, ' '))
     const promptChars = Array.from(strippedPrompt)
     promptCharLen = promptChars.length
     if (promptCharLen >= 6) {
@@ -79,6 +85,7 @@ function getSessionSearchTokens(s: LiveSession): CachedSessionSearchTokens {
     reply,
     title,
     handoffSubject,
+    workerTaskId,
     strippedPrompt,
     promptCharLen,
     promptPrefix28,
@@ -136,6 +143,30 @@ function normalizeReadableText(raw: string | null | undefined): string {
     .replace(/\s+/g, ' ')
     .trim()
     .toLowerCase()
+}
+
+function extractWorkerTaskId(rawPrompt: string | null | undefined): string {
+  const m = (rawPrompt || '').match(/\bYour task ID is:\s*(task_[a-z0-9_-]{6,})\b/i)
+  return m ? m[1].toLowerCase() : ''
+}
+
+function extractAllTaskIds(text: string): Set<string> {
+  const out = new Set<string>()
+  for (const m of text.matchAll(WORKER_TASK_ID_RE)) {
+    out.add(m[0].toLowerCase())
+  }
+  return out
+}
+
+function stripWorkerPreambleForMatch(rawPrompt: string): string {
+  const trimmed = rawPrompt.trimStart()
+  if (!WORKER_PREAMBLE_HEAD_RE.test(trimmed)) return rawPrompt
+  const taskMarker = trimmed.search(/===\s*TASK\s*===/i)
+  if (taskMarker >= 0) {
+    const after = trimmed.slice(taskMarker).replace(/^===\s*TASK\s*===\s*/i, '').trim()
+    if (after) return after
+  }
+  return ''
 }
 
 function extractHandoffSubject(rawPrompt: string | null | undefined): string {
@@ -285,6 +316,7 @@ export function matchActiveSessionByTab(
   const firstPrompt = normPrompts.length > 0 ? normPrompts[0] : ''
   const normTranscript = normalizeReadableText(probe.transcriptText)
   const combinedHaystack = `${normPrompts.join(' ')} ${normTranscript}`.trim()
+  const visibleTaskIds = extractAllTaskIds(combinedHaystack)
 
   const scoreCandidates = (
     candidates: readonly LiveSession[],
@@ -298,6 +330,17 @@ export function matchActiveSessionByTab(
       let score = 0
       const tok = getSessionSearchTokens(s)
       const fallback = fallbackById?.get(s.id)
+
+      // 0. Exact structured worker task ID discrimination:
+      // Prevents two workers in the same worktree (sharing identical preamble & title prefixes) from colliding!
+      const effectiveWorkerTaskId = tok.workerTaskId || extractWorkerTaskId(fallback?.prompt)
+      if (effectiveWorkerTaskId && visibleTaskIds.size > 0) {
+        if (visibleTaskIds.has(effectiveWorkerTaskId)) {
+          score += 250
+        } else {
+          continue
+        }
+      }
 
       // 1. Prompt / Handoff subject match against message outline & transcript.
       if (tok.handoffSubject && tok.handoffSubject.length >= 6 && normTranscript.includes(tok.handoffSubject)) {
@@ -338,7 +381,7 @@ export function matchActiveSessionByTab(
         }
         const fbPromptRaw = (fallback?.prompt || '').trim()
         if (fbPromptRaw) {
-          const fbPrompt = normalizeReadableText(fbPromptRaw.replace(HANDOFF_HEADER_RE, ' '))
+          const fbPrompt = normalizeReadableText(stripWorkerPreambleForMatch(fbPromptRaw).replace(HANDOFF_HEADER_RE, ' '))
           const fbChars = Array.from(fbPrompt)
           if (fbChars.length >= 6) {
             const fbPrefix28 = fbChars.slice(0, 28).join('')

@@ -499,7 +499,12 @@ type RawPsAgent = {
   toolName?: string | null
   structuredHostOwned?: boolean | null
   children?: RawPsChild[]
-  activity?: { title?: string | null } | null
+  activity?: {
+    title?: string | null
+    status?: string | null
+    childOf?: string | null
+    foldedChild?: boolean | null
+  } | null
 }
 
 export type RawPsWorktree = {
@@ -529,14 +534,29 @@ export type RawWorkerRow = {
   workerState?: string | null
   state?: string | null
   dispatchStatus?: string | null
+  terminalState?: string | null
   agentTerminalHandle?: string | null
   terminal?: string | null
   resource?: {
+    ownershipState?: string | null
+    releaseState?: string | null
     terminalHandle?: string | null
     endpointIncarnation?: string | null
     originDispatchId?: string | null
     ownerDispatchId?: string | null
     priorOwnerDispatchIds?: string[] | null
+  } | null
+  projection?: {
+    stage?: {
+      worker?: string | null
+      dispatch?: string | null
+      detail?: string | null
+      activity?: string | null
+    } | null
+    outcome?: string | null
+    liveness?: {
+      verdict?: string | null
+    } | null
   } | null
 }
 
@@ -995,9 +1015,10 @@ export function parseInterAgentPrompt(prompt: string): ParsedInterAgentPrompt | 
 }
 
 export function isOrcaWorkerPreamble(prompt: string): boolean {
-  return /^You are working inside Orca, a multi-agent IDE\.\s*(?:You are a dispatched worker\.\s*)?(?:Your coordinator's Orca session ID is:[^\r\n]+\s*)?Your task ID is:\s*task_/i.test(
-    (prompt || '').trimStart()
-  )
+  const text = (prompt || '').trimStart()
+  if (!/^You are working inside Orca,\s*a multi-agent IDE\./i.test(text)) return false
+  const head = text.slice(0, 600)
+  return /\bYour task ID is:\s*task_[a-z0-9_-]+/i.test(head) || /\bYou are a dispatched worker\./i.test(head)
 }
 
 export function parseCoordinatorSessionIdFromPreamble(prompt: string): string | null {
@@ -1101,17 +1122,81 @@ const CLOSED_DISPATCH_STATES = new Set([
   'stopped',
   'done',
   'cancelled',
+  'canceled',
+  'failed',
+  'error'
+])
+
+const ACTIVE_RUNNING_STATES = new Set([
+  'working',
+  'running',
+  'busy',
+  'executing',
+  'thinking',
+  'starting',
+  'queued'
+])
+
+const NON_RUNNING_WORKER_ACTIVITIES = new Set([
+  'idle',
+  'done',
+  'settled',
+  'exited',
+  'failed',
+  'error',
+  'stopped',
+  'interrupted',
+  'cancelled',
   'canceled'
 ])
 
 export function isWorkerDispatchClosed(w: RawWorkerRow): boolean {
-  const candidates = [w.dispatchStatus, w.workerState, w.state]
+  const candidates = [
+    w.dispatchStatus,
+    w.workerState,
+    w.state,
+    w.projection?.stage?.dispatch,
+    w.projection?.stage?.worker,
+    w.projection?.outcome
+  ]
   for (const raw of candidates) {
     const norm = (raw || '').trim().toLowerCase()
     if (norm && CLOSED_DISPATCH_STATES.has(norm)) return true
   }
+  const releaseStates = [w.terminalState, w.resource?.releaseState, w.resource?.ownershipState]
+  for (const raw of releaseStates) {
+    if ((raw || '').trim().toLowerCase() === 'released') return true
+  }
+  if ((w.projection?.liveness?.verdict || '').trim().toLowerCase() === 'exited') return true
   return false
 }
+
+/**
+ * Authoritative runtime liveness check from `orca orchestration worker-list --full`:
+ * returns true ONLY when this worker's dispatch is still open and Orca reports active running/in-progress execution.
+ */
+export function isWorkerActivelyRunning(w: RawWorkerRow): boolean {
+  if (isWorkerDispatchClosed(w)) return false
+  const activity = (w.projection?.stage?.activity || '').trim().toLowerCase()
+  if (activity && ACTIVE_RUNNING_STATES.has(activity)) return true
+  if (activity && NON_RUNNING_WORKER_ACTIVITIES.has(activity)) return false
+
+  const workerState = (w.workerState || w.state || w.projection?.stage?.worker || '').trim().toLowerCase()
+  if (workerState && ACTIVE_RUNNING_STATES.has(workerState)) return true
+
+  const dispatchStatus = (w.dispatchStatus || w.projection?.stage?.dispatch || '').trim().toLowerCase()
+  const outcome = (w.projection?.outcome || '').trim().toLowerCase()
+  const liveness = (w.projection?.liveness?.verdict || '').trim().toLowerCase()
+  if (
+    (workerState === 'ready' || dispatchStatus === 'dispatched' || dispatchStatus === 'running') &&
+    (outcome === 'in_progress' || liveness === 'live')
+  ) {
+    return true
+  }
+  return false
+}
+
+export const STALLED_GRACE_WINDOW_MS = 45 * 1000
 
 export const INTERRUPTION_RECENCY_WINDOW_MS = 12 * 60 * 60 * 1000
 export const OPEN_DISPATCH_INTERRUPTION_WINDOW_MS = 24 * 60 * 60 * 1000
@@ -1230,9 +1315,11 @@ export function detectSessionInterruption(input: DetectSessionInterruptionInput)
     }
   }
 
-  // Fallback to checklist steps: ONLY when there is no explicit `success` outcome
-  // and the session stopped in `done` with an unfinished `in_progress` step within the recency window.
-  if (!isExplicitSuccess) {
+  // Fallback to checklist steps: ONLY when there is no explicit `success` outcome,
+  // the session has stayed in `done` past the transient flicker grace window,
+  // and still has an unfinished `in_progress` step within the recency window.
+  const pastStalledGrace = updatedAt <= 0 || now - updatedAt >= STALLED_GRACE_WINDOW_MS
+  if (!isExplicitSuccess && pastStalledGrace) {
     const inProgressStep = Array.isArray(input.taskSteps)
       ? input.taskSteps.find((st) => st.status === 'in_progress')
       : undefined
@@ -1275,7 +1362,8 @@ export function applyWorktreeHierarchy(
   botMetaByName: ReadonlyMap<string, BotChatsMeta> = new Map(),
   homeTitleOverrides: ReadonlyMap<string, string> = new Map(),
   stickyRunCoordByRunId: ReadonlyMap<string, string> = new Map(),
-  dockDelegations: readonly RawDockDelegation[] = []
+  dockDelegations: readonly RawDockDelegation[] = [],
+  trustRuntimeLiveness = true
 ): LiveSession[] {
   const psByPane = new Map<string, RawPsAgent>()
   const psBySessionId = new Map<string, RawPsAgent>()
@@ -1445,10 +1533,26 @@ export function applyWorktreeHierarchy(
 
   const handleToSession = new Map<string, LiveSession>()
   const supervisedWorkerIds = new Set<string>()
+  const activelyRunningWorkerIds = new Set<string>()
   const ptyWorkerSessionIds = new Set<string>()
   const allWorkerRunIdsBySession = new Map<string, Set<string>>()
   const activeWorkerRunIdsBySession = new Map<string, Set<string>>()
   const openDispatchIdBySession = new Map<string, string>()
+
+  const resolveParentPaneFromPs = (ps: RawPsAgent | undefined): string | null => {
+    const direct = (ps?.parentPaneKey || '').trim()
+    if (direct) return direct
+    const childOf = (ps?.activity?.childOf || '').trim()
+    return childOf || null
+  }
+
+  for (const s of sessions) {
+    const sid = bareSessionId(s.id)
+    const ps = (s.paneKey ? psByPane.get(s.paneKey) : undefined) ?? psBySessionId.get(sid)
+    if (ps?.activity?.foldedChild === true && resolveParentPaneFromPs(ps)) {
+      supervisedWorkerIds.add(sid)
+    }
+  }
 
   const isWorkerOfRun = (sessionId: string, runId: string): boolean => {
     const cleanRun = runId.replace(/^run:/i, '').trim().toLowerCase()
@@ -1471,6 +1575,9 @@ export function applyWorktreeHierarchy(
     let added = false
     const sid = bareSessionId(target.id)
     supervisedWorkerIds.add(sid)
+    if (isWorkerActivelyRunning(w)) {
+      activelyRunningWorkerIds.add(sid)
+    }
     const closed = isWorkerDispatchClosed(w)
     if (!closed) {
       const candidateDispatch = (w.dispatchId || w.resource?.ownerDispatchId || w.resource?.originDispatchId || '')
@@ -1579,7 +1686,8 @@ export function applyWorktreeHierarchy(
       const ps = workerSess
         ? (workerSess.paneKey ? psByPane.get(workerSess.paneKey) : undefined) ?? psBySessionId.get(workerSid)
         : psBySessionId.get(workerSid)
-      const parentSess = ps?.parentPaneKey ? sessionFromPaneKey(ps.parentPaneKey) : undefined
+      const parentPane = resolveParentPaneFromPs(ps)
+      const parentSess = parentPane ? sessionFromPaneKey(parentPane) : undefined
       const preambleCoordId = preambleCoordIdById.get(workerSid)
       const preambleCoordSess = preambleCoordId ? sessionById.get(preambleCoordId) : undefined
       const authCoord = parentSess ?? preambleCoordSess
@@ -1664,15 +1772,16 @@ export function applyWorktreeHierarchy(
     if (!child || !anc) return false
     const ancPane = anc.paneKey || psBySessionId.get(ancestorId)?.paneKey || ''
     const visited = new Set<string>()
-    let cur: string | null =
-      (child.paneKey ? psByPane.get(child.paneKey) : psBySessionId.get(childId))?.parentPaneKey || null
+    let cur: string | null = resolveParentPaneFromPs(
+      child.paneKey ? psByPane.get(child.paneKey) : psBySessionId.get(childId)
+    )
     while (cur && !visited.has(cur)) {
       if ((ancPane && cur === ancPane) || extractSessionIdFromPaneKey(cur) === ancestorId) return true
       visited.add(cur)
       const nextPs =
         psByPane.get(cur) ??
         (extractSessionIdFromPaneKey(cur) ? psBySessionId.get(extractSessionIdFromPaneKey(cur)) : undefined)
-      cur = nextPs?.parentPaneKey || null
+      cur = resolveParentPaneFromPs(nextPs)
     }
     return false
   }
@@ -1858,7 +1967,7 @@ export function applyWorktreeHierarchy(
   for (const s of sessions) {
     const sid = bareSessionId(s.id)
     const ps = (s.paneKey ? psByPane.get(s.paneKey) : undefined) ?? psBySessionId.get(sid)
-    const parentPane = ps?.parentPaneKey || null
+    const parentPane = resolveParentPaneFromPs(ps)
     if (parentPane) {
       const parentSess = sessionFromPaneKey(parentPane)
       if (parentSess) addParentEdge(sid, bareSessionId(parentSess.id))
@@ -2071,12 +2180,65 @@ export function applyWorktreeHierarchy(
     }
   }
 
+  // Authoritative per-session `rawState` truth protection (strictly isolated by `orcaSessionId`, NEVER by `worktreeId`):
+  // Prevents transient `agent list` `done`/`idle` flickers (e.g. mid-turn narration) from kicking an actively
+  // running session or live orchestrated worker out of `working` and into `review`.
+  const effectiveRawStateById = new Map<string, RawAgentState>()
+  for (const s of sessions) {
+    const sid = bareSessionId(s.id)
+    const ps = (s.paneKey ? psByPane.get(s.paneKey) : undefined) ?? psBySessionId.get(sid)
+    let effectiveRawState: RawAgentState = s.rawState
+    if (trustRuntimeLiveness && effectiveRawState === 'done') {
+      const psMainOutcome = (ps?.mainAgent?.outcome || '').trim().toLowerCase()
+      const psActivityStatus = (ps?.activity?.status || '').trim().toLowerCase()
+      const psHasHardTerminal =
+        ps?.interrupted === true ||
+        psActivityStatus === 'failed' ||
+        psMainOutcome === 'failure' ||
+        psMainOutcome === 'failed' ||
+        psMainOutcome === 'error' ||
+        psMainOutcome === 'cancellation' ||
+        psMainOutcome === 'cancelled' ||
+        psMainOutcome === 'canceled' ||
+        psMainOutcome === 'interruption'
+      const psExplicitSuccess = psMainOutcome === 'success' || psMainOutcome === 'succeeded'
+      const psStateNorm = (ps?.state || '').trim().toLowerCase()
+      const psMainStateNorm = (ps?.mainAgent?.state || '').trim().toLowerCase()
+      const psIsWorking =
+        (Boolean(psStateNorm) && ACTIVE_RUNNING_STATES.has(psStateNorm)) ||
+        (Boolean(psMainStateNorm) && ACTIVE_RUNNING_STATES.has(psMainStateNorm))
+      const stateStartedAt =
+        typeof ps?.stateStartedAt === 'number' && Number.isFinite(ps.stateStartedAt)
+          ? ps.stateStartedAt
+          : s.stateStartedAt
+      const outReply = lastOutReplyById.get(sid)
+      const sentReplyThisTurn = Boolean(
+        outReply &&
+          (stateStartedAt && stateStartedAt > 0
+            ? outReply.ts >= stateStartedAt - 2_000
+            : s.updatedAt > 0 && Math.abs(s.updatedAt - outReply.ts) <= 30_000)
+      )
+      if (!psHasHardTerminal) {
+        if (psIsWorking) {
+          effectiveRawState = 'working'
+        } else if (activelyRunningWorkerIds.has(sid) && !psExplicitSuccess && !sentReplyThisTurn) {
+          effectiveRawState = 'working'
+        }
+      }
+    }
+    effectiveRawStateById.set(sid, effectiveRawState)
+  }
+
   const activeDescendantsById = new Map<string, Set<string>>()
   for (const s of sessions) {
     const sid = bareSessionId(s.id)
     const ownDirect = directChildrenById.get(sid) ?? 0
+    const effectiveRawState = effectiveRawStateById.get(sid) ?? s.rawState
     const isActiveSource =
-      s.rawState === 'working' || s.rawState === 'blocked' || s.rawState === 'waiting' || ownDirect > 0
+      effectiveRawState === 'working' ||
+      effectiveRawState === 'blocked' ||
+      effectiveRawState === 'waiting' ||
+      ownDirect > 0
     if (!isActiveSource) continue
 
     const visited = new Set<string>([sid])
@@ -2104,10 +2266,11 @@ export function applyWorktreeHierarchy(
     const isSessionActiveNow = (sid: string): boolean => {
       const sess = sessionById.get(sid)
       if (!sess) return false
+      const st = effectiveRawStateById.get(sid) ?? sess.rawState
       return (
-        sess.rawState === 'working' ||
-        sess.rawState === 'blocked' ||
-        sess.rawState === 'waiting' ||
+        st === 'working' ||
+        st === 'blocked' ||
+        st === 'waiting' ||
         (directChildrenById.get(sid) ?? 0) > 0 ||
         (activeDescendantsById.get(sid)?.size ?? 0) > 0
       )
@@ -2154,12 +2317,13 @@ export function applyWorktreeHierarchy(
 
   return sessions.map((s) => {
     const sid = bareSessionId(s.id)
+    const effectiveRawState = effectiveRawStateById.get(sid) ?? s.rawState
     const ps = (s.paneKey ? psByPane.get(s.paneKey) : undefined) ?? psBySessionId.get(sid)
     const paneKey = s.paneKey || ps?.paneKey || ''
     const directChildren = directChildrenById.get(sid) ?? 0
     const delegatedDescendants = activeDescendantsById.get(sid)?.size ?? 0
     const unreadPending = unreadDelegationsBySender.get(sid) ?? 0
-    const parentPane = ps?.parentPaneKey || null
+    const parentPane = resolveParentPaneFromPs(ps)
     const parentSess = parentPane ? sessionFromPaneKey(parentPane) : undefined
     const runParentSess = liveRunParentBySession.get(sid)
     const preambleCoordId = preambleCoordIdById.get(sid)
@@ -2212,7 +2376,7 @@ export function applyWorktreeHierarchy(
     // dispatch, no live parentPaneKey, no preamble/inter-agent prompt, and no unreplied upstream delegation),
     // do NOT re-attach it to a stale past coordinator via historical `outReply`.
     const isReopenedHumanTurnAfterClosedDispatch =
-      s.rawState === 'working' &&
+      effectiveRawState === 'working' &&
       !activeWorkerRunIdsBySession.has(sid) &&
       !parentSess &&
       !preambleCoordSess &&
@@ -2257,16 +2421,16 @@ export function applyWorktreeHierarchy(
     const workerPreamble = prompt ? isOrcaWorkerPreamble(prompt) : false
 
     const activeToolName =
-      s.rawState === 'working' && typeof ps?.toolName === 'string' && ps.toolName.trim()
+      effectiveRawState === 'working' && typeof ps?.toolName === 'string' && ps.toolName.trim()
         ? ps.toolName.trim()
-        : s.rawState === 'working' && s.activeToolName
+        : effectiveRawState === 'working' && s.activeToolName
           ? s.activeToolName
           : undefined
 
     const activeChildCount = directChildren + delegatedDescendants + unreadPending
     const openDispatchId = openDispatchIdBySession.get(sid) || s.openDispatchId
     const interruption = detectSessionInterruption({
-      rawState: s.rawState,
+      rawState: effectiveRawState,
       activeChildCount,
       interrupted: ps?.interrupted,
       turnOutcome: ps?.mainAgent?.outcome,
@@ -2290,6 +2454,7 @@ export function applyWorktreeHierarchy(
     const { interruption: _dropPrevInterruption, ...sessionBase } = s
     return {
       ...sessionBase,
+      rawState: effectiveRawState,
       kind: resolvedKind,
       title: resolvedTitle,
       paneKey,
@@ -3460,6 +3625,7 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
     for (const w of worktrees) {
       for (const a of w.agents ?? []) {
         if ((a.children ?? []).some(isChildActive)) return true
+        if (a.parentPaneKey || a.activity?.foldedChild || a.activity?.childOf) return true
         const p = (a.prompt || '').trim()
         if (!p) continue
         if (parseInterAgentPrompt(p) || isOrcaWorkerPreamble(p)) return true
@@ -3686,7 +3852,8 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
           botMetaCache,
           new Map(),
           stickyRunCoordByRunId,
-          cachedDockDelegations
+          cachedDockDelegations,
+          false
         )
         rememberStickyRunCoords(fastEnriched, cachedWorkers)
         const fastWithBackfill = mergeBackfilledBotChats(
@@ -3707,7 +3874,7 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
         runJson(['worktree', 'ps', '--limit', '200', '--json']),
         prefetchOrch ? runJson(['orchestration', 'inbox', '--limit', '30', '--full', '--json']) : Promise.resolve(null),
         prefetchOrch
-          ? runJson(['orchestration', 'worker-list', '--limit', '30', '--full', '--json'])
+          ? runJson(['orchestration', 'worker-list', '--limit', '60', '--full', '--json'])
           : Promise.resolve(null),
         prefetchOrch ? runJson(['orchestration', 'run-list', '--limit', '20', '--full', '--json']) : Promise.resolve(null)
       ])
@@ -3751,7 +3918,7 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
         const orchPromises = shouldFetchOrch
           ? [
               runJson(['orchestration', 'inbox', '--limit', '30', '--full', '--json']),
-              runJson(['orchestration', 'worker-list', '--limit', '30', '--full', '--json']),
+              runJson(['orchestration', 'worker-list', '--limit', '60', '--full', '--json']),
               runJson(['orchestration', 'run-list', '--limit', '20', '--full', '--json'])
             ]
           : []

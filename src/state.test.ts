@@ -4048,4 +4048,154 @@ describe('review state machine', () => {
     const rec2 = reconcileSessions(rec1.store, [liveNormal], { now: now + 5_000, seedExistingDoneOnFirstRun: true })
     assert.equal(rec2.dirty, false)
   })
+
+  test('main-worktree structured worker never enters review on mid-run follow-up, transient done/stalled flicker, or normal worker_done while normal main-worktree chat still enters review', () => {
+    const t0 = 1_797_282_000_000
+    const mainWt = 'repo-acme-0001::/workspace/acme-app'
+    const botId = '10000001-2222-4222-8222-111111111111'
+    const workerId = 'bbbb0002-2222-4222-8222-222222222222'
+    const normalChatId = '88888888-1111-4111-8111-111111111111'
+
+    const workerRunning = session({
+      id: workerId,
+      worktreeId: mainWt,
+      workspace: 'main',
+      repo: 'acme-app',
+      rawState: 'working',
+      prompt: 'You are working inside Orca, a multi-agent IDE. Your task ID is: task_relay_0002 === TASK === Fix lag',
+      lastAssistantMessage: '基础层 3 个文件已落地，现继续并行改造 UI 渲染层。',
+      isSupervisedWorker: true,
+      isDispatchedWorkerPrompt: true,
+      hasLiveParent: true,
+      parentSessionId: botId,
+      openDispatchId: 'ctx_relay_0002',
+      stateStartedAt: t0,
+      updatedAt: t0
+    })
+
+    const normalRunning = session({
+      id: normalChatId,
+      worktreeId: mainWt,
+      workspace: 'main',
+      repo: 'acme-app',
+      rawState: 'working',
+      prompt: '帮我查一下 main 分支这个页面的加载性能',
+      lastAssistantMessage: '',
+      stateStartedAt: t0,
+      updatedAt: t0
+    })
+
+    // 1. Both start working in `acme-app / main`
+    const s1 = reconcileSessions(emptyStore(), [workerRunning, normalRunning], {
+      now: t0 + 1_000,
+      seedExistingDoneOnFirstRun: true
+    })
+    assert.equal(s1.store.records[workerId].bucket, 'working')
+    assert.equal(s1.store.records[workerId].pendingHumanTurn, false)
+    assert.equal(s1.store.records[normalChatId].bucket, 'working')
+    assert.equal(s1.store.records[normalChatId].pendingHumanTurn, true)
+
+    // 2. While the structured worker dispatch is still open, a non-preamble follow-up ("继续") must NOT mark pendingHumanTurn,
+    //    and a transient `done` flicker with heuristic `stalled` checklist must NEVER push it into `review`!
+    const workerTransientFlicker: LiveSession = {
+      ...workerRunning,
+      rawState: 'done',
+      prompt: '继续',
+      isDispatchedWorkerPrompt: false,
+      interruption: { kind: 'stalled', label: '疑似卡住', detail: '改造 DigestViews.swift' },
+      updatedAt: t0 + 10_000
+    }
+    const s2 = reconcileSessions(s1.store, [workerTransientFlicker, normalRunning], {
+      now: t0 + 10_000,
+      seedExistingDoneOnFirstRun: true
+    })
+    assert.equal(s2.store.records[workerId].pendingHumanTurn, false)
+    assert.equal(s2.store.records[workerId].bucket, 'done')
+    assert.equal(s2.newlyInReview.some((s) => s.id === workerId), false)
+
+    // 3. Worker resumes and then finishes normally with `worker_done` -> goes to `done` & hidden from user's review/done lists.
+    //    Meanwhile the normal user chat on the same `main` worktree finishes -> MUST enter `review`!
+    const workerDone: LiveSession = {
+      ...workerRunning,
+      rawState: 'done',
+      openDispatchId: undefined,
+      lastOutgoingAgentReplyAt: t0 + 30_000,
+      lastOutgoingAgentReplyToIsBot: true,
+      lastAssistantMessage: '已通过全部单测并回报 worker_done。',
+      updatedAt: t0 + 30_000
+    }
+    const normalDone: LiveSession = {
+      ...normalRunning,
+      rawState: 'done',
+      lastAssistantMessage: '加载性能瓶颈已定位，报告如下。',
+      updatedAt: t0 + 30_000
+    }
+    const s3 = reconcileSessions(s2.store, [workerDone, normalDone], {
+      now: t0 + 30_000,
+      seedExistingDoneOnFirstRun: true
+    })
+    assert.equal(s3.store.records[workerId].bucket, 'done')
+    assert.equal(s3.store.records[normalChatId].bucket, 'review')
+
+    const built = buildCards(s3.store, [workerDone, normalDone], [])
+    assert.equal(built.counts.review, 1)
+    assert.equal(built.cards.find((c) => c.bucket === 'review')?.id, normalChatId)
+    assert.equal(built.cards.some((c) => c.id === workerId), false)
+  })
+
+  test('polluted review record for an active dispatched structured worker self-heals out of review without sticky pendingHumanTurn', () => {
+    const t0 = 1_797_282_000_000
+    const workerId = 'aaaa0001-1111-4111-8111-111111111111'
+    const pollutedStore = {
+      version: 2 as const,
+      bootstrapped: true,
+      records: {
+        [workerId]: {
+          id: workerId,
+          bucket: 'review' as const,
+          lastRawState: 'done' as const,
+          lastUpdatedAt: t0,
+          lastReplyHash: 'h1',
+          workingSinceAt: t0 - 10_000,
+          reviewSinceAt: t0 + 5_000,
+          completedAt: null,
+          archivedAt: null,
+          ackCursor: null,
+          snooze: null,
+          completedTurnAt: null,
+          completedReplyHash: null,
+          pendingReplyAt: null,
+          pendingBaseUpdatedAt: null,
+          pendingBaseReplyHash: null,
+          lastPromptHash: '2:vcbbsh',
+          lastHumanPromptAt: t0 - 5_000,
+          pendingHumanTurn: true,
+          title: 'Read /workspace/skills/workflow/SKILL.md in full, includin...',
+          lastSeenAt: t0 + 5_000
+        }
+      }
+    }
+
+    const workerSess = session({
+      id: workerId,
+      worktreeId: 'repo-acme-0001::/workspace/acme-app',
+      workspace: 'main',
+      repo: 'acme-app',
+      rawState: 'done',
+      prompt: 'You are working inside Orca, a multi-agent IDE. Your task ID is: task_exited_0001 === TASK === Fix lag',
+      lastAssistantMessage: '基础层 3 个文件已落地，现继续并行改造 UI 渲染层。',
+      isSupervisedWorker: true,
+      isDispatchedWorkerPrompt: true,
+      hasLiveParent: true,
+      openDispatchId: 'ctx_exited_0001',
+      updatedAt: t0 + 10_000
+    })
+
+    const healed = reconcileSessions(pollutedStore, [workerSess], {
+      now: t0 + 10_000,
+      seedExistingDoneOnFirstRun: true
+    })
+    assert.equal(healed.store.records[workerId].pendingHumanTurn, false)
+    assert.equal(healed.store.records[workerId].bucket, 'done')
+  })
 })
