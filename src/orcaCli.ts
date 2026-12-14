@@ -4,6 +4,7 @@ import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import type {
   LiveSession,
   NeedsYouItem,
@@ -75,6 +76,10 @@ export interface OrcaCliAdapter {
   ): Promise<{ ok: boolean; via?: 'handoff' | 'agent_send'; message?: string }>
   focusSession(session: LiveSession): Promise<{ ok: boolean; message?: string }>
   focusBotChat(botName: string, sessionId: string): Promise<{ ok: boolean; error?: string }>
+  openPluginPanel?(options?: {
+    panelId?: string
+    panelCallerId?: string
+  }): Promise<{ ok: boolean; pluginKey?: string; error?: string }>
   focusNativeChatTab(
     title: string,
     options?: FocusNativeChatOptions
@@ -2700,7 +2705,137 @@ export function mergeBackfilledBotChats(
   return backfilled.length > 0 ? [...liveSessions, ...backfilled] : [...liveSessions]
 }
 
+export interface InstalledPluginListRow {
+  pluginKey?: string
+  status?: string
+  isDev?: boolean
+  panels?: readonly { id?: string }[]
+  source?: { kind?: string; reference?: string | null }
+}
+
+const PLUGIN_KEY_PATTERN = /^[a-z0-9][a-z0-9-]*\.[a-z0-9][a-z0-9-]*$/i
+const PLUGIN_HASH_SEGMENT_PATTERN = /^(?:[0-9a-f]{16,64}|current)$/i
+const PLUGIN_KEY_CACHE_TTL_MS = 5 * 60 * 1000
+
+export function isValidPluginKey(value: string | null | undefined): boolean {
+  const clean = (value || '').trim()
+  return PLUGIN_KEY_PATTERN.test(clean)
+}
+
+export function extractPluginKeyFromPanelCallerId(callerId: string | null | undefined): string | null {
+  const clean = (callerId || '').trim()
+  if (!clean) return null
+  const m = clean.match(/^plugin:([^/]+)\//i)
+  if (m && isValidPluginKey(m[1])) return m[1]
+  return null
+}
+
+export function moduleUrlToFilePath(moduleUrl: string | null | undefined): string | null {
+  const raw = (moduleUrl || '').trim()
+  if (!raw) return null
+  if (/^file:/i.test(raw)) {
+    try {
+      return fileURLToPath(raw)
+    } catch {
+      const stripped = raw.replace(/^file:\/\//i, '')
+      try {
+        return decodeURIComponent(stripped)
+      } catch {
+        return stripped
+      }
+    }
+  }
+  return raw
+}
+
+export function extractPluginKeyFromModuleUrl(moduleUrl: string | null | undefined): string | null {
+  const filePath = moduleUrlToFilePath(moduleUrl)
+  if (!filePath) return null
+  const segments = filePath.split(/[\\/]+/).filter(Boolean)
+  for (let i = segments.length - 3; i >= 0; i -= 1) {
+    if (segments[i].toLowerCase() !== 'plugins') continue
+    const candidate = segments[i + 1]
+    const versionSeg = segments[i + 2]
+    if (isValidPluginKey(candidate) && PLUGIN_HASH_SEGMENT_PATTERN.test(versionSeg)) {
+      return candidate
+    }
+  }
+  return null
+}
+
+function normalizePathForCompare(p: string): string {
+  return p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+}
+
+export function selectBoardProPluginKeyFromList(
+  plugins: readonly InstalledPluginListRow[],
+  moduleFilePath?: string | null,
+  panelId = 'board-pro'
+): string | null {
+  const normalizedModulePath = moduleFilePath ? normalizePathForCompare(moduleFilePath) : ''
+  let bestKey: string | null = null
+  let bestScore = -1
+  for (const p of plugins) {
+    const key = (p.pluginKey || '').trim()
+    if (!isValidPluginKey(key)) continue
+    const hasPanel = Boolean(p.panels?.some((panel) => panel?.id === panelId))
+    const matchesKeySuffix = key.toLowerCase().endsWith(`.${panelId.toLowerCase()}`)
+    if (!hasPanel && !matchesKeySuffix) continue
+    const status = (p.status || '').toLowerCase()
+    if (status === 'disabled') continue
+    let score = 0
+    if (status === 'running') score += 100
+    else if (status === 'idle') score += 60
+    else score += 20
+    if (hasPanel) score += 30
+    if (matchesKeySuffix) score += 10
+    const refPath = typeof p.source?.reference === 'string' ? p.source.reference.trim() : ''
+    if (normalizedModulePath && refPath) {
+      const normRef = normalizePathForCompare(refPath)
+      if (normRef && (normalizedModulePath === normRef || normalizedModulePath.startsWith(`${normRef}/`))) {
+        score += 50
+      }
+    }
+    if (p.isDev) score += 5
+    if (score > bestScore) {
+      bestScore = score
+      bestKey = key
+    }
+  }
+  return bestKey
+}
+
+export interface ResolvePluginKeyOptions {
+  panelId?: string
+  panelCallerId?: string | null
+  moduleUrl?: string | null
+  env?: Record<string, string | undefined>
+  listPlugins?: () => Promise<readonly InstalledPluginListRow[]>
+}
+
+export async function resolveBoardProPluginKey(options: ResolvePluginKeyOptions = {}): Promise<string | null> {
+  const panelId = options.panelId || 'board-pro'
+  const fromCaller = extractPluginKeyFromPanelCallerId(options.panelCallerId)
+  if (fromCaller) return fromCaller
+
+  const moduleUrl = options.moduleUrl ?? import.meta.url
+  const fromUrl = extractPluginKeyFromModuleUrl(moduleUrl)
+  if (fromUrl) return fromUrl
+
+  const env = options.env ?? process.env
+  const fromEnv = (env.ORCA_PLUGIN_KEY || env.ORCA_PLUGIN_ID || '').trim()
+  if (isValidPluginKey(fromEnv)) return fromEnv
+
+  if (options.listPlugins) {
+    const plugins = await options.listPlugins().catch(() => [])
+    const fromList = selectBoardProPluginKeyFromList(plugins, moduleUrlToFilePath(moduleUrl), panelId)
+    if (fromList) return fromList
+  }
+  return null
+}
+
 export function createOrcaCliAdapter(): OrcaCliAdapter {
+  let cachedPluginKey: { key: string; at: number } | null = null
   const launchPromptCache = new Map<
     string,
     { updatedAt: number; promptKey: string; parsed: ParsedDelegatedLaunchPrompt | null }
@@ -3475,6 +3610,46 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
         return { ok: false, error: t('cli.botNotFocused') }
       }
       return { ok: true }
+    },
+
+    async openPluginPanel(options?: {
+      panelId?: string
+      panelCallerId?: string
+    }): Promise<{ ok: boolean; pluginKey?: string; error?: string }> {
+      const panelId = (options?.panelId || 'board-pro').trim() || 'board-pro'
+      const now = Date.now()
+      let pluginKey =
+        cachedPluginKey && now - cachedPluginKey.at < PLUGIN_KEY_CACHE_TTL_MS ? cachedPluginKey.key : null
+      if (!pluginKey) {
+        pluginKey = await resolveBoardProPluginKey({
+          panelId,
+          panelCallerId: options?.panelCallerId,
+          moduleUrl: import.meta.url,
+          env: process.env,
+          listPlugins: async () => {
+            const listed = await runOrcaJson(['plugin', 'list', '--json'], 6000, tmpdir())
+            if (!listed.ok) return []
+            const rows = (listed.result as { plugins?: InstalledPluginListRow[] } | null)?.plugins
+            return Array.isArray(rows) ? rows : []
+          }
+        })
+        if (pluginKey) {
+          cachedPluginKey = { key: pluginKey, at: now }
+        }
+      }
+      if (!pluginKey) {
+        return { ok: false, error: 'Unable to resolve Board Pro plugin key' }
+      }
+      const res = await runOrcaJson(
+        ['plugin', 'open', pluginKey, '--panel', panelId, '--json'],
+        6000,
+        tmpdir()
+      )
+      if (!res.ok) {
+        cachedPluginKey = null
+        return { ok: false, pluginKey, error: res.error || t('cli.cmdFailed') }
+      }
+      return { ok: true, pluginKey }
     },
 
     async focusNativeChatTab(

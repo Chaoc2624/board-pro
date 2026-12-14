@@ -8,7 +8,7 @@ import { execFile } from 'node:child_process'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import path from 'node:path'
-import type { OrcaWorkerApi } from 'orca/worker'
+import type { OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
 import type {
   ActionResult,
   BoardSettingsView,
@@ -205,7 +205,21 @@ let injectedLegacyDir: string | null | undefined = undefined
 let injectedTitleGenerator: ((ctx: ReturnType<typeof buildTitleContextFromTranscript>, cfg: TitleConfig) => Promise<string | null>) | null = null
 let autoTitleEnabledInTests = false
 let startupBootEnabledInTests = false
+let sidebarRestoreDelayOverrideMs: number | null = null
 let activeStop: (() => void) | null = null
+
+const BOARD_PRO_PANEL_ID = 'board-pro'
+const WORKSPACE_HUB_EDITOR_ID = 'workspace-hub'
+const SIDEBAR_RESTORE_DELAY_MS = 80
+
+/** True only when the request comes from Board Pro's right-sidebar panel (not the full-screen Hub editor). */
+export function isSidebarPanelRequest(context?: Pick<PanelRequestContext, 'panel'> | null): boolean {
+  const caller = context?.panel
+  if (!caller) return false
+  if (caller.surface !== 'panel') return false
+  if (caller.contributionId === WORKSPACE_HUB_EDITOR_ID) return false
+  return true
+}
 
 /** Test hook: inject a mock Orca CLI adapter so unit tests never spawn real CLI processes. */
 export function __setCliAdapterForTests(adapter: OrcaCliAdapter | null): void {
@@ -232,6 +246,11 @@ export function __setAutoTitleInTestsForTests(enabled: boolean): void {
 /** Test hook: opt-in to running the real activate() startup boot sequence (migration -> refresh + history sync) in tests. */
 export function __setStartupBootInTestsForTests(enabled: boolean): void {
   startupBootEnabledInTests = enabled
+}
+
+/** Test hook: override the post-focus delay before restoring the Board Pro right-sidebar panel. */
+export function __setSidebarRestoreDelayForTests(delayMs: number | null): void {
+  sidebarRestoreDelayOverrideMs = delayMs
 }
 
 interface LegacyMigrationCandidate {
@@ -409,6 +428,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   let pollTimer: ReturnType<typeof setTimeout> | null = null
   let postAnswerRefreshTimer: ReturnType<typeof setTimeout> | null = null
   let needsYouFollowupTimer: ReturnType<typeof setTimeout> | null = null
+  let sidebarRestoreTimer: ReturnType<typeof setTimeout> | null = null
   let lastFocusRefreshAt = 0
   let refreshInFlight = false
   let refreshPendingOpts: ListSessionsOptions | null = null
@@ -2319,9 +2339,80 @@ export default function activate(orca: OrcaWorkerApi): void {
     return snapshot
   }
 
+  const isRealBotSession = (
+    session: Pick<LiveSession, 'isBotChat' | 'botName' | 'ownerBotName'> | null | undefined
+  ): boolean => Boolean(session && (session.isBotChat ?? Boolean(session.botName && !session.ownerBotName)))
+
+  const isKnownBotWorkspace = (
+    workspaceId?: string | null,
+    workspaceName?: string | null
+  ): boolean => {
+    const cleanId = (workspaceId || '').trim()
+    const cleanName = (workspaceName || '').trim()
+    if (cleanId.startsWith('bot:')) return true
+    if (
+      liveSessions.some(
+        (s) =>
+          isRealBotSession(s) &&
+          ((cleanId && s.worktreeId === cleanId) ||
+            (cleanName && (s.botName === cleanName || s.workspace === cleanName)))
+      )
+    ) {
+      return true
+    }
+    if (cleanName && liveNeedsYouItems.some((item) => item.botName === cleanName)) {
+      return true
+    }
+    return false
+  }
+
+  const cancelPendingSidebarRestore = (): void => {
+    if (sidebarRestoreTimer) {
+      clearTimeout(sidebarRestoreTimer)
+      sidebarRestoreTimer = null
+    }
+  }
+
+  /**
+   * Orca resets the right sidebar to `bot-activity` ("Home") the first time a Bot page is opened
+   * after launch unless a panel route request (`orca plugin open <key> --panel board-pro`) runs
+   * once the Bot page is active. Fire-and-forget + `openFocusSeq` guard keeps jumps non-blocking
+   * and race-free while writing Board Pro into Orca's per-Bot sidebar tab memory.
+   */
+  const scheduleRestoreBoardProSidebar = (reqSeq: number, context?: PanelRequestContext): void => {
+    if (disposed || !cli.openPluginPanel) return
+    if (!isSidebarPanelRequest(context)) return
+    if (reqSeq !== openFocusSeq) return
+    cancelPendingSidebarRestore()
+    const panelCallerId = context?.panel?.id
+    const delayMs = sidebarRestoreDelayOverrideMs ?? (isTestAdapter ? 0 : SIDEBAR_RESTORE_DELAY_MS)
+    const runRestore = (): void => {
+      if (disposed || reqSeq !== openFocusSeq) return
+      Promise.resolve()
+        .then(() => cli.openPluginPanel?.({ panelId: BOARD_PRO_PANEL_ID, panelCallerId }))
+        .then((res) => {
+          if (res && !res.ok && !disposed) {
+            orca.log(
+              `restore Board Pro sidebar failed (${res.pluginKey || 'unknown'}): ${res.error || 'failed'}`
+            )
+          }
+        })
+        .catch((err) => {
+          if (!disposed) {
+            orca.log(`restore Board Pro sidebar threw: ${(err as Error)?.message ?? String(err)}`)
+          }
+        })
+    }
+    sidebarRestoreTimer = setTimeout(() => {
+      sidebarRestoreTimer = null
+      runRestore()
+    }, delayMs)
+  }
+
   // Keep `card.open` lock-free so slow UI focus never blocks user mutations.
-  orca.panels.handle('card.open', async ({ id }): Promise<ActionResult> => {
+  orca.panels.handle('card.open', async ({ id }, context): Promise<ActionResult> => {
     const reqSeq = ++openFocusSeq
+    cancelPendingSidebarRestore()
     if (refreshedAt === 0 && liveSessions.length === 0 && liveNeedsYouItems.length === 0) {
       await refreshInternal({ track: 'slow', push: false })
     }
@@ -2337,6 +2428,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         const focused = await cli.focusBotChat(needsYouItem.botName, openChatId)
         if (reqSeq !== openFocusSeq) return { ok: true }
         if (focused.ok) {
+          scheduleRestoreBoardProSidebar(reqSeq, context)
           pendingOpenFocus = null
           activeArrivalReviewMap.delete(needsYouItem.id)
           focusedSessionId = matchedSession?.id ?? openChatId
@@ -2358,6 +2450,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (target) {
           await orca.host.call('workspace.open', { workspaceId: target.id })
           if (reqSeq !== openFocusSeq) return { ok: true }
+          scheduleRestoreBoardProSidebar(reqSeq, context)
           pendingOpenFocus = null
           activeArrivalReviewMap.delete(needsYouItem.id)
           focusedSessionId = matchedSession?.id ?? null
@@ -2476,11 +2569,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     // Only real Bot Home chats go through `focusBotChat` (NEVER non-BotHome child worktrees!).
-    const isRealBotChat = Boolean(session.isBotChat ?? (session.botName && !session.ownerBotName))
+    const isRealBotChat = isRealBotSession(session)
     if (isRealBotChat && session.botName) {
       const botFocused = await cli.focusBotChat(session.botName, session.id)
       if (reqSeq !== openFocusSeq) return { ok: true }
       if (botFocused.ok) {
+        scheduleRestoreBoardProSidebar(reqSeq, context)
         return buildTurnLocateOutcome(session, true)
       }
       orca.log(`focusBotChat fallback (${session.botName}/${session.id}): ${botFocused.error || 'failed'}`)
@@ -2510,6 +2604,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         await orca.host.call('workspace.open', { workspaceId: target.id })
         if (reqSeq !== openFocusSeq) return { ok: true }
         openedWorkspace = true
+        if (isRealBotChat) {
+          scheduleRestoreBoardProSidebar(reqSeq, context)
+        }
       }
     } catch (err) {
       orca.log(`workspace.open failed: ${(err as Error).message}`)
@@ -2548,6 +2645,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     const fallback = await cli.focusSession(session)
     if (reqSeq !== openFocusSeq) return { ok: true }
     if (fallback.ok) {
+      if (isRealBotChat) {
+        scheduleRestoreBoardProSidebar(reqSeq, context)
+      }
       if (turnSnap) {
         return buildTurnLocateOutcome(session, false)
       }
@@ -2934,7 +3034,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     return snap
   })
 
-  orca.panels.handle('worklog.openSession', async ({ entryId }): Promise<ActionResult> => {
+  orca.panels.handle('worklog.openSession', async ({ entryId }, context): Promise<ActionResult> => {
+    const reqSeq = ++openFocusSeq
+    cancelPendingSidebarRestore()
     await ensureWorklogLoaded()
     const entry = cachedWorklog.entries[entryId]
     if (!entry) return { ok: false, message: t('worker.worklog.missing') }
@@ -2942,12 +3044,21 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (entry.sessionId) {
       const liveHit = liveSessions.find((s) => bareSessionId(s.id) === bareSessionId(entry.sessionId))
       if (liveHit) {
-        if ((liveHit.isBotChat ?? Boolean(liveHit.botName && !liveHit.ownerBotName)) && liveHit.botName) {
+        const hitIsBot = isRealBotSession(liveHit)
+        if (hitIsBot && liveHit.botName) {
           const focused = await cli.focusBotChat(liveHit.botName, liveHit.id)
-          if (focused.ok) return { ok: true }
+          if (reqSeq !== openFocusSeq) return { ok: true }
+          if (focused.ok) {
+            scheduleRestoreBoardProSidebar(reqSeq, context)
+            return { ok: true }
+          }
         }
         const focused = await cli.focusSession(liveHit)
-        if (focused.ok) return focused
+        if (reqSeq !== openFocusSeq) return { ok: true }
+        if (focused.ok) {
+          if (hitIsBot) scheduleRestoreBoardProSidebar(reqSeq, context)
+          return focused
+        }
       }
       if (entry.workspaceId && RESUMABLE_AGENTS.has(entry.agent.toLowerCase())) {
         try {
@@ -2956,6 +3067,9 @@ export default function activate(orca: OrcaWorkerApi): void {
             agent: entry.agent.toLowerCase() as never,
             sessionId: bareSessionId(entry.sessionId)
           })
+          if (reqSeq === openFocusSeq && isKnownBotWorkspace(entry.workspaceId, entry.workspace)) {
+            scheduleRestoreBoardProSidebar(reqSeq, context)
+          }
           return { ok: true, message: t('worker.worklog.resumed', { title: entry.title }) }
         } catch (err) {
           orca.log(`agent.resume failed for ${entry.sessionId}: ${(err as Error).message}`)
@@ -2966,6 +3080,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (entry.workspaceId) {
       try {
         await orca.host.call('workspace.open', { workspaceId: entry.workspaceId })
+        if (reqSeq === openFocusSeq && isKnownBotWorkspace(entry.workspaceId, entry.workspace)) {
+          scheduleRestoreBoardProSidebar(reqSeq, context)
+        }
         return { ok: true, message: t('worker.worklog.openedWorkspace', { workspace: entry.workspace }) }
       } catch (err) {
         return { ok: false, message: t('worker.worklog.openWorkspaceFailed', { error: (err as Error).message }) }
@@ -3157,28 +3274,52 @@ export default function activate(orca: OrcaWorkerApi): void {
     return buildCommandRoomView()
   })
 
-  orca.panels.handle('room.openTarget', async (input): Promise<ActionResult> => {
+  orca.panels.handle('room.openTarget', async (input, context): Promise<ActionResult> => {
+    const reqSeq = ++openFocusSeq
+    cancelPendingSidebarRestore()
     if (input?.sessionId) {
       const hit = liveSessions.find((s) => bareSessionId(s.id) === bareSessionId(input.sessionId))
       if (hit) {
-        if ((hit.isBotChat ?? Boolean(hit.botName && !hit.ownerBotName)) && hit.botName) {
+        const hitIsBot = isRealBotSession(hit)
+        if (hitIsBot && hit.botName) {
           const focused = await cli.focusBotChat(hit.botName, hit.id)
-          if (focused.ok) return { ok: true }
+          if (reqSeq !== openFocusSeq) return { ok: true }
+          if (focused.ok) {
+            scheduleRestoreBoardProSidebar(reqSeq, context)
+            return { ok: true }
+          }
         }
-        return cli.focusSession(hit)
+        const focused = await cli.focusSession(hit)
+        if (reqSeq !== openFocusSeq) return { ok: true }
+        if (focused.ok && hitIsBot) {
+          scheduleRestoreBoardProSidebar(reqSeq, context)
+        }
+        return focused
       }
     }
     if (input?.botName) {
       const botChat = liveSessions.find((s) => s.isBotChat && (s.botName === input.botName || s.workspace === input.botName))
       if (botChat) {
         const focused = await cli.focusBotChat(input.botName, botChat.id)
-        if (focused.ok) return { ok: true }
-        return cli.focusSession(botChat)
+        if (reqSeq !== openFocusSeq) return { ok: true }
+        if (focused.ok) {
+          scheduleRestoreBoardProSidebar(reqSeq, context)
+          return { ok: true }
+        }
+        const fallback = await cli.focusSession(botChat)
+        if (reqSeq !== openFocusSeq) return { ok: true }
+        if (fallback.ok) {
+          scheduleRestoreBoardProSidebar(reqSeq, context)
+        }
+        return fallback
       }
     }
     if (input?.workspaceId) {
       try {
         await orca.host.call('workspace.open', { workspaceId: input.workspaceId })
+        if (reqSeq === openFocusSeq && (Boolean(input.botName) || isKnownBotWorkspace(input.workspaceId, input.botName))) {
+          scheduleRestoreBoardProSidebar(reqSeq, context)
+        }
         return { ok: true }
       } catch (err) {
         return { ok: false, message: t('worker.worklog.openWorkspaceFailed', { error: (err as Error).message }) }
@@ -3348,6 +3489,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (pollTimer) clearTimeout(pollTimer)
     if (postAnswerRefreshTimer) clearTimeout(postAnswerRefreshTimer)
     if (needsYouFollowupTimer) clearTimeout(needsYouFollowupTimer)
+    cancelPendingSidebarRestore()
     clearArrivalTimer()
     subAgent.dispose()
     subWs.dispose()

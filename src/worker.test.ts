@@ -12,6 +12,7 @@ afterEach(() => {
   workerModule.__setLegacyDataDirForTests(undefined)
   workerModule.__setTitleGeneratorForTests(null)
   workerModule.__setStartupBootInTestsForTests(false)
+  workerModule.__setSidebarRestoreDelayForTests(null)
 })
 
 function makeMockCli(
