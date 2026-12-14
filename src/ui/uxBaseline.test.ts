@@ -485,7 +485,10 @@ describe('uxBaseline #2 & CSS/Wiring Invariants — Hit Slop cardOpenInteraction
       ['icon-btn (button)', makeBtn('button')],
       ['card-head-icon-btn ([data-action])', makeBtn('[data-action]')],
       ['card-quote-btn (.card-quote-btn)', makeBtn('.card-quote-btn')],
+      ['nav-chip-hit (.btn-nav-chip-hit)', makeBtn('.btn-nav-chip-hit')],
+      ['subtask-steps-hit (.subtask-steps-hit)', makeBtn('.subtask-steps-hit')],
       ['subtask-quote-btn (.subtask-quote-btn)', makeBtn('.subtask-quote-btn')],
+      ['subtask-quote-box (.subtask-quote-box)', makeBtn('.subtask-quote-box')],
       ['inline-expand-btn (.inline-expand-btn)', makeBtn('.inline-expand-btn')],
       ['split-caret (.split-btn)', makeBtn('.split-btn')]
     ] as const

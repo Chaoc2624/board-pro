@@ -1270,4 +1270,88 @@ describe('activeChatProbe & isCardCurrentConversation — 当前打开会话识�
     })
     assert.equal(matched, 'chat:bot-img-1')
   })
+
+  test('待审回复短消息（「要做」）切到进行中思考态（尚无新回复）时，凭上一轮助手回复与历史提示词指纹 100% 稳锁 ● 当前不掉成引用', () => {
+    const thinkingBotSession: LiveSession = {
+      id: 'chat:bot-growth-1',
+      kind: 'chat',
+      agent: 'antigravity',
+      rawState: 'working',
+      worktreeId: 'bot:GrowthBot',
+      workspace: 'GrowthBot',
+      repo: 'Bots',
+      paneKey: 'pane-growth-1',
+      title: '季度增长周报与长尾词扩展分析',
+      prompt: '要做',
+      lastAssistantMessage: '',
+      updatedAt: 1_797_272_786_000,
+      isBotChat: true,
+      botName: 'GrowthBot'
+    }
+    const siblingBotSession: LiveSession = {
+      id: 'chat:bot-growth-2',
+      kind: 'chat',
+      agent: 'antigravity',
+      rawState: 'done',
+      worktreeId: 'bot:GrowthBot',
+      workspace: 'GrowthBot',
+      repo: 'Bots',
+      paneKey: 'pane-growth-2',
+      title: '其他对话',
+      prompt: '排查 sitemap 404 问题',
+      lastAssistantMessage: '已完成站点地图巡检，无异常链接。',
+      updatedAt: 1_797_270_000_000,
+      isBotChat: true,
+      botName: 'GrowthBot'
+    }
+    const fallbackContentById = new Map([
+      [
+        'chat:bot-growth-1',
+        {
+          prompt: '帮我分析 DemoSite 首页工具区排版拉伸留白问题并给出修复方案',
+          reply: '建议一起落地的两步修复：1. 立刻修 DemoSite 首页工具区排版，取消左右跨列等高拉伸；2. 补齐 demo-monorepo 视觉回归门禁。要不要现在把这两步一起做了？'
+        }
+      ]
+    ])
+
+    // Bot 聊天页 workspace.readContext 返回 null，屏幕上渲染着上一轮助手长回复 + 用户最新短消息「要做」+ 思考中
+    const matched = matchActiveSessionByTab(
+      [thinkingBotSession, siblingBotSession],
+      null,
+      null,
+      {
+        kind: 'chat_content',
+        messagePrompts: ['帮我分析 DemoSite 首页工具区排版拉伸留白问题并给出修复方案', '要做'],
+        transcriptText:
+          '建议一起落地的两步修复 1. 立刻修 DemoSite 首页工具区排版 取消左右跨列等高拉伸 2. 补齐 demo-monorepo 视觉回归门禁 要不要现在把这两步一起做了？ 要做 已工作 11s 思考中'
+      },
+      { fallbackContentById }
+    )
+    assert.equal(matched, 'chat:bot-growth-1')
+
+    // 即使只凭短消息「要做」且无历史指纹，也不得误命中其他无关会话（防假阳性）
+    const withoutFallback = matchActiveSessionByTab(
+      [thinkingBotSession, siblingBotSession],
+      null,
+      null,
+      {
+        kind: 'chat_content',
+        messagePrompts: ['要做'],
+        transcriptText: '无关的另一段对话内容，完全不匹配任何会话指纹'
+      }
+    )
+    assert.equal(withoutFallback, null)
+
+    // worker.ts 门禁：Bot 焦点粘性窗必须严格大于空闲探测周期，且短提示词保护分支必须续期 lastProbeMatchedSession 并清零连续空探测计数
+    const workerSrc = readFileSync(path.join(SRC_DIR, 'worker.ts'), 'utf8')
+    const idleInterval = Number(workerSrc.match(/ACTIVE_TAB_PROBE_IDLE_POLL_INTERVAL_MS\s*=\s*([\d_]+)/)?.[1]?.replace(/_/g, '') ?? 0)
+    const stickyMs = Number(workerSrc.match(/PROBE_FOCUS_STICKY_MS\s*=\s*([\d_]+)/)?.[1]?.replace(/_/g, '') ?? 0)
+    assert.ok(idleInterval > 0 && stickyMs > idleInterval, `PROBE_FOCUS_STICKY_MS (${stickyMs}) must exceed ACTIVE_TAB_PROBE_IDLE_POLL_INTERVAL_MS (${idleInterval})`)
+    assert.ok(workerSrc.includes('fallbackContentById: buildProbeFallbackContentMap(liveSessions)'))
+    const shortGuardIdx = workerSrc.indexOf("if (curFocused && curFocused.rawState === 'working')")
+    assert.ok(shortGuardIdx >= 0)
+    const shortGuardSlice = workerSrc.slice(shortGuardIdx, shortGuardIdx + 700)
+    assert.ok(shortGuardSlice.includes('consecutiveNullProbeCount = 0'))
+    assert.ok(shortGuardSlice.includes('lastProbeMatchedSession = {'))
+  })
 })

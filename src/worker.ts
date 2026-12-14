@@ -73,7 +73,7 @@ import {
 } from './titler'
 import { formatTurnLocateFallback, pickTurnSearchSnippet } from './turnLocate'
 import { formatCardQuoteReference, writeTextToSystemClipboard } from './quoteReference'
-import { matchActiveSessionByTab } from './activeChatProbe'
+import { matchActiveSessionByTab, type SessionFallbackContent } from './activeChatProbe'
 import { bareSessionId, createOrcaCliAdapter, type ListSessionsOptions, type OrcaCliAdapter } from './orcaCli'
 import {
   serializeQuestionAnswerEntries,
@@ -407,9 +407,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   } | null = null
   const ACTIVE_TAB_PROBE_MIN_INTERVAL_MS = 700
   const ACTIVE_TAB_PROBE_IDLE_POLL_INTERVAL_MS = 20_000
-  const PROBE_FOCUS_STICKY_MS = 15_000
+  const PROBE_FOCUS_STICKY_MS = 30_000
   const OPEN_FOCUS_SETTLE_GRACE_MS = 2500
   const NULL_PROBE_CLEAR_THRESHOLD = 2
+  const MAX_PRIOR_CONTENT_CACHE = 400
+  const sessionPriorContentById = new Map<string, SessionFallbackContent>()
   let openFocusSeq = 0
   let activeOpenFocusSeq: number | null = null
   let consecutiveNullProbeCount = 0
@@ -1232,6 +1234,56 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  function rememberSessionPriorContent(sessions: readonly LiveSession[]): void {
+    for (const s of sessions) {
+      if (!s.id) continue
+      const cleanPrompt = (s.prompt || '').replace(/\[(?:Image|Attachment|File)(?:\s*#?\d+)?\]/gi, ' ').trim()
+      const cleanReply = (s.lastAssistantMessage || '').trim()
+      if (cleanPrompt.length < 6 && cleanReply.length < 16) continue
+      const prev = sessionPriorContentById.get(s.id)
+      const next: SessionFallbackContent = {
+        prompt: cleanPrompt.length >= 6 ? cleanPrompt : prev?.prompt,
+        reply: cleanReply.length >= 16 ? cleanReply : prev?.reply
+      }
+      sessionPriorContentById.delete(s.id)
+      sessionPriorContentById.set(s.id, next)
+    }
+    while (sessionPriorContentById.size > MAX_PRIOR_CONTENT_CACHE) {
+      const oldest = sessionPriorContentById.keys().next().value
+      if (oldest === undefined) break
+      sessionPriorContentById.delete(oldest)
+    }
+  }
+
+  function buildProbeFallbackContentMap(sessions: readonly LiveSession[]): Map<string, SessionFallbackContent> {
+    const out = new Map<string, SessionFallbackContent>()
+    const latestSnapBySession = new Map<string, { completedAt: number; prompt?: string; reply?: string }>()
+    if (cachedStore?.turnSnapshots) {
+      for (const snap of Object.values(cachedStore.turnSnapshots)) {
+        if (!snap?.sessionId) continue
+        const cur = latestSnapBySession.get(snap.sessionId)
+        if (!cur || snap.completedAt > cur.completedAt) {
+          latestSnapBySession.set(snap.sessionId, {
+            completedAt: snap.completedAt,
+            prompt: snap.promptPreview,
+            reply: snap.replyPreview
+          })
+        }
+      }
+    }
+    for (const s of sessions) {
+      const mem = sessionPriorContentById.get(s.id)
+      const activeTurn = cachedStore?.records?.[s.id]?.activeTurn
+      const snap = latestSnapBySession.get(s.id)
+      const prompt = mem?.prompt || activeTurn?.promptPreview || snap?.prompt
+      const reply = mem?.reply || activeTurn?.replyPreview || snap?.reply
+      if (prompt || reply) {
+        out.set(s.id, { prompt, reply })
+      }
+    }
+    return out
+  }
+
   async function syncActiveChatFromHost(opts?: {
     force?: boolean
     push?: boolean
@@ -1269,7 +1321,8 @@ export default function activate(orca: OrcaWorkerApi): void {
           liveSessions,
           probeWorkspaceId,
           probeWorkspaceName,
-          probeRes
+          probeRes,
+          { fallbackContentById: buildProbeFallbackContentMap(liveSessions) }
         )
         const matchedSession = nextSessionId
           ? liveSessions.find((s) => s.id === nextSessionId) ?? null
@@ -1285,13 +1338,22 @@ export default function activate(orca: OrcaWorkerApi): void {
             return focusedSessionId
           }
           // When the native pane still displays a live chat (`chat_content`, NOT blank/non_chat) and
-          // our currently focused session is actively working with a short reply/prompt (e.g. "A" / "好的"),
-          // do not blink `● 当前` off just because the new turn has too few fingerprint characters yet.
+          // our currently focused session is actively working with a short reply/prompt (e.g. "要做" / "A" / "好的"),
+          // keep `● 当前` steady AND refresh Bot sticky timestamp so routine polls cannot drop focus mid-turn.
           if (probeRes.kind === 'chat_content' && focusedSessionId !== null) {
             const curFocused = liveSessions.find((s) => s.id === focusedSessionId)
             if (curFocused && curFocused.rawState === 'working') {
               const promptLen = (curFocused.prompt || '').replace(/\[(?:Image|Attachment|File)(?:\s*#?\d+)?\]/gi, '').trim().length
               if (promptLen < 12 || (curFocused.lastAssistantMessage || '').trim().length < 16) {
+                consecutiveNullProbeCount = 0
+                if (lastProbeMatchedSession?.id === curFocused.id || curFocused.isBotChat) {
+                  lastProbeMatchedSession = {
+                    id: curFocused.id,
+                    worktreeId: curFocused.worktreeId || null,
+                    workspace: curFocused.workspace || null,
+                    at: finishNow
+                  }
+                }
                 return focusedSessionId
               }
             }
@@ -2107,6 +2169,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     // Update live session & Needs you item tracking maps.
     const prevNeedsYouSig = [...knownNeedsYouIds].sort().join('|')
     liveSessions = fetched
+    rememberSessionPriorContent(fetched)
     liveNeedsYouItems = fetchedNeedsYou
     const activeNeedsYou = getActiveNeedsYouItems(now)
     const newlyArrivedItems = needsYouBaselineEstablished

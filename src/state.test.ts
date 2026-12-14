@@ -3854,10 +3854,10 @@ describe('review state machine', () => {
     const t0 = 1_797_100_000_000
     const dupA = session({
       id: 'orca_session_id:dup-growth-1',
-      workspace: '增长老师',
+      workspace: 'GrowthBot',
       isBotChat: true,
-      botName: '增长老师',
-      title: '网站增长周任务执行效果与长尾词扩展',
+      botName: 'GrowthBot',
+      title: '季度增长周报与长尾词扩展分析',
       updatedAt: t0,
       taskSteps: [
         { title: '步骤 1', status: 'done' },
@@ -3866,10 +3866,10 @@ describe('review state machine', () => {
     })
     const dupB = session({
       id: 'dup-growth-1',
-      workspace: '增长老师',
+      workspace: 'GrowthBot',
       isBotChat: true,
-      botName: '增长老师',
-      title: '网站增长周任务执行效果与长尾词扩展',
+      botName: 'GrowthBot',
+      title: '季度增长周报与长尾词扩展分析',
       updatedAt: t0
     })
     const other = session({

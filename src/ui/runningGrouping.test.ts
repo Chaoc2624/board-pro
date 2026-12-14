@@ -679,4 +679,88 @@ describe('ui/runningGrouping — cardOpenInteraction 防冒泡白名单与 panel
     assert.ok(idx >= 0)
     assert.ok(panelSrc.slice(idx, idx + 160).includes('ev.stopPropagation()'))
   })
+
+  test('热区扩展分区与边界不变量：3 处红框宽热区零重叠、仅缩内部胶囊，无步骤子任务不渲染空展开热区', () => {
+    const withSteps = makeWorkingCard({
+      id: 'chat:sub-with-steps',
+      workspace: 'copy-cpj',
+      title: '任务目标：全量文案升级并上线',
+      workingSinceAt: 1_700_000_000_000,
+      taskSteps: [
+        { title: '步骤 1', status: 'done' },
+        { title: '步骤 2', status: 'in_progress' }
+      ]
+    })
+    const noSteps = makeWorkingCard({
+      id: 'chat:sub-no-steps',
+      workspace: 'plain-worker',
+      title: '无步骤普通子任务',
+      promptPreview: '',
+      workingSinceAt: 1_700_000_000_000
+    })
+
+    for (const locale of ['zh', 'en'] as const) {
+      const html = renderSubtaskTreeDrawer('chat:p-hit', [withSteps, noSteps], {
+        currentId: null,
+        compact: false,
+        now: 1_700_000_180_000,
+        locale,
+        expandedDetailIds: new Set<string>(),
+        isBusy: () => false,
+        resolveQuoteState: () => 'idle',
+        isCurrentConversation: () => false
+      })
+      assert.equal(RAW_KEY_PATTERN.test(html), false, `subtask drawer leaked raw i18n key in ${locale}`)
+
+      const rows = html.split('<div class="subtask-tree-row')
+      assert.equal(rows.length, 3)
+      const rowWithSteps = rows[1]
+      const rowNoSteps = rows[2]
+
+      // 有步骤子行：渲染弹性步骤热区、胶囊内部包装、左侧跳转头与右侧全高引用盒
+      assert.ok(rowWithSteps.includes('class="subtask-tree-main has-steps-hit"'))
+      assert.ok(rowWithSteps.includes('class="subtask-open-head"'))
+      assert.ok(rowWithSteps.includes('class="subtask-steps-hit"'))
+      assert.ok(rowWithSteps.includes('class="subtask-steps subtask-steps-btn"'))
+      assert.ok(rowWithSteps.includes('class="subtask-quote-btn"'))
+      assert.ok(rowWithSteps.includes('class="subtask-quote-box"'))
+
+      // 无步骤且无详情正文子行：绝不渲染空展开热区，整行左侧正常跳转
+      assert.equal(rowNoSteps.includes('has-steps-hit'), false)
+      assert.equal(rowNoSteps.includes('subtask-steps-hit'), false)
+      assert.equal(rowNoSteps.includes('toggle-subtask-detail'), false)
+      assert.ok(rowNoSteps.includes('data-action="open" data-id="chat:sub-no-steps" data-subtask-open="chat:sub-no-steps"'))
+      assert.ok(rowNoSteps.includes('class="subtask-quote-box"'))
+    }
+
+    // 校验 app.css 与 panel.ts 的 3 处红框关键样式与零重叠不变量
+    const uiDir = path.dirname(fileURLToPath(import.meta.url))
+    const cssSrc = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
+    const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
+
+    // 红框 1：主卡内子任务展开按钮外置透明宽热区 + 仅缩内部胶囊 + 保留环绕占位防遮字
+    assert.ok(panelSrc.includes('class="preview-inline-spacer"'))
+    assert.ok(panelSrc.includes('class="btn-nav-chip-hit preview-inline-hit'))
+    assert.ok(cssSrc.includes('.preview-inline-hit {'))
+    assert.ok(cssSrc.includes('padding: 7px 8px 6px 44px;'))
+    assert.ok(cssSrc.includes('.btn-nav-chip-hit:hover:not(:disabled) .btn-nav-chip'))
+    assert.ok(cssSrc.includes('.btn-nav-chip-hit:active:not(:disabled) .btn-nav-chip'))
+
+    // 红框 2：子行弹性步骤展开热区吃满中间空白 + hover 隔离防整行误导 + 仅缩内部胶囊
+    assert.ok(cssSrc.includes('.subtask-tree-main:hover:not(:has(.subtask-steps-hit:hover))'))
+    assert.ok(cssSrc.includes('.subtask-steps-hit {'))
+    assert.ok(cssSrc.includes('flex: 1 0 auto;'))
+    assert.ok(cssSrc.includes('.subtask-steps-hit:hover .subtask-steps-btn'))
+    assert.ok(cssSrc.includes('.subtask-steps-hit:active .subtask-steps-btn'))
+
+    // 红框 3：右侧全高宽列引用热区（align-self: stretch + min-width: 38px + align-items: flex-start 顶部锚定不漂移）+ 仅缩内部图标盒 + 横向零重叠
+    const quoteRule = cssSrc.match(/\.subtask-quote-btn\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(quoteRule.includes('align-self: stretch;'))
+    assert.ok(quoteRule.includes('align-items: flex-start;'))
+    assert.ok(quoteRule.includes('padding: 2px 8px;'))
+    assert.ok(quoteRule.includes('min-width: 38px;'))
+    assert.ok(cssSrc.includes('.subtask-quote-btn:hover:not(:disabled) .subtask-quote-box'))
+    assert.ok(cssSrc.includes('.subtask-quote-btn:active:not(:disabled) .subtask-quote-box'))
+    assert.ok(cssSrc.includes('.subtask-quote-btn::after {\n  content: \'\';\n  position: absolute;\n  inset: -1px 0;\n}'))
+  })
 })

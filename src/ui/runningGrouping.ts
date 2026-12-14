@@ -538,7 +538,7 @@ export function renderSubtaskQuoteButton(cardId: string, opts: SubtaskQuoteButto
 
   if (state === 'quoting') {
     const quotingText = t('card.action.quoting', undefined, locale)
-    return `<button class="${classes.join(' ')}" type="button" data-action="quote" data-quote-btn="1" data-id="${idAttr}" title="${esc(quotingText)}" aria-label="${esc(quotingText)}" aria-busy="true" ${disabledAttr}><svg class="quote-spin" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.5" class="quote-spin-track" /><path d="M8 2.5a5.5 5.5 0 0 1 5.5 5.5" class="quote-spin-arc" /></svg></button>`
+    return `<button class="${classes.join(' ')}" type="button" data-action="quote" data-quote-btn="1" data-id="${idAttr}" title="${esc(quotingText)}" aria-label="${esc(quotingText)}" aria-busy="true" ${disabledAttr}><span class="subtask-quote-box" aria-hidden="true"><svg class="quote-spin" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.5" class="quote-spin-track" /><path d="M8 2.5a5.5 5.5 0 0 1 5.5 5.5" class="quote-spin-arc" /></svg></span></button>`
   }
 
   if (state === 'inserted' || state === 'copied') {
@@ -546,12 +546,12 @@ export function renderSubtaskQuoteButton(cardId: string, opts: SubtaskQuoteButto
       state === 'inserted'
         ? t('card.action.quoted', undefined, locale)
         : t('card.action.quoteCopied', undefined, locale)
-    return `<button class="${classes.join(' ')}" type="button" data-action="quote" data-quote-btn="1" data-id="${idAttr}" title="${esc(feedbackText)}" aria-label="${esc(feedbackText)}" ${disabledAttr}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4 6.4 11.6 12.8 4.8" /></svg></button>`
+    return `<button class="${classes.join(' ')}" type="button" data-action="quote" data-quote-btn="1" data-id="${idAttr}" title="${esc(feedbackText)}" aria-label="${esc(feedbackText)}" ${disabledAttr}><span class="subtask-quote-box" aria-hidden="true"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4 6.4 11.6 12.8 4.8" /></svg></span></button>`
   }
 
   const quoteLabel = t('card.action.quote', undefined, locale)
   const quoteTitle = t('card.action.quoteTitle', undefined, locale)
-  return `<button class="${classes.join(' ')}" type="button" data-action="quote" data-quote-btn="1" data-id="${idAttr}" title="${esc(quoteTitle)}" aria-label="${esc(quoteLabel)}" ${disabledAttr}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 7.8h3.4v3.8H3.2V7.8Zm0 0c0-2.1 1.1-3.4 2.9-3.9M9.4 7.8h3.4v3.8H9.4V7.8Zm0 0c0-2.1 1.1-3.4 2.9-3.9" /></svg></button>`
+  return `<button class="${classes.join(' ')}" type="button" data-action="quote" data-quote-btn="1" data-id="${idAttr}" title="${esc(quoteTitle)}" aria-label="${esc(quoteLabel)}" ${disabledAttr}><span class="subtask-quote-box" aria-hidden="true"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 7.8h3.4v3.8H3.2V7.8Zm0 0c0-2.1 1.1-3.4 2.9-3.9M9.4 7.8h3.4v3.8H9.4V7.8Zm0 0c0-2.1 1.1-3.4 2.9-3.9" /></svg></span></button>`
 }
 
 export function toggleSubtaskDetailExpanded(cardId: string, expandedIds: Set<string>): boolean {
@@ -640,9 +640,9 @@ export function renderSubtaskTreeDrawer(
         const stepTooltip = stepsSummary.currentStep?.title
           ? `${stepsSummary.done}/${stepsSummary.total} · ${stepsSummary.currentStep.title} (${detailToggleAria})`
           : detailToggleAria
-        stepsHtml = `<button class="subtask-steps subtask-steps-btn${isDetailExpanded ? ' is-expanded' : ''}" type="button" data-action="toggle-subtask-detail" data-id="${esc(child.id)}" aria-expanded="${isDetailExpanded}" aria-label="${esc(detailToggleAria)}" title="${esc(stepTooltip)}"><span>${stepsSummary.done}/${stepsSummary.total}</span>${renderSubtaskDetailChevron(isDetailExpanded)}</button>`
+        stepsHtml = `<button class="subtask-steps-hit${isDetailExpanded ? ' is-expanded' : ''}" type="button" data-action="toggle-subtask-detail" data-id="${esc(child.id)}" aria-expanded="${isDetailExpanded}" aria-label="${esc(detailToggleAria)}" title="${esc(stepTooltip)}"><span class="subtask-steps subtask-steps-btn${isDetailExpanded ? ' is-expanded' : ''}"><span>${stepsSummary.done}/${stepsSummary.total}</span>${renderSubtaskDetailChevron(isDetailExpanded)}</span></button>`
       } else if (detailPrompt) {
-        stepsHtml = `<button class="subtask-steps subtask-steps-btn is-info-only${isDetailExpanded ? ' is-expanded' : ''}" type="button" data-action="toggle-subtask-detail" data-id="${esc(child.id)}" aria-expanded="${isDetailExpanded}" aria-label="${esc(detailToggleAria)}" title="${esc(detailToggleAria)}"><span>${esc(t('card.subtaskDetailBtn', undefined, locale))}</span>${renderSubtaskDetailChevron(isDetailExpanded)}</button>`
+        stepsHtml = `<button class="subtask-steps-hit is-info-only${isDetailExpanded ? ' is-expanded' : ''}" type="button" data-action="toggle-subtask-detail" data-id="${esc(child.id)}" aria-expanded="${isDetailExpanded}" aria-label="${esc(detailToggleAria)}" title="${esc(detailToggleAria)}"><span class="subtask-steps subtask-steps-btn is-info-only${isDetailExpanded ? ' is-expanded' : ''}"><span>${esc(t('card.subtaskDetailBtn', undefined, locale))}</span>${renderSubtaskDetailChevron(isDetailExpanded)}</span></button>`
       }
 
       const durHtml =
@@ -692,13 +692,16 @@ export function renderSubtaskTreeDrawer(
 
       const dotClass = isWaiting ? 'subtask-dot is-waiting' : 'subtask-dot is-running'
 
+      const hasStepsHit = Boolean(stepsHtml)
       return `
         <div class="${rowClasses.join(' ')}" data-subtask-row="1" data-duration-tier="${durationTier}">
           <div class="subtask-tree-top">
-            <div class="subtask-tree-main" role="button" tabindex="0" data-action="open" data-id="${esc(child.id)}" data-subtask-open="${esc(child.id)}" title="${esc(openTitle)}" aria-label="${esc(openTitle)}">
+            <div class="subtask-tree-main${hasStepsHit ? ' has-steps-hit' : ''}" role="button" tabindex="0" data-action="open" data-id="${esc(child.id)}" data-subtask-open="${esc(child.id)}" title="${esc(openTitle)}" aria-label="${esc(openTitle)}">
               <div class="subtask-tree-line">
-                <i class="${dotClass}" aria-hidden="true"></i>
-                <span class="subtask-name">${esc(displayName)}</span>
+                <span class="subtask-open-head">
+                  <i class="${dotClass}" aria-hidden="true"></i>
+                  <span class="subtask-name">${esc(displayName)}</span>
+                </span>
                 ${stepsHtml}
                 ${durHtml}
               </div>

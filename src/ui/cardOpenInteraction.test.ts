@@ -210,6 +210,55 @@ describe('ui/cardOpenInteraction — 点击卡片空白处打开 & 防误跳', (
     const compactFooter = makeChild(card, { tag: 'div', classes: ['card-footer-compact'] })
     const compactFooterActions = makeChild(compactFooter, { tag: 'div', classes: ['card-footer-actions'] })
 
+    // 8. 进行中主卡 3 处扩展热区（红框 1：子任务展开宽热区；红框 2：子行弹性步骤热区；红框 3：子行右侧全高引用热区）
+    const navChipHit = makeChild(card, {
+      tag: 'button',
+      classes: ['btn-nav-chip-hit', 'preview-inline-hit', 'is-expanded'],
+      dataset: { action: 'toggle-working-children', id: 'chat:interactive-1', autoExpand: '0' }
+    })
+    const navChipPill = makeChild(navChipHit, {
+      tag: 'span',
+      classes: ['btn', 'btn-xs', 'btn-nav-chip', 'preview-inline-btn', 'is-expanded']
+    })
+    const navChipText = makeChild(navChipPill, { tag: 'span' })
+    const subtaskDrawer = makeChild(card, {
+      tag: 'div',
+      classes: ['subtask-drawer'],
+      dataset: { subtaskDrawer: 'chat:interactive-1' }
+    })
+    const subtaskRow = makeChild(subtaskDrawer, {
+      tag: 'div',
+      classes: ['subtask-tree-row'],
+      dataset: { subtaskRow: '1' }
+    })
+    const subtaskMain = makeChild(subtaskRow, {
+      tag: 'div',
+      classes: ['subtask-tree-main', 'has-steps-hit'],
+      attrs: { role: 'button', tabindex: '0' },
+      dataset: { action: 'open', id: 'chat:sub-1', subtaskOpen: 'chat:sub-1' }
+    })
+    const subtaskLine = makeChild(subtaskMain, { tag: 'div', classes: ['subtask-tree-line'] })
+    const subtaskOpenHead = makeChild(subtaskLine, { tag: 'span', classes: ['subtask-open-head'] })
+    const subtaskName = makeChild(subtaskOpenHead, { tag: 'span', classes: ['subtask-name'] })
+    const subtaskStepsHit = makeChild(subtaskLine, {
+      tag: 'button',
+      classes: ['subtask-steps-hit'],
+      dataset: { action: 'toggle-subtask-detail', id: 'chat:sub-1' }
+    })
+    const subtaskStepsPill = makeChild(subtaskStepsHit, {
+      tag: 'span',
+      classes: ['subtask-steps', 'subtask-steps-btn']
+    })
+    const subtaskStepsCount = makeChild(subtaskStepsPill, { tag: 'span' })
+    const subtaskDesc = makeChild(subtaskMain, { tag: 'div', classes: ['subtask-sub'] })
+    const subtaskQuoteHit = makeChild(subtaskRow, {
+      tag: 'button',
+      classes: ['subtask-quote-btn'],
+      dataset: { action: 'quote', quoteBtn: '1', id: 'chat:sub-1' }
+    })
+    const subtaskQuoteBox = makeChild(subtaskQuoteHit, { tag: 'span', classes: ['subtask-quote-box'] })
+    const subtaskQuoteSvg = makeChild(subtaskQuoteBox, { tag: 'svg' })
+
     const blockedTargets: Array<[string, MockEl]> = [
       ['btn-row gap', btnRow],
       ['btn-grid gap', btnGrid],
@@ -259,8 +308,34 @@ describe('ui/cardOpenInteraction — 点击卡片空白处打开 & 防误跳', (
       ['done archive icon button', archiveIconBtn],
       ['done archive icon svg', archiveIconSvg],
       ['done archive icon path', archiveIconPath],
-      ['compact footer actions wrapper', compactFooterActions]
+      ['compact footer actions wrapper', compactFooterActions],
+      ['zone 1 nav-chip hit wrapper', navChipHit],
+      ['zone 1 nav-chip inner pill', navChipPill],
+      ['zone 1 nav-chip label span', navChipText],
+      ['zone 2 subtask-steps hit button', subtaskStepsHit],
+      ['zone 2 subtask-steps inner pill', subtaskStepsPill],
+      ['zone 2 subtask-steps count span', subtaskStepsCount],
+      ['subtask left open head', subtaskOpenHead],
+      ['subtask left name', subtaskName],
+      ['subtask second-line desc', subtaskDesc],
+      ['zone 3 subtask full-height quote hit', subtaskQuoteHit],
+      ['zone 3 subtask quote icon box', subtaskQuoteBox],
+      ['zone 3 subtask quote svg', subtaskQuoteSvg]
     ]
+
+    // 精准分区验证：红框 1/2/3 与左侧名称/描述各归其位，互不抢点击
+    assert.equal(navChipHit.closest('[data-action]')?.dataset.action, 'toggle-working-children')
+    assert.equal(navChipText.closest('[data-action]')?.dataset.action, 'toggle-working-children')
+    assert.equal(subtaskStepsHit.closest('[data-action]')?.dataset.action, 'toggle-subtask-detail')
+    assert.equal(subtaskStepsCount.closest('[data-action]')?.dataset.action, 'toggle-subtask-detail')
+    assert.equal(subtaskOpenHead.closest('[data-action]')?.dataset.action, 'open')
+    assert.equal(subtaskName.closest('[data-action]')?.dataset.action, 'open')
+    assert.equal(subtaskDesc.closest('[data-action]')?.dataset.action, 'open')
+    assert.equal(subtaskName.closest('[data-action]')?.dataset.id, 'chat:sub-1')
+    assert.equal(subtaskDesc.closest('[data-action]')?.dataset.id, 'chat:sub-1')
+    assert.equal(subtaskQuoteHit.closest('[data-action]')?.dataset.action, 'quote')
+    assert.equal(subtaskQuoteBox.closest('[data-action]')?.dataset.action, 'quote')
+    assert.equal(subtaskQuoteSvg.closest('[data-action]')?.dataset.action, 'quote')
 
     // 紧凑底部左侧空白区（card-footer-compact 本身）和折叠正文非按钮区不属于交互区，点中空白处仍应触发打开
     assert.equal(isCardOpenInteractiveTarget(compactFooter), false)
@@ -461,8 +536,67 @@ describe('ui/cardOpenInteraction — 待审卡片不再渲染查看按钮且剩�
     assert.ok(headActionsRule[0].includes('flex-shrink: 0;'))
     const headIconRule = cssSrc.match(/\.card-head-icon-btn\s*\{[\s\S]*?\}/)
     assert.ok(headIconRule, 'expected .card-head-icon-btn CSS rule')
-    assert.ok(headIconRule[0].includes('width: 28px;'))
+    assert.equal(headIconRule[0].includes('width: 28px;'), true)
     assert.ok(headIconRule[0].includes('height: 28px;'))
+  })
+
+  test('顶行 [❝ 引用] ↔ [● 当前] 固定最右同槽位原地互斥互换，中英文锁死完全一致的宽高度（0px 位移）', () => {
+    const uiDir = path.dirname(fileURLToPath(import.meta.url))
+    const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
+    const cssSrc = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
+
+    // 1. 进行中卡：statusTag（如 [● 等 N 子任务]）严格位于 [● 当前]/[❝ 引用] 同槽位之前
+    const workingStart = panelSrc.indexOf('function renderWorkingCard(')
+    const workingEnd = panelSrc.indexOf('function renderSnoozedCard(')
+    const workingBody = panelSrc.slice(workingStart, workingEnd)
+    const workingTagsMatch = workingBody.match(/<div class="card-tags">[\s\S]*?<\/div>/)
+    assert.ok(workingTagsMatch, 'expected .card-tags in renderWorkingCard')
+    const workingTags = workingTagsMatch[0]
+    const statusIdx = workingTags.indexOf('${statusTag}')
+    const currentIdx = workingTags.indexOf('card-current-badge')
+    const quoteIdx = workingTags.indexOf('renderCardQuoteButton(')
+    assert.ok(statusIdx >= 0 && currentIdx > statusIdx, '进行中卡 [● 当前] 必须在 statusTag（如等 N 子任务）之后')
+    assert.ok(quoteIdx > currentIdx, '进行中卡 [● 当前] 与 [❝ 引用] 必须互斥位于最右同一槽位')
+    assert.ok(workingTags.includes('isCurrent\n              ?'), '进行中卡 [● 当前] 与 [❝ 引用] 应通过互斥分支原地替换')
+
+    // 2. 待审卡与 Needs you 卡：[新] 标签同样位于最右 [● 当前]/[❝ 引用] 槽位之前，切卡零横跳
+    const reviewStart = panelSrc.indexOf('function renderReviewCard(')
+    const reviewEnd = panelSrc.indexOf('function renderWorkingCard(')
+    const reviewTags = panelSrc.slice(reviewStart, reviewEnd).match(/<div class="card-tags">[\s\S]*?<\/div>/)?.[0] ?? ''
+    assert.ok(reviewTags.indexOf("card.badge.new") < reviewTags.indexOf('card-current-badge'))
+    assert.ok(reviewTags.indexOf('card-current-badge') < reviewTags.indexOf('renderCardQuoteButton('))
+
+    const needsYouStart = panelSrc.indexOf('function renderNeedsYouCard(')
+    const needsYouEnd = panelSrc.indexOf('function renderReplyPreviewBlock(')
+    const needsYouTags = panelSrc.slice(needsYouStart, needsYouEnd).match(/<div class="card-tags">[\s\S]*?<\/div>/)?.[0] ?? ''
+    assert.ok(needsYouTags.indexOf("card.badge.new") < needsYouTags.indexOf('card-current-badge'))
+    assert.ok(needsYouTags.indexOf('card-current-badge') < needsYouTags.indexOf('renderCardQuoteButton('))
+
+    // 3. 已归档卡：[旧回合] 在前，[● 当前]/[❝ 引用] 在最右同槽位互斥替换
+    const archivedStart = panelSrc.indexOf('function renderArchivedCardItem(')
+    const archivedEnd = panelSrc.indexOf('function syncWorkingBeamPhase(')
+    const archivedTags = panelSrc.slice(archivedStart, archivedEnd).match(/<div class="card-tags">[\s\S]*?<\/div>/)?.[0] ?? ''
+    assert.ok(archivedTags.indexOf('card.badge.pastTurn') < archivedTags.indexOf('card-current-badge'))
+    assert.ok(archivedTags.indexOf('card-current-badge') < archivedTags.indexOf('renderCardQuoteButton('))
+
+    // 4. CSS 锁死同一变量 --card-right-slot-w（en: 70px / zh: 62px）与 20px 固定高度、居中对齐、同圆角
+    assert.ok(cssSrc.includes('--card-right-slot-w: 70px;'))
+    assert.ok(cssSrc.includes('html:lang(zh) {\n  --card-right-slot-w: 62px;\n}'))
+    const currentBadgeRule = cssSrc.match(/\.badge\.card-current-badge\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    const quoteBtnRule = cssSrc.match(/\.card-quote-btn\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    for (const [name, rule] of [
+      ['.badge.card-current-badge', currentBadgeRule],
+      ['.card-quote-btn', quoteBtnRule]
+    ] as const) {
+      assert.ok(rule.includes('width: var(--card-right-slot-w);'), `${name} must lock width to --card-right-slot-w`)
+      assert.ok(rule.includes('min-width: var(--card-right-slot-w);'), `${name} must lock min-width to --card-right-slot-w`)
+      assert.ok(rule.includes('height: 20px;'), `${name} must lock height to 20px`)
+      assert.ok(rule.includes('min-height: 20px;'), `${name} must lock min-height to 20px`)
+      assert.ok(rule.includes('max-height: 20px;'), `${name} must lock max-height to 20px`)
+      assert.ok(rule.includes('justify-content: center;'), `${name} must center content`)
+      assert.ok(rule.includes('border-radius: 5px;'), `${name} must share matching 5px radius`)
+      assert.ok(rule.includes('box-sizing: border-box;'), `${name} must use border-box`)
+    }
   })
 })
 

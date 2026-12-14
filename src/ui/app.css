@@ -15,6 +15,7 @@
   --quote-btn-bg: #ffffff;
   --accent: #3b78e7;
   --accent-soft: rgba(59, 120, 231, 0.12);
+  --accent-soft-hover: rgba(59, 120, 231, 0.2);
   --accent-border: rgba(59, 120, 231, 0.36);
   --focus-ring: rgba(59, 120, 231, 0.42);
   --green: #229a57;
@@ -44,7 +45,11 @@
   --mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --card-right-slot-w: 70px;
   color-scheme: light;
+}
+html:lang(zh) {
+  --card-right-slot-w: 62px;
 }
 
 html.dark {
@@ -61,6 +66,7 @@ html.dark {
   --quote-btn-bg: rgba(255, 255, 255, 0.06);
   --accent: #6c9ef8;
   --accent-soft: rgba(108, 158, 248, 0.16);
+  --accent-soft-hover: rgba(108, 158, 248, 0.26);
   --accent-border: rgba(108, 158, 248, 0.42);
   --focus-ring: rgba(108, 158, 248, 0.46);
   --green: #45c47c;
@@ -769,6 +775,21 @@ html.dark .tab-btn.is-unread-review.is-unread-danger:not(.active)::before {
 .badge-neutral { background: var(--hover); color: var(--text-2); border-color: var(--border); }
 .badge-accent { background: var(--accent-soft); color: var(--accent); }
 .badge-success { background: var(--green-soft); color: var(--green); border-color: var(--green-border); }
+/* Right-most card-tags slot: matches .card-quote-btn dimensions 1:1 for zero-shift swap between Quote and Current */
+.badge.card-current-badge {
+  width: var(--card-right-slot-w);
+  min-width: var(--card-right-slot-w);
+  height: 20px;
+  min-height: 20px;
+  max-height: 20px;
+  padding: 0 6px;
+  border-radius: 5px;
+  justify-content: center;
+  font-size: 10.5px;
+  line-height: 18px;
+  box-sizing: border-box;
+  flex-shrink: 0;
+}
 .badge-warning { background: var(--amber-soft); color: var(--amber); border-color: var(--amber-border); }
 .badge-danger { background: var(--danger-soft); color: var(--danger); border-color: var(--danger-border); }
 
@@ -1082,11 +1103,62 @@ html.dark .card.is-running-beam[data-duration-tier='critical'] {
   font-weight: 600;
 }
 
-/* Parent card subtask toggle chip active highlight */
+/* Parent card subtask toggle chip expanded hit zone + active highlight */
+.btn-nav-chip-hit {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.btn-nav-chip-hit:focus:not(:focus-visible) {
+  outline: none;
+  box-shadow: none;
+}
+.btn-nav-chip-hit:focus-visible {
+  outline: none;
+}
+.btn-nav-chip-hit:focus-visible .btn-nav-chip {
+  border-color: var(--focus-ring);
+  box-shadow: 0 0 0 1px var(--focus-ring);
+}
+.btn-nav-chip-hit > .btn-nav-chip {
+  pointer-events: none;
+}
 .btn-nav-chip.is-expanded {
   background: var(--accent-soft);
   border-color: var(--accent-border);
   color: var(--accent);
+}
+.btn-nav-chip-hit:hover:not(:disabled) .btn-nav-chip {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+.btn-nav-chip-hit:hover:not(:disabled) .btn-nav-chip.is-expanded {
+  background: var(--accent-soft-hover);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.btn-nav-chip-hit:active:not(:disabled) .btn-nav-chip {
+  transform: scale(0.97);
+}
+.nav-chip-bar {
+  justify-content: flex-end;
+}
+.nav-chip-bar .btn-nav-chip-hit {
+  flex: 1 1 auto;
+  padding: 4px 0 4px 44px;
+  margin: -4px 0;
+}
+.card-prompt-row .btn-nav-chip-hit {
+  padding: 4px 4px 4px 16px;
+  margin: -4px -4px -4px -8px;
 }
 
 /* Indented compact tree drawer inside an expanded parent working card */
@@ -1126,8 +1198,8 @@ html.dark .card.is-running-beam[data-duration-tier='critical'] {
 }
 .subtask-tree-top {
   display: flex;
-  align-items: center;
-  gap: 4px;
+  align-items: stretch;
+  gap: 0;
   min-width: 0;
 }
 /* Vertical & horizontal tree guide lines */
@@ -1168,7 +1240,7 @@ html.dark .card.is-running-beam[data-duration-tier='critical'] {
   cursor: pointer;
   transition: background 120ms var(--ease), border-color 120ms var(--ease);
 }
-.subtask-tree-main:hover {
+.subtask-tree-main:hover:not(:has(.subtask-steps-hit:hover)) {
   background: var(--hover);
   border-color: var(--border);
 }
@@ -1219,8 +1291,18 @@ html.dark .subtask-tree-row[data-duration-tier='critical'] .subtask-dot.is-runni
   .subtask-dot.is-running { animation: none; }
 }
 
-.subtask-name {
+.subtask-open-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   flex: 1 1 auto;
+  min-width: 0;
+}
+.subtask-tree-main.has-steps-hit .subtask-open-head {
+  flex: 0 1 auto;
+}
+.subtask-name {
+  flex: 0 1 auto;
   min-width: 0;
   font-size: 11.5px;
   font-weight: 500;
@@ -1229,6 +1311,36 @@ html.dark .subtask-tree-row[data-duration-tier='critical'] .subtask-dot.is-runni
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+/* Expanded step-toggle hit zone: fills blank space between subtask name & elapsed time without overlapping either */
+.subtask-steps-hit {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex: 1 0 auto;
+  min-width: fit-content;
+  margin: -4px 0 -3px 0;
+  padding: 4px 2px 3px 10px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  cursor: pointer;
+}
+.subtask-tree-main:not(:has(.subtask-sub)) .subtask-steps-hit {
+  margin-bottom: -4px;
+  padding-bottom: 4px;
+}
+.subtask-steps-hit:focus:not(:focus-visible) {
+  outline: none;
+  box-shadow: none;
+}
+.subtask-steps-hit:focus-visible {
+  outline: none;
+}
+.subtask-steps-hit:focus-visible .subtask-steps-btn {
+  border-color: var(--focus-ring);
+  box-shadow: 0 0 0 1px var(--focus-ring);
 }
 .subtask-steps {
   flex-shrink: 0;
@@ -1249,14 +1361,31 @@ html.dark .subtask-tree-row[data-duration-tier='critical'] .subtask-dot.is-runni
   height: 17px;
   padding: 0 4px 0 5px;
   margin: 0;
-  cursor: pointer;
-  transition: background 120ms var(--ease), border-color 120ms var(--ease), color 120ms var(--ease);
+  pointer-events: none;
+  transition:
+    background-color 140ms var(--ease-out),
+    border-color 140ms var(--ease-out),
+    color 140ms var(--ease-out),
+    transform 140ms var(--ease-out);
 }
-.subtask-steps-btn:hover,
+.subtask-steps-hit:hover .subtask-steps-btn,
 .subtask-steps-btn.is-expanded {
   background: var(--accent-soft);
   border-color: var(--accent-border);
   color: var(--accent);
+}
+.subtask-steps-hit:hover .subtask-steps-btn.is-expanded {
+  background: var(--accent-soft-hover);
+  border-color: var(--accent);
+}
+.subtask-steps-hit:hover .subtask-detail-chevron {
+  transform: translateY(0.5px);
+}
+.subtask-steps-hit:hover .subtask-detail-chevron.is-expanded {
+  transform: rotate(180deg) translateY(0.5px);
+}
+.subtask-steps-hit:active .subtask-steps-btn {
+  transform: scale(0.97);
 }
 .subtask-steps-btn.is-info-only {
   font-family: var(--sans);
@@ -1326,6 +1455,8 @@ html.dark .subtask-tree-row[data-duration-tier='warn'] .subtask-dur { color: #fb
 html.dark .subtask-tree-row[data-duration-tier='critical'] .subtask-dur { color: #f87171; }
 
 .subtask-sub {
+  position: relative;
+  z-index: 1;
   padding-left: 10px;
   font-size: 10.5px;
   color: var(--text-3);
@@ -1335,8 +1466,24 @@ html.dark .subtask-tree-row[data-duration-tier='critical'] .subtask-dur { color:
   white-space: nowrap;
 }
 
-/* Compact icon-only inline quote button (`[❝]`) on subtask tree rows */
+/* Full-height right-column quote hit zone (`[❝]`) with top-anchored compact visual icon box (0px vertical drift) */
 .subtask-quote-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: flex-start;
+  justify-content: center;
+  align-self: stretch;
+  min-width: 38px;
+  padding: 2px 8px;
+  margin: 0 -8px 0 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  flex-shrink: 0;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+.subtask-quote-box {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1345,16 +1492,17 @@ html.dark .subtask-tree-row[data-duration-tier='critical'] .subtask-dur { color:
   min-width: 22px;
   min-height: 20px;
   max-height: 20px;
-  padding: 0;
-  margin: 0;
   border: 1px solid var(--border);
   border-radius: 5px;
   background: var(--quote-btn-bg);
   color: var(--text-3);
-  flex-shrink: 0;
-  cursor: pointer;
   box-sizing: border-box;
-  transition: background 120ms, border-color 120ms, color 120ms, transform 80ms;
+  pointer-events: none;
+  transition:
+    background-color 140ms var(--ease-out),
+    border-color 140ms var(--ease-out),
+    color 140ms var(--ease-out),
+    transform 140ms var(--ease-out);
 }
 .subtask-quote-btn svg {
   width: 11px;
@@ -1374,13 +1522,13 @@ html.dark .subtask-tree-row[data-duration-tier='critical'] .subtask-dur { color:
 @media (prefers-reduced-motion: reduce) {
   .subtask-quote-btn .quote-spin { animation: none; }
 }
-.subtask-quote-btn:hover:not(:disabled) {
+.subtask-quote-btn:hover:not(:disabled) .subtask-quote-box {
   background: var(--accent-soft);
   border-color: var(--accent-border);
   color: var(--accent);
 }
-.subtask-quote-btn:active:not(:disabled) {
-  transform: scale(0.95);
+.subtask-quote-btn:active:not(:disabled) .subtask-quote-box {
+  transform: scale(0.97);
 }
 .subtask-quote-btn:focus:not(:focus-visible) {
   outline: none;
@@ -1388,21 +1536,25 @@ html.dark .subtask-tree-row[data-duration-tier='critical'] .subtask-dur { color:
 }
 .subtask-quote-btn:focus-visible {
   outline: none;
+}
+.subtask-quote-btn:focus-visible .subtask-quote-box {
   border-color: var(--focus-ring);
   box-shadow: 0 0 0 1px var(--focus-ring);
 }
 .subtask-quote-btn.is-quoting {
+  cursor: progress;
+}
+.subtask-quote-btn.is-quoting .subtask-quote-box {
   color: var(--accent);
   background: var(--accent-soft);
   border-color: var(--accent-border);
-  cursor: progress;
 }
-.subtask-quote-btn.is-quoted {
+.subtask-quote-btn.is-quoted .subtask-quote-box {
   color: var(--green);
   background: var(--green-soft);
   border-color: var(--green-border);
 }
-.subtask-quote-btn.is-copied {
+.subtask-quote-btn.is-copied .subtask-quote-box {
   color: var(--accent);
   background: var(--accent-soft);
   border-color: var(--accent-border);
@@ -2075,6 +2227,7 @@ html.dark .card.is-flat-subtask.is-running-beam:not(.is-current) {
 
 /* --- Preview box with bottom-right floating action button & text wrap avoidance --- */
 .preview-box.has-inline-action {
+  position: relative;
   display: block;
 }
 .preview-float-wrap {
@@ -2082,7 +2235,7 @@ html.dark .card.is-flat-subtask.is-running-beam:not(.is-current) {
 }
 .preview-float-text {
   width: 100%;
-  min-height: 21px;
+  min-height: 23px;
   line-height: 1.48;
   word-break: break-word;
   overflow: hidden;
@@ -2094,21 +2247,50 @@ html.dark .card.is-flat-subtask.is-running-beam:not(.is-current) {
   content: '';
   float: right;
   width: 0;
-  height: calc(100% - 21px);
+  height: calc(100% - 23px);
 }
-.preview-inline-btn {
+.preview-inline-spacer {
   float: right;
   clear: both;
-  height: 20px;
-  padding: 0 6px;
-  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  padding: 0 7px;
   margin-left: 7px;
   margin-top: 1px;
-  background: var(--surface);
+  border: 1px solid transparent;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  box-sizing: border-box;
+  visibility: hidden;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
 }
-.preview-inline-btn:hover:not(:disabled) {
-  background: var(--hover);
-  border-color: var(--accent-border);
+.preview-inline-hit {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  z-index: 2;
+  align-items: flex-end;
+  padding: 7px 8px 6px 44px;
+}
+.preview-inline-hit::after {
+  content: '';
+  position: absolute;
+  inset: 0 -4px -4px 0;
+}
+.btn.preview-inline-btn {
+  height: 22px;
+  padding: 0 7px;
+  font-size: 11px;
+  background: var(--surface);
+  pointer-events: none;
+}
+.btn.preview-inline-btn.is-expanded {
+  background: var(--accent-soft);
 }
 
 .preview-inline-body {
@@ -4342,17 +4524,18 @@ body.mode-hub .hub-header {
 .rs-handoff-line { font-size: 11px; color: var(--green); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rs-native-hint { font-size: 10.5px; color: var(--text-3); line-height: 1.4; }
 
-/* Inline one-click card quote button (secondary button style, locked 20px height -> 0px vertical layout shift) */
+/* Inline one-click card quote button (secondary button style, locked slot width & 20px height -> 0px layout shift) */
 .card-quote-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 3.5px;
+  width: var(--card-right-slot-w);
+  min-width: var(--card-right-slot-w);
   height: 20px;
   min-height: 20px;
   max-height: 20px;
-  min-width: 50px;
-  padding: 0 7px;
+  padding: 0 6px;
   margin: 0;
   border: 1px solid var(--border-strong);
   border-radius: 5px;
@@ -4417,8 +4600,9 @@ body.mode-hub .hub-header {
   box-shadow: 0 0 0 1px var(--focus-ring);
 }
 .card-quote-btn.is-quoting {
-  min-width: 62px;
-  padding: 0 7px;
+  width: auto;
+  min-width: var(--card-right-slot-w);
+  padding: 0 5px;
   color: var(--accent);
   background: var(--accent-soft);
   border-color: var(--accent-border);
@@ -4427,16 +4611,18 @@ body.mode-hub .hub-header {
   cursor: progress;
 }
 .card-quote-btn.is-quoted {
-  min-width: 58px;
-  padding: 0 7px;
+  width: var(--card-right-slot-w);
+  min-width: var(--card-right-slot-w);
+  padding: 0 5px;
   color: var(--green);
   background: var(--green-soft);
   border-color: var(--green-border);
   font-weight: 600;
 }
 .card-quote-btn.is-copied {
-  min-width: 58px;
-  padding: 0 7px;
+  width: var(--card-right-slot-w);
+  min-width: var(--card-right-slot-w);
+  padding: 0 5px;
   color: var(--accent);
   background: var(--accent-soft);
   border-color: var(--accent-border);
@@ -4481,16 +4667,23 @@ body.mode-hub .hub-header {
   position: absolute;
   inset: -4px -5px;
 }
-.card-quote-btn::after,
+.card-quote-btn::after {
+  content: '';
+  position: absolute;
+  inset: -7px -8px -6px -3px;
+}
 .subtask-quote-btn::after {
   content: '';
   position: absolute;
-  inset: -6px -2px;
+  inset: -1px 0;
 }
 .inline-expand-btn::after {
   content: '';
   position: absolute;
-  inset: -6px -4px;
+  inset: -6px -6px;
+}
+.inline-collapse-row .inline-expand-btn.is-collapse::after {
+  inset: -6px -6px -6px -14px;
 }
 
 /* 5. Layout Shift Control (tabular-nums across dynamic counts + stable width for state-switching buttons) */
@@ -4508,11 +4701,12 @@ body.mode-hub .hub-header {
   font-variant-numeric: tabular-nums;
 }
 
+.badge.card-current-badge,
 .card-quote-btn,
 .card-quote-btn.is-quoting,
 .card-quote-btn.is-quoted,
 .card-quote-btn.is-copied {
-  min-width: 62px;
+  min-width: var(--card-right-slot-w);
 }
 .reply-submit-btn {
   min-width: 62px;
@@ -4596,8 +4790,7 @@ body.mode-hub .hub-header {
     transform 140ms var(--ease-out);
 }
 .card-head-icon-btn,
-.card-quote-btn,
-.subtask-quote-btn {
+.card-quote-btn {
   transition:
     background-color 140ms var(--ease-out),
     border-color 140ms var(--ease-out),
@@ -4613,8 +4806,7 @@ body.mode-hub .hub-header {
 .running-view-btn:active:not(:disabled),
 .rs-btn:active:not(:disabled),
 .card-head-icon-btn:active:not(:disabled),
-.card-quote-btn:active:not(:disabled),
-.subtask-quote-btn:active:not(:disabled) {
+.card-quote-btn:active:not(:disabled) {
   transform: scale(0.97);
 }
 
@@ -4686,7 +4878,9 @@ body.mode-hub .hub-header {
   .rs-btn:active:not(:disabled),
   .card-head-icon-btn:active:not(:disabled),
   .card-quote-btn:active:not(:disabled),
-  .subtask-quote-btn:active:not(:disabled) {
+  .btn-nav-chip-hit:active:not(:disabled) .btn-nav-chip,
+  .subtask-steps-hit:active .subtask-steps-btn,
+  .subtask-quote-btn:active:not(:disabled) .subtask-quote-box {
     transform: none;
   }
   .btn,
@@ -4698,7 +4892,8 @@ body.mode-hub .hub-header {
   .rs-btn,
   .card-head-icon-btn,
   .card-quote-btn,
-  .subtask-quote-btn {
+  .subtask-steps-btn,
+  .subtask-quote-box {
     transition-duration: 0.01ms;
   }
 }

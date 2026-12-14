@@ -249,6 +249,16 @@ export function parseActiveChatFromAxTree(treeText: string | null | undefined): 
   }
 }
 
+export interface SessionFallbackContent {
+  prompt?: string
+  reply?: string
+}
+
+export interface MatchActiveSessionOptions {
+  /** Prior-turn prompt/reply fingerprints per session id so short follow-ups ("要做") in thinking state still match visible history. */
+  fallbackContentById?: ReadonlyMap<string, SessionFallbackContent>
+}
+
 /**
  * Matches a parsed AX native chat-pane content snapshot against `liveSessions` scoped strictly
  * to the currently focused workspace. Returns the exact `session.id` only on a high-confidence,
@@ -258,11 +268,13 @@ export function matchActiveSessionByTab(
   sessions: readonly LiveSession[],
   focusedWorkspaceId: string | null | undefined,
   focusedWorkspace: string | null | undefined,
-  probe: ActiveChatTabProbeResult
+  probe: ActiveChatTabProbeResult,
+  options?: MatchActiveSessionOptions
 ): string | null {
   if (probe.kind !== 'chat_content') return null
   if (sessions.length === 0) return null
 
+  const fallbackById = options?.fallbackContentById
   const hasWsFocus = Boolean(focusedWorkspaceId || focusedWorkspace)
   const scoped = hasWsFocus
     ? sessions.filter((s) => sessionMatchesFocusedWorkspace(s, focusedWorkspaceId, focusedWorkspace))
@@ -285,6 +297,7 @@ export function matchActiveSessionByTab(
     for (const s of candidates) {
       let score = 0
       const tok = getSessionSearchTokens(s)
+      const fallback = fallbackById?.get(s.id)
 
       // 1. Prompt / Handoff subject match against message outline & transcript.
       if (tok.handoffSubject && tok.handoffSubject.length >= 6 && normTranscript.includes(tok.handoffSubject)) {
@@ -317,12 +330,48 @@ export function matchActiveSessionByTab(
         } else if (prefix28.length >= 10 && normTranscript.includes(prefix28)) {
           score += 110
         }
+      } else {
+        // Short follow-up prompt (e.g. "要做", "A", "继续") in working/thinking state:
+        // combine exact short tail match (+50 tie-breaker, insufficient alone) with prior-turn prompt history.
+        if (s.rawState === 'working' && tok.strippedPrompt.length >= 1 && lastPrompt && lastPrompt === tok.strippedPrompt) {
+          score += 50
+        }
+        const fbPromptRaw = (fallback?.prompt || '').trim()
+        if (fbPromptRaw) {
+          const fbPrompt = normalizeReadableText(fbPromptRaw.replace(HANDOFF_HEADER_RE, ' '))
+          const fbChars = Array.from(fbPrompt)
+          if (fbChars.length >= 6) {
+            const fbPrefix28 = fbChars.slice(0, 28).join('')
+            if (
+              normPrompts.some(
+                (p) =>
+                  p === fbPrompt ||
+                  p.startsWith(fbPrefix28) ||
+                  (p.length >= 10 &&
+                    (fbPrompt.startsWith(p.slice(0, 24)) ||
+                      fbPrompt.includes(p.slice(0, 24)) ||
+                      p.includes(fbPrefix28)))
+              )
+            ) {
+              score += 150
+            } else if (fbPrefix28.length >= 10 && normTranscript.includes(fbPrefix28)) {
+              score += 110
+            }
+          }
+        }
       }
 
-      // 2. Last assistant reply fingerprints against rendered transcript text.
-      if (tok.replyFingerprints.length > 0 && normTranscript.length >= 16) {
+      // 2. Last assistant reply fingerprints against rendered transcript text
+      // (falls back to prior-turn reply preview while a new thinking turn has no reply yet).
+      const effectiveReplyFingerprints =
+        tok.replyFingerprints.length > 0
+          ? tok.replyFingerprints
+          : fallback?.reply?.trim()
+            ? buildTextFingerprints(fallback.reply)
+            : []
+      if (effectiveReplyFingerprints.length > 0 && normTranscript.length >= 16) {
         let replyHits = 0
-        for (const fp of tok.replyFingerprints) {
+        for (const fp of effectiveReplyFingerprints) {
           if (normTranscript.includes(fp)) replyHits += 1
         }
         if (replyHits >= 2) {

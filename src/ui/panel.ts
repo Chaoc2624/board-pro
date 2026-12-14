@@ -1864,9 +1864,14 @@ function renderNeedsYouCard(card: ReviewCard, currentId: string | null): string 
         <div class="card-tags">
           <span class="badge badge-danger"><i class="dot"></i>${esc(t('card.badge.needsYou'))}</span>
           ${card.itemNumber ? `<span class="badge badge-neutral">#${card.itemNumber}</span>` : ''}
-          ${isCurrent ? `<span class="badge badge-success"><i class="dot"></i>${esc(t('card.badge.current'))}</span>` : ''}
           ${isNew ? `<span class="badge badge-warning">${esc(t('card.badge.new'))}</span>` : ''}
-          ${isCardCurrentConversation(card, board, optimisticFocus) ? '' : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })}
+          ${
+            isCurrent
+              ? `<span class="badge badge-success card-current-badge"><i class="dot"></i><span>${esc(t('card.badge.current'))}</span></span>`
+              : isCardCurrentConversation(card, board, optimisticFocus)
+                ? ''
+                : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })
+          }
         </div>
       </div>
       <div class="card-title wrap" aria-label="${esc(card.title)}">${esc(card.title)}</div>
@@ -2246,9 +2251,14 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
         <div class="card-tags">
           ${isTurnSnap ? `<span class="badge badge-neutral">${esc(t('card.badge.pastTurn'))}</span>` : ''}
           ${card.needsDecision ? `<span class="badge badge-danger"><i class="dot"></i>${esc(t('card.badge.needsDecision'))}</span>` : renderInterruptionBadge(card)}
-          ${isCurrent ? `<span class="badge badge-success"><i class="dot"></i>${esc(t('card.badge.current'))}</span>` : ''}
           ${isNew ? `<span class="badge badge-warning">${esc(t('card.badge.new'))}</span>` : ''}
-          ${isCardCurrentConversation(card, board, optimisticFocus) ? '' : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })}
+          ${
+            isCurrent
+              ? `<span class="badge badge-success card-current-badge"><i class="dot"></i><span>${esc(t('card.badge.current'))}</span></span>`
+              : isCardCurrentConversation(card, board, optimisticFocus)
+                ? ''
+                : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })
+          }
         </div>
       </div>
       ${renderCardTitleEl(card)}
@@ -2330,15 +2340,18 @@ function renderWorkingCard(
   const showMetaDuration = !isActuallyRunning && sinceMs > 0
 
   let navBtnHtml = ''
-  let navInlineBtnHtml = ''
+  let navInlineSpacerHtml = ''
+  let navInlineHitBtnHtml = ''
   if (workingChildCount > 0) {
     const chevron = renderChevronSvg(isExpanded)
     const label = esc(isExpanded ? t('card.subtasksCollapseAria') : t('card.subtasksExpandAria'))
     const chipLabel = esc(t('card.subtasksChip'))
     const autoAttr = opts.autoExpandForFilter ? '1' : '0'
     const expCls = isExpanded ? ' is-expanded' : ''
-    navBtnHtml = `<button class="btn btn-xs btn-nav-chip${expCls}" type="button" data-action="toggle-working-children" data-id="${esc(card.id)}" data-auto-expand="${autoAttr}" aria-expanded="${isExpanded}" aria-label="${label}"><span>${chipLabel} (${workingChildCount})</span>${chevron}</button>`
-    navInlineBtnHtml = `<button class="btn btn-xs btn-nav-chip preview-inline-btn${expCls}" type="button" data-action="toggle-working-children" data-id="${esc(card.id)}" data-auto-expand="${autoAttr}" aria-expanded="${isExpanded}" aria-label="${label}"><span>${chipLabel} (${workingChildCount})</span>${chevron}</button>`
+    const chipInnerHtml = `<span>${chipLabel} (${workingChildCount})</span>${chevron}`
+    navBtnHtml = `<button class="btn-nav-chip-hit${expCls}" type="button" data-action="toggle-working-children" data-id="${esc(card.id)}" data-auto-expand="${autoAttr}" aria-expanded="${isExpanded}" aria-label="${label}"><span class="btn btn-xs btn-nav-chip${expCls}">${chipInnerHtml}</span></button>`
+    navInlineSpacerHtml = `<span class="preview-inline-spacer" aria-hidden="true">${chipInnerHtml}</span>`
+    navInlineHitBtnHtml = `<button class="btn-nav-chip-hit preview-inline-hit${expCls}" type="button" data-action="toggle-working-children" data-id="${esc(card.id)}" data-auto-expand="${autoAttr}" aria-expanded="${isExpanded}" aria-label="${label}"><span class="btn btn-xs btn-nav-chip preview-inline-btn${expCls}">${chipInnerHtml}</span></button>`
   }
 
   const taskPrefix = esc(t('card.taskPrefix'))
@@ -2348,18 +2361,19 @@ function renderWorkingCard(
       promptAndNavHtml = navBtnHtml
         ? `<div class="card-prompt-row"><div class="card-prompt">${taskPrefix}${esc(compactSnippet(promptText, 84))}</div>${navBtnHtml}</div>`
         : `<div class="card-prompt is-single-line">${taskPrefix}${esc(compactSnippet(promptText, 84))}</div>`
-    } else if (navInlineBtnHtml) {
+    } else if (navInlineHitBtnHtml) {
       promptAndNavHtml = `
         <div class="preview-box has-inline-action">
           <div class="preview-float-wrap">
-            <div class="preview-float-text">${navInlineBtnHtml}${taskPrefix}${esc(compactSnippet(promptText, 180))}</div>
+            <div class="preview-float-text">${navInlineSpacerHtml}${taskPrefix}${esc(compactSnippet(promptText, 180))}</div>
           </div>
+          ${navInlineHitBtnHtml}
         </div>`
     } else {
       promptAndNavHtml = `<div class="preview-box"><div class="preview-text clamp-3">${taskPrefix}${esc(compactSnippet(promptText, 180))}</div></div>`
     }
   } else if (navBtnHtml) {
-    promptAndNavHtml = `<div class="btn-row" style="justify-content: flex-end;">${navBtnHtml}</div>`
+    promptAndNavHtml = `<div class="btn-row nav-chip-bar">${navBtnHtml}</div>`
   }
 
   const flatEyebrowHtml = flatItem ? renderFlatSubtaskEyebrow(flatItem) : ''
@@ -2385,9 +2399,14 @@ function renderWorkingCard(
         </div>
         <div class="card-tags">
           ${showMetaDuration ? `<span class="card-time" data-live-since="${sinceMs}"></span>` : ''}
-          ${isCurrent ? `<span class="badge badge-success"><i class="dot"></i>${esc(t('card.badge.current'))}</span>` : ''}
           ${statusTag}
-          ${isCardCurrentConversation(card, board, optimisticFocus) ? '' : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })}
+          ${
+            isCurrent
+              ? `<span class="badge badge-success card-current-badge"><i class="dot"></i><span>${esc(t('card.badge.current'))}</span></span>`
+              : isCardCurrentConversation(card, board, optimisticFocus)
+                ? ''
+                : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })
+          }
         </div>
       </div>
       ${renderCardTitleEl(card)}
@@ -2507,8 +2526,13 @@ function renderArchivedCardItem(card: ReviewCard, currentId: string | null): str
         </div>
         <div class="card-tags">
           ${isTurnSnap ? `<span class="badge badge-neutral">${esc(t('card.badge.pastTurn'))}</span>` : ''}
-          ${isCurrent ? `<span class="badge badge-success"><i class="dot"></i>${esc(t('card.badge.current'))}</span>` : ''}
-          ${isCardCurrentConversation(card, board, optimisticFocus) ? '' : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })}
+          ${
+            isCurrent
+              ? `<span class="badge badge-success card-current-badge"><i class="dot"></i><span>${esc(t('card.badge.current'))}</span></span>`
+              : isCardCurrentConversation(card, board, optimisticFocus)
+                ? ''
+                : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })
+          }
         </div>
       </div>
       <div class="archived-title" data-full-title="${esc(cleanTitle)}" aria-label="${esc(cleanTitle)}">${esc(cleanTitle)}</div>
@@ -4035,6 +4059,7 @@ reviewListEl.addEventListener('click', (ev) => {
   if (!id) return
 
   if (action === 'toggle-steps') {
+    ev.stopPropagation()
     const defaultOpen = btn.dataset.defaultOpen === 'true'
     toggleTaskStepsOverride(id, defaultOpen, taskStepsOpenOverride)
     renderReviewView()
