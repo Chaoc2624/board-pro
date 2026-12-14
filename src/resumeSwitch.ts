@@ -9,7 +9,7 @@
 //            coordinator Bot (`orchestration send --from plugin:board-pro --to bot:<name> --type handoff`).
 // - Fast mode / Ultracode have NO CLI surface (`--effort ultracode` is refused, there is no --fast) — they are
 //   only ever mentioned as a hint; nothing here ever sends them.
-import { getLocale, t, type Locale } from './i18n'
+import { getLocale, t, type Locale } from './i18n/index'
 import type {
   InterruptionKind,
   LiveSession,

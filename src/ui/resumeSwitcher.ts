@@ -8,7 +8,7 @@ import type {
   ResumeSwitchPrefs,
   ReviewCard
 } from '../protocol'
-import { getLocale, t, type Locale } from '../i18n'
+import { getLocale, t, type Locale } from '../i18n/index'
 import { esc } from './shared'
 
 export const NATIVE_PICKER_HINT = t('resume.nativePickerHint', undefined, 'en')

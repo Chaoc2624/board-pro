@@ -1,7 +1,7 @@
 // Pure state machine, option normalization, validation, and refresh focus-preservation helpers
 // for structured Needs-you / interactive question answering with inline "其他" custom text support.
 import type { NeedsYouQuestion, NeedsYouQuestionOption, QuestionAnswerEntry } from '../protocol'
-import { getLocale, t, type Locale } from '../i18n'
+import { getLocale, t, type Locale } from '../i18n/index'
 
 export const OTHER_OPTION_LABEL = t('question.otherLabel', undefined, 'en')
 

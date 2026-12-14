@@ -20,7 +20,7 @@ import {
   weekdayLabel,
   type Locale,
   type MessageKey
-} from './i18n'
+} from './i18n/index'
 import { en } from './i18n/en'
 import { zh } from './i18n/zh'
 import { buildCommandRoomSnapshot } from './commandRoom'

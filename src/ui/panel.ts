@@ -116,7 +116,7 @@ import {
   t,
   toggleLocale,
   type Locale
-} from '../i18n'
+} from '../i18n/index'
 import {
   getOtherInputPlaceholder,
   getOtherOptionLabel,

@@ -1,7 +1,7 @@
 // Shared UI helpers for Board Pro HTML frames: XSS escaping, Odometer rolling numbers,
 // time/date formatting, lightweight Markdown rendering, and current-window focus resolution.
 import type { NeedsYouQuestion, ReviewBucket, ReviewCard, TaskStepItem, TodoPriority, TodoStatus } from '../protocol'
-import { getLocale, localizeSentinelText, monthShortLabel, t, weekdayLabel, type Locale } from '../i18n'
+import { getLocale, localizeSentinelText, monthShortLabel, t, weekdayLabel, type Locale } from '../i18n/index'
 
 export interface FocusContext {
   focusedSessionId?: string | null

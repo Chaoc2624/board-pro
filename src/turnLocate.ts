@@ -1,6 +1,6 @@
 // Pure helpers for locating a historical completed-turn snapshot inside Orca's native chat view
 // via Orca's built-in "Find in chat" (`chat.find`) bar, with safe fallback copy guidance.
-import { getLocale, t, type Locale } from './i18n'
+import { getLocale, t, type Locale } from './i18n/index'
 import type { TranscriptMessage } from './titler'
 
 export const TURN_SNIPPET_MIN_LEN = 15

@@ -1,6 +1,6 @@
 // Shared click/keyboard open interaction guards and review-tab card action renderers.
 import type { ReviewCard } from '../protocol'
-import { getLocale, t, type Locale } from '../i18n'
+import { getLocale, t, type Locale } from '../i18n/index'
 import { renderCardOpenButton } from './currentOpenGuard'
 import { esc } from './shared'
 

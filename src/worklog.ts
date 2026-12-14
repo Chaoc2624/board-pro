@@ -17,7 +17,7 @@ import type {
   WorklogSummaryStateNode
 } from './protocol'
 import { compactReply } from './state'
-import { getLocale, localizeSentinelText, t, type Locale } from './i18n'
+import { getLocale, localizeSentinelText, t, type Locale } from './i18n/index'
 import { JsonRecordMapSizer, STORAGE_SAFE_BUDGET_BYTES, truncateText } from './storageBudget'
 
 export interface PersistedWorklogStore {

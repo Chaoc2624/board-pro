@@ -35,7 +35,7 @@ import type {
   WorklogSnapshot,
   WorkspaceScopeSetting
 } from './protocol'
-import { LANGUAGE_STORAGE_KEY, getLocale, normalizeLocale, setLocale, t, type Locale } from './i18n'
+import { LANGUAGE_STORAGE_KEY, getLocale, normalizeLocale, setLocale, t, type Locale } from './i18n/index'
 import { buildCommandRoomSnapshot } from './commandRoom'
 import {
   RESUME_SWITCH_STORE_KEY,
@@ -448,6 +448,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     console.warn(`[storage-guard] ${key}: loaded ${rawBytes} bytes (> ${STORAGE_SAFE_BUDGET_BYTES}); rewriting fitted copy`)
     void enqueuePersist(async () => {
       await guardedStorageSet(key, value, fit)
+    }).catch((err) => {
+      orca.log(`healOversizedOnLoad(${key}) error: ${(err as Error)?.message ?? String(err)}`)
     })
   }
 
@@ -873,7 +875,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (now - lastTry < 45_000) return
     if (titleQueue.some((item) => item.bare === bare)) return
     titleQueue.push({ bare, attemptKey })
-    if (!titleWorkerRunning) void drainTitleQueue()
+    if (!titleWorkerRunning) {
+      void drainTitleQueue().catch((err) => {
+        orca.log(`drainTitleQueue error: ${(err as Error)?.message ?? String(err)}`)
+      })
+    }
   }
 
   async function drainTitleQueue(): Promise<void> {
@@ -1211,15 +1217,19 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (disposed) return
       pruneActiveArrivals(Date.now())
       if (latestSnapshot) {
-        void buildSnapshot(cachedStore).then(async (snap) => {
-          latestSnapshot = snap
-          await updateStatusBar(snap.counts)
-          const digest = snapshotSemanticDigest(snap)
-          if (digest !== lastPublishedDigest) {
-            lastPublishedDigest = digest
-            orca.panels.post('board.changed', snap)
-          }
-        })
+        void buildSnapshot(cachedStore)
+          .then(async (snap) => {
+            latestSnapshot = snap
+            await updateStatusBar(snap.counts)
+            const digest = snapshotSemanticDigest(snap)
+            if (digest !== lastPublishedDigest) {
+              lastPublishedDigest = digest
+              orca.panels.post('board.changed', snap)
+            }
+          })
+          .catch((err) => {
+            orca.log(`arrival expiry snapshot refresh error: ${(err as Error)?.message ?? String(err)}`)
+          })
       }
       scheduleArrivalExpiry()
     }, delay)
@@ -1936,20 +1946,24 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     if (reconciled.newlyInReview.length > 0 && !isTestAdapter) {
-      void ensureWorklogLoaded().then(async () => {
-        let wl = cachedWorklog
-        let wlChanged = false
-        for (const s of reconciled.newlyInReview) {
-          if (!s.lastAssistantMessage?.trim()) continue
-          const res = recordSessionToWorklog(wl, s, 'live', now)
-          wl = res.store
-          if (res.changed) wlChanged = true
-        }
-        if (wlChanged) {
-          await persistWorklog(wl)
-          orca.panels.post('worklog.changed', buildWorklogSnapshot(wl, Date.now(), 14))
-        }
-      })
+      void ensureWorklogLoaded()
+        .then(async () => {
+          let wl = cachedWorklog
+          let wlChanged = false
+          for (const s of reconciled.newlyInReview) {
+            if (!s.lastAssistantMessage?.trim()) continue
+            const res = recordSessionToWorklog(wl, s, 'live', now)
+            wl = res.store
+            if (res.changed) wlChanged = true
+          }
+          if (wlChanged) {
+            await persistWorklog(wl)
+            orca.panels.post('worklog.changed', buildWorklogSnapshot(wl, Date.now(), 14))
+          }
+        })
+        .catch((err) => {
+          orca.log(`background worklog record error: ${(err as Error)?.message ?? String(err)}`)
+        })
     }
 
     const nextBuild = buildCards(cachedStore, liveSessions, fullSettings.hiddenWorkspaces, activeNeedsYou)
@@ -1996,16 +2010,22 @@ export default function activate(orca: OrcaWorkerApi): void {
       return
     }
     refreshInFlight = true
-    void refreshInternal({ ...opts, push: true }).finally(() => {
-      refreshInFlight = false
-      if (refreshPendingOpts && !disposed) {
-        const next = refreshPendingOpts
-        refreshPendingOpts = null
-        enqueueCoalescedRefresh(next)
-      } else {
-        scheduleNextPoll()
-      }
-    })
+    void refreshInternal({ ...opts, push: true })
+      .catch((err) => {
+        const msg = (err as Error)?.message ?? String(err)
+        lastError = msg
+        orca.log(`refresh error: ${msg}`)
+      })
+      .finally(() => {
+        refreshInFlight = false
+        if (refreshPendingOpts && !disposed) {
+          const next = refreshPendingOpts
+          refreshPendingOpts = null
+          enqueueCoalescedRefresh(next)
+        } else {
+          scheduleNextPoll()
+        }
+      })
   }
 
   function scheduleDebouncedRefresh(opts?: ListSessionsOptions): void {
@@ -3257,14 +3277,18 @@ export default function activate(orca: OrcaWorkerApi): void {
       'event'
     )
     if (refreshedAt > 0 && latestSnapshot) {
-      void buildSnapshot(cachedStore).then((snap) => {
-        latestSnapshot = snap
-        const digest = snapshotSemanticDigest(snap)
-        if (digest !== lastPublishedDigest) {
-          lastPublishedDigest = digest
-          orca.panels.post('board.changed', snap)
-        }
-      })
+      void buildSnapshot(cachedStore)
+        .then((snap) => {
+          latestSnapshot = snap
+          const digest = snapshotSemanticDigest(snap)
+          if (digest !== lastPublishedDigest) {
+            lastPublishedDigest = digest
+            orca.panels.post('board.changed', snap)
+          }
+        })
+        .catch((err) => {
+          orca.log(`workspace.changed snapshot error: ${(err as Error)?.message ?? String(err)}`)
+        })
     }
     scheduleDebouncedRefresh({ track: 'fast' })
   })
@@ -3298,7 +3322,9 @@ export default function activate(orca: OrcaWorkerApi): void {
             .catch(() => undefined)
         }
       }
-    })()
+    })().catch((err) => {
+      orca.log(`settings.onDidChange error: ${(err as Error)?.message ?? String(err)}`)
+    })
   })
 
   if (!isTestAdapter || startupBootEnabledInTests) {
@@ -3311,7 +3337,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (disposed) return
       enqueueCoalescedRefresh({ track: 'slow', forceOrchestration: true })
       void syncHistoryIntoWorklog(false).catch(() => undefined)
-    })()
+    })().catch((err) => {
+      orca.log(`startup boot error: ${(err as Error)?.message ?? String(err)}`)
+    })
   }
 
   activeStop = () => {

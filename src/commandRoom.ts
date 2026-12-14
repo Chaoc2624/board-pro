@@ -9,7 +9,7 @@ import type {
   LiveSession,
   NeedsYouItem
 } from './protocol'
-import { getLocale, t, type Locale } from './i18n'
+import { getLocale, t, type Locale } from './i18n/index'
 import { compactReply } from './state'
 import { stripLegacyStampPrefix } from './titler'
 

@@ -43,7 +43,7 @@ orca plugin install Chaoc2624/board-pro
 
 Or search for **Board Pro** in **Orca → Settings → Plugins**.
 
-Default shortcut: `Cmd+Alt+R` (macOS) / `Ctrl+Alt+R` (Windows/Linux) to toggle the right sidebar.
+Toggle the right sidebar anytime by clicking **Board Pro** in the status bar or running **Board Pro: Toggle Right Sidebar** from the Command Palette (no default keybinding is registered, avoiding shortcut conflicts with other plugins).
 
 ### Permissions, Local Data & External Tool Disclosure
 
@@ -122,7 +122,7 @@ orca plugin install Chaoc2624/board-pro
 
 或在 Orca 客户端内打开 **设置 → 插件（Settings → Plugins）** 搜索 **Board Pro** 安装。
 
-默认快捷键：`Cmd+Alt+R`（macOS）/ `Ctrl+Alt+R`（Windows/Linux）快速展开或收起右侧栏。
+点击底部状态栏的 **Board Pro** 图标，或在命令面板中执行 **Board Pro: Toggle Right Sidebar** 即可展开或收起右侧栏（默认不注册全局快捷键，避免与其他插件冲突）。
 
 ### 权限、本地数据与外部调用说明
 

@@ -1,5 +1,5 @@
 // Pure To-do & Agent dispatch state management for Board Pro.
-import { getLocale, t, type Locale } from './i18n'
+import { getLocale, t, type Locale } from './i18n/index'
 import type { TodoItem, TodoPriority, TodoStatus } from './protocol'
 
 export interface PersistedTodoStore {

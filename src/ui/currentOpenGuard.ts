@@ -4,7 +4,7 @@
 // 1. Current-card resolution requires an exact session match (never workspace-only guessing).
 // 2. Explicit clicks/jumps on a card are NEVER blocked solely because it carries the `当前` badge.
 import type { BoardSnapshot, ReviewCard } from '../protocol'
-import { getLocale, t, type Locale } from '../i18n'
+import { getLocale, t, type Locale } from '../i18n/index'
 import { cardMatchesWorkspace, esc, normalizeId, resolveCurrentCardId } from './shared'
 
 type CurrentBoardSlice = Pick<

@@ -14,7 +14,7 @@ import type {
   TaskStepItem,
   TaskStepStatus
 } from './protocol'
-import { interruptionLabel, t } from './i18n'
+import { interruptionLabel, t } from './i18n/index'
 import type { BotCatalogRow } from './commandRoom'
 import {
   parseModelCatalog,
