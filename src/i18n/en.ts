@@ -243,6 +243,7 @@ export const en = {
   // Panel toasts & actions
   'toast.openHubFailed': 'Failed to open Hub',
   'toast.openChatFailed': 'Failed to switch chat',
+  'toast.chatTabNotFound': 'Chat tab not found — it may be closed or hidden in background',
   'toast.copyKeyword': 'Copy keyword',
   'toast.copiedKeyword': 'Copied search keyword',
   'toast.copyKeywordFailed': 'Copy failed — please copy manually',

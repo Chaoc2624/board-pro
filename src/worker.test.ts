@@ -3101,3 +3101,193 @@ test('Bot card.open resists null workspace.changed & routine null polls, and AX 
 
   await worker.deactivate()
 })
+
+test('startup purges persisted legacy Tidy-up zombie records from storage on first refresh without harming valid sessions', async () => {
+  const now = 1_797_280_000_000
+  const longTidyTitle =
+    'Tidy-up: tidy your memory using your chats since your last tidy-up. You have no tools in this run: everything you need is below, and Orca writes your files from your reply. - Keep MEMORY.md a short in'
+  const legacyRecords: Record<string, unknown> = {
+    'valid-session-1': {
+      id: 'valid-session-1',
+      bucket: 'review',
+      lastRawState: 'done',
+      lastUpdatedAt: now - 30_000,
+      lastReplyHash: 'hash-valid-1',
+      workingSinceAt: null,
+      reviewSinceAt: now - 30_000,
+      completedAt: null,
+      archivedAt: null,
+      ackCursor: null,
+      snooze: null,
+      completedTurnAt: null,
+      completedReplyHash: null,
+      pendingReplyAt: null,
+      pendingBaseUpdatedAt: null,
+      pendingBaseReplyHash: null,
+      title: '正常待审任务',
+      lastSeenAt: now - 30_000
+    }
+  }
+  for (let i = 1; i <= 7; i += 1) {
+    legacyRecords[`tidy-zombie-${i}`] = {
+      id: `tidy-zombie-${i}`,
+      bucket: 'working',
+      lastRawState: 'working',
+      lastUpdatedAt: now - i * 3600_000,
+      lastReplyHash: '',
+      workingSinceAt: now - i * 3600_000,
+      reviewSinceAt: null,
+      completedAt: null,
+      archivedAt: null,
+      ackCursor: null,
+      snooze: null,
+      completedTurnAt: null,
+      completedReplyHash: null,
+      pendingReplyAt: null,
+      pendingBaseUpdatedAt: null,
+      pendingBaseReplyHash: null,
+      title: longTidyTitle,
+      lastSeenAt: now - i * 3600_000
+    }
+  }
+
+  const cli = makeMockCli({
+    list: [
+      {
+        id: 'valid-session-1',
+        kind: 'chat',
+        agent: 'codex',
+        rawState: 'done',
+        worktreeId: 'wt-valid',
+        workspace: 'valid-ws',
+        repo: 'demo-repo',
+        paneKey: 'pane:valid-1',
+        title: '正常待审任务',
+        lastAssistantMessage: '已完成验证。',
+        updatedAt: now - 30_000
+      }
+    ]
+  })
+  workerModule.__setCliAdapterForTests(cli)
+
+  const host = mockHost({
+    storage: {
+      'triage-store-v2': {
+        version: 2,
+        bootstrapped: true,
+        records: legacyRecords
+      } as never
+    }
+  })
+
+  const worker = await mountWorker(workerModule, { host })
+  const snap = await worker.request('board.get', { refresh: true })
+  assert.equal(snap.counts.working, 0)
+  assert.equal(snap.counts.review, 1)
+
+  const persisted = host.data().storage['triage-store-v2'] as {
+    records?: Record<string, { title?: string }>
+  }
+  assert.deepEqual(Object.keys(persisted.records ?? {}), ['valid-session-1'])
+  await worker.deactivate()
+})
+
+test('card.open returns honest bilingual openWarning on multi-chat Bot or hidden tabNotFound without affecting single-chat repo workspaces', async () => {
+  const now = Date.now()
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'bot-hidden-chat',
+        kind: 'chat',
+        agent: 'antigravity',
+        rawState: 'done',
+        worktreeId: 'folder:bot-nova',
+        workspace: 'Nova',
+        repo: 'Bots',
+        paneKey: '',
+        isBotChat: true,
+        botName: 'Nova',
+        title: '后台多聊话题',
+        lastAssistantMessage: '处理完成。',
+        updatedAt: now - 10_000
+      },
+      {
+        id: 'single-repo-chat',
+        kind: 'chat',
+        agent: 'codex',
+        rawState: 'done',
+        worktreeId: 'wt-single-repo',
+        workspace: 'single-repo',
+        repo: 'demo-repo',
+        paneKey: 'pane:single-repo',
+        title: '普通单会话仓库',
+        lastAssistantMessage: '代码已提交。',
+        updatedAt: now - 5_000
+      }
+    ]
+  }
+
+  // 1. Chinese locale check
+  const cliZh = makeMockCli(sessionsRef)
+  cliZh.focusBotChat = async () => ({ ok: false, error: 'tab closed' })
+  cliZh.focusNativeChatTab = async () => ({ ok: false, error: '未在当前窗口找到对应对话标签' })
+  workerModule.__setCliAdapterForTests(cliZh)
+
+  const hostZh = mockHost({
+    settings: { language: 'zh', seedExistingDoneOnFirstRun: false },
+    results: {
+      'workspace.list': {
+        workspaces: [
+          { id: 'folder:bot-nova', kind: 'folder', name: 'Nova', project: 'Bots', path: '/tmp/nova', branch: null, hostId: 'local' },
+          { id: 'wt-single-repo', kind: 'worktree', name: 'single-repo', project: 'demo-repo', path: '/tmp/repo', branch: 'main', hostId: 'local' }
+        ],
+        truncated: false
+      },
+      'workspace.open': { opened: true }
+    }
+  })
+
+  const workerZh = await mountWorker(workerModule, { host: hostZh })
+  await workerZh.request('board.get', { refresh: true })
+
+  const botOpenZh = await workerZh.request('card.open', { id: 'bot-hidden-chat' })
+  assert.equal(botOpenZh.ok, true)
+  assert.equal(botOpenZh.message, undefined)
+  assert.equal(workerZh.host.callsOf('workspace.open').length, 1)
+  assert.equal(botOpenZh.openWarning, '未找到对应聊天标签，可能已在后台关闭或隐藏')
+  assert.equal(/\b(?:toast|cli|worker)\.[a-zA-Z0-9_.]+\b/.test(botOpenZh.openWarning || ''), false)
+
+  // Ordinary single-chat code repo workspace stays silent on success even if focusNativeChatTab returns tabNotFound.
+  const repoOpenZh = await workerZh.request('card.open', { id: 'single-repo-chat' })
+  assert.equal(repoOpenZh.ok, true)
+  assert.equal(repoOpenZh.message, undefined)
+  assert.equal(repoOpenZh.openWarning, undefined)
+  await workerZh.deactivate()
+
+  // 2. English locale check
+  const cliEn = makeMockCli(sessionsRef)
+  cliEn.focusBotChat = async () => ({ ok: false, error: 'tab closed' })
+  cliEn.focusNativeChatTab = async () => ({ ok: false, error: 'Matching chat tab not found in current window' })
+  workerModule.__setCliAdapterForTests(cliEn)
+
+  const hostEn = mockHost({
+    settings: { language: 'en', seedExistingDoneOnFirstRun: false },
+    results: {
+      'workspace.list': {
+        workspaces: [
+          { id: 'folder:bot-nova', kind: 'folder', name: 'Nova', project: 'Bots', path: '/tmp/nova', branch: null, hostId: 'local' }
+        ],
+        truncated: false
+      },
+      'workspace.open': { opened: true }
+    }
+  })
+
+  const workerEn = await mountWorker(workerModule, { host: hostEn })
+  await workerEn.request('board.get', { refresh: true })
+  const botOpenEn = await workerEn.request('card.open', { id: 'bot-hidden-chat' })
+  assert.equal(botOpenEn.ok, true)
+  assert.equal(botOpenEn.openWarning, 'Chat tab not found — it may be closed or hidden in background')
+  assert.equal(/\b(?:toast|cli|worker)\.[a-zA-Z0-9_.]+\b/.test(botOpenEn.openWarning || ''), false)
+  await workerEn.deactivate()
+})

@@ -3177,7 +3177,13 @@ function syncOptimisticFocusFromSnapshot(next: BoardSnapshot): void {
 
 async function openCardFromPanel(
   openId: string,
-  requestFn: () => Promise<{ ok: boolean; message?: string; snapshot?: BoardSnapshot; locateFallback?: TurnLocateFallback }>
+  requestFn: () => Promise<{
+    ok: boolean
+    message?: string
+    openWarning?: string
+    snapshot?: BoardSnapshot
+    locateFallback?: TurnLocateFallback
+  }>
 ): Promise<void> {
   const seq = ++openCardRequestSeq
   setOptimisticFocus(openId)
@@ -3217,6 +3223,11 @@ async function openCardFromPanel(
             }
           : {})
       })
+    } else {
+      const toast = resolveCardOpenToast(res)
+      if (toast) {
+        pushToast(toast.text, { tone: toast.tone, replaceId: toast.replaceId, ttlMs: 4200 })
+      }
     }
     renderReviewView()
   } catch (err) {

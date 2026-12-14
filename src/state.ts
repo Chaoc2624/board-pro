@@ -430,6 +430,94 @@ export function normalizeRecord(raw: unknown): StoredSessionRecord | null {
   }
 }
 
+const TIDY_UP_TITLE_RE = /^tidy[\s-]?up(?:\s*$|\s*[:：])/i
+const TIDY_UP_PROMPT_RE = /^tidy[\s-]?up\s*[:：]/i
+
+export interface TidyUpBotChatInput {
+  title?: string | null
+  activityTitle?: string | null
+  prompt?: string | null
+  lastAsked?: string | null
+}
+
+/** True when a Bot chat is an internal memory Tidy-up run rather than a real conversation. */
+export function isTidyUpBotChat(
+  titleOrInput?: string | null | TidyUpBotChatInput,
+  lastAsked?: string | null,
+  activityTitle?: string | null
+): boolean {
+  let title: string | null | undefined
+  let actTitle: string | null | undefined
+  let prompt: string | null | undefined
+  if (titleOrInput && typeof titleOrInput === 'object') {
+    title = titleOrInput.title
+    actTitle = titleOrInput.activityTitle
+    prompt = titleOrInput.prompt ?? titleOrInput.lastAsked
+  } else {
+    title = titleOrInput
+    prompt = lastAsked
+    actTitle = activityTitle
+  }
+  const t = (title || '').trim()
+  if (t && TIDY_UP_TITLE_RE.test(t)) return true
+  const at = (actTitle || '').trim()
+  if (at && TIDY_UP_TITLE_RE.test(at)) return true
+  const p = (prompt || '').trim()
+  if (p && TIDY_UP_PROMPT_RE.test(p)) return true
+  return false
+}
+
+function isTidyUpStoredRecord(rec: StoredSessionRecord): boolean {
+  return isTidyUpBotChat({
+    title: rec.title,
+    prompt: rec.activeTurn?.promptPreview
+  })
+}
+
+function isTidyUpTurnSnapshot(snap: CompletedTurnSnapshot): boolean {
+  return isTidyUpBotChat({
+    title: snap.title,
+    prompt: snap.promptPreview
+  })
+}
+
+export function hasRawTidyUpRecords(raw: unknown): boolean {
+  if (!raw || typeof raw !== 'object') return false
+  const v = raw as {
+    records?: Record<string, unknown>
+    turnSnapshots?: Record<string, unknown>
+  }
+  if (v.records && typeof v.records === 'object') {
+    for (const rec of Object.values(v.records)) {
+      if (!rec || typeof rec !== 'object') continue
+      const r = rec as { title?: unknown; activeTurn?: { promptPreview?: unknown } | null }
+      if (
+        isTidyUpBotChat({
+          title: typeof r.title === 'string' ? r.title : undefined,
+          prompt: typeof r.activeTurn?.promptPreview === 'string' ? r.activeTurn.promptPreview : undefined
+        })
+      ) {
+        return true
+      }
+    }
+  }
+  if (v.turnSnapshots && typeof v.turnSnapshots === 'object') {
+    for (const snap of Object.values(v.turnSnapshots)) {
+      if (!snap || typeof snap !== 'object') continue
+      const s = snap as { title?: unknown; promptPreview?: unknown }
+      if (
+        isTidyUpBotChat({
+          title: typeof s.title === 'string' ? s.title : undefined,
+          prompt: typeof s.promptPreview === 'string' ? s.promptPreview : undefined
+        })
+      ) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
 export function normalizeStore(raw: unknown): PersistedReviewStore {
   if (!raw || typeof raw !== 'object') return emptyStore()
   const v = raw as {
@@ -446,13 +534,13 @@ export function normalizeStore(raw: unknown): PersistedReviewStore {
   const records: Record<string, StoredSessionRecord> = {}
   for (const [id, rec] of Object.entries(v.records)) {
     const norm = normalizeRecord(rec)
-    if (norm) records[id] = norm
+    if (norm && !isTidyUpStoredRecord(norm)) records[id] = norm
   }
   const turnSnapshots: Record<string, CompletedTurnSnapshot> = {}
   if (v.turnSnapshots && typeof v.turnSnapshots === 'object') {
     for (const [id, rawSnap] of Object.entries(v.turnSnapshots)) {
       const norm = normalizeTurnSnapshot(rawSnap)
-      if (norm) turnSnapshots[norm.id || id] = norm
+      if (norm && !isTidyUpTurnSnapshot(norm)) turnSnapshots[norm.id || id] = norm
     }
   }
   return {
@@ -1415,15 +1503,17 @@ export function reconcileSessions(
   sessions: readonly LiveSession[],
   options: ReconcileOptions
 ): ReconcileResult {
+  const purgedRawTidyUp = hasRawTidyUpRecords(prevInput)
   const prev = normalizeStore(prevInput)
   const nextRecords: Record<string, StoredSessionRecord> = {}
   const nextTurnSnapshots: Record<string, CompletedTurnSnapshot> = { ...(prev.turnSnapshots ?? {}) }
   const liveIds = new Set<string>()
   const newlyInReview: LiveSession[] = []
   const isFirstRun = !prev.bootstrapped
-  let dirty = false
+  let dirty = purgedRawTidyUp
 
   for (const s of sessions) {
+    if (isTidyUpBotChat(s)) continue
     liveIds.add(s.id)
     const old = prev.records[s.id]
     const normHash = normalizeReplyHash(s.lastAssistantMessage)
@@ -2115,6 +2205,10 @@ export function reconcileSessions(
 
   for (const [id, rec] of Object.entries(prev.records)) {
     if (liveIds.has(id)) continue
+    if (isTidyUpStoredRecord(rec)) {
+      dirty = true
+      continue
+    }
     const age = options.now - rec.lastSeenAt
     if (age > PRUNE_AFTER_MS) {
       dirty = true

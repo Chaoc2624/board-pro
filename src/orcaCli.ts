@@ -40,6 +40,9 @@ import {
   parseActiveChatFromAxTree,
   type ActiveChatTabProbeResult
 } from './activeChatProbe'
+import { isTidyUpBotChat, type TidyUpBotChatInput } from './state'
+
+export { isTidyUpBotChat, type TidyUpBotChatInput }
 
 export interface FocusNativeChatOptions {
   initialDelayMs?: number
@@ -419,6 +422,8 @@ type RawAgentRow = {
   repo?: string
   paneKey?: string
   title?: string | null
+  activityTitle?: string | null
+  prompt?: string | null
   lastAssistantMessage?: string | null
   updatedAt?: number | null
 }
@@ -1202,7 +1207,7 @@ export function detectSessionInterruption(input: DetectSessionInterruptionInput)
  * real Bot topic titles, and authoritative Home Chat binding (NEVER falls back to list[0] on multi-chat Bots).
  */
 export function applyWorktreeHierarchy(
-  sessions: LiveSession[],
+  inputSessions: LiveSession[],
   worktrees: readonly RawPsWorktree[],
   inboxMessages: readonly RawInboxMessage[] = [],
   nowMs = Date.now(),
@@ -1244,6 +1249,36 @@ export function applyWorktreeHierarchy(
       }
     }
   }
+
+  const getBotMeta = (botName: string): BotChatsMeta | undefined => {
+    const exact = botMetaByName.get(botName)
+    if (exact) return exact
+    const lower = botName.trim().toLowerCase()
+    for (const [k, v] of botMetaByName.entries()) {
+      if (k.trim().toLowerCase() === lower) return v
+    }
+    return undefined
+  }
+
+  // Filter out internal memory Tidy-up Bot chats before building Bot/parent/child graphs
+  // so fast/slow live tracks stay 100% consistent with `mergeBackfilledBotChats` without
+  // touching legitimate background Bot topic chats or automations.
+  const sessions = inputSessions.filter((s) => {
+    const sid = bareSessionId(s.id)
+    const ps = (s.paneKey ? psByPane.get(s.paneKey) : undefined) ?? psBySessionId.get(sid)
+    const paneKey = s.paneKey || ps?.paneKey || ''
+    const botName =
+      (paneKey ? botChatByPane.get(paneKey) : undefined) ??
+      botChatBySessionId.get(sid) ??
+      (s.isBotChat && s.botName ? s.botName : undefined) ??
+      (s.repo === 'Bots' ? s.workspace : undefined)
+    const cachedBotTitle = botName ? getBotMeta(botName)?.titlesById.get(sid) : undefined
+    return !isTidyUpBotChat({
+      title: s.title,
+      activityTitle: ps?.activity?.title ?? s.activityTitle ?? cachedBotTitle,
+      prompt: ps?.prompt ?? s.prompt
+    })
+  })
 
   const livePaneKeys = new Set<string>()
   const sessionById = new Map<string, LiveSession>()
@@ -1287,16 +1322,6 @@ export function applyWorktreeHierarchy(
     if (exact) return exact
     const extractedId = extractSessionIdFromPaneKey(paneKey)
     return extractedId ? sessionById.get(extractedId) : undefined
-  }
-
-  const getBotMeta = (botName: string): BotChatsMeta | undefined => {
-    const exact = botMetaByName.get(botName)
-    if (exact) return exact
-    const lower = botName.trim().toLowerCase()
-    for (const [k, v] of botMetaByName.entries()) {
-      if (k.trim().toLowerCase() === lower) return v
-    }
-    return undefined
   }
 
   // Authoritative Bot Home Chat resolution:
@@ -2020,7 +2045,7 @@ export function applyWorktreeHierarchy(
       ...(openDispatchId ? { openDispatchId } : {}),
       ...(interruption ? { interruption } : {})
     }
-  })
+  }).filter((s) => !isTidyUpBotChat(s))
 }
 
 export function parsePendingQuestionPayload(rawPayload: unknown): NeedsYouQuestion[] {
@@ -2650,17 +2675,42 @@ async function readTaskStepsForSessions(
   })
 }
 
-const TIDY_UP_TITLE_RE = /^tidy-?up\b/i
-const TIDY_UP_PROMPT_RE = /^tidy-?up\s*:/i
 const SILENT_BOT_REPLY_RE = /^(?:NO_REPLY|HEARTBEAT_OK)$/i
 
-/** True when a Bot chat is an internal memory Tidy-up run rather than a real conversation. */
-export function isTidyUpBotChat(title?: string | null, lastAsked?: string | null): boolean {
-  const t = (title || '').trim()
-  if (t && TIDY_UP_TITLE_RE.test(t)) return true
-  const p = (lastAsked || '').trim()
-  if (p && TIDY_UP_PROMPT_RE.test(p)) return true
-  return false
+export function parseAgentListRows(result: unknown): { sessions: LiveSession[]; liveIds: Set<string> } {
+  const rows = ((result as { agents?: RawAgentRow[] } | null)?.agents ?? []) as RawAgentRow[]
+  const sessions: LiveSession[] = []
+  const liveIds = new Set<string>()
+  for (const row of rows) {
+    if (!row.orcaSessionId) continue
+    if (
+      isTidyUpBotChat({
+        title: row.title,
+        activityTitle: row.activityTitle,
+        prompt: row.prompt
+      })
+    ) {
+      continue
+    }
+    const updatedAt = typeof row.updatedAt === 'number' && Number.isFinite(row.updatedAt) ? row.updatedAt : 0
+    liveIds.add(bareSessionId(row.orcaSessionId))
+    sessions.push({
+      id: row.orcaSessionId,
+      kind: row.kind === 'terminal' ? 'terminal' : 'chat',
+      agent: row.agent || 'agent',
+      rawState: normalizeState(row.state),
+      worktreeId: row.worktreeId || '',
+      workspace: row.workspace || '未分组工作区',
+      repo: row.repo || '',
+      paneKey: row.paneKey || '',
+      title: (row.title || '').trim() || row.workspace || '未命名对话',
+      lastAssistantMessage: (row.lastAssistantMessage || '').trim(),
+      updatedAt,
+      activeChildCount: 0,
+      hasLiveParent: false
+    })
+  }
+  return { sessions, liveIds }
 }
 
 /**
@@ -2884,7 +2934,16 @@ export async function resolveBoardProPluginKey(options: ResolvePluginKeyOptions 
   return null
 }
 
-export function createOrcaCliAdapter(): OrcaCliAdapter {
+export interface CreateOrcaCliAdapterDeps {
+  runOrcaJson?: (
+    args: string[],
+    timeoutMs?: number,
+    cwd?: string
+  ) => Promise<{ ok: boolean; result?: unknown; error?: string }>
+}
+
+export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAdapter {
+  const runJson = deps?.runOrcaJson ?? runOrcaJson
   let cachedPluginKey: { key: string; at: number } | null = null
   const launchPromptCache = new Map<
     string,
@@ -3009,7 +3068,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
   }
 
   async function fetchBotChatsMeta(botName: string, nowMs: number): Promise<void> {
-    const res = await runOrcaJson(['bot', 'chats', '--bot', botName, '--json'], 8000)
+    const res = await runJson(['bot', 'chats', '--bot', botName, '--json'], 8000)
     if (!res.ok) return
     const chats = ((res.result as { chats?: RawBotChatRow[] } | null)?.chats ?? []) as RawBotChatRow[]
     let homeChatId: string | null = null
@@ -3025,33 +3084,6 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
       }
     }
     botMetaCache.set(botName, { homeChatId, titlesById, chats, fetchedAt: nowMs })
-  }
-
-  function parseAgentListRows(result: unknown): { sessions: LiveSession[]; liveIds: Set<string> } {
-    const rows = ((result as { agents?: RawAgentRow[] } | null)?.agents ?? []) as RawAgentRow[]
-    const sessions: LiveSession[] = []
-    const liveIds = new Set<string>()
-    for (const row of rows) {
-      if (!row.orcaSessionId) continue
-      const updatedAt = typeof row.updatedAt === 'number' && Number.isFinite(row.updatedAt) ? row.updatedAt : 0
-      liveIds.add(bareSessionId(row.orcaSessionId))
-      sessions.push({
-        id: row.orcaSessionId,
-        kind: row.kind === 'terminal' ? 'terminal' : 'chat',
-        agent: row.agent || 'agent',
-        rawState: normalizeState(row.state),
-        worktreeId: row.worktreeId || '',
-        workspace: row.workspace || '未分组工作区',
-        repo: row.repo || '',
-        paneKey: row.paneKey || '',
-        title: (row.title || '').trim() || row.workspace || '未命名对话',
-        lastAssistantMessage: (row.lastAssistantMessage || '').trim(),
-        updatedAt,
-        activeChildCount: 0,
-        hasLiveParent: false
-      })
-    }
-    return { sessions, liveIds }
   }
 
   function needsOrchestrationFetch(worktrees: readonly RawPsWorktree[], sessions: readonly LiveSession[]): boolean {
@@ -3264,7 +3296,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
 
       // Fast track: 1 single subprocess (`agent list --json`, ~43 KB) overlaid with cached slow hierarchy.
       if (track === 'fast' && hasSlowBaseline) {
-        const listRes = await runOrcaJson(['agent', 'list', '--json'])
+        const listRes = await runJson(['agent', 'list', '--json'])
         if (!listRes.ok) throw new Error(listRes.error || t('cli.listChatsFailed'))
         const { sessions, liveIds } = parseAgentListRows(listRes.result)
         for (const cachedId of launchPromptCache.keys()) {
@@ -3301,13 +3333,13 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
       // in ONE parallel wave whenever orchestration was active or forced, cutting slow-track p50 from ~475ms to ~255ms!
       const prefetchOrch = Boolean(options?.forceOrchestration) || !hasSlowBaseline || lastHadActiveOrchestration
       const [listRes, psRes, preInboxRes, preWorkersRes, preRunsRes] = await Promise.all([
-        runOrcaJson(['agent', 'list', '--json']),
-        runOrcaJson(['worktree', 'ps', '--limit', '200', '--json']),
-        prefetchOrch ? runOrcaJson(['orchestration', 'inbox', '--limit', '30', '--full', '--json']) : Promise.resolve(null),
+        runJson(['agent', 'list', '--json']),
+        runJson(['worktree', 'ps', '--limit', '200', '--json']),
+        prefetchOrch ? runJson(['orchestration', 'inbox', '--limit', '30', '--full', '--json']) : Promise.resolve(null),
         prefetchOrch
-          ? runOrcaJson(['orchestration', 'worker-list', '--limit', '30', '--full', '--json'])
+          ? runJson(['orchestration', 'worker-list', '--limit', '30', '--full', '--json'])
           : Promise.resolve(null),
-        prefetchOrch ? runOrcaJson(['orchestration', 'run-list', '--limit', '20', '--full', '--json']) : Promise.resolve(null)
+        prefetchOrch ? runJson(['orchestration', 'run-list', '--limit', '20', '--full', '--json']) : Promise.resolve(null)
       ])
       if (!listRes.ok) throw new Error(listRes.error || t('cli.listChatsFailed'))
       if (!psRes.ok) throw new Error(psRes.error || t('cli.listSubtasksFailed'))
@@ -3328,7 +3360,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
       if (prefetchOrch) {
         let inboxRes = preInboxRes!
         if (!inboxRes.ok && !(inboxRes.error || '').includes('Unknown command')) {
-          inboxRes = await runOrcaJson(['orchestration', 'inbox', '--limit', '15', '--full', '--json'])
+          inboxRes = await runJson(['orchestration', 'inbox', '--limit', '15', '--full', '--json'])
         }
         if (inboxRes.ok) {
           cachedInbox = ((inboxRes.result as { messages?: RawInboxMessage[] } | null)?.messages ??
@@ -3347,9 +3379,9 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
       } else if (shouldFetchOrch || botsToRefresh.length > 0) {
         const orchPromises = shouldFetchOrch
           ? [
-              runOrcaJson(['orchestration', 'inbox', '--limit', '30', '--full', '--json']),
-              runOrcaJson(['orchestration', 'worker-list', '--limit', '30', '--full', '--json']),
-              runOrcaJson(['orchestration', 'run-list', '--limit', '20', '--full', '--json'])
+              runJson(['orchestration', 'inbox', '--limit', '30', '--full', '--json']),
+              runJson(['orchestration', 'worker-list', '--limit', '30', '--full', '--json']),
+              runJson(['orchestration', 'run-list', '--limit', '20', '--full', '--json'])
             ]
           : []
         const botPromises = botsToRefresh.map((name) => fetchBotChatsMeta(name, nowMs))
@@ -3360,7 +3392,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
           const workersRes = orchResults[1]
           const runsRes = orchResults[2]
           if (!inboxRes.ok && !(inboxRes.error || '').includes('Unknown command')) {
-            inboxRes = await runOrcaJson(['orchestration', 'inbox', '--limit', '15', '--full', '--json'])
+            inboxRes = await runJson(['orchestration', 'inbox', '--limit', '15', '--full', '--json'])
           }
           if (inboxRes.ok) {
             cachedInbox = ((inboxRes.result as { messages?: RawInboxMessage[] } | null)?.messages ??

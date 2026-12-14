@@ -338,6 +338,16 @@ describe('ui/currentOpenGuard', () => {
     assert.equal(resolveCardOpenToast({ ok: true }), null)
     assert.equal(resolveCardOpenToast({ ok: true, message: '已切到工作区' }), null)
 
+    // Degraded open (`ok: true` with explicit `openWarning`) shows a single replaceable warning toast.
+    assert.deepEqual(
+      resolveCardOpenToast({ ok: true, openWarning: '未找到对应聊天标签，可能已在后台关闭或隐藏' }),
+      {
+        text: '未找到对应聊天标签，可能已在后台关闭或隐藏',
+        tone: 'warning',
+        replaceId: 'card-open-warning'
+      }
+    )
+
     // Repeated failures all collapse onto the same `replaceId` so at most 1 error toast is ever displayed.
     const err1 = resolveCardOpenToast({ ok: false, message: '无法打开工作区 A' })
     const err2 = resolveCardOpenToast({ ok: false, message: '无法打开工作区 B' })

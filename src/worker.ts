@@ -86,6 +86,7 @@ import {
   clearNonBlockingCards,
   emptyStore,
   fitReviewStoreForStorage,
+  hasRawTidyUpRecords,
   isWorkspaceHidden,
   markCardDone,
   markCardWorking,
@@ -468,6 +469,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   const replyDetailCache = new Map<string, { text: string; prompt?: string }>()
   let migrationRetryPending = false
   let startupMigrationInFlight: Promise<void> | null = null
+  let pendingCleanedStorePersist = false
 
   // Storage persistence queue ONLY for storage.set calls (NEVER wraps CLI subprocess calls!).
   let persistChain: Promise<unknown> = Promise.resolve()
@@ -505,6 +507,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function ensureStoreLoaded(): Promise<PersistedReviewStore> {
     if (storeLoaded) return cachedStore
     const raw = await orca.storage.get(STORE_KEY)
+    if (hasRawTidyUpRecords(raw)) {
+      pendingCleanedStorePersist = true
+    }
     cachedStore = normalizeStore(raw)
     storeLoaded = true
     healOversizedOnLoad(STORE_KEY, raw, cachedStore, fitReviewStoreForStorage)
@@ -2189,7 +2194,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     const hasActiveWorking = fetched.some((s) => s.rawState === 'working' || (s.activeChildCount ?? 0) > 0)
     const hasActiveNeedsYou = activeNeedsYou.length > 0
-    const stateDirty = didMigrate || reconciled.dirty
+    const stateDirty = didMigrate || reconciled.dirty || pendingCleanedStorePersist
     if (!stateDirty && !hasActiveWorking && !hasActiveNeedsYou && !needsYouChanged) {
       consecutiveIdlePolls += 1
     } else {
@@ -2310,6 +2315,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (stateDirty || cacheChanged) {
       lastPersistedCacheDigest = cacheDigest
       await persistStoreAndViewCache(stateDirty ? cachedStore : null, cacheChanged ? snapshot : null)
+      if (stateDirty) pendingCleanedStorePersist = false
     }
 
     await updateStatusBar(snapshot.counts)
@@ -2961,10 +2967,22 @@ export default function activate(orca: OrcaWorkerApi): void {
         orca.log(`workspace.open failed: ${(err as Error).message}`)
       }
 
+      const isTabNotFoundError = (errText: string): boolean => {
+        const clean = errText.trim()
+        if (!clean) return false
+        return (
+          clean === t('cli.tabNotFound', undefined, 'zh') ||
+          clean === t('cli.tabNotFound', undefined, 'en') ||
+          /tab\s*not\s*found|未.*找到.*标签/i.test(clean)
+        )
+      }
+
+      let chatTabNotFound = false
       if (session.kind === 'chat') {
         const candidateTitles = [session.activityTitle, session.title].filter(
           (t, i, arr): t is string => Boolean(t && t.trim()) && arr.indexOf(t) === i
         )
+        let lastTabFocusError = ''
         for (let i = 0; i < candidateTitles.length; i += 1) {
           if (reqSeq !== openFocusSeq) return { ok: true }
           const candidate = candidateTitles[i]
@@ -2976,9 +2994,22 @@ export default function activate(orca: OrcaWorkerApi): void {
           if (tabFocus.ok) {
             return buildTurnLocateOutcome(session, true)
           }
-          orca.log(`focusNativeChatTab fallback (${candidate}): ${tabFocus.error || 'not found'}`)
+          lastTabFocusError = (tabFocus.error || '').trim()
+          orca.log(`focusNativeChatTab fallback (${candidate}): ${lastTabFocusError || 'not found'}`)
+        }
+        if (candidateTitles.length === 0 || isTabNotFoundError(lastTabFocusError)) {
+          chatTabNotFound = true
         }
       }
+
+        const sameWorkspaceChatCount = liveSessions.filter(
+          (s) =>
+            s.kind === 'chat' &&
+            ((Boolean(session.worktreeId) && s.worktreeId === session.worktreeId) ||
+              (!session.worktreeId && s.workspace === session.workspace && s.repo === session.repo))
+        ).length
+        const needsExactChatTabFocus =
+          isRealBotChat || !session.paneKey || Boolean(session.isBackfilledBotChat) || sameWorkspaceChatCount > 1
 
       if (openedWorkspace) {
         if (reqSeq !== openFocusSeq) return { ok: true }
@@ -2986,6 +3017,13 @@ export default function activate(orca: OrcaWorkerApi): void {
           return buildTurnLocateOutcome(session, false)
         }
         const snapshot = await markOpenedFocus(session, reqSeq)
+        if (session.kind === 'chat' && chatTabNotFound && needsExactChatTabFocus) {
+          return {
+            ok: true,
+            snapshot,
+            openWarning: t('toast.chatTabNotFound')
+          }
+        }
         return {
           ok: true,
           snapshot
@@ -3001,6 +3039,13 @@ export default function activate(orca: OrcaWorkerApi): void {
           return buildTurnLocateOutcome(session, false)
         }
         const snapshot = await markOpenedFocus(session, reqSeq)
+        if (session.kind === 'chat' && chatTabNotFound && needsExactChatTabFocus) {
+          return {
+            ok: true,
+            snapshot,
+            openWarning: t('toast.chatTabNotFound')
+          }
+        }
         return { ok: true, snapshot }
       }
       if (reqSeq === openFocusSeq) {

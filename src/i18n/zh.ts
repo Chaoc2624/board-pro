@@ -245,6 +245,7 @@ export const zh: Record<MessageKey, string> = {
   // Panel toasts & actions
   'toast.openHubFailed': '打开全屏大看板失败',
   'toast.openChatFailed': '切换会话失败',
+  'toast.chatTabNotFound': '未找到对应聊天标签，可能已在后台关闭或隐藏',
   'toast.copyKeyword': '复制关键词',
   'toast.copiedKeyword': '已复制定位关键词',
   'toast.copyKeywordFailed': '复制失败，请手动复制',

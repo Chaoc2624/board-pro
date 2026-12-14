@@ -294,6 +294,8 @@ export interface TurnLocateFallback {
 export interface ActionResult {
   ok: boolean
   message?: string
+  /** Concise non-fatal degraded warning shown when a workspace opened but target chat tab could not be located. */
+  openWarning?: string
   snapshot?: BoardSnapshot
   locateFallback?: TurnLocateFallback
 }

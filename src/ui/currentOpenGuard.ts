@@ -23,7 +23,7 @@ export type LocalFocusInput = string | OptimisticFocusState | null | undefined
 
 export interface CardOpenToastNotice {
   text: string
-  tone: 'danger'
+  tone: 'danger' | 'warning'
   replaceId: string
 }
 
@@ -109,17 +109,28 @@ export function reconcileOptimisticFocus(
 /**
  * Pure toast decision for `card.open` results:
  * - Successful switch: NEVER show a workspace-switch toast (highlight + Orca window switch are the feedback).
+ * - Degraded switch (`ok: true` with explicit `openWarning`, e.g. multi-chat Bot / hidden tab not found):
+ *   show a single short warning toast with a fixed `replaceId`.
  * - Failed switch: show a single short error toast with a fixed `replaceId` so failures never stack.
  */
 export function resolveCardOpenToast(
   res: {
     ok: boolean
     message?: string
+    openWarning?: string
     locateFallback?: unknown
   },
   locale: Locale = getLocale()
 ): CardOpenToastNotice | null {
-  if (res.ok) return null
+  if (res.ok) {
+    const warn = (res.openWarning || '').trim()
+    if (!warn) return null
+    return {
+      text: warn,
+      tone: 'warning',
+      replaceId: 'card-open-warning'
+    }
+  }
   return {
     text: (res.message || '').trim() || t('toast.openChatFailed', undefined, locale),
     tone: 'danger',

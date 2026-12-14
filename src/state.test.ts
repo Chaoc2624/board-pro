@@ -3937,4 +3937,115 @@ describe('review state machine', () => {
     )
     assert.equal(cache.get('dup-growth-1')?.entry, null)
   })
+
+  test('normalizeStore and reconcileSessions purge legacy offline Tidy-up zombie records while preserving normal sessions mentioning tidy-up', () => {
+    const now = 1_797_280_000_000
+    const longTidyTitle =
+      'Tidy-up: tidy your memory using your chats since your last tidy-up. You have no tools in this run: everything you need is below, and Orca writes your files from your reply. - Keep MEMORY.md a short in'
+    const rawStore = {
+      version: 2 as const,
+      bootstrapped: true,
+      records: {
+        'zombie-tidy-1': {
+          id: 'zombie-tidy-1',
+          bucket: 'working' as const,
+          lastRawState: 'working' as const,
+          lastUpdatedAt: now - 3600_000,
+          lastReplyHash: '',
+          workingSinceAt: now - 3600_000,
+          reviewSinceAt: null,
+          completedAt: null,
+          archivedAt: null,
+          ackCursor: null,
+          snooze: null,
+          completedTurnAt: null,
+          completedReplyHash: null,
+          pendingReplyAt: null,
+          pendingBaseUpdatedAt: null,
+          pendingBaseReplyHash: null,
+          title: longTidyTitle,
+          lastSeenAt: now - 3600_000
+        },
+        'zombie-tidy-2': {
+          id: 'zombie-tidy-2',
+          bucket: 'done' as const,
+          lastRawState: 'done' as const,
+          lastUpdatedAt: now - 7200_000,
+          lastReplyHash: 'h2',
+          workingSinceAt: null,
+          reviewSinceAt: null,
+          completedAt: now - 7200_000,
+          archivedAt: null,
+          ackCursor: null,
+          snooze: null,
+          completedTurnAt: null,
+          completedReplyHash: null,
+          pendingReplyAt: null,
+          pendingBaseUpdatedAt: null,
+          pendingBaseReplyHash: null,
+          title: 'Tidy-up',
+          lastSeenAt: now - 7200_000
+        },
+        'normal-mention-tidy': {
+          id: 'normal-mention-tidy',
+          bucket: 'working' as const,
+          lastRawState: 'working' as const,
+          lastUpdatedAt: now - 60_000,
+          lastReplyHash: '',
+          workingSinceAt: now - 60_000,
+          reviewSinceAt: null,
+          completedAt: null,
+          archivedAt: null,
+          ackCursor: null,
+          snooze: null,
+          completedTurnAt: null,
+          completedReplyHash: null,
+          pendingReplyAt: null,
+          pendingBaseUpdatedAt: null,
+          pendingBaseReplyHash: null,
+          title: '任务：落地 Tidy-up 实时过滤、历史脏记录清理与诚实降级提示并发布 Board Pro v0.8.14',
+          lastSeenAt: now - 60_000
+        }
+      },
+      turnSnapshots: {
+        'turn:zombie-tidy-1:p:1': {
+          id: 'turn:zombie-tidy-1:p:1',
+          sessionId: 'zombie-tidy-1',
+          turnFingerprint: 'p:1',
+          title: 'Tidy-up',
+          promptPreview: longTidyTitle,
+          replyPreview: 'Updated MEMORY.md',
+          replyHash: 'h-tidy',
+          completedAt: now - 3600_000,
+          workspace: 'Nova',
+          repo: 'Bots',
+          worktreeId: 'folder:nova',
+          agent: 'antigravity',
+          isBotChat: true,
+          botName: 'Nova'
+        }
+      }
+    }
+
+    const normalized = normalizeStore(rawStore)
+    assert.deepEqual(Object.keys(normalized.records), ['normal-mention-tidy'])
+    assert.equal(normalized.turnSnapshots, undefined)
+
+    // reconcileSessions marks dirty=true when purging raw Tidy-up zombie records even with zero live session changes.
+    const liveNormal = session({
+      id: 'normal-mention-tidy',
+      rawState: 'working',
+      title: '任务：落地 Tidy-up 实时过滤、历史脏记录清理与诚实降级提示并发布 Board Pro v0.8.14',
+      lastAssistantMessage: '',
+      updatedAt: now - 60_000
+    })
+    const rec1 = reconcileSessions(rawStore, [liveNormal], { now, seedExistingDoneOnFirstRun: true })
+    assert.equal(rec1.dirty, true)
+    assert.deepEqual(Object.keys(rec1.store.records), ['normal-mention-tidy'])
+    assert.equal(rec1.store.turnSnapshots, undefined)
+
+    // Subsequent poll on clean store preserves zero-idle-write invariant (dirty=false).
+    const rec2 = reconcileSessions(rec1.store, [liveNormal], { now: now + 5_000, seedExistingDoneOnFirstRun: true })
+    assert.equal(rec2.dirty, false)
+  })
 })
