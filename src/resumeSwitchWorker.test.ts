@@ -1,6 +1,7 @@
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { LiveSession, ResumeAgentOption } from './protocol'
 import type { OrcaCliAdapter } from './orcaCli'
+import type { AgentAccountInfo } from './quotaSwitch'
 import * as workerModule from './worker'
 
 afterEach(() => {
@@ -62,6 +63,9 @@ interface Calls {
   launches: string[][]
   handoffs: { bot: string; subject: string; body: string }[]
   modelQueries: { worktreeId: string; refresh?: boolean }[]
+  selects: { agent: string; accountId: string }[]
+  botSets: { bot: string; model: string }[]
+  replies: string[]
 }
 
 function makeCli(
@@ -71,9 +75,13 @@ function makeCli(
     sendBotHandoff?: OrcaCliAdapter['sendBotHandoff'] | null
     bots?: string[]
     workerRows?: Awaited<ReturnType<NonNullable<OrcaCliAdapter['listWorkerRows']>>>
+    accounts?: AgentAccountInfo[]
+    selectAccount?: OrcaCliAdapter['selectAgentAccount']
+    setBotModel?: OrcaCliAdapter['setBotModel']
+    catalog?: ResumeAgentOption[]
   } = {}
 ): OrcaCliAdapter & { calls: Calls } {
-  const calls: Calls = { launches: [], handoffs: [], modelQueries: [] }
+  const calls: Calls = { launches: [], handoffs: [], modelQueries: [], selects: [], botSets: [], replies: [] }
   const cli: OrcaCliAdapter & { calls: Calls } = {
     calls,
     async listSessions() {
@@ -94,7 +102,8 @@ function makeCli(
     async focusNativeChatTab() {
       return { ok: true, via: 'tab' }
     },
-    async sendReply() {
+    async sendReply(_session, text) {
+      calls.replies.push(text)
       return { ok: true }
     },
     async readLatestReply() {
@@ -105,7 +114,18 @@ function makeCli(
     },
     async listResumeAgents(worktreeId, o) {
       calls.modelQueries.push({ worktreeId, refresh: o?.refresh })
-      return { ok: true, agents: CATALOG.map((a) => ({ ...a })) }
+      return { ok: true, agents: (opts.catalog ?? CATALOG).map((a) => ({ ...a })) }
+    },
+    async setBotModel(bot, model) {
+      calls.botSets.push({ bot, model })
+      return opts.setBotModel ? opts.setBotModel(bot, model) : { ok: true }
+    },
+    async listAgentAccounts() {
+      return opts.accounts ?? []
+    },
+    async selectAgentAccount(agent, accountId) {
+      calls.selects.push({ agent, accountId })
+      return opts.selectAccount ? opts.selectAccount(agent, accountId) : { ok: true }
     },
     async launchAgentChat(args) {
       calls.launches.push(args)
@@ -356,5 +376,202 @@ test('Bot main chat: no switcher route — options and switch are refused with a
   assert.ok(res.message?.includes('native chat picker'))
   assert.equal(cli.calls.launches.length, 0)
   assert.equal(cli.calls.handoffs.length, 0)
+  await worker.deactivate()
+})
+
+// ───────────────────────────── 切换额度并继续 ─────────────────────────────
+
+test('quota switch: with no other account it falls back to the Agent that still has quota (one target → default key), launches it and hands the card over', async () => {
+  const cli = makeCli([quotaSession()], { accounts: [{ agent: 'antigravity', identities: [{ id: 'a1', label: 'me@x.dev' }], currentId: null }] })
+  const worker = await mount(cli)
+  await worker.request('board.get', { refresh: true })
+
+  const opts = await worker.request('card.quotaSwitchOptions', { id: 'chat-quota-1' })
+  assert.equal(opts.ok, true)
+  assert.deepEqual(opts.targets.map((x) => x.key), ['agent:claude'])
+  assert.equal(opts.defaultKey, 'agent:claude')
+  assert.equal(opts.targets[0].model, 'claude-model')
+  assert.equal(opts.targets[0].effort, 'high')
+
+  const res = await worker.request('card.quotaSwitch', { id: 'chat-quota-1', key: 'agent:claude' })
+  assert.equal(res.ok, true)
+  assert.equal(res.route, 'relay')
+  assert.equal(cli.calls.selects.length, 0, 'no account switch when the target is another Agent')
+  assert.equal(cli.calls.launches.length, 1)
+  assert.deepEqual(cli.calls.launches[0].slice(0, 6), ['agent', 'launch', '--agent', 'claude', '--model', 'claude-model'])
+  const after = res.snapshot!.cards.find((c) => c.id === 'chat-quota-1')
+  assert.equal(after?.bucket, 'done')
+  assert.equal(after?.handoff?.toAgent, 'claude')
+  await worker.deactivate()
+})
+
+test('quota switch: another account of the same provider is offered first, selected via `account select`, then the same Agent is relaunched even though its (old-account) quota reads exhausted', async () => {
+  const cli = makeCli([quotaSession()], {
+    accounts: [
+      {
+        agent: 'antigravity',
+        identities: [
+          { id: 'a1', label: 'old@x.dev' },
+          { id: 'a2', label: 'spare@x.dev' }
+        ],
+        currentId: 'a1'
+      }
+    ]
+  })
+  const worker = await mount(cli)
+  await worker.request('board.get', { refresh: true })
+
+  const opts = await worker.request('card.quotaSwitchOptions', { id: 'chat-quota-1' })
+  assert.deepEqual(opts.targets.map((x) => x.key), ['account:antigravity:a2', 'agent:claude'])
+  assert.equal(opts.defaultKey, 'account:antigravity:a2')
+
+  const res = await worker.request('card.quotaSwitch', { id: 'chat-quota-1', key: 'account:antigravity:a2' })
+  assert.equal(res.ok, true)
+  assert.deepEqual(cli.calls.selects, [{ agent: 'antigravity', accountId: 'a2' }])
+  assert.deepEqual(cli.calls.launches[0].slice(0, 4), ['agent', 'launch', '--agent', 'antigravity'])
+  await worker.deactivate()
+})
+
+test('quota switch failures stay inline: account select error aborts before any launch; launch error after an account switch tells the owner the account already changed; stale/unknown keys are refused', async () => {
+  const accounts: AgentAccountInfo[] = [
+    { agent: 'antigravity', identities: [{ id: 'a1', label: 'old@x.dev' }, { id: 'a2', label: 'spare@x.dev' }], currentId: 'a1' }
+  ]
+  const cli = makeCli([quotaSession()], { accounts, selectAccount: async () => ({ ok: false, message: 'account_not_found' }) })
+  const worker = await mount(cli)
+  await worker.request('board.get', { refresh: true })
+
+  const selectFail = await worker.request('card.quotaSwitch', { id: 'chat-quota-1', key: 'account:antigravity:a2' })
+  assert.equal(selectFail.ok, false)
+  assert.equal(selectFail.message, 'Could not switch to account spare@x.dev: account_not_found')
+  assert.equal(cli.calls.launches.length, 0)
+  assert.equal(selectFail.snapshot, undefined)
+
+  const stale = await worker.request('card.quotaSwitch', { id: 'chat-quota-1', key: 'agent:nope' })
+  assert.equal(stale.ok, false)
+  assert.ok(/no longer available/i.test(stale.message || ''))
+  await worker.deactivate()
+
+  const cli2 = makeCli([quotaSession()], { accounts, launch: async () => ({ ok: false, message: 'selector_not_found' }) })
+  const worker2 = await mount(cli2)
+  await worker2.request('board.get', { refresh: true })
+  const launchFail = await worker2.request('card.quotaSwitch', { id: 'chat-quota-1', key: 'account:antigravity:a2' })
+  assert.equal(launchFail.ok, false)
+  assert.ok(launchFail.message?.includes('selector_not_found'))
+  assert.ok(launchFail.message?.includes('already switched to spare@x.dev'))
+  const board = await worker2.request('board.get', {})
+  assert.equal(board.cards.find((c) => c.id === 'chat-quota-1')?.bucket, 'review')
+  await worker2.deactivate()
+})
+
+test('quota switch with nothing to switch to returns an explicit explanation instead of a silent no-op', async () => {
+  const exhaustedOnly = CATALOG.map((a) =>
+    a.id === 'claude'
+      ? { ...a, quota: { status: 'ok' as const, usedPercent: 100, sessionPercent: 100, weeklyPercent: null, resetsAt: NOW + 60_000, exhausted: true } }
+      : a
+  )
+  const cli = makeCli([quotaSession()], { catalog: exhaustedOnly })
+  const worker = await mount(cli)
+  await worker.request('board.get', { refresh: true })
+  const opts = await worker.request('card.quotaSwitchOptions', { id: 'chat-quota-1' })
+  assert.equal(opts.ok, false)
+  assert.deepEqual(opts.targets, [])
+  assert.equal(opts.defaultKey, null)
+  assert.ok(/Nothing to switch to/.test(opts.message || ''))
+  await worker.deactivate()
+})
+
+// Antigravity: the Gemini bucket is used up while the Claude/GPT bucket still has room.
+const BUCKET_CATALOG: ResumeAgentOption[] = [
+  agent('antigravity', 'Antigravity', {
+    quota: { status: 'ok', usedPercent: 100, sessionPercent: 100, weeklyPercent: 26, resetsAt: NOW + 3_600_000, exhausted: true },
+    models: [
+      { id: 'gemini-4-neon', label: 'Gemini 4 Neon', isDefault: true, efforts: [] },
+      { id: 'claude-opus-5-5', label: 'Claude Opus 5.5', isDefault: false, efforts: [{ value: 'high', label: 'High' }], defaultEffort: 'high' },
+      { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5', isDefault: false, efforts: [] }
+    ],
+    exhaustedModels: ['gemini-4-neon']
+  }),
+  agent('claude', 'Claude')
+]
+
+function botQuotaSession(): LiveSession {
+  return {
+    ...BOT_CHAT,
+    id: 'bot-quota-1',
+    agent: 'antigravity',
+    rawState: 'done',
+    prompt: '整理本周发布清单并更新文档',
+    lastAssistantMessage: 'Antigravity hit its usage limit.',
+    interruption: { kind: 'quota', label: '配额不足', detail: 'Antigravity hit its usage limit.' }
+  }
+}
+
+test('quota switch on a Bot main chat: sets the Bot model in place, sends 「继续」 to the same chat, never relays, and tells the owner how to restore', async () => {
+  const cli = makeCli([botQuotaSession()], { catalog: BUCKET_CATALOG })
+  const worker = await mount(cli)
+  const snap = await worker.request('board.get', { refresh: true })
+  assert.equal(snap.cards.find((c) => c.id === 'bot-quota-1')?.resumeSwitch, 'native')
+
+  const opts = await worker.request('card.quotaSwitchOptions', { id: 'bot-quota-1' })
+  assert.equal(opts.ok, true)
+  assert.deepEqual(opts.targets.map((x) => x.key), ['model:antigravity:claude-opus-5-5', 'model:antigravity:claude-sonnet-5-5'])
+  assert.equal(opts.targets[0].persistent, true)
+  assert.equal(opts.targets[0].restoreCommand, 'orca bot set --bot "Atlas" --model gemini-4-neon')
+  assert.equal(opts.defaultKey, 'model:antigravity:claude-opus-5-5')
+
+  const res = await worker.request('card.quotaSwitch', { id: 'bot-quota-1', key: 'model:antigravity:claude-opus-5-5' })
+  assert.equal(res.ok, true)
+  assert.deepEqual(cli.calls.botSets, [{ bot: 'Atlas', model: 'claude-opus-5-5' }])
+  assert.equal(cli.calls.replies.length, 1, '「继续」 goes to the original chat')
+  assert.equal(cli.calls.launches.length, 0, 'no relay chat is launched')
+  assert.ok(res.message?.includes('Atlas'))
+  assert.ok(res.message?.includes('orca bot set --bot "Atlas" --model gemini-4-neon'))
+  const after = res.snapshot!.cards.find((c) => c.id === 'bot-quota-1')
+  assert.equal(after?.bucket, 'working')
+  await worker.deactivate()
+})
+
+test('Bot main chat already on the target model: bot set is idempotent, 「继续」 is still sent and nothing errors; a failing bot set stops before 「继续」', async () => {
+  const cli = makeCli([botQuotaSession()], { catalog: BUCKET_CATALOG })
+  const worker = await mount(cli)
+  await worker.request('board.get', { refresh: true })
+  for (let i = 0; i < 2; i += 1) {
+    const res = await worker.request('card.quotaSwitch', { id: 'bot-quota-1', key: 'model:antigravity:claude-opus-5-5' })
+    assert.equal(res.ok, true)
+  }
+  assert.equal(cli.calls.botSets.length, 2)
+  await worker.deactivate()
+
+  const bad = makeCli([botQuotaSession()], { catalog: BUCKET_CATALOG, setBotModel: async () => ({ ok: false, message: 'unknown_model' }) })
+  const w2 = await mount(bad)
+  await w2.request('board.get', { refresh: true })
+  const res = await w2.request('card.quotaSwitch', { id: 'bot-quota-1', key: 'model:antigravity:claude-opus-5-5' })
+  assert.equal(res.ok, false)
+  assert.ok(res.message?.includes('unknown_model'))
+  assert.equal(bad.calls.replies.length, 0)
+  await w2.deactivate()
+})
+
+test('Bot main chat with no model bucket info and no spare account: explicit message pointing to the native picker (no relay fallback)', async () => {
+  const cli = makeCli([botQuotaSession()])
+  const worker = await mount(cli)
+  await worker.request('board.get', { refresh: true })
+  const opts = await worker.request('card.quotaSwitchOptions', { id: 'bot-quota-1' })
+  assert.equal(opts.ok, false)
+  assert.ok(/native picker/i.test(opts.message || ''))
+  await worker.deactivate()
+})
+
+test('plain chat: the same-Agent model with quota left is the first target and relaunches the same Agent on that model', async () => {
+  const cli = makeCli([quotaSession()], { catalog: BUCKET_CATALOG })
+  const worker = await mount(cli)
+  await worker.request('board.get', { refresh: true })
+  const opts = await worker.request('card.quotaSwitchOptions', { id: 'chat-quota-1' })
+  assert.deepEqual(opts.targets.map((x) => x.key), ['model:antigravity:claude-opus-5-5', 'model:antigravity:claude-sonnet-5-5', 'agent:claude'])
+  assert.equal(opts.targets[0].persistent, undefined)
+  const res = await worker.request('card.quotaSwitch', { id: 'chat-quota-1', key: 'model:antigravity:claude-opus-5-5' })
+  assert.equal(res.ok, true)
+  assert.deepEqual(cli.calls.launches[0].slice(0, 8), ['agent', 'launch', '--agent', 'antigravity', '--model', 'claude-opus-5-5', '--effort', 'high'])
+  assert.equal(cli.calls.botSets.length, 0)
   await worker.deactivate()
 })

@@ -345,6 +345,11 @@ export interface ResumeAgentOption {
   models: ResumeModelOption[]
   /** Why the model catalog could not be listed; the agent is then shown disabled. */
   modelsError?: string
+  /**
+   * Models whose own quota bucket is used up (e.g. Antigravity's Gemini bucket while its Claude/GPT bucket is free).
+   * Undefined = this agent reports no per-model buckets.
+   */
+  exhaustedModels?: string[]
 }
 
 export interface ResumeSwitchPref {
@@ -380,6 +385,35 @@ export interface ResumeWithResult extends ActionResult {
   /** Human summary, e.g. 「Claude · Sonnet 5.5 · high」. */
   summary?: string
   route?: ResumeSwitchRoute
+}
+
+/** One place「切换额度并继续」can land: another account of the same provider, or another Agent that still has quota. */
+export interface QuotaSwitchTarget {
+  /** Stable id: `account:<agent>:<accountId>` or `agent:<agent>`. */
+  key: string
+  /** `model`: same Agent, a model whose quota bucket still has room. */
+  kind: 'account' | 'agent' | 'model'
+  agent: string
+  agentName: string
+  accountId?: string
+  accountLabel?: string
+  model?: string
+  modelLabel?: string
+  effort?: string
+  /** Highest known used percent of the target agent (agent targets only). */
+  usedPercent?: number | null
+  /** Bot main chats: running this target persistently changes the Bot's default model (shown in the menu). */
+  persistent?: boolean
+  /** Bot main chats: how to put the Bot's default model back (`model` kind). */
+  restoreCommand?: string
+}
+
+export interface QuotaSwitchOptionsResult {
+  ok: boolean
+  message?: string
+  targets: QuotaSwitchTarget[]
+  /** First usable target — the one a single click lands on. */
+  defaultKey: string | null
 }
 
 export interface ReplyDetailResult {
@@ -689,6 +723,14 @@ declare module 'orca' {
     }
     'card.resumeWith': {
       input: { id: string; agent: string; model?: string; effort?: string }
+      output: ResumeWithResult
+    }
+    'card.quotaSwitchOptions': {
+      input: { id: string }
+      output: QuotaSwitchOptionsResult
+    }
+    'card.quotaSwitch': {
+      input: { id: string; key: string }
       output: ResumeWithResult
     }
     'item.answer': {

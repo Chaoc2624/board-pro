@@ -20,6 +20,9 @@ import type {
   LanguageSetting,
   LiveSession,
   NeedsYouItem,
+  QuotaSwitchOptionsResult,
+  QuotaSwitchTarget,
+  ResumeAgentOption,
   ResumeOptionsResult,
   ResumeWithResult,
   RawAgentState,
@@ -55,8 +58,10 @@ import {
   validateSwitchChoice,
   worktreeSelector,
   type ResumeSwitchStore,
+  type ValidatedChoice,
   type WorkerIdentity
 } from './resumeSwitch'
+import { buildQuotaSwitchTargets } from './quotaSwitch'
 import {
   buildTitleContextFromTranscript,
   computeHomeChatTurnFingerprint,
@@ -3126,13 +3131,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { ok: true, message: sent.message, snapshot }
   })
 
-  orca.panels.handle('card.resume', async ({ id }): Promise<ActionResult> => {
-    await ensureStoreLoaded()
-    if (refreshedAt === 0 && liveSessions.length === 0) {
-      await refreshInternal({ track: 'slow', push: false })
-    }
-    const original = liveSessions.find((s) => s.id === id)
-    if (!original) return { ok: false, message: t('worker.err.chatMissing') }
+  /** Sends 「继续」 to the card's own chat and moves it back to 进行中 (shared by 「继续」 and in-place quota switches). */
+  async function performResume(original: LiveSession): Promise<ActionResult> {
+    const id = original.id
     const resumePrompt = t('worker.resume.prompt')
     const sent = cli.resumeSession
       ? await cli.resumeSession(original)
@@ -3161,6 +3162,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     consecutiveIdlePolls = 0
     const snapshot = await commitUserMutation(nextStore)
     return { ok: true, message: t('worker.resume.sent'), snapshot }
+  }
+
+  orca.panels.handle('card.resume', async ({ id }): Promise<ActionResult> => {
+    await ensureStoreLoaded()
+    if (refreshedAt === 0 && liveSessions.length === 0) {
+      await refreshInternal({ track: 'slow', push: false })
+    }
+    const original = liveSessions.find((s) => s.id === id)
+    if (!original) return { ok: false, message: t('worker.err.chatMissing') }
+    return performResume(original)
   })
 
   interface ResumeRouteInfo {
@@ -3256,27 +3267,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
-  orca.panels.handle('card.resumeWith', async ({ id, agent, model, effort }): Promise<ResumeWithResult> => {
-    await ensureStoreLoaded()
-    if (refreshedAt === 0 && liveSessions.length === 0) {
-      await refreshInternal({ track: 'slow', push: false })
-    }
-    const original = liveSessions.find((s) => s.id === id)
-    if (!original) return { ok: false, message: t('worker.err.chatMissing') }
-    if (!cli.listResumeAgents || !cli.launchAgentChat) {
-      return { ok: false, message: t('worker.resume.switchUnsupported') }
-    }
-    const routeInfo = await resolveResumeRoute(original)
-    if (routeInfo.support === 'native') {
-      return { ok: false, message: t('worker.resume.nativeBotOnly') }
-    }
-    const listed = await cli.listResumeAgents(original.worktreeId)
-    if (!listed.ok) return { ok: false, message: listed.message || t('resume.loadFailed') }
-    const checked = validateSwitchChoice({ agent, model, effort }, listed.agents)
-    if (!checked.ok) return { ok: false, message: checked.message }
-
+  /** Shared tail of「继续 ▾」and「切换额度并继续」: hand the task to the validated choice (coordinator handoff or relay chat), then close the card. */
+  async function performResumeSwitch(
+    original: LiveSession,
+    agents: readonly ResumeAgentOption[],
+    checked: Extract<ValidatedChoice, { ok: true }>,
+    routeInfo: ResumeRouteInfo
+  ): Promise<ResumeWithResult> {
     const summary = choiceSummary(checked.agentName, checked.modelLabel, checked.effort)
-    const fromAgentLabel = listed.agents.find((a) => a.id === original.agent)?.name || original.agent
+    const fromAgentLabel = agents.find((a) => a.id === original.agent)?.name || original.agent
     const selector = worktreeSelector(original.worktreeId)
     const now = Date.now()
 
@@ -3325,7 +3324,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         lastReply: original.lastAssistantMessage || '',
         toLabel: summary
       })
-      const launched = await cli.launchAgentChat(
+      const launched = await cli.launchAgentChat!(
         buildAgentLaunchArgs({
           agent: checked.agent,
           model: checked.model,
@@ -3367,6 +3366,156 @@ export default function activate(orca: OrcaWorkerApi): void {
         ? t('worker.resume.okHandoff', { coordinator: routeInfo.coordinator || '', summary })
         : t('worker.resume.okRelay', { summary, note: noteSuffix })
     return { ok: true, message, summary, route, ...(newSessionId ? { newSessionId } : {}), snapshot }
+  }
+
+  orca.panels.handle('card.resumeWith', async ({ id, agent, model, effort }): Promise<ResumeWithResult> => {
+    await ensureStoreLoaded()
+    if (refreshedAt === 0 && liveSessions.length === 0) {
+      await refreshInternal({ track: 'slow', push: false })
+    }
+    const original = liveSessions.find((s) => s.id === id)
+    if (!original) return { ok: false, message: t('worker.err.chatMissing') }
+    if (!cli.listResumeAgents || !cli.launchAgentChat) {
+      return { ok: false, message: t('worker.resume.switchUnsupported') }
+    }
+    const routeInfo = await resolveResumeRoute(original)
+    if (routeInfo.support === 'native') {
+      return { ok: false, message: t('worker.resume.nativeBotOnly') }
+    }
+    const listed = await cli.listResumeAgents(original.worktreeId)
+    if (!listed.ok) return { ok: false, message: listed.message || t('resume.loadFailed') }
+    const checked = validateSwitchChoice({ agent, model, effort }, listed.agents)
+    if (!checked.ok) return { ok: false, message: checked.message }
+
+    return performResumeSwitch(original, listed.agents, checked, routeInfo)
+  })
+
+  /** Targets a quota-failed card can continue on (same-Agent model with quota → other account → other Agent). */
+  async function loadQuotaSwitchTargets(
+    original: LiveSession,
+    opts: { refresh?: boolean } = {}
+  ): Promise<
+    | { ok: true; agents: ResumeAgentOption[]; targets: QuotaSwitchTarget[]; nativeBot: boolean }
+    | { ok: false; message: string }
+  > {
+    if (!cli.listResumeAgents) return { ok: false, message: t('worker.resume.listUnsupported') }
+    const route = await resolveResumeRoute(original)
+    const nativeBot = route.support === 'native'
+    const botName = (original.botName || '').trim()
+    if (nativeBot && !botName) return { ok: false, message: t('worker.resume.nativeBotOnly') }
+    const listed = await cli.listResumeAgents(original.worktreeId, { refresh: opts.refresh === true })
+    if (!listed.ok) return { ok: false, message: listed.message || t('resume.loadFailed') }
+    const accounts = cli.listAgentAccounts ? await cli.listAgentAccounts() : []
+    return {
+      ok: true,
+      agents: listed.agents,
+      nativeBot,
+      targets: buildQuotaSwitchTargets({
+        currentAgent: original.agent,
+        agents: listed.agents,
+        prefs: cachedResume.prefs,
+        accounts,
+        ...(nativeBot ? { botName } : {})
+      })
+    }
+  }
+
+  orca.panels.handle('card.quotaSwitchOptions', async ({ id }): Promise<QuotaSwitchOptionsResult> => {
+    const fail = (message: string): QuotaSwitchOptionsResult => ({ ok: false, message, targets: [], defaultKey: null })
+    await ensureStoreLoaded()
+    if (refreshedAt === 0 && liveSessions.length === 0) {
+      await refreshInternal({ track: 'slow', push: false })
+    }
+    const original = liveSessions.find((s) => s.id === id)
+    if (!original) return fail(t('worker.err.chatMissing'))
+    const loaded = await loadQuotaSwitchTargets(original, { refresh: true })
+    if (!loaded.ok) return fail(loaded.message)
+    if (loaded.targets.length === 0) {
+      return fail(loaded.nativeBot ? t('worker.quota.noTargetBot') : t('worker.quota.noTarget'))
+    }
+    return { ok: true, targets: loaded.targets, defaultKey: loaded.targets[0].key }
+  })
+
+  orca.panels.handle('card.quotaSwitch', async ({ id, key }): Promise<ResumeWithResult> => {
+    await ensureStoreLoaded()
+    if (refreshedAt === 0 && liveSessions.length === 0) {
+      await refreshInternal({ track: 'slow', push: false })
+    }
+    const original = liveSessions.find((s) => s.id === id)
+    if (!original) return { ok: false, message: t('worker.err.chatMissing') }
+    if (!cli.listResumeAgents || !cli.launchAgentChat) {
+      return { ok: false, message: t('worker.resume.switchUnsupported') }
+    }
+    const routeInfo = await resolveResumeRoute(original)
+
+    const loaded = await loadQuotaSwitchTargets(original)
+    if (!loaded.ok) return { ok: false, message: loaded.message }
+    const target = loaded.targets.find((x) => x.key === key)
+    if (!target) {
+      return { ok: false, message: loaded.targets.length === 0 ? t('worker.quota.noTarget') : t('worker.quota.targetGone') }
+    }
+
+    let agents = loaded.agents
+    let accountNote = ''
+    const accountLabel = target.accountLabel || target.accountId || ''
+    if (target.kind === 'account' && target.accountId) {
+      if (!cli.selectAgentAccount) return { ok: false, message: t('worker.resume.switchUnsupported') }
+      const selected = await cli.selectAgentAccount(target.agent, target.accountId)
+      if (!selected.ok) {
+        return {
+          ok: false,
+          message: t('worker.quota.accountSelectFailed', {
+            account: accountLabel,
+            reason: selected.message || t('worker.resume.unknownReason')
+          })
+        }
+      }
+      accountNote = t('worker.quota.accountSwitchedNote', { account: accountLabel })
+      const refreshed = await cli.listResumeAgents(original.worktreeId, { refresh: true })
+      if (refreshed.ok) agents = refreshed.agents
+    }
+
+    // Bot main chat: continue IN PLACE (no relay, no fork).
+    if (loaded.nativeBot) {
+      if (target.kind === 'model' && target.model) {
+        if (!cli.setBotModel) return { ok: false, message: t('worker.resume.switchUnsupported') }
+        // Idempotent: a Bot already on this model simply gets 「继续」.
+        const set = await cli.setBotModel(original.botName || '', target.model)
+        if (!set.ok) {
+          return {
+            ok: false,
+            message: t('worker.quota.botSetFailed', {
+              model: target.modelLabel || target.model,
+              reason: set.message || t('worker.resume.unknownReason')
+            })
+          }
+        }
+      }
+      const resumed = await performResume(original)
+      if (!resumed.ok) {
+        return { ok: false, message: `${resumed.message || t('worker.resume.sendFailed')}${accountNote ? ` ${accountNote}` : ''}` }
+      }
+      const summary = choiceSummary(target.agentName, target.modelLabel)
+      const message =
+        target.kind === 'model'
+          ? t('worker.quota.botModelSwitched', {
+              bot: original.botName || '',
+              model: target.modelLabel || target.model || '',
+              restore: target.restoreCommand || ''
+            })
+          : t('worker.quota.botAccountSwitched', { account: accountLabel })
+      return { ok: true, message, summary, route: 'relay', ...(resumed.snapshot ? { snapshot: resumed.snapshot } : {}) }
+    }
+
+    const checked = validateSwitchChoice(
+      { agent: target.agent, model: target.model, effort: target.effort },
+      agents,
+      getLocale(),
+      { allowExhausted: target.kind !== 'agent' }
+    )
+    if (!checked.ok) return { ok: false, message: `${checked.message}${accountNote ? ` ${accountNote}` : ''}` }
+    const res = await performResumeSwitch(original, agents, checked, routeInfo)
+    return res.ok || !accountNote ? res : { ...res, message: `${res.message || ''} ${accountNote}`.trim() }
   })
 
   orca.panels.handle('item.answer', async ({ id, answer, answers }): Promise<ActionResult> => {

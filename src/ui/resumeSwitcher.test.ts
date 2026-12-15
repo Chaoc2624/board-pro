@@ -478,7 +478,10 @@ describe('panel wiring + 360px layout invariants', () => {
     const cardOpenSrc = readFileSync(path.join(uiDir, 'cardOpenInteraction.ts'), 'utf8')
     assert.equal((panelSrc.match(/resumeButtonHtml: hasInterruption \? renderResumeButton\(card, busy\) : ''/g) ?? []).length, 1)
     assert.equal((panelSrc.match(/card\.interruption \? renderResumeButton\(card, busy\) : ''/g) ?? []).length, 1)
-    assert.ok(/btn-grid cols-2">\s*\$\{resumeButtonHtml\}\s*<button[^>]*data-action="complete"/.test(cardOpenSrc))
+    // 继续 + 完成 stay a 2-col grid; the quota-failed variant adds 「切换额度并继续」 between them as a 3-col grid
+    assert.ok(
+      /btn-grid \$\{quotaSwitchHtml \? 'cols-quota' : 'cols-2'\}">\s*\$\{resumeButtonHtml\}\$\{quotaSwitchHtml\}\s*<button[^>]*data-action="complete"/.test(cardOpenSrc)
+    )
     // Interrupted cards render prominent red badge + error detail banner in both collapsed list and expanded detail views
     assert.ok(panelSrc.includes('function renderInterruptionDetailBanner('))
     assert.ok(panelSrc.includes('renderInterruptionDetailBanner(card, expandedDetailIds.has(card.id))'))

@@ -88,8 +88,17 @@ interface RawRateWindow {
   resetsAt?: number | null
 }
 
+export interface RawRateBucket {
+  group?: string
+  name?: string
+  usedPercent?: number | null
+  resetsAt?: number | null
+}
+
 export interface RawRateLimit {
   status?: string
+  /** Antigravity: separate quota buckets per model family ("Gemini Models", "Claude and GPT models"). */
+  buckets?: RawRateBucket[] | null
   session?: RawRateWindow | null
   weekly?: RawRateWindow | null
   monthly?: RawRateWindow | null
@@ -148,6 +157,29 @@ export function quotaFromRateLimit(raw: RawRateLimit | null | undefined, now = D
     resetsAt: exhausted ? resetsAt : null,
     exhausted
   }
+}
+
+/**
+ * Models whose family bucket is used up. Only Antigravity splits quota per model family today: `gemini-*` draw on
+ * the Gemini bucket, everything else (claude-*, gpt-*) on the Claude/GPT bucket. Undefined when buckets are unknown.
+ */
+export function exhaustedModelsFromBuckets(
+  agentId: string,
+  raw: RawRateLimit | null | undefined,
+  modelIds: readonly string[],
+  now = Date.now()
+): string[] | undefined {
+  if (agentId !== 'antigravity' || !raw || raw.status !== 'ok' || !Array.isArray(raw.buckets) || raw.buckets.length === 0) {
+    return undefined
+  }
+  const full = (b: RawRateBucket): boolean => {
+    if (typeof b.usedPercent !== 'number' || b.usedPercent < 100) return false
+    return typeof b.resetsAt !== 'number' || b.resetsAt > now
+  }
+  const isGeminiBucket = (b: RawRateBucket): boolean => /gemini/i.test(`${b.group || ''} ${b.name || ''}`)
+  const geminiFull = raw.buckets.filter(isGeminiBucket).some(full)
+  const otherFull = raw.buckets.filter((b) => !isGeminiBucket(b)).some(full)
+  return modelIds.filter((id) => (/^gemini/i.test(id) ? geminiFull : otherFull))
 }
 
 export function quotaForAgent(
@@ -259,14 +291,45 @@ export function pickRecommendedAgent(input: {
 
   const candidates = usable.filter((a) => a.id !== currentAgent && !a.quota.exhausted)
   if (candidates.length === 0) return current && !current.quota.exhausted ? current.id : null
-  const remembered = prefs.agent ? candidates.find((a) => a.id === prefs.agent) : undefined
-  if (remembered) return remembered.id
+  return rankSwitchCandidates(candidates, prefs)[0].id
+}
+
+/** Remembered agent first, then known-lowest usage, then claude → codex → antigravity order. Input must be non-empty to be useful. */
+export function rankSwitchCandidates(
+  candidates: readonly ResumeAgentOption[],
+  prefs: ResumeSwitchPrefs
+): ResumeAgentOption[] {
   const sorted = [...candidates].sort((a, b) => {
     const ra = agentRank(a)
     const rb = agentRank(b)
     return ra[0] - rb[0] || ra[1] - rb[1] || ra[2] - rb[2]
   })
-  return sorted[0].id
+  const remembered = prefs.agent ? sorted.find((a) => a.id === prefs.agent) : undefined
+  return remembered ? [remembered, ...sorted.filter((a) => a !== remembered)] : sorted
+}
+
+/** Agents a quota-driven switch may land on: usable catalog, quota not exhausted, not the failing agent itself. */
+export function quotaSwitchCandidates(
+  currentAgent: string,
+  agents: readonly ResumeAgentOption[]
+): ResumeAgentOption[] {
+  return agents.filter((a) => agentUsable(a) && a.id !== currentAgent && !a.quota.exhausted)
+}
+
+/** Model the switcher preselects for an agent: remembered → catalog default → first. */
+export function pickDefaultModel(agent: ResumeAgentOption, prefs: ResumeSwitchPrefs): ResumeModelOption | null {
+  if (agent.models.length === 0) return null
+  const remembered = prefs.byAgent[agent.id]?.model
+  return agent.models.find((m) => m.id === remembered) ?? agent.models.find((m) => m.isDefault) ?? agent.models[0]
+}
+
+/** Effort the switcher preselects for a model: remembered → model default → `high` → middle. */
+export function pickDefaultEffort(model: ResumeModelOption, preferred: string | undefined): string | null {
+  if (model.efforts.length === 0) return null
+  if (preferred && model.efforts.some((e) => e.value === preferred)) return preferred
+  if (model.defaultEffort && model.efforts.some((e) => e.value === model.defaultEffort)) return model.defaultEffort
+  if (model.efforts.some((e) => e.value === 'high')) return 'high'
+  return model.efforts[Math.floor(model.efforts.length / 2)].value
 }
 
 // ───────────────────────────── validation + launch args ─────────────────────────────
@@ -285,11 +348,12 @@ export type ValidatedChoice =
 export function validateSwitchChoice(
   choice: SwitchChoice,
   agents: readonly ResumeAgentOption[],
-  locale: Locale = getLocale()
+  locale: Locale = getLocale(),
+  opts: { allowExhausted?: boolean } = {}
 ): ValidatedChoice {
   const agent = agents.find((a) => a.id === choice.agent)
   if (!agent) return { ok: false, message: t('worker.resume.agentMissing', { agent: choice.agent }, locale) }
-  if (agent.quota.exhausted) {
+  if (agent.quota.exhausted && !opts.allowExhausted) {
     return { ok: false, message: t('worker.resume.agentExhausted', { name: agent.name }, locale) }
   }
   const modelId = (choice.model || '').trim()

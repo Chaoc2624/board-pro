@@ -5248,4 +5248,107 @@ body.mode-hub .hub-header {
   .subtask-quote-box {
     transition-duration: 0.01ms;
   }
+  .qs-spin { animation-duration: 1.6s; }
 }
+
+/* --- 切换额度并继续: sits between「继续」and「完成」; fixed 28px height, never wraps (short label on narrow panels) --- */
+.btn-grid.cols-quota { grid-template-columns: minmax(76px, 0.95fr) minmax(0, 1.7fr) minmax(48px, 0.7fr); }
+.btn-quota-switch {
+  min-width: 0;
+  padding: 0 6px;
+  gap: 4px;
+  font-weight: 600;
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+.btn-quota-switch:hover:not(:disabled) { background: var(--accent-soft-hover); border-color: var(--accent); }
+.btn-quota-switch.is-open { background: var(--accent-soft-hover); border-color: var(--accent); }
+.btn-quota-switch:disabled { cursor: default; opacity: 0.78; }
+.btn-quota-switch .qs-ico {
+  width: 12px;
+  height: 12px;
+  flex: 0 0 12px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.btn-quota-switch .qs-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.btn-quota-switch .qs-label-short { display: none; }
+@media (max-width: 340px) {
+  .btn-quota-switch .qs-label-full { display: none; }
+  .btn-quota-switch .qs-label-short { display: inline; }
+}
+@media (max-width: 460px) {
+  html[lang^='en'] .btn-quota-switch .qs-label-full { display: none; }
+  html[lang^='en'] .btn-quota-switch .qs-label-short { display: inline; }
+}
+.qs-spin {
+  width: 11px;
+  height: 11px;
+  flex: 0 0 11px;
+  border-radius: 50%;
+  border: 1.5px solid currentColor;
+  border-right-color: transparent;
+  animation: qs-rotate 0.7s linear infinite;
+}
+@keyframes qs-rotate { to { transform: rotate(360deg); } }
+
+.qs-panel { display: flex; flex-direction: column; gap: 5px; margin-top: 6px; min-width: 0; }
+.qs-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-border);
+  color: var(--danger);
+  font-size: 11.5px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.qs-error svg { width: 13px; height: 13px; flex: 0 0 13px; margin-top: 1px; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; }
+.qs-menu {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg);
+  overflow: hidden;
+}
+.qs-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 5px 10px;
+  text-align: left;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+}
+.qs-row + .qs-row { border-top: 1px solid var(--border); }
+.qs-row:hover:not(:disabled) { background: var(--hover); }
+.qs-row.is-selected { background: var(--accent-soft); }
+.qs-row:disabled { cursor: default; }
+.qs-row:disabled:not(.is-selected) { opacity: 0.55; }
+.qs-row-main { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; gap: 1px; }
+.qs-row-title { font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.qs-row-sub { font-size: 11px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.qs-row-tag {
+  flex: 0 0 auto;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-border);
+  color: var(--accent);
+  font-size: 10.5px;
+  line-height: 16px;
+}
+.qs-row.is-switching .qs-spin { color: var(--accent); }
+/* The menu clips overflow, so the global focus ring is drawn inside the row. */
+.qs-row:focus-visible { outline-offset: -2px; }

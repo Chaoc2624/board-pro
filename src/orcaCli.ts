@@ -19,11 +19,15 @@ import { interruptionLabel, t } from './i18n/index'
 import type { BotCatalogRow } from './commandRoom'
 import {
   parseModelCatalog,
+  AGENT_RATE_LIMIT_KEY,
+  exhaustedModelsFromBuckets,
   quotaForAgent,
   type RawRateLimit,
   type WorkerListRow
 } from './resumeSwitch'
 import type { ResumeAgentOption } from './protocol'
+import { isQuotaErrorText, isStrongQuotaErrorText } from './quotaErrors'
+import { parseAgentAccounts, type AgentAccountInfo } from './quotaSwitch'
 import type { TranscriptMessage } from './titler'
 import {
   findChatFindInputInTree,
@@ -115,6 +119,12 @@ export interface OrcaCliAdapter {
     agents: ResumeAgentOption[]
     message?: string
   }>
+  /** Managed accounts per provider via `orca account list` (for「切换额度并继续」). Never throws; failure → []. */
+  listAgentAccounts?(): Promise<AgentAccountInfo[]>
+  /** `orca bot set --bot <name> --model <id>` — persistently changes the Bot's default model (idempotent). */
+  setBotModel?(botName: string, modelId: string): Promise<{ ok: boolean; message?: string }>
+  /** `orca account select --agent <id> --account <id|system>` — host-global, affects NEW launches only. */
+  selectAgentAccount?(agent: string, accountId: string): Promise<{ ok: boolean; message?: string }>
   /** Starts a new chat via `orca agent launch` (the only plugin-callable launcher). */
   launchAgentChat?(args: string[]): Promise<{ ok: boolean; sessionId?: string; message?: string }>
   /** Sends a handoff mail to a Bot as `plugin:board-pro`. */
@@ -1356,9 +1366,6 @@ export interface DetectSessionInterruptionInput {
   openDispatchId?: string | null
 }
 
-const QUOTA_ERROR_RE =
-  /(?:individual quota reached|quota exceeded|out of quota|usage limit reached|hit (?:your|the) (?:usage |rate )?limit|rate[_ ]limit(?:ed| exceeded)?|too many requests|http\s*429|\b429\b[^\n]{0,40}(?:rate|quota|limit)|insufficient[_ ]quota|billing hard limit|配额已用尽|额度已耗尽|额度不足)/i
-
 const NETWORK_ERROR_RE =
   /(?:there was a network issue|network error|connection (?:reset|refused|closed|lost|dropped)|econnreset|econnrefused|etimedout|enotfound|socket hang up|fetch failed|request timed out|gateway timeout|timed out(?:\s+(?:waiting|after|while|connecting))?|service unavailable|bad gateway|server restart(?:ed|ing)?|upstream connect error|stream disconnected|broken pipe|网络中断|网络连接失败|连接超时|请求超时)/i
 
@@ -1372,7 +1379,7 @@ const GENERIC_FAILURE_ERROR_RE =
   /(?:please try again(?:\s+later)?|unexpected error occurred|internal server error|an error occurred while|stopped while (?:this )?response was in progress|worker lost(?: without reporting)?|process exited|provider\s*exited)/i
 
 const STRONG_SYSTEM_ERROR_RE =
-  /(?:individual quota reached|quota exceeded|there was a network issue|stopped without reporting|stopped while (?:this )?response was in progress|worker lost(?: without reporting)?|insufficient[_ ]quota|rate[_ ]limit exceeded|server restart(?:ed|ing)?|please try again(?:\s+later)?)/i
+  /(?:there was a network issue|stopped without reporting|stopped while (?:this )?response was in progress|worker lost(?: without reporting)?|server restart(?:ed|ing)?|please try again(?:\s+later)?)/i
 
 function compactInterruptionDetail(text: string | null | undefined, maxLen = 140): string | undefined {
   const cleaned = (text || '').replace(/\s+/g, ' ').trim()
@@ -1435,7 +1442,7 @@ export function detectSessionInterruption(input: DetectSessionInterruptionInput)
   const isExplicitSuccess = !hasHardSignal && outcomes.some((o) => o === 'success' || o === 'succeeded')
 
   if (hasHardSignal) {
-    const quotaText = [statusErr, workerErr, msg].find((t) => Boolean(t && QUOTA_ERROR_RE.test(t)))
+    const quotaText = [statusErr, workerErr, msg].find((t) => isQuotaErrorText(t))
     if (quotaText) {
       return { kind: 'quota', label: interruptionLabel('quota'), detail: compactInterruptionDetail(quotaText) }
     }
@@ -1462,9 +1469,9 @@ export function detectSessionInterruption(input: DetectSessionInterruptionInput)
   // Fallback to assistant message / worker error patterns when hard outcome is absent or when an agent emitted a raw system error message.
   const textCandidates = [workerErr, msg].filter((t) => Boolean(t && looksLikeErrorReply(t)))
   for (const cand of textCandidates) {
-    const allowMsgMatch = !isExplicitSuccess || STRONG_SYSTEM_ERROR_RE.test(cand)
+    const allowMsgMatch = !isExplicitSuccess || STRONG_SYSTEM_ERROR_RE.test(cand) || isStrongQuotaErrorText(cand)
     if (!allowMsgMatch) continue
-    if (QUOTA_ERROR_RE.test(cand)) {
+    if (isQuotaErrorText(cand)) {
       return { kind: 'quota', label: interruptionLabel('quota'), detail: compactInterruptionDetail(cand) }
     }
     if (NETWORK_ERROR_RE.test(cand)) {
@@ -5000,8 +5007,13 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
           const quota = quotaForAgent(a.id, limits, nowMs)
           const cacheKey = `${a.id}|${selector}`
           const cached = resumeModelsCache.get(cacheKey)
+          const bucketKey = AGENT_RATE_LIMIT_KEY[a.id]
+          const withBuckets = (models: ResumeAgentOption['models']): { exhaustedModels?: string[] } => {
+            const ex = exhaustedModelsFromBuckets(a.id, bucketKey ? limits[bucketKey] : null, models.map((m) => m.id), nowMs)
+            return ex ? { exhaustedModels: ex } : {}
+          }
           if (!refresh && cached && nowMs - cached.at < RESUME_CATALOG_TTL_MS) {
-            return { id: a.id, name: a.name, isCurrent: false, quota, models: cached.models, ...(cached.error ? { modelsError: cached.error } : {}) }
+            return { id: a.id, name: a.name, isCurrent: false, quota, models: cached.models, ...withBuckets(cached.models), ...(cached.error ? { modelsError: cached.error } : {}) }
           }
           const res = await runOrcaJson(['agent', 'models', '--agent', a.id, '--worktree', selector, '--json'], 25000)
           let models: ResumeAgentOption['models'] = []
@@ -5013,10 +5025,28 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
             error = res.error || t('cli.listModelsFailed')
           }
           resumeModelsCache.set(cacheKey, { at: nowMs, models, ...(error ? { error } : {}) })
-          return { id: a.id, name: a.name, isCurrent: false, quota, models, ...(error ? { modelsError: error } : {}) }
+          return { id: a.id, name: a.name, isCurrent: false, quota, models, ...withBuckets(models), ...(error ? { modelsError: error } : {}) }
         })
       )
       return { ok: true, agents }
+    },
+
+    async listAgentAccounts(): Promise<AgentAccountInfo[]> {
+      const res = await runOrcaJson(['account', 'list', '--json'], 12000)
+      return res.ok ? parseAgentAccounts(res.result) : []
+    },
+
+    async setBotModel(botName: string, modelId: string): Promise<{ ok: boolean; message?: string }> {
+      const res = await runOrcaJson(['bot', 'set', '--bot', botName, '--model', modelId, '--json'], 20000)
+      return res.ok ? { ok: true } : { ok: false, message: res.error || t('cli.botSetFailed') }
+    },
+
+    async selectAgentAccount(agent: string, accountId: string): Promise<{ ok: boolean; message?: string }> {
+      const res = await runOrcaJson(['account', 'select', '--agent', agent, '--account', accountId, '--json'], 20000)
+      if (!res.ok) return { ok: false, message: res.error || t('cli.accountSelectFailed') }
+      // Quota windows belong to the account that was active: drop the cache so the next listing reads the new one.
+      resumeQuotaCache = null
+      return { ok: true }
     },
 
     async launchAgentChat(args: string[]): Promise<{ ok: boolean; sessionId?: string; message?: string }> {

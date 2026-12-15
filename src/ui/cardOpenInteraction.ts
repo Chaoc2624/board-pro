@@ -211,6 +211,8 @@ export interface ReviewCardActionRowOptions {
   hasPendingQuestions: boolean
   hasInterruption: boolean
   resumeButtonHtml?: string
+  /** 「切换额度并继续」 — rendered right after「继续」on quota-failed cards. */
+  quotaSwitchHtml?: string
   locale?: Locale
 }
 
@@ -218,7 +220,7 @@ export function renderReviewCardActionRow(
   card: Pick<ReviewCard, 'id' | 'needsDecision'>,
   opts: ReviewCardActionRowOptions
 ): string {
-  const { isCurrent, busy, hasPendingQuestions, hasInterruption, resumeButtonHtml = '' } = opts
+  const { isCurrent, busy, hasPendingQuestions, hasInterruption, resumeButtonHtml = '', quotaSwitchHtml = '' } = opts
   const locale = opts.locale ?? getLocale()
   const idAttr = esc(card.id)
   const disabledAttr = busy ? 'disabled' : ''
@@ -243,8 +245,8 @@ export function renderReviewCardActionRow(
   if (hasInterruption) {
     const replyLbl = esc(t('card.action.reply', undefined, locale))
     return `<div class="btn-row">
-         <div class="btn-grid cols-2">
-           ${resumeButtonHtml}
+         <div class="btn-grid ${quotaSwitchHtml ? 'cols-quota' : 'cols-2'}">
+           ${resumeButtonHtml}${quotaSwitchHtml}
            <button class="btn" type="button" data-action="complete" data-id="${idAttr}" ${disabledAttr}>${esc(t('card.action.complete', undefined, locale))}</button>
          </div>
          <button class="icon-btn" type="button" data-action="open-reply" data-id="${idAttr}" title="${replyLbl}" aria-label="${replyLbl}" ${disabledAttr}>

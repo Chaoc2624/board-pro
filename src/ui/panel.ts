@@ -99,6 +99,17 @@ import {
   type OptimisticFocusState
 } from './currentOpenGuard'
 import {
+  applyQuotaOptions,
+  beginQuotaSubmit,
+  createQuotaSwitchState,
+  failQuotaSubmit,
+  isQuotaSwitchBusy,
+  renderQuotaSwitchButton,
+  renderQuotaSwitchPanel,
+  showsQuotaSwitch,
+  type QuotaSwitchState
+} from './quotaSwitcher'
+import {
   applyOptions as applySwitcherOptions,
   canConfirm as canConfirmSwitcher,
   chooseAgent as chooseSwitcherAgent,
@@ -291,6 +302,8 @@ const quoteFeedback = new Map<string, { state: 'inserted' | 'copied'; timer: num
 // 「继续 ▾」switcher: at most one open at a time (like the reply composer); successes stay visible in place briefly.
 let switcher: SwitcherState | null = null
 const switchSuccess = new Map<string, SwitchSuccess>()
+// 「切换额度并继续」: at most one active; shares `switchSuccess` + `busyIds` with the switcher above.
+let quotaSwitch: QuotaSwitchState | null = null
 let seenReviewIds = new Set<string>()
 let expandedDetailIds = new Set<string>()
 let taskStepsOpenOverride = new Map<string, boolean>()
@@ -1070,12 +1083,15 @@ function buildCardListFingerprint(
   const switcherSig = switcher
     ? `${switcher.cardId}:${switcher.phase}:${switcher.draft.agent}:${switcher.draft.model || ''}:${switcher.draft.effort || ''}:${switcher.query}:${switcher.error || ''}`
     : ''
+  const quotaSig = quotaSwitch
+    ? `${quotaSwitch.cardId}:${quotaSwitch.phase}:${quotaSwitch.selectedKey || ''}:${quotaSwitch.targets.length}:${quotaSwitch.error || ''}`
+    : ''
   const titlingSig = board?.titlingSessionIds?.length ? board.titlingSessionIds.join(',') : ''
   const optSig = `${boardOverlay.size()}:${cardExitController.activeCount()}`
   let h = 0x811c9dc5
   h = hashFingerprintStep(
     h,
-    `${listKey}|${density}|${locale}|${showLastReply}|${currentId || ''}|${minuteBucket}|${detailCacheVersion}|${optSig}|${switcherSig}|${titlingSig}|${subbarHtml}|${extra}|`
+    `${listKey}|${density}|${locale}|${showLastReply}|${currentId || ''}|${minuteBucket}|${detailCacheVersion}|${optSig}|${switcherSig}|${quotaSig}|${titlingSig}|${subbarHtml}|${extra}|`
   )
   for (let i = 0; i < cards.length; i += 1) {
     const c = cards[i]
@@ -2233,9 +2249,15 @@ function renderResumeButton(card: ReviewCard, busy: boolean): string {
   })
 }
 
-/** Replaces a card's button row with the Agent / model switcher while it is open for that card. */
+function renderQuotaButton(card: ReviewCard, busy: boolean): string {
+  if (!showsQuotaSwitch(card)) return ''
+  return renderQuotaSwitchButton(card, quotaSwitch?.cardId === card.id ? quotaSwitch : null, { busy })
+}
+
+/** Replaces a card's button row with the Agent / model switcher while it is open; otherwise the row + the quota menu / error. */
 function withResumeSwitcher(card: ReviewCard, rowHtml: string): string {
-  return switcher?.cardId === card.id ? renderSwitcher(switcher, Date.now()) : rowHtml
+  if (switcher?.cardId === card.id) return renderSwitcher(switcher, Date.now())
+  return quotaSwitch?.cardId === card.id ? `${rowHtml}${renderQuotaSwitchPanel(quotaSwitch)}` : rowHtml
 }
 
 function renderReviewCard(card: ReviewCard, currentId: string | null): string {
@@ -2268,7 +2290,8 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
     busy,
     hasPendingQuestions,
     hasInterruption,
-    resumeButtonHtml: hasInterruption ? renderResumeButton(card, busy) : ''
+    resumeButtonHtml: hasInterruption ? renderResumeButton(card, busy) : '',
+    quotaSwitchHtml: hasInterruption ? renderQuotaButton(card, busy) : ''
   })
 
   const reviewTs = card.reviewSinceAt || card.updatedAt
@@ -2399,7 +2422,8 @@ function renderWorkingCard(
       busy,
       hasPendingQuestions: false,
       hasInterruption: true,
-      resumeButtonHtml: renderResumeButton(card, busy)
+      resumeButtonHtml: renderResumeButton(card, busy),
+      quotaSwitchHtml: renderQuotaButton(card, busy)
     })
     bodyAndDrawerHtml = `
       ${renderCardPromptBlock(card, promptText, compact, Boolean(previewBlock))}
@@ -2698,6 +2722,7 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
   }
 
   if (switcher && !board.cards.some((c) => c.id === switcher!.cardId)) switcher = null
+  if (quotaSwitch && !board.cards.some((c) => c.id === quotaSwitch!.cardId)) quotaSwitch = null
   syncWorkspaceSelect()
   const filtered = getFilteredCards()
   updateTabOdometers(filtered)
@@ -3499,6 +3524,7 @@ async function toggleSwitcher(cardId: string): Promise<void> {
     return
   }
   if (busyIds.has(cardId) || resumingIds.has(cardId)) return
+  if (quotaSwitch && !isQuotaSwitchBusy(quotaSwitch)) closeQuotaSwitch()
   const prevId = switcher?.cardId
   if (prevId) latestRequests.invalidate(`switcher:${prevId}`)
   if (openReplyCardId === cardId) openReplyCardId = null
@@ -3524,6 +3550,99 @@ function updateSwitcher(next: SwitcherState): void {
   renderReviewView({ forceCardId: next.cardId })
 }
 
+/** Keeps the switched card visible in place for a moment (review tab); toasts when that strip cannot show (or `alwaysToast`). */
+function announceSwitchSuccess(
+  cardId: string,
+  card: ReviewCard | undefined,
+  reviewIndex: number,
+  message: string,
+  alwaysToast = false
+): void {
+  if (card && reviewIndex >= 0 && activeTab === 'review') {
+    switchSuccess.set(cardId, { message, at: Date.now(), card, index: reviewIndex })
+    window.setTimeout(() => {
+      pruneExpiredSuccess(switchSuccess, Date.now())
+      renderReviewView()
+    }, SUCCESS_STRIP_TTL_MS + 50)
+    if (!alwaysToast) return
+  }
+  pushToast(message, { tone: 'success', ttlMs: 5000 })
+}
+
+function closeQuotaSwitch(): void {
+  if (!quotaSwitch) return
+  const id = quotaSwitch.cardId
+  latestRequests.invalidate(`quota:${id}`)
+  quotaSwitch = null
+  renderReviewView({ forceCardId: id })
+}
+
+async function runQuotaSwitch(cardId: string, key: string): Promise<void> {
+  await submitGuard.run(`quota-with:${cardId}`, async () => {
+    const state = quotaSwitch
+    if (!state || state.cardId !== cardId) return
+    const card = board?.cards.find((c) => c.id === cardId)
+    const reviewIndex = getFilteredCards()
+      .filter((c) => c.bucket === 'review')
+      .findIndex((c) => c.id === cardId)
+    quotaSwitch = beginQuotaSubmit(state, key)
+    busyIds.add(cardId)
+    renderReviewView({ forceCardId: cardId })
+    try {
+      const res = await orca.plugin.request('card.quotaSwitch', { id: cardId, key })
+      if (res.snapshot) setBaseBoard(res.snapshot)
+      if (res.ok) {
+        quotaSwitch = null
+        announceSwitchSuccess(cardId, card, reviewIndex, res.message || t('resume.switchedDefault'))
+      } else if (quotaSwitch?.cardId === cardId) {
+        quotaSwitch = failQuotaSubmit(quotaSwitch, res.message || t('quota.switchFailed'))
+      }
+    } catch (err) {
+      if (quotaSwitch?.cardId === cardId) {
+        quotaSwitch = failQuotaSubmit(quotaSwitch, (err as Error).message || t('common.requestFailed'))
+      }
+    } finally {
+      busyIds.delete(cardId)
+      renderReviewView({ forceCardId: cardId })
+    }
+  })
+}
+
+/** 「切换额度并继续」 click: load targets; one target switches at once, several open the menu (first row = default). */
+async function handleQuotaSwitch(cardId: string): Promise<void> {
+  const current = quotaSwitch
+  if (current?.cardId === cardId) {
+    if (isQuotaSwitchBusy(current)) return
+    if (current.phase === 'menu') {
+      closeQuotaSwitch()
+      return
+    }
+  }
+  if (busyIds.has(cardId) || resumingIds.has(cardId)) return
+  await submitGuard.run(`quota-load:${cardId}`, async () => {
+    const prevId = quotaSwitch?.cardId
+    if (prevId) latestRequests.invalidate(`quota:${prevId}`)
+    if (switcher) closeSwitcher()
+    if (openReplyCardId === cardId) openReplyCardId = null
+    quotaSwitch = createQuotaSwitchState(cardId)
+    renderReviewView({ forceCardId: cardId })
+    if (prevId && prevId !== cardId) renderReviewView({ forceCardId: prevId })
+    const req = latestRequests.next(`quota:${cardId}`)
+    let opened: QuotaSwitchState
+    try {
+      const res = await orca.plugin.request('card.quotaSwitchOptions', { id: cardId })
+      if (!req.isCurrent() || !quotaSwitch || quotaSwitch.cardId !== cardId) return
+      opened = applyQuotaOptions(quotaSwitch, res)
+    } catch (err) {
+      if (!req.isCurrent() || !quotaSwitch || quotaSwitch.cardId !== cardId) return
+      opened = { ...quotaSwitch, phase: 'error', error: (err as Error).message || t('quota.loadFailed') }
+    }
+    quotaSwitch = opened
+    renderReviewView({ forceCardId: cardId })
+    if (opened.phase === 'submitting' && opened.selectedKey) await runQuotaSwitch(cardId, opened.selectedKey)
+  })
+}
+
 async function confirmSwitcher(cardId: string): Promise<void> {
   await submitGuard.run(`resume-with:${cardId}`, async () => {
     const state = switcher
@@ -3541,14 +3660,7 @@ async function confirmSwitcher(cardId: string): Promise<void> {
       if (res.ok) {
         switcher = null
         const message = res.message || t('resume.switchedDefault')
-        if (card && reviewIndex >= 0 && activeTab === 'review') {
-          switchSuccess.set(cardId, { message, at: Date.now(), card, index: reviewIndex })
-          window.setTimeout(() => {
-            pruneExpiredSuccess(switchSuccess, Date.now())
-            renderReviewView()
-          }, SUCCESS_STRIP_TTL_MS + 50)
-        }
-        pushToast(message, { tone: 'success', ttlMs: 5000 })
+        announceSwitchSuccess(cardId, card, reviewIndex, message, true)
       } else {
         switcher = { ...(switcher ?? state), phase: 'ready', error: res.message || t('resume.switchFailedRetry') }
       }
@@ -4178,6 +4290,16 @@ reviewListEl.addEventListener('click', (ev) => {
     ev.stopPropagation()
     toggleSubtaskDetailExpanded(id, expandedSubtaskDetailIds)
     renderReviewView()
+    return
+  }
+  if (action === 'quota-switch') {
+    ev.stopPropagation()
+    void handleQuotaSwitch(id)
+    return
+  }
+  if (action === 'quota-pick') {
+    ev.stopPropagation()
+    if (quotaSwitch?.cardId === id && quotaSwitch.phase === 'menu' && btn.dataset.key) void runQuotaSwitch(id, btn.dataset.key)
     return
   }
   if (action === 'rs-toggle') {

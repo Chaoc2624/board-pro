@@ -9,6 +9,7 @@ import type {
   ReviewCard
 } from '../protocol'
 import { getLocale, t, type Locale } from '../i18n/index'
+import { pickDefaultEffort, pickDefaultModel } from '../resumeSwitch'
 import { esc } from './shared'
 
 export const NATIVE_PICKER_HINT = t('resume.nativePickerHint', undefined, 'en')
@@ -55,29 +56,13 @@ function selectableAgent(a: ResumeAgentOption): boolean {
   return !a.modelsError && a.models.length > 0 && !a.quota.exhausted
 }
 
-function pickModel(agent: ResumeAgentOption, prefs: ResumeSwitchPrefs): ResumeModelOption | null {
-  if (agent.models.length === 0) return null
-  const remembered = prefs.byAgent[agent.id]?.model
-  return (
-    agent.models.find((m) => m.id === remembered) ?? agent.models.find((m) => m.isDefault) ?? agent.models[0]
-  )
-}
-
-function pickEffort(model: ResumeModelOption, preferred: string | undefined): string | null {
-  if (model.efforts.length === 0) return null
-  if (preferred && model.efforts.some((e) => e.value === preferred)) return preferred
-  if (model.defaultEffort && model.efforts.some((e) => e.value === model.defaultEffort)) return model.defaultEffort
-  if (model.efforts.some((e) => e.value === 'high')) return 'high'
-  return model.efforts[Math.floor(model.efforts.length / 2)].value
-}
-
 /** Model + effort for an agent: the remembered choice when still valid, else the catalog default. */
 export function draftForAgent(options: ResumeOptionsResult, agentId: string): SwitcherDraft {
   const agent = options.agents.find((a) => a.id === agentId)
   if (!agent) return { agent: agentId, model: null, effort: null }
-  const model = pickModel(agent, options.prefs)
+  const model = pickDefaultModel(agent, options.prefs)
   if (!model) return { agent: agent.id, model: null, effort: null }
-  return { agent: agent.id, model: model.id, effort: pickEffort(model, options.prefs.byAgent[agent.id]?.effort) }
+  return { agent: agent.id, model: model.id, effort: pickDefaultEffort(model, options.prefs.byAgent[agent.id]?.effort) }
 }
 
 /** First open: preselect the worker-recommended agent (quota aware), else the card's own agent, else any usable. */
@@ -115,7 +100,7 @@ export function chooseModel(state: SwitcherState, agentId: string, modelId: stri
   const model = agent?.models.find((m) => m.id === modelId)
   if (!agent || !model || !selectableAgent(agent)) return state
   const sameAgent = state.draft.agent === agent.id
-  const effort = pickEffort(model, sameAgent ? (state.draft.effort ?? undefined) : state.options.prefs.byAgent[agent.id]?.effort)
+  const effort = pickDefaultEffort(model, sameAgent ? (state.draft.effort ?? undefined) : state.options.prefs.byAgent[agent.id]?.effort)
   return { ...state, draft: { agent: agent.id, model: model.id, effort }, error: null }
 }
 
