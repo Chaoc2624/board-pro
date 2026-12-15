@@ -155,6 +155,22 @@ export function applyOptimisticBoardMutation(
 
   if (!changed) return snapshot
 
+  if (mutation.type === 'reopen' || mutation.type === 'unsnooze') {
+    const review = cards
+      .filter((c) => c.bucket === 'review')
+      .sort((a, b) => {
+        const bArrival = b.reviewSinceAt ?? b.updatedAt ?? 0
+        const aArrival = a.reviewSinceAt ?? a.updatedAt ?? 0
+        if (bArrival !== aArrival) return bArrival - aArrival
+        const bUpd = b.updatedAt ?? 0
+        const aUpd = a.updatedAt ?? 0
+        if (bUpd !== aUpd) return bUpd - aUpd
+        return a.id.localeCompare(b.id)
+      })
+    const rest = cards.filter((c) => c.bucket !== 'review')
+    cards = [...review, ...rest]
+  }
+
   return {
     ...snapshot,
     cards,

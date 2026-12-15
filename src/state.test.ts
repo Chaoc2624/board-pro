@@ -33,6 +33,7 @@ import {
   MAX_TURN_SNAPSHOTS_PER_SESSION,
   TURN_SNAPSHOT_TTL_MS,
   archiveCard,
+  archiveNeedsYouItem,
   buildCards,
   cleanPromptPreview,
   compactReply,
@@ -40,13 +41,18 @@ import {
   fitReviewStoreForStorageWithReport,
   markCardDone,
   markCardWorking,
+  markNeedsYouItemDone,
   normalizeStore,
   parseHiddenWorkspaces,
   purgeNonOwnerTurnSnapshots,
+  reconcileNeedsYouItems,
   reconcileSessions,
+  reopenNeedsYouItem,
   snoozeCard,
+  snoozeNeedsYouItem,
   reopenCardToReview,
-  unarchiveCard
+  unarchiveCard,
+  unarchiveNeedsYouItem
 } from './state'
 
 function session(overrides: Partial<LiveSession> = {}): LiveSession {
@@ -1737,7 +1743,7 @@ describe('review state machine', () => {
     assert.equal(parsedFromEvents!.questions[0].recommended, 0)
   })
 
-  test('buildCards pins Needs you items above regular review cards and deduplicates matching review chat.id', () => {
+  test('buildCards sorts review cards newest-first by arrival time and deduplicates matching review chat.id', () => {
     const botChat = session({
       id: 'chat:orca_session_id:dddd0001-0000-4000-8000-000000000001',
       workspace: '🤖 Atlas',
@@ -1793,13 +1799,13 @@ describe('review state machine', () => {
     const built = buildCards(rec.store, [botChat, waitingChat, normalReview], [], [item])
     const reviewCards = built.cards.filter((c) => c.bucket === 'review')
 
-    // Deduplicated: botChat shares chatId with item:145 so only 3 review cards remain (item:145, sess-waiting, sess-normal).
     assert.deepEqual(
       reviewCards.map((c) => c.id),
-      ['item:145', 'sess-waiting', 'sess-normal']
+      ['sess-waiting', 'sess-normal', 'item:145']
     )
-    assert.equal(reviewCards[0].kind, 'item')
-    assert.equal(reviewCards[0].needsDecision, true)
+    const itemCard = reviewCards.find((c) => c.id === 'item:145')
+    assert.equal(itemCard?.kind, 'item')
+    assert.equal(itemCard?.needsDecision, true)
     assert.equal(built.counts.review, 3)
     assert.equal(built.counts.needsDecision, 2)
   })
@@ -4444,5 +4450,292 @@ describe('review state machine', () => {
     })
     assert.equal(healed.store.records[workerId].pendingHumanTurn, false)
     assert.equal(healed.store.records[workerId].bucket, 'done')
+  })
+
+  test('Needs-you item snooze and mark-done persist across reconciles, wake on higher version or timed expiry, and never duplicate linked chat', () => {
+    const t0 = 1_800_000_000_000
+    const item: NeedsYouItem = {
+      id: 'item:273',
+      number: 273,
+      uid: 'uid-273',
+      title: 'Board Pro 模糊搜索体验确认',
+      botName: '美国大豆包',
+      chatId: 'chat:bot-273',
+      questions: [{ prompt: '是否发布 v0.8.23？', options: [{ label: '发布' }, { label: '暂留本地' }] }],
+      updatedAt: t0,
+      version: 3
+    }
+    const linkedChat = session({
+      id: 'chat:bot-273',
+      workspace: '美国大豆包',
+      repo: 'Bots',
+      isBotChat: true,
+      botName: '美国大豆包',
+      rawState: 'done',
+      updatedAt: t0 - 1000
+    })
+
+    const base = { version: 2 as const, bootstrapped: true, records: {} }
+    const snoozedStore = snoozeNeedsYouItem(base, item, '2h', t0 + 1000)
+    const rec1 = reconcileNeedsYouItems(snoozedStore, [item], t0 + 60_000)
+    assert.equal(rec1.dirty, false)
+    const builtSnoozed = buildCards(rec1.store, [linkedChat], [], [item])
+    const snoozedItemCard = builtSnoozed.cards.find((c) => c.id === 'item:273')
+    assert.equal(snoozedItemCard?.bucket, 'snoozed')
+    assert.equal(builtSnoozed.counts.snoozed, 1)
+    assert.equal(builtSnoozed.counts.review, 0)
+
+    const expiredRec = reconcileNeedsYouItems(rec1.store, [item], t0 + 3 * 60 * 60 * 1000)
+    assert.equal(expiredRec.dirty, true)
+    assert.deepEqual(expiredRec.newlyAwakenedIds, ['item:273'])
+    const builtAwake = buildCards(expiredRec.store, [linkedChat], [], [item])
+    assert.equal(builtAwake.cards.find((c) => c.id === 'item:273')?.bucket, 'review')
+
+    const doneStore = markNeedsYouItemDone(base, item, t0 + 2000)
+    const doneRecSameVer = reconcileNeedsYouItems(doneStore, [item], t0 + 5000)
+    assert.equal(doneRecSameVer.dirty, false)
+    const builtDone = buildCards(doneRecSameVer.store, [linkedChat], [], [item])
+    assert.equal(builtDone.cards.find((c) => c.id === 'item:273')?.bucket, 'done')
+    assert.equal(builtDone.counts.review, 0)
+
+    const archivedStore = archiveNeedsYouItem(doneRecSameVer.store, 'item:273', t0 + 6000)
+    const builtArchived = buildCards(archivedStore, [linkedChat], [], [item])
+    assert.equal(builtArchived.archivedCards.some((c) => c.id === 'item:273'), true)
+    const unarchivedStore = unarchiveNeedsYouItem(archivedStore, 'item:273', t0 + 7000)
+    assert.equal(buildCards(unarchivedStore, [linkedChat], [], [item]).cards.find((c) => c.id === 'item:273')?.bucket, 'done')
+
+    const newerVersionItem = { ...item, version: 4, updatedAt: t0 + 9000 }
+    const wokenByVersion = reconcileNeedsYouItems(unarchivedStore, [newerVersionItem], t0 + 10_000)
+    assert.equal(wokenByVersion.dirty, true)
+    assert.deepEqual(wokenByVersion.newlyAwakenedIds, ['item:273'])
+    assert.equal(buildCards(wokenByVersion.store, [linkedChat], [], [newerVersionItem]).cards.find((c) => c.id === 'item:273')?.bucket, 'review')
+
+    const reopenedStore = reopenNeedsYouItem(snoozedStore, 'item:273')
+    assert.equal(buildCards(reopenedStore, [linkedChat], [], [item]).cards.find((c) => c.id === 'item:273')?.bucket, 'review')
+  })
+
+  test('review bucket sorts strictly newest-first by arrival timestamp even when item_ask and regular sessions coexist', () => {
+    const t0 = 1_800_000_000_000
+    const olderItem: NeedsYouItem = {
+      id: 'item:100',
+      number: 100,
+      uid: 'uid-100',
+      title: '较早到达的拍板项',
+      botName: '美国大豆包',
+      questions: [{ prompt: '确认吗？', options: [{ label: '确认' }] }],
+      updatedAt: t0 + 1000,
+      version: 1
+    }
+    const newerItem: NeedsYouItem = {
+      id: 'item:200',
+      number: 200,
+      uid: 'uid-200',
+      title: '最新到达的拍板项',
+      botName: '潮宝',
+      questions: [{ prompt: '发版吗？', options: [{ label: '发版' }] }],
+      updatedAt: t0 + 5000,
+      version: 1
+    }
+    const olderBlockedSess = session({
+      id: 'sess-blocked-old',
+      rawState: 'waiting',
+      title: '更早的阻塞会话',
+      updatedAt: t0 + 500
+    })
+    const midNormalSess = session({
+      id: 'sess-normal-mid',
+      rawState: 'done',
+      title: '刚完成的新待审会话',
+      updatedAt: t0 + 3000
+    })
+    const newestNormalSess = session({
+      id: 'sess-normal-newest',
+      rawState: 'done',
+      title: '刚刚到达的最新普通待审',
+      updatedAt: t0 + 8000
+    })
+
+    const store = {
+      version: 2 as const,
+      bootstrapped: true,
+      records: {
+        'sess-blocked-old': {
+          id: 'sess-blocked-old',
+          bucket: 'review' as const,
+          lastRawState: 'waiting' as const,
+          lastUpdatedAt: t0 + 500,
+          lastReplyHash: 'h0',
+          reviewSinceAt: t0 + 500,
+          completedAt: null,
+          ackCursor: null,
+          lastSeenAt: t0 + 500
+        },
+        'sess-normal-mid': {
+          id: 'sess-normal-mid',
+          bucket: 'review' as const,
+          lastRawState: 'done' as const,
+          lastUpdatedAt: t0 + 3000,
+          lastReplyHash: 'h1',
+          reviewSinceAt: t0 + 3000,
+          completedAt: null,
+          ackCursor: null,
+          lastSeenAt: t0 + 3000
+        },
+        'sess-normal-newest': {
+          id: 'sess-normal-newest',
+          bucket: 'review' as const,
+          lastRawState: 'done' as const,
+          lastUpdatedAt: t0 + 8000,
+          lastReplyHash: 'h2',
+          reviewSinceAt: t0 + 8000,
+          completedAt: null,
+          ackCursor: null,
+          lastSeenAt: t0 + 8000
+        }
+      }
+    }
+
+    const built = buildCards(store, [olderBlockedSess, midNormalSess, newestNormalSess], [], [olderItem, newerItem])
+    const reviewIds = built.cards.filter((c) => c.bucket === 'review').map((c) => c.id)
+    assert.deepEqual(reviewIds, [
+      'sess-normal-newest',
+      'item:200',
+      'sess-normal-mid',
+      'item:100',
+      'sess-blocked-old'
+    ])
+  })
+
+  test('Needs-you item moves to working when linked chat or linked worker runs, avoids duplicates, returns to review when idle, and respects manual itemTriage', () => {
+    const t0 = 1_800_000_000_000
+    const item: NeedsYouItem = {
+      id: 'item:301',
+      number: 301,
+      uid: 'uid-301',
+      title: '确认是否迁移到新网关',
+      botName: 'AtlasBot',
+      chatId: 'chat:bot-301',
+      chatTitle: '网关迁移方案',
+      context: '请确认切换窗口与回滚策略',
+      questions: [{ prompt: '今晚切换还是明早？', options: [{ label: '今晚' }, { label: '明早' }] }],
+      updatedAt: t0,
+      version: 2
+    }
+
+    const idleChat = session({
+      id: 'chat:bot-301',
+      workspace: 'AtlasBot',
+      repo: 'Bots',
+      isBotChat: true,
+      botName: 'AtlasBot',
+      title: '网关迁移方案',
+      rawState: 'done',
+      lastAssistantMessage: '等待拍板。',
+      updatedAt: t0
+    })
+
+    const recIdle = reconcileSessions(emptyStore(), [idleChat], {
+      now: t0 + 1000,
+      seedExistingDoneOnFirstRun: true
+    })
+    const builtIdle = buildCards(recIdle.store, [idleChat], [], [item])
+    const idleItemCard = builtIdle.cards.find((c) => c.id === 'item:301')
+    assert.equal(idleItemCard?.bucket, 'review', 'idle linked chat keeps Needs-you item in review')
+    assert.equal(idleItemCard?.reviewSinceAt, t0)
+    assert.equal(builtIdle.counts.review, 1)
+    assert.equal(builtIdle.counts.working, 0)
+
+    const workingChat = session({
+      ...idleChat,
+      rawState: 'working',
+      prompt: '先帮我查一下今晚窗口有没有其他发布冲突',
+      stateStartedAt: t0 + 5000,
+      updatedAt: t0 + 6000
+    })
+    const recWorking = reconcileSessions(recIdle.store, [workingChat], {
+      now: t0 + 6000,
+      seedExistingDoneOnFirstRun: true
+    })
+    const builtWorking = buildCards(recWorking.store, [workingChat], [], [item])
+    const workingItemCard = builtWorking.cards.find((c) => c.id === 'item:301')
+    assert.equal(workingItemCard?.bucket, 'working', 'working linked chat moves Needs-you item into active bucket')
+    assert.equal(workingItemCard?.rawState, 'working')
+    assert.equal(workingItemCard?.workingPhase, 'thinking')
+    assert.equal(workingItemCard?.itemNumber, 301)
+    assert.equal(workingItemCard?.workingSinceAt, t0 + 5000)
+    assert.ok(workingItemCard?.promptPreview?.includes('发布冲突'))
+    assert.equal(builtWorking.cards.filter((c) => c.id === 'chat:bot-301').length, 0, 'linked chat must not duplicate active item card')
+    assert.equal(builtWorking.counts.review, 0)
+    assert.equal(builtWorking.counts.working, 1)
+    assert.equal(builtWorking.workspaces.find((w) => w.name === 'AtlasBot')?.workingCount, 1)
+
+    const runningWorker = session({
+      id: 'worker-301-a',
+      workspace: 'gateway-check',
+      repo: 'gateway',
+      title: '核查发布窗口',
+      rawState: 'working',
+      parentSessionId: 'chat:bot-301',
+      hasLiveParent: true,
+      isSupervisedWorker: true,
+      stateStartedAt: t0 + 10_000,
+      updatedAt: t0 + 12_000
+    })
+    const chatWaitingWorker = session({
+      ...idleChat,
+      rawState: 'done',
+      activeChildCount: 1,
+      activeChildSessionIds: ['worker-301-a'],
+      updatedAt: t0 + 12_000
+    })
+    const recWithWorker = reconcileSessions(recWorking.store, [chatWaitingWorker, runningWorker], {
+      now: t0 + 12_000,
+      seedExistingDoneOnFirstRun: true
+    })
+    const builtWithWorker = buildCards(recWithWorker.store, [chatWaitingWorker, runningWorker], [], [item])
+    const workerDrivenItem = builtWithWorker.cards.find((c) => c.id === 'item:301')
+    assert.equal(workerDrivenItem?.bucket, 'working', 'running linked worker keeps Needs-you item in active bucket')
+    assert.equal(workerDrivenItem?.workingPhase, 'waiting_children')
+    assert.equal(workerDrivenItem?.waitingForChildren, true)
+    assert.deepEqual(workerDrivenItem?.childSessionIds, ['worker-301-a'])
+    assert.equal(builtWithWorker.cards.filter((c) => c.id === 'chat:bot-301').length, 0)
+
+    const chatReturnedIdle = session({
+      ...idleChat,
+      rawState: 'done',
+      activeChildCount: 0,
+      activeChildSessionIds: [],
+      lastAssistantMessage: '查过了，今晚没有其他发布冲突，你可以直接拍板。',
+      updatedAt: t0 + 90_000
+    })
+    const recBackIdle = reconcileSessions(recWithWorker.store, [chatReturnedIdle], {
+      now: t0 + 150_000,
+      seedExistingDoneOnFirstRun: true
+    })
+    const builtBackIdle = buildCards(recBackIdle.store, [chatReturnedIdle], [], [item])
+    const returnedItem = builtBackIdle.cards.find((c) => c.id === 'item:301')
+    assert.equal(returnedItem?.bucket, 'review', 'idle linked chat with no running workers returns Needs-you item to review')
+    assert.equal(returnedItem?.reviewSinceAt, t0)
+    assert.equal(builtBackIdle.counts.review, 1)
+    assert.equal(builtBackIdle.counts.working, 0)
+
+    const snoozedStore = snoozeNeedsYouItem(recWorking.store, item, '2h', t0 + 7000)
+    const builtSnoozed = buildCards(snoozedStore, [workingChat], [], [item])
+    assert.equal(builtSnoozed.cards.find((c) => c.id === 'item:301')?.bucket, 'snoozed', 'manual snooze overrides running linked chat')
+
+    const doneStore = markNeedsYouItemDone(recWorking.store, item, t0 + 7500)
+    const builtDone = buildCards(doneStore, [workingChat], [], [item])
+    assert.equal(builtDone.cards.find((c) => c.id === 'item:301')?.bucket, 'done', 'manual done overrides running linked chat')
+
+    const titleMatchedItem: NeedsYouItem = {
+      ...item,
+      id: 'item:302',
+      number: 302,
+      chatId: undefined,
+      chatTitle: '网关迁移方案'
+    }
+    const builtByTitle = buildCards(recWorking.store, [workingChat], [], [titleMatchedItem])
+    assert.equal(builtByTitle.cards.find((c) => c.id === 'item:302')?.bucket, 'working', 'matches linked chat by botName + chatTitle when chatId is absent')
+    assert.equal(builtByTitle.cards.filter((c) => c.id === 'chat:bot-301').length, 0)
   })
 })

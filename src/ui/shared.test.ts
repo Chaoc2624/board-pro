@@ -3,6 +3,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, describe, test } from 'orca/testing'
 import type { ReviewCard } from '../protocol'
+import { buildRunningHierarchy, resolveWorkingCardTopState } from './runningGrouping'
 import {
   agentLabel,
   applyReviewTabStrobe,
@@ -1207,5 +1208,67 @@ describe('ui/shared helpers', () => {
     })
     assert.ok(retitlingCli.includes('class="cli-badge is-card-title"'))
     assert.ok(retitlingCli.includes('class="title-skeleton"'))
+  })
+
+  test('renderWorkingCard displays #N itemNumber badge and running top state for active Needs-you items with child workers', () => {
+    const uiDir = path.dirname(fileURLToPath(import.meta.url))
+    const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
+    const workingCardStart = panelSrc.indexOf('function renderWorkingCard(')
+    const workingCardEnd = panelSrc.indexOf('function renderSnoozedCard(')
+    const workingCardSrc = panelSrc.slice(workingCardStart, workingCardEnd)
+    assert.ok(
+      workingCardSrc.includes("card.itemNumber ? `<span class=\"badge badge-neutral\">#${card.itemNumber}</span>` : ''"),
+      'renderWorkingCard must render #N badge for active Needs-you items'
+    )
+
+    const now = 1_800_000_050_000
+    const activeItemCard = makeCard({
+      id: 'item:301',
+      kind: 'item',
+      bucket: 'working',
+      rawState: 'working',
+      workingPhase: 'thinking',
+      isBotChat: true,
+      botName: 'AtlasBot',
+      workspace: 'AtlasBot',
+      itemNumber: 301,
+      itemChatId: 'chat:bot-301',
+      childSessionIds: ['worker-301-a'],
+      title: '确认是否迁移到新网关',
+      workingSinceAt: now - 25_000,
+      updatedAt: now - 5_000
+    })
+    const childWorkerCard = makeCard({
+      id: 'worker-301-a',
+      kind: 'chat',
+      bucket: 'working',
+      rawState: 'working',
+      parentSessionId: 'chat:bot-301',
+      workspace: 'gateway-check',
+      title: '核查发布窗口',
+      workingSinceAt: now - 15_000,
+      updatedAt: now - 2_000
+    })
+
+    const topState = resolveWorkingCardTopState(activeItemCard, {
+      sinceMs: activeItemCard.workingSinceAt!,
+      isSubtask: false,
+      isStandaloneSubtask: false,
+      workingChildCount: 1,
+      now,
+      locale: 'zh'
+    })
+    assert.equal(topState.isActuallyRunning, true)
+    assert.equal(topState.hasRunningBeam, true)
+    assert.ok(topState.statusTagHtml.includes('data-live-since='))
+
+    const hierarchy = buildRunningHierarchy([activeItemCard, childWorkerCard], { locale: 'zh' })
+    assert.equal(hierarchy.mainCount, 1)
+    assert.equal(hierarchy.subtaskCount, 1)
+    assert.equal(hierarchy.groups[0]?.card.id, 'item:301')
+    assert.deepEqual(
+      hierarchy.groups[0]?.children.map((c) => c.id),
+      ['worker-301-a']
+    )
   })
 })

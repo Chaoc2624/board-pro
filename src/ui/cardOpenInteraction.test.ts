@@ -12,6 +12,7 @@ import {
   renderDoneHeaderActions,
   renderDoneReopenIconButton,
   renderNeedsYouCardFooter,
+  renderNeedsYouComposerTriageRow,
   renderReviewCardActionRow,
   renderSnoozedCardActionRow,
   resolveCardOpenIdOnKeydown
@@ -443,13 +444,26 @@ describe('ui/cardOpenInteraction — 待审卡片不再渲染查看按钮且剩�
     assert.ok(html.includes('data-action="open-reply"'))
   })
 
-  test('Needs you 拍板卡底部：只留自定义回复，无查看对话按钮且 cols-1 撑满', () => {
-    const html = renderNeedsYouCardFooter('item:42', { busy: false })
-    assert.equal(html.includes('data-action="open"'), false)
-    assert.equal(html.includes('查看对话'), false)
-    assert.ok(html.includes('btn-grid cols-1'))
-    assert.ok(html.includes('data-action="open-reply"'))
-    assert.ok(html.includes('>Custom Reply</button>'))
+  test('Needs you 拍板卡底部与自定义回复区包含紧凑暂缓和标记完成按钮（无查看对话按钮，双语零漏键）', () => {
+    const enHtml = renderNeedsYouCardFooter('item:42', { busy: false, locale: 'en' })
+    assert.equal(enHtml.includes('data-action="open"'), false)
+    assert.equal(enHtml.includes('查看对话'), false)
+    assert.ok(enHtml.includes('btn-grid cols-1'))
+    assert.ok(enHtml.includes('data-action="open-reply"'))
+    assert.ok(enHtml.includes('>Custom Reply</button>'))
+    assert.ok(enHtml.includes('data-action="snooze"'))
+    assert.ok(enHtml.includes('>Snooze<'))
+    assert.ok(enHtml.includes('data-action="complete"'))
+    assert.ok(enHtml.includes('>Mark Done<'))
+
+    const zhHtml = renderNeedsYouCardFooter('item:42', { busy: false, locale: 'zh' })
+    assert.ok(zhHtml.includes('>暂缓<'))
+    assert.ok(zhHtml.includes('>标记完成<'))
+
+    const composerRow = renderNeedsYouComposerTriageRow('item:42', { busy: false, locale: 'zh' })
+    assert.ok(composerRow.includes('needs-you-composer-triage'))
+    assert.ok(composerRow.includes('data-action="snooze"'))
+    assert.ok(composerRow.includes('data-action="complete"'))
   })
 
   test('待拍板待审卡（含 pendingQuestions / needsDecision）即便 isCurrent=true 也保持跳转按钮可点击', () => {

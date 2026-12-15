@@ -10,6 +10,7 @@ import * as workerModule from './worker'
 afterEach(() => {
   workerModule.__setCliAdapterForTests(null)
   workerModule.__setLegacyDataDirForTests(undefined)
+  workerModule.__setUtteranceFallbackPathForTests(undefined)
   workerModule.__setTitleGeneratorForTests(null)
   workerModule.__setStartupBootInTestsForTests(false)
   workerModule.__setSidebarRestoreDelayForTests(null)
@@ -3483,6 +3484,404 @@ test('card.open passes exact sessionId, paneKey, expectedState, and sameTitleInd
     expectedState: 'working',
     sameTitleIndex: 0
   })
+
+  await worker.deactivate()
+})
+
+test('board.search indexes historical utterances across all 4 buckets + archived with zero growth in triage-store-v2', async () => {
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'sess-done-long',
+        kind: 'chat',
+        agent: 'antigravity',
+        rawState: 'done',
+        worktreeId: 'wt-1',
+        workspace: 'board-pro',
+        repo: 'board-pro',
+        paneKey: 'pane-1',
+        title: '常规例行重构',
+        prompt: '最后一句收尾确认',
+        lastAssistantMessage: '已收尾完成',
+        updatedAt: 10_000
+      },
+      {
+        id: 'sess-arch-long',
+        kind: 'chat',
+        agent: 'codex',
+        rawState: 'done',
+        worktreeId: 'wt-1',
+        workspace: 'board-pro',
+        repo: 'board-pro',
+        paneKey: 'pane-2',
+        title: '旧版本排查记录',
+        prompt: '收尾完成',
+        lastAssistantMessage: 'OK',
+        updatedAt: 9_000
+      },
+      {
+        id: 'sess-working',
+        kind: 'chat',
+        agent: 'claude',
+        rawState: 'working',
+        worktreeId: 'wt-2',
+        workspace: 'other-ws',
+        repo: 'other',
+        paneKey: 'pane-3',
+        title: '并行构建检查',
+        prompt: '正在跑测试',
+        lastAssistantMessage: '',
+        updatedAt: 11_000
+      }
+    ]
+  }
+  const baseCli = makeMockCli(sessionsRef)
+  let deltaCalls = 0
+  workerModule.__setCliAdapterForTests({
+    ...baseCli,
+    async readOwnerUtterancesSince(afterRowId) {
+      deltaCalls += 1
+      if (afterRowId === 0) {
+        return {
+          maxRowId: 42,
+          entries: [
+            {
+              sessionId: 'sess-done-long',
+              utterance: {
+                itemId: 'u-1',
+                text: '第一轮讨论 256KiB 预算与模糊搜索架构 A',
+                norm: '',
+                observedAt: 1_000,
+                sequence: 1
+              }
+            },
+            {
+              sessionId: 'sess-done-long',
+              utterance: {
+                itemId: 'u-2',
+                text: '第三轮补充模糊搜索紧凑度阈值验证',
+                norm: '',
+                observedAt: 3_000,
+                sequence: 3
+              }
+            },
+            {
+              sessionId: 'sess-arch-long',
+              utterance: {
+                itemId: 'u-3',
+                text: '已归档会话里提到的模糊搜索原话',
+                norm: '',
+                observedAt: 2_000,
+                sequence: 1
+              }
+            }
+          ]
+        }
+      }
+      return { maxRowId: afterRowId, entries: [] }
+    }
+  })
+
+  const host = mockHost({
+    settings: { language: 'zh', seedExistingDoneOnFirstRun: true }
+  })
+  const worker = await mountWorker(workerModule, { host })
+  const snap0 = await worker.request('board.get', { refresh: true })
+  await worker.request('card.archive', { id: 'sess-arch-long' })
+
+  const beforeStoreRaw = JSON.stringify(host.data().storage['triage-store-v2'] ?? null)
+  const beforeBytes = Buffer.byteLength(beforeStoreRaw, 'utf8')
+
+  const res = await worker.request('board.search', { query: '模糊搜索', includeArchived: true })
+  assert.equal(res.utteranceIndexReady, true)
+  assert.equal(deltaCalls >= 1, true)
+  assert.deepEqual(
+    res.hits.map((h) => h.cardId),
+    ['sess-done-long', 'sess-arch-long']
+  )
+  assert.equal(res.hits[0].utteranceHitCount, 2)
+  assert.ok(res.hits[0].bestUtterance?.text.includes('模糊搜索'))
+  assert.equal(res.hits[1].archived, true)
+
+  const wsScoped = await worker.request('board.search', { query: '模糊搜索', workspace: 'other-ws', includeArchived: true })
+  assert.equal(wsScoped.hits.length, 0)
+
+  const emptyRes = await worker.request('board.search', { query: '   ' })
+  assert.deepEqual(emptyRes.hits, [])
+
+  const afterStoreRaw = JSON.stringify(host.data().storage['triage-store-v2'] ?? null)
+  const afterBytes = Buffer.byteLength(afterStoreRaw, 'utf8')
+  assert.equal(afterBytes, beforeBytes, 'board.search must add 0 bytes to triage-store-v2')
+  assert.equal('utterances' in (snap0.cards[0] as unknown as Record<string, unknown>), false)
+
+  await worker.deactivate()
+})
+
+test('board.search degrades silently to fallback_jsonl when sqlite is unavailable and writes 0 bytes to orca.storage', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'board-pro-worker-fb-'))
+  const fbPath = path.join(dir, 'utterance-fallback.jsonl')
+  try {
+    const sessionsRef: { list: LiveSession[] } = {
+      list: [
+        {
+          id: 'sess-fb-1',
+          kind: 'chat',
+          agent: 'antigravity',
+          rawState: 'done',
+          worktreeId: 'wt-1',
+          workspace: 'fallback-ws',
+          repo: 'repo',
+          paneKey: 'pane-fb',
+          title: '普通标题',
+          prompt: '第一轮降级模式下的特殊暗号 alpha-omega',
+          lastAssistantMessage: '收到',
+          updatedAt: 5_000
+        }
+      ]
+    }
+    const baseCli = makeMockCli(sessionsRef)
+    workerModule.__setUtteranceFallbackPathForTests(fbPath)
+    workerModule.__setCliAdapterForTests({
+      ...baseCli,
+      async readOwnerUtterancesSince() {
+        return null
+      }
+    })
+
+    const host = mockHost({ settings: { language: 'en', seedExistingDoneOnFirstRun: true } })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.request('board.get', { refresh: true })
+    const beforeBytes = Buffer.byteLength(JSON.stringify(host.data().storage['triage-store-v2'] ?? null), 'utf8')
+
+    const hit1 = await worker.request('board.search', { query: 'alpha-omega' })
+    assert.equal(hit1.hits.length, 1)
+    assert.equal(hit1.hits[0].cardId, 'sess-fb-1')
+    assert.equal(hit1.hits[0].utteranceHitCount, 1)
+
+    sessionsRef.list = [
+      { ...sessionsRef.list[0], prompt: '第二轮换了全新的话题内容', updatedAt: 6_000 }
+    ]
+    await worker.request('board.get', { refresh: true })
+    const beforeSearch2Raw = JSON.stringify(host.data().storage['triage-store-v2'] ?? null)
+    const beforeSearch2Bytes = Buffer.byteLength(beforeSearch2Raw, 'utf8')
+
+    const hitOldTurn = await worker.request('board.search', { query: 'alpha-omega' })
+    assert.equal(hitOldTurn.hits.length, 1)
+    assert.equal(hitOldTurn.hits[0].cardId, 'sess-fb-1')
+
+    const diskContent = readFileSync(fbPath, 'utf8')
+    assert.ok(diskContent.includes('alpha-omega'))
+
+    const afterSearch2Raw = JSON.stringify(host.data().storage['triage-store-v2'] ?? null)
+    const afterSearch2Bytes = Buffer.byteLength(afterSearch2Raw, 'utf8')
+    assert.equal(afterSearch2Bytes, beforeSearch2Bytes)
+    assert.equal(afterSearch2Raw.includes('alpha-omega'), false)
+    assert.equal(beforeBytes > 0, true)
+
+    await worker.deactivate()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Needs-you item cards support card.snooze, card.unsnooze, card.complete, and card.reopen persistently across refreshes without bouncing back', async () => {
+  const liveItem = {
+    id: 'item:273',
+    number: 273,
+    uid: 'uid-273',
+    title: '体验后是否发布 v0.8.23',
+    botName: '美国大豆包',
+    chatId: 'chat:bot-273',
+    questions: [{ prompt: '是否发布？', options: [{ label: '发布' }, { label: '暂缓' }] }],
+    updatedAt: 1_800_000_000_000,
+    version: 2
+  }
+  const itemsRef = { list: [liveItem] }
+  const sessionsRef = { list: [] as LiveSession[] }
+  const cli = makeMockCli(sessionsRef)
+  cli.listNeedsYouItems = async () => [...itemsRef.list]
+  workerModule.__setCliAdapterForTests(cli)
+
+  const host = mockHost({ settings: { language: 'zh', defaultSnoozeMode: 'until_new_reply' } })
+  const worker = await mountWorker(workerModule, { host })
+
+  const initSnap = await worker.request('board.get', { refresh: true })
+  assert.equal(initSnap.cards.find((c) => c.id === 'item:273')?.bucket, 'review')
+
+  const snzRes = await worker.request('card.snooze', { id: 'item:273' })
+  assert.equal(snzRes.ok, true)
+  assert.equal(snzRes.snapshot?.cards.find((c) => c.id === 'item:273')?.bucket, 'snoozed')
+
+  const afterRefreshSnooze = await worker.request('board.get', { refresh: true })
+  assert.equal(afterRefreshSnooze.cards.find((c) => c.id === 'item:273')?.bucket, 'snoozed')
+  assert.equal(afterRefreshSnooze.counts.review, 0)
+  assert.equal(afterRefreshSnooze.counts.snoozed, 1)
+
+  const unsnzRes = await worker.request('card.unsnooze', { id: 'item:273' })
+  assert.equal(unsnzRes.ok, true)
+  assert.equal(unsnzRes.snapshot?.cards.find((c) => c.id === 'item:273')?.bucket, 'review')
+
+  const doneRes = await worker.request('card.complete', { id: 'item:273' })
+  assert.equal(doneRes.ok, true)
+  assert.equal(doneRes.snapshot?.cards.find((c) => c.id === 'item:273')?.bucket, 'done')
+
+  const afterRefreshDone = await worker.request('board.get', { refresh: true })
+  assert.equal(afterRefreshDone.cards.find((c) => c.id === 'item:273')?.bucket, 'done')
+  assert.equal(afterRefreshDone.counts.review, 0)
+  assert.equal(afterRefreshDone.counts.done, 1)
+
+  const reopenRes = await worker.request('card.reopen', { id: 'item:273' })
+  assert.equal(reopenRes.ok, true)
+  assert.equal(reopenRes.snapshot?.cards.find((c) => c.id === 'item:273')?.bucket, 'review')
+
+  await worker.deactivate()
+})
+
+test('newly arriving review cards persist in recentArrivals.reviewIds across refreshes until acknowledged via card.ackNew or handled', async () => {
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'sess-existing',
+        kind: 'chat',
+        agent: 'antigravity',
+        rawState: 'done',
+        worktreeId: 'wt-1',
+        workspace: 'demo',
+        repo: 'demo',
+        paneKey: 'p-1',
+        title: '冷启动已有待审',
+        lastAssistantMessage: '已完成',
+        updatedAt: 1_800_000_000_000
+      }
+    ]
+  }
+  workerModule.__setCliAdapterForTests(makeMockCli(sessionsRef))
+  const host = mockHost({ settings: { language: 'zh', seedExistingDoneOnFirstRun: false } })
+  const worker = await mountWorker(workerModule, { host })
+
+  const snap1 = await worker.request('board.get', { refresh: true })
+  assert.equal(snap1.recentArrivals?.reviewIds?.includes('sess-existing') ?? false, false)
+
+  sessionsRef.list = [
+    ...sessionsRef.list,
+    {
+      id: 'sess-fresh',
+      kind: 'chat',
+      agent: 'claude',
+      rawState: 'done',
+      worktreeId: 'wt-2',
+      workspace: 'demo',
+      repo: 'demo',
+      paneKey: 'p-2',
+      title: '刚刚到达的新待审',
+      lastAssistantMessage: '请检查',
+      updatedAt: 1_800_000_050_000
+    }
+  ]
+  const snap2 = await worker.request('board.get', { refresh: true })
+  assert.equal(snap2.recentArrivals?.reviewIds.includes('sess-fresh'), true)
+  assert.equal(typeof snap2.recentArrivals?.reviewArrivedAt?.['sess-fresh'], 'number')
+
+  const snap3 = await worker.request('board.get', { refresh: true })
+  assert.equal(snap3.recentArrivals?.reviewIds.includes('sess-fresh'), true)
+
+  const ackRes = await worker.request('card.ackNew', { id: 'sess-fresh' })
+  assert.equal(ackRes.ok, true)
+
+  const snap4 = await worker.request('board.get', { refresh: true })
+  assert.equal(snap4.recentArrivals?.reviewIds.includes('sess-fresh') ?? false, false)
+
+  await worker.deactivate()
+})
+
+test('Needs-you item shifts review -> active -> review with linked chat activity without duplicates or arrival flicker, and card.open still focuses the chat', async () => {
+  const t0 = 1_800_000_000_000
+  const item: NeedsYouItem = {
+    id: 'item:404',
+    number: 404,
+    uid: 'uid-404',
+    title: '发版窗口确认',
+    botName: 'AtlasBot',
+    chatId: 'chat:bot-404',
+    chatTitle: '发版协调',
+    questions: [{ prompt: '今晚发版吗？', options: [{ label: '确认' }, { label: '推迟' }] }],
+    updatedAt: t0,
+    version: 1
+  }
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'chat:bot-404',
+        kind: 'chat',
+        agent: 'antigravity',
+        rawState: 'done',
+        worktreeId: 'bot:AtlasBot',
+        workspace: 'AtlasBot',
+        repo: 'Bots',
+        paneKey: 'pane-404',
+        isBotChat: true,
+        botName: 'AtlasBot',
+        title: '发版协调',
+        lastAssistantMessage: '等待你确认发版窗口。',
+        updatedAt: t0
+      }
+    ]
+  }
+  const focusedChats: Array<{ botName: string; chatId: string }> = []
+  const cli = makeMockCli(sessionsRef, { list: [item] })
+  cli.focusBotChat = async (botName, chatId) => {
+    focusedChats.push({ botName, chatId })
+    return { ok: true }
+  }
+  workerModule.__setCliAdapterForTests(cli)
+
+  const host = mockHost({ settings: { language: 'en', seedExistingDoneOnFirstRun: true } })
+  const worker = await mountWorker(workerModule, { host })
+
+  const snapIdle = await worker.request('board.get', { refresh: true })
+  assert.equal(snapIdle.cards.find((c) => c.id === 'item:404')?.bucket, 'review')
+  assert.equal(snapIdle.counts.review, 1)
+  assert.equal(snapIdle.counts.working, 0)
+
+  sessionsRef.list = [
+    {
+      ...sessionsRef.list[0],
+      rawState: 'working',
+      prompt: '先帮我看下流水线是不是全绿',
+      stateStartedAt: t0 + 10_000,
+      updatedAt: t0 + 10_000
+    }
+  ]
+  const snapWorking = await worker.request('board.get', { refresh: true })
+  const activeCard = snapWorking.cards.find((c) => c.id === 'item:404')
+  assert.equal(activeCard?.bucket, 'working')
+  assert.equal(activeCard?.itemNumber, 404)
+  assert.equal(snapWorking.cards.filter((c) => c.id === 'chat:bot-404').length, 0)
+  assert.equal(snapWorking.counts.review, 0)
+  assert.equal(snapWorking.counts.working, 1)
+
+  const openRes = await worker.request('card.open', { id: 'item:404' })
+  assert.equal(openRes.ok, true)
+  assert.deepEqual(focusedChats, [{ botName: 'AtlasBot', chatId: 'chat:bot-404' }])
+
+  sessionsRef.list = [
+    {
+      ...sessionsRef.list[0],
+      rawState: 'done',
+      lastAssistantMessage: '流水线全部通过，现在可以拍板了。',
+      updatedAt: t0 + 30_000
+    }
+  ]
+  const snapBack1 = await worker.request('board.get', { refresh: true })
+  assert.equal(snapBack1.cards.find((c) => c.id === 'item:404')?.bucket, 'review')
+  assert.equal(snapBack1.counts.review, 1)
+  assert.equal(snapBack1.counts.working, 0)
+  const firstArrivedAt = snapBack1.recentArrivals?.reviewArrivedAt?.['item:404']
+  assert.equal(typeof firstArrivedAt, 'number')
+
+  const snapBack2 = await worker.request('board.get', { refresh: true })
+  assert.equal(snapBack2.cards.find((c) => c.id === 'item:404')?.bucket, 'review')
+  assert.equal(snapBack2.recentArrivals?.reviewArrivedAt?.['item:404'], firstArrivedAt)
 
   await worker.deactivate()
 })

@@ -23,6 +23,7 @@ const SLOT_CLASSES = [
   'card-prompt-row',
   'card-prompt-expanded-box',
   'card-prompt',
+  'card-search-hit',
   'subtask-drawer',
   'subtask-outer-trunk',
   'subtask-tree-top',

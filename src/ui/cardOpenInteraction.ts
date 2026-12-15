@@ -49,6 +49,9 @@ export const CARD_OPEN_INTERACTIVE_SELECTOR = [
   '.subtask-detail-actions',
   '.subtask-switcher-wrap',
   '.card-footer-actions',
+  '.needs-you-footer-row',
+  '.needs-you-composer-triage',
+  '.needs-you-triage-btn',
   '.split-btn',
   '.rs-panel',
   '.reply-box',
@@ -267,13 +270,28 @@ export function renderReviewCardActionRow(
        </div>`
 }
 
+function renderNeedsYouTriageButtons(cardId: string, opts: { busy: boolean; locale: Locale }): string {
+  const idAttr = esc(cardId)
+  const disabledAttr = opts.busy ? 'disabled' : ''
+  const snoozeLbl = esc(t('card.action.snooze', undefined, opts.locale))
+  const doneLbl = esc(t('card.action.markDoneShort', undefined, opts.locale))
+  return `<button class="btn btn-ghost needs-you-triage-btn" type="button" data-action="snooze" data-id="${idAttr}" title="${snoozeLbl}" aria-label="${snoozeLbl}" ${disabledAttr}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4v8M10 4v8" /></svg><span>${snoozeLbl}</span></button><button class="btn btn-ghost needs-you-triage-btn" type="button" data-action="complete" data-id="${idAttr}" title="${doneLbl}" aria-label="${doneLbl}" ${disabledAttr}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4 6.4 11.6 12.8 4.8" /></svg><span>${doneLbl}</span></button>`
+}
+
 export function renderNeedsYouCardFooter(cardId: string, opts: { busy: boolean; locale?: Locale }): string {
   const locale = opts.locale ?? getLocale()
-  return `<div class="btn-row">
+  const disabledAttr = opts.busy ? 'disabled' : ''
+  return `<div class="btn-row needs-you-footer-row">
               <div class="btn-grid cols-1">
-                <button class="btn" type="button" data-action="open-reply" data-id="${esc(cardId)}" ${opts.busy ? 'disabled' : ''}>${esc(t('card.action.customReply', undefined, locale))}</button>
+                <button class="btn needs-you-custom-btn" type="button" data-action="open-reply" data-id="${esc(cardId)}" ${disabledAttr}>${esc(t('card.action.customReply', undefined, locale))}</button>
               </div>
+              <div class="needs-you-triage-group">${renderNeedsYouTriageButtons(cardId, { busy: opts.busy, locale })}</div>
             </div>`
+}
+
+export function renderNeedsYouComposerTriageRow(cardId: string, opts: { busy: boolean; locale?: Locale }): string {
+  const locale = opts.locale ?? getLocale()
+  return `<div class="needs-you-composer-triage">${renderNeedsYouTriageButtons(cardId, { busy: opts.busy, locale })}</div>`
 }
 
 export function renderDoneReopenIconButton(cardId: string, opts: { busy: boolean; locale?: Locale }): string {

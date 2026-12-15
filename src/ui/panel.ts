@@ -2,6 +2,7 @@
 // Uses persistent Odometer counters for 60fps rolling digits and a fixed bottom-right toast dock.
 import type { OrcaFrameApi } from 'orca/frame'
 import type {
+  BoardSearchCardHit,
   BoardSnapshot,
   DensityMode,
   ReviewBucket,
@@ -81,6 +82,7 @@ import {
   renderDoneCardFooter,
   renderDoneHeaderActions,
   renderNeedsYouCardFooter,
+  renderNeedsYouComposerTriageRow,
   renderReviewCardActionRow,
   renderSnoozedCardActionRow,
   resolveCardOpenIdOnKeydown,
@@ -134,6 +136,23 @@ import {
   type SwitchSuccess,
   type SwitcherState
 } from './resumeSwitcher'
+import {
+  buildLocalSearchHitMap,
+  buildSearchHitFingerprint,
+  filterAndSortCardsBySearch,
+  highlightRenderedMarkdownHtml,
+  mergeSearchHitMaps,
+  renderCardSearchSnippetRow,
+  renderHighlightedPlainText,
+  renderHighlightedTitleText,
+  resolvePanelDisplayTitle
+} from './panelSearch'
+import {
+  bindWindowActivityClass,
+  createReviewArrivalTracker,
+  renderCardDrawSheenLayer,
+  renderNewReviewBadge3d
+} from './reviewArrivalState'
 import {
   ACTIVE_TAB_PREF_KEY,
   isReviewConsumingAction,
@@ -256,7 +275,13 @@ const boardOverlay = createOptimisticBoardOverlay()
 const todoOverlay = createOptimisticTodoOverlay()
 const submitGuard = createSubmitGuard()
 const latestRequests = createLatestRequestTracker()
-const searchDebouncer = createSearchDebouncer(160)
+const searchDebouncer = createSearchDebouncer(120)
+let searchRpcSeq = 0
+let localSearchHitsById = new Map<string, BoardSearchCardHit>()
+let remoteSearchHitsById: Map<string, BoardSearchCardHit> | null = null
+let remoteSearchQuery = ''
+let remoteSearchWorkspace = '__all__'
+let activeSearchHitsById = new Map<string, BoardSearchCardHit>()
 const cardExitController = createCardExitController()
 let lastExitContext: CardExitContext | null = null
 
@@ -276,13 +301,50 @@ const replyFieldErrors = new Map<string, string>()
 const questionFieldErrors = new Map<string, { qIdx: number | null; message: string }>()
 const todoDispatchErrors = new Map<string, string>()
 
+const reviewArrivalTracker = createReviewArrivalTracker()
+
 function setBaseBoard(next: BoardSnapshot | null): void {
   baseBoard = next
   board = boardOverlay.project(baseBoard)
+  reviewArrivalTracker.syncBoard(board)
+  recomputeActiveSearchHits()
 }
 
 function reprojectBoard(): void {
   board = boardOverlay.project(baseBoard)
+  reviewArrivalTracker.syncBoard(board)
+  recomputeActiveSearchHits()
+}
+
+function triggerCardDrawAnimation(el: HTMLElement): void {
+  el.classList.add('is-card-draw-enter')
+  let cleaned = false
+  const cleanup = (): void => {
+    if (cleaned) return
+    cleaned = true
+    el.classList.remove('is-card-draw-enter')
+    el.removeEventListener('animationend', onAnimEnd)
+  }
+  const onAnimEnd = (ev: AnimationEvent): void => {
+    if (ev.target === el) cleanup()
+  }
+  el.addEventListener('animationend', onAnimEnd)
+  window.setTimeout(cleanup, 650)
+}
+
+function ackReviewCardInteraction(cardId: string, opts?: { patchDom?: boolean }): void {
+  if (!cardId) return
+  const changed = reviewArrivalTracker.markInteracted(cardId)
+  if (!changed) return
+  void orca.plugin.request('card.ackNew', { id: cardId }).catch(() => undefined)
+  if (opts?.patchDom) {
+    const cardEl = reviewListEl.querySelector<HTMLElement>(`article[data-card-id="${CSS.escape(cardId)}"]`)
+    if (cardEl) {
+      cardEl.classList.remove('is-new-review', 'is-new')
+      cardEl.querySelector('[data-new-badge="1"]')?.remove()
+      cardEl.querySelector('.card-draw-sheen')?.remove()
+    }
+  }
 }
 
 function setBaseTodos(next: TodoSnapshot | null): void {
@@ -499,57 +561,96 @@ function renderToasts(): void {
 }
 
 // --- Filtering & Counts ---
-function matchesCardFilter(c: ReviewCard, q: string): boolean {
-  if (workspaceFilter !== '__all__' && c.workspace !== workspaceFilter && c.botName !== workspaceFilter) {
-    return false
+function recomputeActiveSearchHits(): void {
+  const trimmed = searchQuery.trim()
+  if (!trimmed || !board) {
+    localSearchHitsById = new Map()
+    activeSearchHitsById = new Map()
+    if (!trimmed) {
+      remoteSearchHitsById = null
+      remoteSearchQuery = ''
+    }
+    return
   }
-  if (!q) return true
-  const hay = [
-    c.title,
-    c.workspace,
-    c.repo,
-    c.botName,
-    c.agent,
-    c.replyPreview,
-    c.promptPreview,
-    c.interruption?.label,
-    c.interruption?.detail,
-    c.itemContext,
-    ...(c.itemQuestions?.map((iq) => iq.prompt) || [])
-  ]
-    .filter(Boolean)
-    .join(' ')
-    .toLowerCase()
-  return hay.includes(q)
+  localSearchHitsById = buildLocalSearchHitMap(board, trimmed, workspaceFilter)
+  const validRemote =
+    remoteSearchHitsById && remoteSearchQuery === trimmed && remoteSearchWorkspace === workspaceFilter
+      ? remoteSearchHitsById
+      : null
+  activeSearchHitsById = mergeSearchHitMaps(localSearchHitsById, validRemote)
+}
+
+function getActiveSearchHit(cardId: string): BoardSearchCardHit | undefined {
+  if (!searchQuery.trim()) return undefined
+  return activeSearchHitsById.get(cardId)
+}
+
+function triggerBoardSearchRpc(rawQuery: string): void {
+  const trimmed = rawQuery.trim()
+  const ws = workspaceFilter
+  const seq = ++searchRpcSeq
+  if (!trimmed) {
+    remoteSearchHitsById = null
+    remoteSearchQuery = ''
+    recomputeActiveSearchHits()
+    return
+  }
+  void orca.plugin
+    .request('board.search', { query: trimmed, workspace: ws, includeArchived: true })
+    .then((res) => {
+      if (seq !== searchRpcSeq) return
+      if (searchQuery.trim() !== trimmed || workspaceFilter !== ws) return
+      const nextMap = new Map<string, BoardSearchCardHit>()
+      for (const hit of res.hits) {
+        nextMap.set(hit.cardId, hit)
+      }
+      remoteSearchHitsById = nextMap
+      remoteSearchQuery = trimmed
+      remoteSearchWorkspace = ws
+      recomputeActiveSearchHits()
+      if (activeMode === 'review') {
+        renderReviewView()
+      } else {
+        updateTabOdometers(getFilteredCards())
+      }
+    })
+    .catch(() => {
+      // Keep instant local fuzzy hits active when RPC is unavailable.
+    })
 }
 
 function getFilteredCards(): ReviewCard[] {
   if (!board) return []
-  const q = searchQuery.trim().toLowerCase()
-  return board.cards.filter((c) => matchesCardFilter(c, q))
+  return filterAndSortCardsBySearch(board.cards, searchQuery, workspaceFilter, activeSearchHitsById)
 }
 
 function getFilteredArchivedCards(): ReviewCard[] {
   if (!board?.archivedCards?.length) return []
-  const q = searchQuery.trim().toLowerCase()
-  return board.archivedCards.filter((c) => matchesCardFilter(c, q))
+  return filterAndSortCardsBySearch(board.archivedCards, searchQuery, workspaceFilter, activeSearchHitsById)
 }
 
 function getRunningHierarchy(): RunningHierarchySummary {
   const allCards = board?.cards ?? []
   const allWorking = allCards.filter((c) => c.bucket === 'working')
   const failedSubtaskCards = allCards.filter((c) => c.bucket === 'review' && Boolean(c.interruption))
-  const q = searchQuery.trim().toLowerCase()
+  const q = searchQuery.trim()
   const isFiltered = workspaceFilter !== '__all__' || q.length > 0
   if (!isFiltered) {
     return buildRunningHierarchy(allWorking, { isFiltered: false, failedSubtaskCards })
   }
   const matchingIds = new Set<string>()
+  const matchesOne = (c: ReviewCard): boolean => {
+    if (workspaceFilter !== '__all__' && c.workspace !== workspaceFilter && c.botName !== workspaceFilter) {
+      return false
+    }
+    if (!q) return true
+    return activeSearchHitsById.has(c.id)
+  }
   for (const c of allWorking) {
-    if (matchesCardFilter(c, q)) matchingIds.add(c.id)
+    if (matchesOne(c)) matchingIds.add(c.id)
   }
   for (const c of failedSubtaskCards) {
-    if (matchesCardFilter(c, q)) matchingIds.add(c.id)
+    if (matchesOne(c)) matchingIds.add(c.id)
   }
   return buildRunningHierarchy(allWorking, { isFiltered: true, matchingIds, failedSubtaskCards })
 }
@@ -630,9 +731,12 @@ function syncHeaderControls(): void {
 
 // --- Card Renderers (Review Mode) ---
 function isRecentNew(cardId: string, bucket: 'review' | 'working'): boolean {
+  if (bucket === 'review') {
+    return reviewArrivalTracker.isNewReview(cardId)
+  }
   const arr = board?.recentArrivals
   if (!arr || arr.expiresAt <= Date.now()) return false
-  return bucket === 'review' ? arr.reviewIds.includes(cardId) : arr.workingIds.includes(cardId)
+  return arr.workingIds.includes(cardId)
 }
 
 function renderReplyComposer(cardId: string, placeholder: string, submitAction: string, submitLabel: string): string {
@@ -1007,6 +1111,9 @@ function syncReviewListDom(
         replaceChildInPlace(reviewListEl, freshEl, existingEl)
       }
     })
+    if (reviewArrivalTracker.consumeDrawAnimation(card.id)) {
+      triggerCardDrawAnimation(rec.el)
+    }
     desiredNodes.push(rec.el)
     keepSet.add(rec.el)
   }
@@ -1088,10 +1195,11 @@ function buildCardListFingerprint(
     : ''
   const titlingSig = board?.titlingSessionIds?.length ? board.titlingSessionIds.join(',') : ''
   const optSig = `${boardOverlay.size()}:${cardExitController.activeCount()}`
+  const searchSig = searchQuery.trim()
   let h = 0x811c9dc5
   h = hashFingerprintStep(
     h,
-    `${listKey}|${density}|${locale}|${showLastReply}|${currentId || ''}|${minuteBucket}|${detailCacheVersion}|${optSig}|${switcherSig}|${quotaSig}|${titlingSig}|${subbarHtml}|${extra}|`
+    `${listKey}|${density}|${locale}|${showLastReply}|${currentId || ''}|${minuteBucket}|${detailCacheVersion}|${optSig}|${switcherSig}|${quotaSig}|${titlingSig}|${searchSig}|${subbarHtml}|${extra}|`
   )
   for (let i = 0; i < cards.length; i += 1) {
     const c = cards[i]
@@ -1102,7 +1210,9 @@ function buildCardListFingerprint(
     const isBusy = busyIds.has(c.id) ? '1' : '0'
     const isResuming = resumingIds.has(c.id) ? '1' : '0'
     const isCurConv = isCardCurrentConversation(c, board, optimisticFocus) ? '1' : '0'
-    const rowSig = `${c.id}\x1f${c.updatedAt}\x1f${c.completedAt || 0}\x1f${c.archivedAt || 0}\x1f${c.title}\x1f${c.replyHash || ''}\x1f${c.promptPreview?.length || 0}\x1f${c.replyPreview?.length || 0}\x1f${c.promptTruncated ? 1 : 0}\x1f${c.replyTruncated ? 1 : 0}\x1f${c.interruption?.kind || ''}\x1f${c.handoff?.toAgent || ''}\x1f${c.snooze?.untilAt || 0}\x1f${stepsLen}:${stepsOpen}\x1f${isExp}${isBusy}${isResuming}${isCurConv}${quoteState}\x1e`
+    const isNewRev = reviewArrivalTracker.isNewReview(c.id) ? '1' : '0'
+    const hitSig = searchSig ? buildSearchHitFingerprint(searchSig, getActiveSearchHit(c.id)) : ''
+    const rowSig = `${c.id}\x1f${c.updatedAt}\x1f${c.completedAt || 0}\x1f${c.archivedAt || 0}\x1f${c.title}\x1f${c.replyHash || ''}\x1f${c.promptPreview?.length || 0}\x1f${c.replyPreview?.length || 0}\x1f${c.promptTruncated ? 1 : 0}\x1f${c.replyTruncated ? 1 : 0}\x1f${c.interruption?.kind || ''}\x1f${c.handoff?.toAgent || ''}\x1f${c.snooze?.untilAt || 0}\x1f${stepsLen}:${stepsOpen}\x1f${isExp}${isBusy}${isResuming}${isCurConv}${isNewRev}${quoteState}\x1f${hitSig}\x1e`
     h = hashFingerprintStep(h, rowSig)
   }
   return `${listKey}:${cards.length}:${(h >>> 0).toString(36)}`
@@ -1766,6 +1876,7 @@ function renderNeedsYouCard(card: ReviewCard, currentId: string | null): string 
 
   const classes = ['card', 'is-danger', 'is-clickable']
   if (compact) classes.push('compact')
+  if (isNew) classes.push('is-new-review')
   if (isCurrent) classes.push('is-current')
   else if (isNew) classes.push('is-new')
   if (busy) classes.push('is-busy')
@@ -1777,8 +1888,8 @@ function renderNeedsYouCard(card: ReviewCard, currentId: string | null): string 
     ? `<div class="preview-box">
          ${
            ctxExpanded || !needsCtxToggle
-             ? `<div class="preview-full md-body">${renderSimpleMarkdown(rawContext)}</div>`
-             : `<div class="preview-text clamp">${esc(compactMarkdownPreview(rawContext, 130))}</div>`
+             ? `<div class="preview-full md-body">${highlightRenderedMarkdownHtml(renderSimpleMarkdown(rawContext), searchQuery)}</div>`
+             : `<div class="preview-text clamp">${renderHighlightedPlainText(compactMarkdownPreview(rawContext, 130), searchQuery)}</div>`
          }
          ${
            needsCtxToggle
@@ -1838,11 +1949,11 @@ function renderNeedsYouCard(card: ReviewCard, currentId: string | null): string 
           questions.length > 1
             ? `<div class="question-block-head">
                  <span class="question-num">${qIdx + 1}</span>
-                 <div class="question-prompt md-body">${renderSimpleMarkdown(q.prompt)}</div>
+                 <div class="question-prompt md-body">${highlightRenderedMarkdownHtml(renderSimpleMarkdown(q.prompt), searchQuery)}</div>
                  ${multiBadge}
                </div>`
             : `<div class="question-block-head">
-                 <div class="question-prompt md-body">${renderSimpleMarkdown(q.prompt)}</div>
+                 <div class="question-prompt md-body">${highlightRenderedMarkdownHtml(renderSimpleMarkdown(q.prompt), searchQuery)}</div>
                  ${multiBadge}
                </div>`
 
@@ -1886,6 +1997,7 @@ function renderNeedsYouCard(card: ReviewCard, currentId: string | null): string 
 
   return `
     <article class="${classes.join(' ')}" data-card-id="${esc(card.id)}" data-session-key="${esc(resolveCardSessionKey(card))}" data-question-sig="${esc(questionSig)}"${renderWorkingCardOpenAttrs(card.id, isCurrent)}>
+      ${isNew ? `${renderNewReviewBadge3d()}${renderCardDrawSheenLayer()}` : ''}
       <div class="card-meta">
         <div class="card-meta-main">
           ${renderCardMetaTimeEl(card.updatedAt || card.reviewSinceAt || 0)}
@@ -1894,7 +2006,6 @@ function renderNeedsYouCard(card: ReviewCard, currentId: string | null): string 
         <div class="card-tags">
           <span class="badge badge-danger"><i class="dot"></i>${esc(t('card.badge.needsYou'))}</span>
           ${card.itemNumber ? `<span class="badge badge-neutral">#${card.itemNumber}</span>` : ''}
-          ${isNew ? `<span class="badge badge-warning">${esc(t('card.badge.new'))}</span>` : ''}
           ${
             isCurrent
               ? `<span class="badge badge-success card-current-badge"><i class="dot"></i><span>${esc(t('card.badge.current'))}</span></span>`
@@ -1904,13 +2015,13 @@ function renderNeedsYouCard(card: ReviewCard, currentId: string | null): string 
           }
         </div>
       </div>
-      <div class="card-title wrap" aria-label="${esc(card.title)}">${esc(card.title)}</div>
+      <div class="card-title wrap" aria-label="${esc(card.title)}">${renderHighlightedTitleText(card.title, searchQuery, getActiveSearchHit(card.id))}</div>
       ${renderTaskStepsBlock(card)}
       ${contextBlock}
       ${questionsHtml}
       ${
         showReply
-          ? renderReplyComposer(card.id, t('card.decisionPlaceholder'), 'submit-item-answer', t('card.decisionSubmit'))
+          ? `${renderReplyComposer(card.id, t('card.decisionPlaceholder'), 'submit-item-answer', t('card.decisionSubmit'))}${renderNeedsYouComposerTriageRow(card.id, { busy })}`
           : renderNeedsYouCardFooter(card.id, { busy })
       }
     </article>`
@@ -1925,42 +2036,49 @@ function renderCardPromptBlock(
   if (compact || !promptText) return ''
   const prefix = t('card.promptPrefix')
   const isExpanded = expandedDetailIds.has(card.id)
+  const activeQuery = searchQuery.trim()
   if (isExpanded) {
     const detailEntry = detailCache.get(card.id)
     const fullPrompt = (detailEntry?.prompt || promptText).trim()
+    const fullPromptHtml = renderHighlightedPlainText(fullPrompt, activeQuery)
     if (hasReplyBox) {
-      return `<div class="card-prompt is-expanded"><span class="card-prompt-prefix">${esc(prefix)}</span>${esc(fullPrompt)}</div>`
+      return `<div class="card-prompt is-expanded"><span class="card-prompt-prefix">${esc(prefix)}</span>${fullPromptHtml}</div>`
     }
     const collapseBtn = renderInlineExpandButton(card.id, { expanded: true })
-    return `<div class="card-prompt-expanded-box"><div class="card-prompt is-expanded"><span class="card-prompt-prefix">${esc(prefix)}</span>${esc(fullPrompt)}${collapseBtn}</div></div>`
+    return `<div class="card-prompt-expanded-box"><div class="card-prompt is-expanded"><span class="card-prompt-prefix">${esc(prefix)}</span>${fullPromptHtml}${collapseBtn}</div></div>`
   }
   const displayPrompt = stripBackendTrailingEllipsis(promptText, Boolean(card.promptTruncated))
-  return `<div class="card-prompt is-clamped is-inline-pending" data-inline-prompt="1" data-card-id="${esc(card.id)}" data-raw-text="${esc(displayPrompt)}" data-prefix="${esc(prefix)}" data-truncated="${card.promptTruncated ? '1' : '0'}">${esc(prefix)}${esc(displayPrompt)}</div>`
+  const searchAttr = activeQuery ? ` data-search-query="${esc(activeQuery)}"` : ''
+  return `<div class="card-prompt is-clamped is-inline-pending" data-inline-prompt="1" data-card-id="${esc(card.id)}" data-raw-text="${esc(displayPrompt)}" data-prefix="${esc(prefix)}" data-truncated="${card.promptTruncated ? '1' : '0'}"${searchAttr}>${esc(prefix)}${renderHighlightedPlainText(displayPrompt, activeQuery)}</div>`
 }
 
 function renderReplyPreviewBlock(card: ReviewCard, compact: boolean): string {
   const showLastReply = board?.settings?.showLastReply !== false
   if (!showLastReply || !card.replyPreview) return ''
+  const activeQuery = searchQuery.trim()
   if (compact) {
-    return `<div class="card-prompt is-single-line">${esc(compactSnippet(card.replyPreview, 68))}</div>`
+    return `<div class="card-prompt is-single-line">${renderHighlightedPlainText(compactSnippet(card.replyPreview, 68), activeQuery)}</div>`
   }
   const isExpanded = expandedDetailIds.has(card.id)
   const detailEntry = detailCache.get(card.id)
   if (isExpanded) {
     const collapseBtn = renderInlineExpandButton(card.id, { expanded: true })
+    const rawDetail = detailEntry?.text || card.replyPreview
+    const highlightedBody = highlightRenderedMarkdownHtml(renderSimpleMarkdown(rawDetail), activeQuery)
     // Renders shimmer skeleton inside .preview-loading-row while card.detail is loading.
     const content = detailEntry?.loading
       ? renderCardDetailSkeleton(collapseBtn)
-      : `<div class="preview-full md-body">${appendInlineCollapseButton(renderSimpleMarkdown(detailEntry?.text || card.replyPreview), collapseBtn)}</div>`
+      : `<div class="preview-full md-body">${appendInlineCollapseButton(highlightedBody, collapseBtn)}</div>`
     return `
       <div class="preview-box is-expanded">
         ${content}
       </div>`
   }
   const displayReply = stripBackendTrailingEllipsis(card.replyPreview, Boolean(card.replyTruncated))
+  const searchAttr = activeQuery ? ` data-search-query="${esc(activeQuery)}"` : ''
   return `
     <div class="preview-box" data-inline-reply-box="1">
-      <div class="preview-inline-body is-pending" data-inline-reply="1" data-card-id="${esc(card.id)}" data-raw-text="${esc(displayReply)}" data-truncated="${card.replyTruncated ? '1' : '0'}">${esc(displayReply)}</div>
+      <div class="preview-inline-body is-pending" data-inline-reply="1" data-card-id="${esc(card.id)}" data-raw-text="${esc(displayReply)}" data-truncated="${card.replyTruncated ? '1' : '0'}"${searchAttr}>${renderHighlightedPlainText(displayReply, activeQuery)}</div>
     </div>`
 }
 
@@ -2133,9 +2251,10 @@ function renderCardTitleEl(
   if (isCardRetitling(card.id)) {
     return `<div class="card-title is-retitling" aria-label="${esc(t('card.retitlingAria'))}">${renderRetitlingTitleHtml(card.title, timestampMs, titleOpts)}</div>`
   }
-  const rawTitle = stripLegacyTitlePrefix(card.title) || card.title
-  const fullTitle = localizeSentinelText(rawTitle) || t('common.untitledChat')
-  return `<div class="card-title" data-full-title="${esc(fullTitle)}" aria-label="${esc(fullTitle)}">${renderSmartTitleHtml(card.title, timestampMs, titleOpts)}</div>`
+  const fullTitle = resolvePanelDisplayTitle(card)
+  const hit = getActiveSearchHit(card.id)
+  const titleHtml = searchQuery.trim() ? renderHighlightedTitleText(fullTitle, searchQuery, hit) : undefined
+  return `<div class="card-title" data-full-title="${esc(fullTitle)}" aria-label="${esc(fullTitle)}">${renderSmartTitleHtml(card.title, timestampMs, { ...titleOpts, titleHtml })}</div>`
 }
 
 function renderPendingQuestionsBlock(card: ReviewCard, compact: boolean, _isCurrent: boolean): string {
@@ -2275,6 +2394,7 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
 
   const classes = ['card', 'is-clickable']
   if (compact) classes.push('compact')
+  if (isNew) classes.push('is-new-review')
   if (isCurrent) classes.push('is-current')
   else if (card.needsDecision) classes.push('is-danger')
   else if (hasInterruption) {
@@ -2295,9 +2415,17 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
   })
 
   const reviewTs = card.reviewSinceAt || card.updatedAt
+  const searchSnippetHtml = renderCardSearchSnippetRow(getActiveSearchHit(card.id))
+  const promptOrSearchHtml =
+    !hasPendingQuestions
+      ? searchSnippetHtml && !expandedDetailIds.has(card.id)
+        ? searchSnippetHtml
+        : renderCardPromptBlock(card, promptText, compact, Boolean(previewBlock))
+      : ''
 
   return `
     <article class="${classes.join(' ')}" data-card-id="${esc(card.id)}" data-session-key="${esc(resolveCardSessionKey(card))}" data-question-sig="${esc(buildQuestionSignature(card.pendingQuestions, 0))}"${renderWorkingCardOpenAttrs(card.id, isCurrent)}>
+      ${isNew ? `${renderNewReviewBadge3d()}${renderCardDrawSheenLayer()}` : ''}
       <div class="card-meta">
         <div class="card-meta-main">
           ${renderCardMetaTimeEl(reviewTs)}
@@ -2306,7 +2434,6 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
         <div class="card-tags">
           ${isTurnSnap ? `<span class="badge badge-neutral">${esc(t('card.badge.pastTurn'))}</span>` : ''}
           ${card.needsDecision ? `<span class="badge badge-danger"><i class="dot"></i>${esc(t('card.badge.needsDecision'))}</span>` : renderInterruptionBadge(card)}
-          ${isNew ? `<span class="badge badge-warning">${esc(t('card.badge.new'))}</span>` : ''}
           ${
             isCurrent
               ? `<span class="badge badge-success card-current-badge"><i class="dot"></i><span>${esc(t('card.badge.current'))}</span></span>`
@@ -2318,7 +2445,7 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
       </div>
       ${renderCardTitleEl(card)}
       ${renderTaskStepsBlock(card)}
-      ${!hasPendingQuestions ? renderCardPromptBlock(card, promptText, compact, Boolean(previewBlock)) : ''}
+      ${promptOrSearchHtml}
       ${!hasPendingQuestions ? renderInterruptionDetailBanner(card, expandedDetailIds.has(card.id)) : ''}
       ${pendingQuestionsBlock}
       ${previewBlock}
@@ -2413,6 +2540,7 @@ function renderWorkingCard(
     navInlineHitBtnHtml = `<button class="btn-nav-chip-hit preview-inline-hit${expCls}${failCls}" type="button" data-action="toggle-working-children" data-id="${esc(card.id)}" data-auto-expand="${autoAttr}" aria-expanded="${isExpanded}" aria-label="${label}"><span class="btn btn-xs btn-nav-chip preview-inline-btn${expCls}${failCls}">${chipInnerHtml}</span></button>`
   }
 
+  const workingSearchSnippetHtml = renderCardSearchSnippetRow(getActiveSearchHit(card.id))
   let bodyAndDrawerHtml = ''
   if (isFailedFlatSubtask) {
     const showReply = openReplyCardId === card.id
@@ -2425,8 +2553,12 @@ function renderWorkingCard(
       resumeButtonHtml: renderResumeButton(card, busy),
       quotaSwitchHtml: renderQuotaButton(card, busy)
     })
+    const promptOrSearchHtml =
+      workingSearchSnippetHtml && !expandedDetailIds.has(card.id)
+        ? workingSearchSnippetHtml
+        : renderCardPromptBlock(card, promptText, compact, Boolean(previewBlock))
     bodyAndDrawerHtml = `
-      ${renderCardPromptBlock(card, promptText, compact, Boolean(previewBlock))}
+      ${promptOrSearchHtml}
       ${renderInterruptionDetailBanner(card, expandedDetailIds.has(card.id))}
       ${previewBlock}
       ${renderHandoffLine(card)}
@@ -2439,7 +2571,11 @@ function renderWorkingCard(
   } else {
     const taskPrefix = esc(t('card.taskPrefix'))
     let promptAndNavHtml = ''
-    if (promptText) {
+    if (workingSearchSnippetHtml) {
+      promptAndNavHtml = navBtnHtml
+        ? `${workingSearchSnippetHtml}<div class="btn-row nav-chip-bar">${navBtnHtml}</div>`
+        : workingSearchSnippetHtml
+    } else if (promptText) {
       if (compact) {
         promptAndNavHtml = navBtnHtml
           ? `<div class="card-prompt-row"><div class="card-prompt">${taskPrefix}${esc(compactSnippet(promptText, 84))}</div>${navBtnHtml}</div>`
@@ -2488,6 +2624,7 @@ function renderWorkingCard(
           <span class="card-meta-left">${esc(cardSourceLabel(card))} · ${esc(agentLabel(card.agent))}</span>
         </div>
         <div class="card-tags">
+          ${card.itemNumber ? `<span class="badge badge-neutral">#${card.itemNumber}</span>` : ''}
           ${statusTag}
           ${
             isCurrent
@@ -2520,6 +2657,11 @@ function renderSnoozedCard(card: ReviewCard, currentId: string | null): string {
       : t('card.snoozeUntilReply')
 
   const snoozeTs = card.updatedAt || card.snooze?.snoozedAt || 0
+  const searchSnippetHtml = renderCardSearchSnippetRow(getActiveSearchHit(card.id))
+  const promptOrSearchHtml =
+    searchSnippetHtml && !expandedDetailIds.has(card.id)
+      ? searchSnippetHtml
+      : renderCardPromptBlock(card, promptText, compact, Boolean(previewBlock))
 
   return `
     <article class="${classes.join(' ')}" data-card-id="${esc(card.id)}" data-session-key="${esc(resolveCardSessionKey(card))}"${renderWorkingCardOpenAttrs(card.id, isCurrent)}>
@@ -2530,6 +2672,7 @@ function renderSnoozedCard(card: ReviewCard, currentId: string | null): string {
         </div>
         <div class="card-tags">
           <span class="card-time">${esc(snoozeDesc)}</span>
+          ${card.itemNumber ? `<span class="badge badge-neutral">#${card.itemNumber}</span>` : ''}
           ${renderInterruptionBadge(card)}
           <span class="badge badge-neutral">${esc(t('card.badge.snoozed'))}</span>
           ${isCardCurrentConversation(card, board, optimisticFocus) ? '' : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })}
@@ -2537,7 +2680,7 @@ function renderSnoozedCard(card: ReviewCard, currentId: string | null): string {
       </div>
       ${renderCardTitleEl(card)}
       ${renderTaskStepsBlock(card)}
-      ${renderCardPromptBlock(card, promptText, compact, Boolean(previewBlock))}
+      ${promptOrSearchHtml}
       ${renderInterruptionDetailBanner(card, expandedDetailIds.has(card.id))}
       ${previewBlock}
       ${renderHandoffLine(card)}
@@ -2561,6 +2704,11 @@ function renderDoneCard(card: ReviewCard, currentId: string | null): string {
   })
   const actionRow = isTurnSnap ? '' : withResumeSwitcher(card, footerHtml)
   const doneTs = card.completedAt || card.updatedAt
+  const searchSnippetHtml = renderCardSearchSnippetRow(getActiveSearchHit(card.id))
+  const promptOrSearchHtml =
+    searchSnippetHtml && !expandedDetailIds.has(card.id)
+      ? searchSnippetHtml
+      : renderCardPromptBlock(card, promptText, compact, Boolean(previewBlock))
 
   return `
     <article class="${classes.join(' ')}" data-card-id="${esc(card.id)}" data-session-key="${esc(resolveCardSessionKey(card))}"${renderWorkingCardOpenAttrs(card.id, isCurrent)}>
@@ -2571,6 +2719,7 @@ function renderDoneCard(card: ReviewCard, currentId: string | null): string {
         </div>
         <div class="card-tags">
           ${isTurnSnap ? `<span class="badge badge-neutral">${esc(t('card.badge.pastTurn'))}</span>` : ''}
+          ${card.itemNumber ? `<span class="badge badge-neutral">#${card.itemNumber}</span>` : ''}
           ${renderInterruptionBadge(card)}
           ${isCardCurrentConversation(card, board, optimisticFocus) ? '' : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })}
           ${renderDoneHeaderActions(card, { busy })}
@@ -2578,7 +2727,7 @@ function renderDoneCard(card: ReviewCard, currentId: string | null): string {
       </div>
       ${renderCardTitleEl(card)}
       ${renderTaskStepsBlock(card)}
-      ${renderCardPromptBlock(card, promptText, compact, Boolean(previewBlock))}
+      ${promptOrSearchHtml}
       ${!isTurnSnap ? renderInterruptionDetailBanner(card, expandedDetailIds.has(card.id)) : ''}
       ${previewBlock}
       ${renderHandoffLine(card)}
@@ -2604,8 +2753,10 @@ function renderArchivedCardItem(card: ReviewCard, currentId: string | null): str
   const isTurnSnap = Boolean(card.isTurnSnapshot)
   const isCurrent = !isTurnSnap && currentId === card.id
   const busy = busyIds.has(card.id)
-  const rawTitle = stripLegacyTitlePrefix(card.title) || card.title
-  const cleanTitle = localizeSentinelText(rawTitle) || t('common.untitledChat')
+  const cleanTitle = resolvePanelDisplayTitle(card)
+  const archivedHit = getActiveSearchHit(card.id)
+  const archivedTitleHtml = renderHighlightedTitleText(cleanTitle, searchQuery, archivedHit)
+  const archivedSnippetHtml = renderCardSearchSnippetRow(archivedHit)
   const archivedTs = card.archivedAt || card.completedAt || card.updatedAt
   return `
     <article class="archived-item${isCurrent ? ' is-current' : ''}" data-card-id="${esc(card.id)}" data-session-key="${esc(resolveCardSessionKey(card))}">
@@ -2625,7 +2776,8 @@ function renderArchivedCardItem(card: ReviewCard, currentId: string | null): str
           }
         </div>
       </div>
-      <div class="archived-title" data-full-title="${esc(cleanTitle)}" aria-label="${esc(cleanTitle)}">${renderCliSessionBadge(card, { variant: 'card' })}${esc(cleanTitle)}</div>
+      <div class="archived-title" data-full-title="${esc(cleanTitle)}" aria-label="${esc(cleanTitle)}">${renderCliSessionBadge(card, { variant: 'card' })}${archivedTitleHtml}</div>
+      ${archivedSnippetHtml}
       ${renderTaskStepsBlock(card)}
       <div class="archived-item-foot">
         <span></span>
@@ -3287,6 +3439,7 @@ async function openCardFromPanel(
   }>
 ): Promise<void> {
   const seq = ++openCardRequestSeq
+  ackReviewCardInteraction(openId)
   setOptimisticFocus(openId)
   renderReviewView()
   try {
@@ -3850,9 +4003,15 @@ refreshBtn.addEventListener('click', async () => {
   })
 })
 
-const applyReviewSearchQuery = (nextQuery: string): void => {
+const applyImmediateReviewSearch = (nextQuery: string): void => {
   if (searchQuery === nextQuery) return
   searchQuery = nextQuery
+  if (!nextQuery.trim()) {
+    searchRpcSeq += 1
+    remoteSearchHitsById = null
+    remoteSearchQuery = ''
+  }
+  recomputeActiveSearchHits()
   filterCollapsedWorkingParentIds.clear()
   tabScrollMemory.reset(getCurrentReviewScrollKey())
   pendingRestoreScrollTop = 0
@@ -3860,19 +4019,27 @@ const applyReviewSearchQuery = (nextQuery: string): void => {
 }
 
 searchInput.addEventListener('input', () => {
-  searchDebouncer.schedule(searchInput.value, applyReviewSearchQuery)
+  const val = searchInput.value
+  applyImmediateReviewSearch(val)
+  searchDebouncer.schedule(val, triggerBoardSearchRpc)
 })
 
 searchInput.addEventListener('search', () => {
-  searchDebouncer.schedule(searchInput.value, applyReviewSearchQuery)
+  const val = searchInput.value
+  applyImmediateReviewSearch(val)
+  searchDebouncer.schedule(val, triggerBoardSearchRpc)
 })
 
 workspaceSelect.addEventListener('change', () => {
   workspaceFilter = workspaceSelect.value || '__all__'
+  recomputeActiveSearchHits()
   filterCollapsedWorkingParentIds.clear()
   tabScrollMemory.reset(getCurrentReviewScrollKey())
   pendingRestoreScrollTop = 0
   renderReviewView()
+  if (searchQuery.trim()) {
+    searchDebouncer.schedule(searchQuery, triggerBoardSearchRpc)
+  }
 })
 
 document.querySelectorAll<HTMLButtonElement>('.tab-btn').forEach((btn) => {
@@ -4131,6 +4298,7 @@ reviewListEl.addEventListener('keydown', (ev) => {
   const ta = (ev.target as HTMLElement).closest<HTMLTextAreaElement>('[data-reply-input]')
   const id = ta?.dataset.replyInput
   if (!id) return
+  ackReviewCardInteraction(id, { patchDom: true })
   ev.preventDefault()
   const card = board?.cards.find((c) => c.id === id)
   submitReplyComposer(id, card?.kind === 'item' ? 'decision' : 'reply')
@@ -4265,6 +4433,7 @@ reviewListEl.addEventListener('click', (ev) => {
     return
   }
   if (!id) return
+  ackReviewCardInteraction(id, { patchDom: true })
 
   if (action === 'toggle-steps') {
     ev.stopPropagation()
@@ -4705,6 +4874,9 @@ async function boot(): Promise<void> {
     } else {
       updateTabOdometers(getFilteredCards())
     }
+    if (searchQuery.trim()) {
+      searchDebouncer.schedule(searchQuery, triggerBoardSearchRpc)
+    }
   })
 
   orca.plugin.on('worklog.changed', (next: WorklogSnapshot) => {
@@ -4763,6 +4935,8 @@ async function boot(): Promise<void> {
     })
     inlineResizeObserver.observe(reviewListEl)
   }
+
+  bindWindowActivityClass(document, window)
 
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && board) {

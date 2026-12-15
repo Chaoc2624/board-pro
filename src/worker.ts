@@ -11,6 +11,7 @@ import path from 'node:path'
 import type { OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
 import type {
   ActionResult,
+  BoardSearchResult,
   BoardSettingsView,
   BoardSnapshot,
   CardQuoteResult,
@@ -39,7 +40,9 @@ import type {
   WorklogSnapshot,
   WorkspaceScopeSetting
 } from './protocol'
-import { LANGUAGE_STORAGE_KEY, getLocale, normalizeLocale, setLocale, t, type Locale } from './i18n/index'
+import { LANGUAGE_STORAGE_KEY, getLocale, localizeSentinelText, normalizeLocale, setLocale, t, type Locale } from './i18n/index'
+import { createUtteranceIndexStore } from './utteranceIndex'
+import { searchBoardCards } from './utteranceSearch'
 import { buildCommandRoomSnapshot } from './commandRoom'
 import {
   RESUME_SWITCH_STORE_KEY,
@@ -94,6 +97,7 @@ import {
 } from './ui/questionAnswerState'
 import {
   archiveCard,
+  archiveNeedsYouItem,
   buildCards,
   cleanFullPromptText,
   clearNonBlockingCards,
@@ -103,15 +107,20 @@ import {
   isWorkspaceHidden,
   markCardDone,
   markCardWorking,
+  markNeedsYouItemDone,
   migrateLegacyV1Store,
   normalizeReplyHash,
   normalizeStore,
   parseHiddenWorkspaces,
   purgeNonOwnerTurnSnapshots,
+  reconcileNeedsYouItems,
   reconcileSessions,
   reopenCardToReview,
+  reopenNeedsYouItem,
   snoozeCard,
+  snoozeNeedsYouItem,
   unarchiveCard,
+  unarchiveNeedsYouItem,
   undoClearCards,
   unsnoozeCard,
   type CompletedTurnSnapshot,
@@ -220,6 +229,7 @@ export function computePollIntervalMs(opts: {
 
 let injectedAdapter: OrcaCliAdapter | null = null
 let injectedLegacyDir: string | null | undefined = undefined
+let injectedUtteranceFallbackPath: string | null | undefined = undefined
 let injectedTitleGenerator: ((ctx: ReturnType<typeof buildTitleContextFromTranscript>, cfg: TitleConfig) => Promise<string | null>) | null = null
 let autoTitleEnabledInTests = false
 let startupBootEnabledInTests = false
@@ -247,6 +257,11 @@ export function __setCliAdapterForTests(adapter: OrcaCliAdapter | null): void {
 /** Test hook: override legacy plugin data directory (`null` disables legacy auto-migration in tests). */
 export function __setLegacyDataDirForTests(dir: string | null | undefined): void {
   injectedLegacyDir = dir
+}
+
+/** Test hook: override fallback JSONL path used when SQLite utterance reading is unavailable (`null` disables disk write). */
+export function __setUtteranceFallbackPathForTests(filePath: string | null | undefined): void {
+  injectedUtteranceFallbackPath = filePath
 }
 
 /** Test hook: inject a deterministic title generator so unit tests never call external LLM CLIs. */
@@ -380,6 +395,76 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   const cli = injectedAdapter ?? createOrcaCliAdapter()
   const isTestAdapter = injectedAdapter !== null
+
+  const utteranceIndex = createUtteranceIndexStore()
+  const UTTERANCE_SYNC_THROTTLE_MS = 2_000
+  let lastUtteranceSyncAt = 0
+  let utteranceSyncInFlight: Promise<void> | null = null
+
+  function resolveUtteranceFallbackFilePath(): string | null {
+    if (injectedUtteranceFallbackPath !== undefined) {
+      return injectedUtteranceFallbackPath
+    }
+    if (isTestAdapter) return null
+    const pluginId = (process.env.ORCA_PLUGIN_ID || 'board-pro').trim() || 'board-pro'
+    return path.join(resolvePluginsDataRoot(), pluginId, 'utterance-fallback.jsonl')
+  }
+
+  function feedLiveSessionPromptsToIndex(sessions: readonly LiveSession[]): void {
+    const isFallback = utteranceIndex.mode === 'fallback_jsonl'
+    for (const s of sessions) {
+      if (!s.prompt || !s.prompt.trim()) continue
+      if (!isFallback && s.kind !== 'terminal') continue
+      utteranceIndex.recordLivePrompt(s.id, s.prompt, s.updatedAt, {
+        isAutomationRun: s.isAutomationRun,
+        promptMailType: s.promptMailType,
+        isDispatchedWorkerPrompt: s.isDispatchedWorkerPrompt,
+        isSupervisedWorker: s.isSupervisedWorker
+      })
+    }
+  }
+
+  async function syncUtteranceIndex(opts?: { force?: boolean }): Promise<void> {
+    if (disposed) return
+    if (utteranceSyncInFlight) return utteranceSyncInFlight
+    const now = Date.now()
+    if (!opts?.force && utteranceIndex.ready && now - lastUtteranceSyncAt < UTTERANCE_SYNC_THROTTLE_MS) {
+      return
+    }
+    const task = (async () => {
+      const startedAt = Date.now()
+      const wasReady = utteranceIndex.ready
+      try {
+        const delta = cli.readOwnerUtterancesSince
+          ? await cli.readOwnerUtterancesSince(utteranceIndex.lastRowId)
+          : null
+        if (disposed) return
+        if (delta !== null) {
+          const added = utteranceIndex.applyDelta(delta)
+          lastUtteranceSyncAt = Date.now()
+          if (!wasReady) {
+            const elapsedMs = Date.now() - startedAt
+            orca.log(
+              `utterance-index warmed (sqlite): ${utteranceIndex.utteranceCount} utterances across ${utteranceIndex.sessionCount} sessions (maxRowId=${utteranceIndex.lastRowId}) in ${elapsedMs}ms`
+            )
+          } else if (added > 0) {
+            orca.log(`utterance-index delta: +${added} utterances (maxRowId=${utteranceIndex.lastRowId})`)
+          }
+          return
+        }
+      } catch {
+        // Fall through to silent fallback_jsonl degradation.
+      }
+      if (disposed) return
+      utteranceIndex.markSqliteUnavailable(resolveUtteranceFallbackFilePath())
+      feedLiveSessionPromptsToIndex(liveSessions)
+      lastUtteranceSyncAt = Date.now()
+    })().finally(() => {
+      utteranceSyncInFlight = null
+    })
+    utteranceSyncInFlight = task
+    return task
+  }
 
   let storeLoaded = false
   let cachedStore: PersistedReviewStore = emptyStore()
@@ -1515,8 +1600,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   function pruneActiveArrivals(now: number, currentReviewIds?: Set<string>, currentWorkingIds?: Set<string>): void {
-    for (const [id, exp] of activeArrivalReviewMap.entries()) {
-      if (exp <= now || (currentReviewIds && !currentReviewIds.has(id))) {
+    for (const [id] of activeArrivalReviewMap.entries()) {
+      if (currentReviewIds && !currentReviewIds.has(id)) {
         activeArrivalReviewMap.delete(id)
       }
     }
@@ -1538,11 +1623,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (reviewIds.length === 0 && workingIds.length === 0 && activeArrivalReviewDelta === 0 && activeArrivalWorkingDelta === 0) {
       return null
     }
+    const reviewArrivedAt: Record<string, number> = {}
+    for (const [id, ts] of activeArrivalReviewMap.entries()) {
+      reviewArrivedAt[id] = ts
+    }
     let maxExp = 0
-    for (const exp of activeArrivalReviewMap.values()) maxExp = Math.max(maxExp, exp)
     for (const exp of activeArrivalWorkingMap.values()) maxExp = Math.max(maxExp, exp)
     return {
       reviewIds,
+      ...(reviewIds.length > 0 ? { reviewArrivedAt } : {}),
       workingIds,
       reviewDelta: activeArrivalReviewDelta,
       workingDelta: activeArrivalWorkingDelta,
@@ -1554,7 +1643,6 @@ export default function activate(orca: OrcaWorkerApi): void {
     clearArrivalTimer()
     if (disposed || isTestAdapter) return
     let nextExp = Infinity
-    for (const exp of activeArrivalReviewMap.values()) nextExp = Math.min(nextExp, exp)
     for (const exp of activeArrivalWorkingMap.values()) nextExp = Math.min(nextExp, exp)
     if (!Number.isFinite(nextExp)) return
     const delay = Math.max(200, nextExp - Date.now() + 50)
@@ -1605,12 +1693,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!options?.suppress) {
       const addedReview = [...nextReviewIds].filter((id) => !baselineReviewIds.has(id))
       const addedWorking = [...nextWorkingIds].filter((id) => !baselineWorkingIds.has(id))
-      const expiresAt = now + ARRIVAL_HIGHLIGHT_TTL_MS
+      const workingExpiresAt = now + ARRIVAL_HIGHLIGHT_TTL_MS
 
-      for (const id of addedReview) activeArrivalReviewMap.set(id, expiresAt)
-      for (const id of addedWorking) activeArrivalWorkingMap.set(id, expiresAt)
+      for (const id of addedReview) activeArrivalReviewMap.set(id, now)
+      for (const id of addedWorking) activeArrivalWorkingMap.set(id, workingExpiresAt)
 
-      if (addedReview.length > 0 || addedWorking.length > 0) {
+      if (addedWorking.length > 0) {
         scheduleArrivalExpiry()
       }
     }
@@ -2199,13 +2287,19 @@ export default function activate(orca: OrcaWorkerApi): void {
     const prevNeedsYouSig = [...knownNeedsYouIds].sort().join('|')
     liveSessions = fetched
     rememberSessionPriorContent(fetched)
+    feedLiveSessionPromptsToIndex(fetched)
     liveNeedsYouItems = fetchedNeedsYou
     const activeNeedsYou = getActiveNeedsYouItems(now)
+    const itemReconciled = reconcileNeedsYouItems(reconciled.store, activeNeedsYou, now)
+    const reviewNeedsYou = activeNeedsYou.filter((item) => {
+      const triage = itemReconciled.store.itemTriage?.[item.id]
+      return !triage || item.version > triage.ackedVersion
+    })
     const newlyArrivedItems = needsYouBaselineEstablished
-      ? activeNeedsYou.filter((item) => !knownNeedsYouIds.has(item.id))
+      ? reviewNeedsYou.filter((item) => !knownNeedsYouIds.has(item.id))
       : []
     needsYouBaselineEstablished = true
-    knownNeedsYouIds = new Set(activeNeedsYou.map((item) => item.id))
+    knownNeedsYouIds = new Set(reviewNeedsYou.map((item) => item.id))
     const nextNeedsYouSig = [...knownNeedsYouIds].sort().join('|')
     const needsYouChanged = prevNeedsYouSig !== nextNeedsYouSig
 
@@ -2213,12 +2307,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     reconcileFocusedSession(nextFocused.workspace, nextFocused.workspaceId, nextFocused.terminals, 'poll')
     knownSessionIds = new Set(fetched.map((s) => s.id))
     lastRawStateById = new Map(fetched.map((s) => [s.id, s.rawState]))
-    cachedStore = reconciled.store
+    cachedStore = itemReconciled.store
     refreshedAt = now
 
     const hasActiveWorking = fetched.some((s) => s.rawState === 'working' || (s.activeChildCount ?? 0) > 0)
-    const hasActiveNeedsYou = activeNeedsYou.length > 0
-    const stateDirty = didMigrate || reconciled.dirty || pendingCleanedStorePersist
+    const hasActiveNeedsYou = reviewNeedsYou.length > 0
+    const stateDirty = didMigrate || reconciled.dirty || itemReconciled.dirty || pendingCleanedStorePersist
     if (!stateDirty && !hasActiveWorking && !hasActiveNeedsYou && !needsYouChanged) {
       consecutiveIdlePolls += 1
     } else {
@@ -2453,6 +2547,49 @@ export default function activate(orca: OrcaWorkerApi): void {
     return refreshInternal({ track: 'slow', forceOrchestration: true, push: false })
   })
 
+  orca.panels.handle('board.search', async (input): Promise<BoardSearchResult> => {
+    const query = typeof input?.query === 'string' ? input.query.trim() : ''
+    let snap = latestSnapshot
+    if (!snap) {
+      const cachedView = (await orca.storage.get(VIEW_CACHE_KEY)) as BoardSnapshot | null
+      if (cachedView && Array.isArray(cachedView.cards)) {
+        snap = cachedView
+      } else {
+        snap = await buildSnapshot(cachedStore)
+      }
+    }
+    if (!query) {
+      return {
+        query: '',
+        revision: snap.revision,
+        hits: [],
+        utteranceIndexReady: utteranceIndex.ready
+      }
+    }
+    await syncUtteranceIndex({ force: !utteranceIndex.ready })
+    const locale = getLocale()
+    const hits = searchBoardCards(snap.cards, snap.archivedCards ?? [], utteranceIndex, query, {
+      workspaceFilter: input?.workspace,
+      includeArchived: input?.includeArchived !== false,
+      resolveDisplayTitle: (card) => {
+        const clean = card.title
+          .replace(
+            /^(?:\d{4}\s*[|｜]\s*)?(?:探索|优化|修复|新建|文档|重构|调研|测试|部署|排查|设计|开发|配置|讨论|咨询|分析|总结)\s*[|｜]\s*/,
+            ''
+          )
+          .replace(/^\d{4}\s*[|｜]\s*/, '')
+          .trim()
+        return localizeSentinelText(clean || card.title, locale) || t('common.untitledChat', undefined, locale)
+      }
+    })
+    return {
+      query,
+      revision: snap.revision,
+      hits,
+      utteranceIndexReady: utteranceIndex.ready
+    }
+  })
+
   orca.panels.handle('panel.visibility', async ({ visible, forceRefresh }) => {
     const nextVisible = Boolean(visible)
     const becameVisible = nextVisible && !panelVisible
@@ -2495,8 +2632,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (refreshedAt === 0 && liveSessions.length === 0) {
       await refreshInternal({ track: 'slow', push: false })
     }
-    if (liveNeedsYouItems.some((item) => item.id === id)) {
-      return { ok: false, message: t('worker.err.completeNeedsYou') }
+    const needsYouItem = liveNeedsYouItems.find((item) => item.id === id)
+    if (needsYouItem) {
+      const now = Date.now()
+      activeArrivalReviewMap.delete(id)
+      const nextStore = markNeedsYouItemDone(cachedStore, needsYouItem, now)
+      const snapshot = await commitUserMutation(nextStore)
+      return { ok: true, message: t('worker.ok.completed'), snapshot }
     }
     const turnSnap = cachedStore.turnSnapshots?.[id]
     if (turnSnap) {
@@ -2510,6 +2652,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       return { ok: false, message: t('worker.err.completeBlocked') }
     }
     const now = Date.now()
+    activeArrivalReviewMap.delete(id)
     const nextStore = markCardDone(cachedStore, session, now)
     const snapshot = await commitUserMutation(nextStore)
 
@@ -2544,8 +2687,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (refreshedAt === 0 && liveSessions.length === 0) {
       await refreshInternal({ track: 'slow', push: false })
     }
-    if (liveNeedsYouItems.some((item) => item.id === id)) {
-      return { ok: false, message: t('worker.err.snoozeNeedsYou') }
+    const needsYouItem = liveNeedsYouItems.find((item) => item.id === id)
+    if (needsYouItem) {
+      const settings = await readSettings()
+      const effectiveMode = mode ?? settings.defaultSnoozeMode
+      activeArrivalReviewMap.delete(id)
+      const nextStore = snoozeNeedsYouItem(cachedStore, needsYouItem, effectiveMode, Date.now())
+      const snapshot = await commitUserMutation(nextStore)
+      return { ok: true, message: t('worker.ok.snoozed'), snapshot }
     }
     const session = liveSessions.find((s) => s.id === id)
     if (!session) return { ok: false, message: t('worker.err.chatMissing') }
@@ -2554,6 +2703,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     const settings = await readSettings()
     const effectiveMode = mode ?? settings.defaultSnoozeMode
+    activeArrivalReviewMap.delete(id)
     const nextStore = snoozeCard(cachedStore, session, effectiveMode, Date.now())
     const snapshot = await commitUserMutation(nextStore)
     return { ok: true, message: t('worker.ok.snoozed'), snapshot }
@@ -2563,6 +2713,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     await ensureStoreLoaded()
     if (refreshedAt === 0 && liveSessions.length === 0) {
       await refreshInternal({ track: 'slow', push: false })
+    }
+    if (cachedStore.itemTriage?.[id]) {
+      const nextStore = reopenNeedsYouItem(cachedStore, id)
+      const snapshot = await commitUserMutation(nextStore)
+      return { ok: true, message: t('worker.ok.unsnoozed'), snapshot }
     }
     const session = liveSessions.find((s) => s.id === id)
     if (!session) return { ok: false, message: t('worker.err.chatMissing') }
@@ -2576,6 +2731,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (refreshedAt === 0 && liveSessions.length === 0) {
       await refreshInternal({ track: 'slow', push: false })
     }
+    if (cachedStore.itemTriage?.[id]) {
+      const nextStore = reopenNeedsYouItem(cachedStore, id)
+      const snapshot = await commitUserMutation(nextStore)
+      return { ok: true, message: t('worker.ok.reopened'), snapshot }
+    }
     const session = liveSessions.find((s) => s.id === id)
     if (!session) return { ok: false, message: t('worker.err.chatMissing') }
     const nextStore = reopenCardToReview(cachedStore, session, Date.now())
@@ -2587,6 +2747,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     await ensureStoreLoaded()
     if (refreshedAt === 0 && liveSessions.length === 0) {
       await refreshInternal({ track: 'slow', push: false })
+    }
+    const itemRec = cachedStore.itemTriage?.[id]
+    if (itemRec) {
+      if (itemRec.bucket !== 'done') {
+        return { ok: false, message: t('worker.err.archiveOnlyDone') }
+      }
+      const nextStore = archiveNeedsYouItem(cachedStore, id, Date.now())
+      const snapshot = await commitUserMutation(nextStore)
+      return { ok: true, message: t('worker.ok.archived'), snapshot }
     }
     const turnSnap = cachedStore.turnSnapshots?.[id]
     const rec = cachedStore.records[id]
@@ -2602,6 +2771,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     await ensureStoreLoaded()
     if (refreshedAt === 0 && liveSessions.length === 0) {
       await refreshInternal({ track: 'slow', push: false })
+    }
+    const itemRec = cachedStore.itemTriage?.[id]
+    if (itemRec) {
+      if (!itemRec.archivedAt) {
+        return { ok: false, message: t('worker.err.notArchived') }
+      }
+      const nextStore = unarchiveNeedsYouItem(cachedStore, id, Date.now())
+      const snapshot = await commitUserMutation(nextStore)
+      return { ok: true, message: t('worker.ok.unarchived'), snapshot }
     }
     const turnSnap = cachedStore.turnSnapshots?.[id]
     const rec = cachedStore.records[id]
@@ -2771,6 +2949,20 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   // Keep `card.open` lock-free so slow UI focus never blocks user mutations.
+  orca.panels.handle('card.ackNew', async ({ id }): Promise<{ ok: boolean }> => {
+    if (id && activeArrivalReviewMap.delete(id)) {
+      activeArrivalReviewDelta = activeArrivalReviewMap.size
+      if (latestSnapshot) {
+        latestSnapshot = {
+          ...latestSnapshot,
+          recentArrivals: getActiveArrivalsView()
+        }
+        lastPublishedDigest = snapshotSemanticDigest(latestSnapshot)
+      }
+    }
+    return { ok: true }
+  })
+
   orca.panels.handle('card.open', async ({ id }, context): Promise<ActionResult> => {
     const reqSeq = ++openFocusSeq
     activeOpenFocusSeq = reqSeq
@@ -2782,9 +2974,19 @@ export default function activate(orca: OrcaWorkerApi): void {
       const needsYouItem = liveNeedsYouItems.find((item) => item.id === id)
       if (needsYouItem) {
         const targetChatId = needsYouItem.chatId || ''
+        const targetChatTitle = (needsYouItem.chatTitle || '').trim().toLowerCase()
         const matchedSession = targetChatId
           ? liveSessions.find((s) => bareSessionId(s.id) === bareSessionId(targetChatId))
-          : liveSessions.find((s) => s.isBotChat && s.botName === needsYouItem.botName && s.isHomeChat) ??
+          : (targetChatTitle
+              ? liveSessions.find(
+                  (s) =>
+                    s.isBotChat &&
+                    s.botName === needsYouItem.botName &&
+                    ((s.title || '').trim().toLowerCase() === targetChatTitle ||
+                      (s.activityTitle || '').trim().toLowerCase() === targetChatTitle)
+                )
+              : undefined) ??
+            liveSessions.find((s) => s.isBotChat && s.botName === needsYouItem.botName && s.isHomeChat) ??
             liveSessions.find((s) => s.isBotChat && s.botName === needsYouItem.botName)
         const openChatId = targetChatId || matchedSession?.id || ''
         if (openChatId) {
@@ -3560,12 +3762,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     consecutiveIdlePolls = 0
 
     // Also optimistically mark matching Bot session as working if present, so it moves to 进行中 rather than bouncing into 待审.
-    let nextStore = cachedStore
+    let nextStore = reopenNeedsYouItem(cachedStore, item.id)
     if (item.chatId) {
       const targetBare = bareSessionId(item.chatId)
       const matched = liveSessions.find((s) => bareSessionId(s.id) === targetBare)
       if (matched) {
-        nextStore = markCardWorking(cachedStore, matched, now)
+        nextStore = markCardWorking(nextStore, matched, now)
         liveSessions = liveSessions.map((s) =>
           bareSessionId(s.id) === targetBare
             ? { ...s, rawState: 'working', updatedAt: now, stateStartedAt: now }
@@ -4061,6 +4263,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   const subAgent = orca.events.on('agent.status.changed', () => {
     consecutiveIdlePolls = 0
     scheduleDebouncedRefresh({ track: 'fast' })
+    if (!isTestAdapter && !disposed) {
+      void syncUtteranceIndex().catch(() => undefined)
+    }
     // When a Bot transitions to `working` after the user replies in chat, it typically updates the
     // `Needs you` item to `in-progress` a few seconds later without firing a dedicated item event.
     if (!isTestAdapter && !disposed && getActiveNeedsYouItems().length > 0) {
@@ -4144,6 +4349,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       if (disposed) return
       enqueueCoalescedRefresh({ track: 'slow', forceOrchestration: true })
+      void syncUtteranceIndex({ force: true }).catch(() => undefined)
       void syncHistoryIntoWorklog(false).catch(() => undefined)
     })().catch((err) => {
       orca.log(`startup boot error: ${(err as Error)?.message ?? String(err)}`)

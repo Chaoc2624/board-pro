@@ -253,6 +253,7 @@ export interface BoardSettingsView {
 
 export interface RecentArrivalsView {
   reviewIds: string[]
+  reviewArrivedAt?: Record<string, number>
   workingIds: string[]
   reviewDelta: number
   workingDelta: number
@@ -667,11 +668,68 @@ export interface CommandRoomSnapshot {
   rooms: CommandRoomRoom[]
 }
 
+export type SearchMatchSource = 'title' | 'utterance' | 'meta'
+
+export interface HighlightRange {
+  start: number
+  end: number
+}
+
+export interface SearchUtteranceSnippet {
+  text: string
+  highlights: HighlightRange[]
+  observedAt: number | null
+}
+
+export interface BoardSearchCardHit {
+  cardId: string
+  bucket: ReviewBucket
+  archived: boolean
+  score: number
+  primarySource: SearchMatchSource
+  titleHighlights?: HighlightRange[]
+  utteranceHitCount: number
+  bestUtterance?: SearchUtteranceSnippet
+}
+
+export interface BoardSearchResult {
+  query: string
+  revision: number
+  hits: BoardSearchCardHit[]
+  utteranceIndexReady: boolean
+}
+
+export interface IndexedUtterance {
+  itemId: string
+  text: string
+  norm: string
+  observedAt: number | null
+  sequence: number
+}
+
+export interface UtteranceIndexDeltaEntry {
+  sessionId: string
+  utterance: IndexedUtterance
+  meta?: {
+    isAutomationRun?: boolean
+    promptMailType?: string
+  }
+}
+
+export interface UtteranceIndexDelta {
+  maxRowId: number
+  entries: UtteranceIndexDeltaEntry[]
+}
+
 declare module 'orca' {
   interface PluginRequests {
     'board.get': {
       input: { refresh?: boolean; track?: 'fast' | 'slow' }
       output: BoardSnapshot
+    }
+    'board.search': {
+      input: { query: string; workspace?: string; includeArchived?: boolean }
+      output: BoardSearchResult
     }
     'panel.visibility': {
       input: { visible: boolean; forceRefresh?: boolean }
@@ -708,6 +766,10 @@ declare module 'orca' {
     'card.open': {
       input: { id: string }
       output: ActionResult
+    }
+    'card.ackNew': {
+      input: { id: string }
+      output: { ok: boolean }
     }
     'card.reply': {
       input: { id: string; text: string }

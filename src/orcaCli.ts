@@ -13,7 +13,9 @@ import type {
   RawAgentState,
   SessionInterruption,
   TaskStepItem,
-  TaskStepStatus
+  TaskStepStatus,
+  UtteranceIndexDelta,
+  UtteranceIndexDeltaEntry
 } from './protocol'
 import { interruptionLabel, t } from './i18n/index'
 import type { BotCatalogRow } from './commandRoom'
@@ -135,6 +137,7 @@ export interface OrcaCliAdapter {
   readSessionTranscript?(sessionId: string): Promise<TranscriptMessage[]>
   /** Launch facts (provider / model / account home) the conversation itself runs on; `null` when unknown. Never throws. */
   readSessionLaunchInfo?(sessionId: string): Promise<SessionLaunchInfo | null>
+  readOwnerUtterancesSince?(afterRowId: number, limit?: number): Promise<UtteranceIndexDelta | null>
   inspectNonOwnerSnapshotHints?(sessionIds: readonly string[]): Promise<{
     automationSessionIds: string[]
     nonOwnerPromptsBySession: Record<string, string[]>
@@ -2887,6 +2890,292 @@ export function toReadOnlySqliteFileUri(dbPath: string): string {
   return `${prefix}${encoded}?mode=ro`
 }
 
+const DEFAULT_UTTERANCE_DELTA_LIMIT = 50_000
+const MAX_RAW_UTTERANCE_CHARS = 16_000
+
+export interface ReadOwnerUtterancesOptions {
+  pythonBin?: string
+  sqliteBin?: string
+  timeoutMs?: number
+}
+
+interface RawJournalUserRow {
+  rowid: number
+  session_id: string
+  item_id: string
+  sequence?: number | null
+  payload_json: string
+}
+
+export function parseOwnerUtteranceRow(row: {
+  rowid: number
+  sessionId: string
+  itemId: string
+  sequence?: number | null
+  payloadJson?: string | null
+  observedAt?: number | null
+  text?: string | null
+  from?: unknown
+  origin?: unknown
+  automationRun?: unknown
+}): UtteranceIndexDeltaEntry | null {
+  const sessionId = bareSessionId(row.sessionId)
+  if (!sessionId) return null
+  const itemId = typeof row.itemId === 'string' && row.itemId.trim() ? row.itemId.trim() : `row:${row.rowid}`
+
+  let observedAt: number | null =
+    typeof row.observedAt === 'number' && Number.isFinite(row.observedAt) && row.observedAt > 0 ? row.observedAt : null
+  let sequence =
+    typeof row.sequence === 'number' && Number.isFinite(row.sequence) ? row.sequence : row.rowid
+  let text = typeof row.text === 'string' ? row.text : ''
+  let fromVal: unknown = row.from
+  let originVal: unknown = row.origin
+  let automationRunVal: unknown = row.automationRun
+
+  if (typeof row.payloadJson === 'string' && row.payloadJson.trim()) {
+    try {
+      const payload = JSON.parse(row.payloadJson) as {
+        observedAt?: unknown
+        sequence?: unknown
+        body?: {
+          blocks?: Array<{ type?: unknown; text?: unknown }>
+          from?: unknown
+          origin?: unknown
+          automationRun?: unknown
+        } | null
+      }
+      if (typeof payload?.observedAt === 'number' && Number.isFinite(payload.observedAt) && payload.observedAt > 0) {
+        observedAt = payload.observedAt
+      }
+      if (typeof payload?.sequence === 'number' && Number.isFinite(payload.sequence)) {
+        sequence = payload.sequence
+      }
+      const body = payload?.body
+      if (body && typeof body === 'object') {
+        if (Array.isArray(body.blocks)) {
+          const parts: string[] = []
+          for (const blk of body.blocks) {
+            if (blk && typeof blk === 'object' && typeof blk.text === 'string' && blk.text.trim()) {
+              parts.push(blk.text)
+            }
+          }
+          text = parts.join('\n')
+        }
+        fromVal = body.from
+        originVal = body.origin
+        automationRunVal = body.automationRun
+      }
+    } catch {
+      return null
+    }
+  }
+
+  const trimmedText = text.trim()
+  const hasFrom =
+    (typeof fromVal === 'string' && fromVal.trim().length > 0) ||
+    (fromVal !== null && fromVal !== undefined && typeof fromVal === 'object')
+  const isAutomationRun = originVal === 'automation-run' || (automationRunVal !== null && automationRunVal !== undefined)
+  if (!trimmedText && !hasFrom && !isAutomationRun) return null
+
+  const meta =
+    hasFrom || isAutomationRun
+      ? {
+          ...(hasFrom ? { promptMailType: typeof fromVal === 'string' ? fromVal.trim() : 'mail' } : {}),
+          ...(isAutomationRun ? { isAutomationRun: true } : {})
+        }
+      : undefined
+
+  return {
+    sessionId,
+    utterance: {
+      itemId,
+      text: trimmedText.length > MAX_RAW_UTTERANCE_CHARS ? trimmedText.slice(0, MAX_RAW_UTTERANCE_CHARS) : trimmedText,
+      norm: '',
+      observedAt,
+      sequence
+    },
+    ...(meta ? { meta } : {})
+  }
+}
+
+function execReadOwnerUtterancesPython(
+  dbPath: string,
+  afterRowId: number,
+  limit: number,
+  pythonBin: string,
+  timeoutMs: number
+): Promise<UtteranceIndexDelta | null> {
+  const uri = toReadOnlySqliteFileUri(dbPath)
+  const script = [
+    'import json, sqlite3, sys',
+    'uri = sys.argv[1]',
+    'after_id = int(sys.argv[2])',
+    'lim = int(sys.argv[3])',
+    'max_chars = int(sys.argv[4])',
+    'con = sqlite3.connect(uri, uri=True, timeout=1.5)',
+    'sql = "SELECT rowid, session_id, item_id, sequence, payload_json FROM journal_items WHERE hidden = 0 AND kind = \'message\' AND message_role = \'user\' AND rowid > ? ORDER BY rowid ASC LIMIT ?"',
+    'max_row = after_id',
+    'rows = []',
+    'for rowid, sid, iid, seq, pj in con.execute(sql, (after_id, lim)):',
+    '    if rowid > max_row: max_row = rowid',
+    '    if not sid or not pj: continue',
+    '    try:',
+    '        p = json.loads(pj)',
+    '    except Exception:',
+    '        continue',
+    '    if not isinstance(p, dict): continue',
+    '    body = p.get("body")',
+    '    if not isinstance(body, dict): continue',
+    '    blks = body.get("blocks")',
+    '    parts = []',
+    '    if isinstance(blks, list):',
+    '        for b in blks:',
+    '            if isinstance(b, dict):',
+    '                txt = b.get("text")',
+    '                if isinstance(txt, str) and txt.strip():',
+    '                    parts.append(txt)',
+    '    text = "\\n".join(parts).strip()',
+    '    frm = body.get("from")',
+    '    org = body.get("origin")',
+    '    auto = body.get("automationRun")',
+    '    if not text and frm is None and org != "automation-run" and auto is None:',
+    '        continue',
+    '    if len(text) > max_chars: text = text[:max_chars]',
+    '    obs = p.get("observedAt")',
+    '    pseq = p.get("sequence")',
+    '    rows.append({',
+    '        "rowid": rowid,',
+    '        "sessionId": sid,',
+    '        "itemId": iid or "",',
+    '        "sequence": pseq if isinstance(pseq, (int, float)) else (seq if isinstance(seq, (int, float)) else rowid),',
+    '        "observedAt": obs if isinstance(obs, (int, float)) else None,',
+    '        "text": text,',
+    '        "from": frm,',
+    '        "origin": org,',
+    '        "automationRun": True if auto is not None else None',
+    '    })',
+    'print(json.dumps({"maxRowId": max_row, "rows": rows}, ensure_ascii=False))'
+  ].join('\n')
+
+  return new Promise((resolve) => {
+    execFile(
+      pythonBin,
+      ['-c', script, uri, String(afterRowId), String(limit), String(MAX_RAW_UTTERANCE_CHARS)],
+      { timeout: timeoutMs, maxBuffer: 32 * 1024 * 1024 },
+      (err, stdout) => {
+        if (err || !stdout?.trim()) {
+          resolve(null)
+          return
+        }
+        try {
+          const parsed = JSON.parse(stdout) as {
+            maxRowId?: number
+            rows?: Array<{
+              rowid: number
+              sessionId: string
+              itemId: string
+              sequence?: number | null
+              observedAt?: number | null
+              text?: string | null
+              from?: unknown
+              origin?: unknown
+              automationRun?: unknown
+            }>
+          }
+          if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.rows)) {
+            resolve(null)
+            return
+          }
+          const entries: UtteranceIndexDeltaEntry[] = []
+          let maxRowId = typeof parsed.maxRowId === 'number' && Number.isFinite(parsed.maxRowId) ? parsed.maxRowId : afterRowId
+          for (const r of parsed.rows) {
+            if (typeof r.rowid === 'number' && r.rowid > maxRowId) maxRowId = r.rowid
+            const entry = parseOwnerUtteranceRow(r)
+            if (entry) entries.push(entry)
+          }
+          resolve({ maxRowId, entries })
+        } catch {
+          resolve(null)
+        }
+      }
+    )
+  })
+}
+
+function execReadOwnerUtterancesSqliteCli(
+  dbPath: string,
+  afterRowId: number,
+  limit: number,
+  sqliteBin: string,
+  timeoutMs: number
+): Promise<UtteranceIndexDelta | null> {
+  const safeAfter = Math.max(0, Math.floor(afterRowId))
+  const safeLimit = Math.max(1, Math.floor(limit))
+  // Strict integer bounds prevent SQL injection; predicate matches native partial index `journal_items_user_message`.
+  const sql = `SELECT rowid, session_id, item_id, sequence, payload_json FROM journal_items WHERE hidden = 0 AND kind = 'message' AND message_role = 'user' AND rowid > ${safeAfter} ORDER BY rowid ASC LIMIT ${safeLimit};`
+
+  return new Promise((resolve) => {
+    execFile(
+      sqliteBin,
+      ['-readonly', '-json', dbPath, sql],
+      { timeout: timeoutMs, maxBuffer: 32 * 1024 * 1024 },
+      (err, stdout) => {
+        if (err) {
+          resolve(null)
+          return
+        }
+        const trimmed = (stdout || '').trim()
+        if (!trimmed) {
+          resolve({ maxRowId: safeAfter, entries: [] })
+          return
+        }
+        try {
+          const rows = JSON.parse(trimmed) as RawJournalUserRow[]
+          if (!Array.isArray(rows)) {
+            resolve(null)
+            return
+          }
+          let maxRowId = safeAfter
+          const entries: UtteranceIndexDeltaEntry[] = []
+          for (const r of rows) {
+            const rid = typeof r.rowid === 'number' && Number.isFinite(r.rowid) ? r.rowid : 0
+            if (rid > maxRowId) maxRowId = rid
+            const entry = parseOwnerUtteranceRow({
+              rowid: rid,
+              sessionId: r.session_id,
+              itemId: r.item_id,
+              sequence: r.sequence,
+              payloadJson: r.payload_json
+            })
+            if (entry) entries.push(entry)
+          }
+          resolve({ maxRowId, entries })
+        } catch {
+          resolve(null)
+        }
+      }
+    )
+  })
+}
+
+export async function readOwnerUtterancesFromDbFile(
+  dbPath: string,
+  afterRowId: number,
+  limit = DEFAULT_UTTERANCE_DELTA_LIMIT,
+  opts?: ReadOwnerUtterancesOptions
+): Promise<UtteranceIndexDelta | null> {
+  if (!dbPath || !existsSync(dbPath)) return null
+  const safeAfter = Number.isFinite(afterRowId) && afterRowId > 0 ? Math.floor(afterRowId) : 0
+  const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.min(200_000, Math.floor(limit)) : DEFAULT_UTTERANCE_DELTA_LIMIT
+  const timeoutMs = opts?.timeoutMs ?? 5000
+  const pythonBin = opts?.pythonBin ?? 'python3'
+  const sqliteBin = opts?.sqliteBin ?? 'sqlite3'
+
+  const pyResult = await execReadOwnerUtterancesPython(dbPath, safeAfter, safeLimit, pythonBin, timeoutMs)
+  if (pyResult !== null) return pyResult
+  return execReadOwnerUtterancesSqliteCli(dbPath, safeAfter, safeLimit, sqliteBin, timeoutMs)
+}
+
 /**
  * Read-only lookup of unresolved `kind='question'` elicitation prompts for currently waiting/blocked sessions.
  * Only runs when at least one session is actively waiting on user input (usually 0-2 sessions).
@@ -5277,6 +5566,12 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
           }
         )
       })
+    },
+
+    async readOwnerUtterancesSince(afterRowId: number, limit?: number): Promise<UtteranceIndexDelta | null> {
+      const dbPath = resolveSessionDbPath()
+      if (!dbPath) return null
+      return readOwnerUtterancesFromDbFile(dbPath, afterRowId, limit)
     },
 
     async readSessionTranscript(sessionId: string): Promise<TranscriptMessage[]> {

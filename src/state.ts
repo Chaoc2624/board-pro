@@ -131,6 +131,23 @@ export interface StoredSessionRecord {
   lastSeenAt: number
 }
 
+export interface StoredItemTriageSnooze {
+  mode: 'until_new_reply' | 'until_time'
+  snoozedAt: number
+  untilAt: number | null
+}
+
+export interface StoredItemTriageRecord {
+  id: string
+  bucket: 'snoozed' | 'done'
+  ackedVersion: number
+  itemUpdatedAt: number
+  completedAt?: number | null
+  archivedAt?: number | null
+  snooze?: StoredItemTriageSnooze | null
+  lastSeenAt: number
+}
+
 export interface PersistedReviewStore {
   version: 2
   bootstrapped: boolean
@@ -140,6 +157,8 @@ export interface PersistedReviewStore {
   records: Record<string, StoredSessionRecord>
   /** Historical completed-turn snapshots from multi-turn chats (capped and age-pruned). */
   turnSnapshots?: Record<string, CompletedTurnSnapshot>
+  /** Local board triage state (snoozed / done) for Bot Needs-you decision items, keyed by item id. */
+  itemTriage?: Record<string, StoredItemTriageRecord>
 }
 
 export type PersistedReviewStoreInput =
@@ -151,6 +170,7 @@ export type PersistedReviewStoreInput =
       nonOwnerTurnSnapshotsCleanedV1?: boolean
       records: Record<string, Partial<StoredSessionRecord> & { id: string }>
       turnSnapshots?: Record<string, Partial<CompletedTurnSnapshot>>
+      itemTriage?: Record<string, Partial<StoredItemTriageRecord>>
     }
 
 export interface MigrationStats {
@@ -518,6 +538,31 @@ export function hasRawTidyUpRecords(raw: unknown): boolean {
   return false
 }
 
+function normalizeItemTriageRecord(raw: unknown): StoredItemTriageRecord | null {
+  if (!raw || typeof raw !== 'object') return null
+  const r = raw as Partial<StoredItemTriageRecord>
+  if (!r.id || typeof r.id !== 'string') return null
+  if (r.bucket !== 'snoozed' && r.bucket !== 'done') return null
+  let snooze: StoredItemTriageSnooze | null = null
+  if (r.bucket === 'snoozed' && r.snooze && typeof r.snooze === 'object') {
+    snooze = {
+      mode: r.snooze.mode === 'until_time' ? 'until_time' : 'until_new_reply',
+      snoozedAt: typeof r.snooze.snoozedAt === 'number' && Number.isFinite(r.snooze.snoozedAt) ? r.snooze.snoozedAt : 0,
+      untilAt: typeof r.snooze.untilAt === 'number' && Number.isFinite(r.snooze.untilAt) ? r.snooze.untilAt : null
+    }
+  }
+  return {
+    id: r.id,
+    bucket: r.bucket,
+    ackedVersion: typeof r.ackedVersion === 'number' && Number.isFinite(r.ackedVersion) ? r.ackedVersion : 0,
+    itemUpdatedAt: typeof r.itemUpdatedAt === 'number' && Number.isFinite(r.itemUpdatedAt) ? r.itemUpdatedAt : 0,
+    completedAt: typeof r.completedAt === 'number' && Number.isFinite(r.completedAt) ? r.completedAt : null,
+    archivedAt: typeof r.archivedAt === 'number' && Number.isFinite(r.archivedAt) ? r.archivedAt : null,
+    snooze,
+    lastSeenAt: typeof r.lastSeenAt === 'number' && Number.isFinite(r.lastSeenAt) ? r.lastSeenAt : 0
+  }
+}
+
 export function normalizeStore(raw: unknown): PersistedReviewStore {
   if (!raw || typeof raw !== 'object') return emptyStore()
   const v = raw as {
@@ -527,6 +572,7 @@ export function normalizeStore(raw: unknown): PersistedReviewStore {
     nonOwnerTurnSnapshotsCleanedV1?: boolean
     records?: Record<string, unknown>
     turnSnapshots?: Record<string, unknown>
+    itemTriage?: Record<string, unknown>
   }
   if ((v.version !== 2 && v.version !== 1) || !v.records || typeof v.records !== 'object') {
     return emptyStore()
@@ -543,13 +589,21 @@ export function normalizeStore(raw: unknown): PersistedReviewStore {
       if (norm && !isTidyUpTurnSnapshot(norm)) turnSnapshots[norm.id || id] = norm
     }
   }
+  const itemTriage: Record<string, StoredItemTriageRecord> = {}
+  if (v.itemTriage && typeof v.itemTriage === 'object') {
+    for (const [id, rawItem] of Object.entries(v.itemTriage)) {
+      const norm = normalizeItemTriageRecord(rawItem)
+      if (norm) itemTriage[norm.id || id] = norm
+    }
+  }
   return {
     version: 2,
     bootstrapped: Boolean(v.bootstrapped),
     ...(v.migratedFromLegacyV1 ? { migratedFromLegacyV1: true } : {}),
     ...(v.nonOwnerTurnSnapshotsCleanedV1 ? { nonOwnerTurnSnapshotsCleanedV1: true } : {}),
     records,
-    ...(Object.keys(turnSnapshots).length > 0 ? { turnSnapshots } : {})
+    ...(Object.keys(turnSnapshots).length > 0 ? { turnSnapshots } : {}),
+    ...(Object.keys(itemTriage).length > 0 ? { itemTriage } : {})
   }
 }
 
@@ -1159,7 +1213,8 @@ export function purgeNonOwnerTurnSnapshots(
     ...(prev.migratedFromLegacyV1 ? { migratedFromLegacyV1: true } : {}),
     nonOwnerTurnSnapshotsCleanedV1: true,
     records: nextRecords,
-    ...(Object.keys(nextSnapshots).length > 0 ? { turnSnapshots: nextSnapshots } : {})
+    ...(Object.keys(nextSnapshots).length > 0 ? { turnSnapshots: nextSnapshots } : {}),
+    ...(prev.itemTriage && Object.keys(prev.itemTriage).length > 0 ? { itemTriage: prev.itemTriage } : {})
   }
   return { store, removedSnapshots, clearedActiveTurnCount, changed }
 }
@@ -2249,11 +2304,182 @@ export function reconcileSessions(
       ...(prev.migratedFromLegacyV1 ? { migratedFromLegacyV1: true } : {}),
       ...(prev.nonOwnerTurnSnapshotsCleanedV1 ? { nonOwnerTurnSnapshotsCleanedV1: true } : {}),
       records: nextRecords,
-      ...(Object.keys(prunedSnapRes.snapshots).length > 0 ? { turnSnapshots: prunedSnapRes.snapshots } : {})
+      ...(Object.keys(prunedSnapRes.snapshots).length > 0 ? { turnSnapshots: prunedSnapRes.snapshots } : {}),
+      ...(prev.itemTriage && Object.keys(prev.itemTriage).length > 0 ? { itemTriage: prev.itemTriage } : {})
     },
     newlyInReview,
     dirty
   }
+}
+
+export function snoozeNeedsYouItem(
+  prevInput: PersistedReviewStore,
+  item: NeedsYouItem,
+  mode: SnoozeModeSetting,
+  now: number
+): PersistedReviewStore {
+  const prev = normalizeStore(prevInput)
+  const schedule = computeSnoozeUntil(mode, now)
+  const nextEntry: StoredItemTriageRecord = {
+    id: item.id,
+    bucket: 'snoozed',
+    ackedVersion: item.version,
+    itemUpdatedAt: item.updatedAt,
+    completedAt: null,
+    archivedAt: null,
+    snooze: {
+      mode: schedule.mode,
+      snoozedAt: now,
+      untilAt: schedule.untilAt
+    },
+    lastSeenAt: now
+  }
+  return {
+    ...prev,
+    bootstrapped: true,
+    itemTriage: {
+      ...(prev.itemTriage ?? {}),
+      [item.id]: nextEntry
+    }
+  }
+}
+
+export function markNeedsYouItemDone(
+  prevInput: PersistedReviewStore,
+  item: NeedsYouItem,
+  now: number
+): PersistedReviewStore {
+  const prev = normalizeStore(prevInput)
+  const nextEntry: StoredItemTriageRecord = {
+    id: item.id,
+    bucket: 'done',
+    ackedVersion: item.version,
+    itemUpdatedAt: item.updatedAt,
+    completedAt: now,
+    archivedAt: null,
+    snooze: null,
+    lastSeenAt: now
+  }
+  return {
+    ...prev,
+    bootstrapped: true,
+    itemTriage: {
+      ...(prev.itemTriage ?? {}),
+      [item.id]: nextEntry
+    }
+  }
+}
+
+export function reopenNeedsYouItem(
+  prevInput: PersistedReviewStore,
+  itemId: string
+): PersistedReviewStore {
+  const prev = normalizeStore(prevInput)
+  if (!prev.itemTriage || !prev.itemTriage[itemId]) return prev
+  const nextTriage = { ...prev.itemTriage }
+  delete nextTriage[itemId]
+  return {
+    ...prev,
+    ...(Object.keys(nextTriage).length > 0 ? { itemTriage: nextTriage } : { itemTriage: undefined })
+  }
+}
+
+export function archiveNeedsYouItem(
+  prevInput: PersistedReviewStore,
+  itemId: string,
+  now: number
+): PersistedReviewStore {
+  const prev = normalizeStore(prevInput)
+  const existing = prev.itemTriage?.[itemId]
+  if (!existing || existing.bucket !== 'done') return prev
+  return {
+    ...prev,
+    itemTriage: {
+      ...prev.itemTriage,
+      [itemId]: {
+        ...existing,
+        archivedAt: now,
+        lastSeenAt: now
+      }
+    }
+  }
+}
+
+export function unarchiveNeedsYouItem(
+  prevInput: PersistedReviewStore,
+  itemId: string,
+  now: number
+): PersistedReviewStore {
+  const prev = normalizeStore(prevInput)
+  const existing = prev.itemTriage?.[itemId]
+  if (!existing || !existing.archivedAt) return prev
+  return {
+    ...prev,
+    itemTriage: {
+      ...prev.itemTriage,
+      [itemId]: {
+        ...existing,
+        archivedAt: null,
+        lastSeenAt: now
+      }
+    }
+  }
+}
+
+const ITEM_TRIAGE_OFFLINE_TTL_MS = 14 * 24 * 60 * 60 * 1000
+
+export function reconcileNeedsYouItems(
+  prevInput: PersistedReviewStore,
+  liveItems: readonly NeedsYouItem[],
+  now: number
+): { store: PersistedReviewStore; dirty: boolean; newlyAwakenedIds: string[] } {
+  const prev = normalizeStore(prevInput)
+  const triage = prev.itemTriage
+  if (!triage || Object.keys(triage).length === 0) {
+    return { store: prev, dirty: false, newlyAwakenedIds: [] }
+  }
+
+  const liveById = new Map<string, NeedsYouItem>()
+  for (const item of liveItems) {
+    if (item?.id) liveById.set(item.id, item)
+  }
+
+  let dirty = false
+  const newlyAwakenedIds: string[] = []
+  const nextTriage: Record<string, StoredItemTriageRecord> = {}
+
+  for (const [id, rec] of Object.entries(triage)) {
+    const live = liveById.get(id)
+    if (live) {
+      const versionAdvanced = live.version > rec.ackedVersion
+      const snoozeExpired =
+        rec.bucket === 'snoozed' &&
+        rec.snooze?.mode === 'until_time' &&
+        typeof rec.snooze.untilAt === 'number' &&
+        rec.snooze.untilAt > 0 &&
+        now >= rec.snooze.untilAt
+      if (versionAdvanced || snoozeExpired) {
+        dirty = true
+        newlyAwakenedIds.push(id)
+        continue
+      }
+      nextTriage[id] = rec
+    } else if (now - (rec.lastSeenAt || rec.itemUpdatedAt || 0) > ITEM_TRIAGE_OFFLINE_TTL_MS) {
+      dirty = true
+    } else {
+      nextTriage[id] = rec
+    }
+  }
+
+  if (!dirty) {
+    return { store: prev, dirty: false, newlyAwakenedIds }
+  }
+
+  const nextStore: PersistedReviewStore = {
+    ...prev,
+    ...(Object.keys(nextTriage).length > 0 ? { itemTriage: nextTriage } : { itemTriage: undefined })
+  }
+  return { store: nextStore, dirty: true, newlyAwakenedIds }
 }
 
 export function markCardDone(
@@ -2934,6 +3160,152 @@ export function getCardDerivedCacheStats(): { hits: number; misses: number } {
   return { hits: cardDerivedCacheHits, misses: cardDerivedCacheMisses }
 }
 
+export interface NeedsYouItemRuntimeResolution {
+  bucket: ReviewBucket
+  matchedSession?: LiveSession
+  linkedChatBare: string
+  runningWorkers: LiveSession[]
+  childSessionIds: string[]
+  isDirectlyWorking: boolean
+  waitingForChildren: boolean
+  workingSinceAt: number | null
+}
+
+function isSessionActivelyWorking(session: LiveSession, store: PersistedReviewStore): boolean {
+  if (session.rawState === 'working' || (session.activeChildCount ?? 0) > 0) return true
+  return store.records[session.id]?.bucket === 'working'
+}
+
+function findLinkedSessionForNeedsYouItem(
+  item: NeedsYouItem,
+  sessions: readonly LiveSession[],
+  sessionByBareId: ReadonlyMap<string, LiveSession>
+): LiveSession | undefined {
+  const chatBare = bareId(item.chatId)
+  if (chatBare) {
+    const byId = sessionByBareId.get(chatBare)
+    if (byId) return byId
+  }
+  const targetTitle = (item.chatTitle || '').trim().toLowerCase()
+  if (!targetTitle) return undefined
+  return sessions.find(
+    (s) =>
+      Boolean(s.isBotChat) &&
+      s.botName === item.botName &&
+      ((s.title || '').trim().toLowerCase() === targetTitle ||
+        (s.activityTitle || '').trim().toLowerCase() === targetTitle)
+  )
+}
+
+export function resolveNeedsYouItemRuntime(
+  item: NeedsYouItem,
+  store: PersistedReviewStore,
+  sessions: readonly LiveSession[],
+  sessionByBareId: ReadonlyMap<string, LiveSession>,
+  derivedChildrenByParentBare: ReadonlyMap<string, readonly LiveSession[]>
+): NeedsYouItemRuntimeResolution {
+  const matchedSession = findLinkedSessionForNeedsYouItem(item, sessions, sessionByBareId)
+  const linkedChatBare = bareId(matchedSession?.id) || bareId(item.chatId)
+
+  const triage = store.itemTriage?.[item.id]
+  if (triage && item.version <= triage.ackedVersion) {
+    return {
+      bucket: triage.bucket,
+      matchedSession,
+      linkedChatBare,
+      runningWorkers: [],
+      childSessionIds: [],
+      isDirectlyWorking: false,
+      waitingForChildren: false,
+      workingSinceAt: null
+    }
+  }
+
+  const childCandidates = new Map<string, LiveSession>()
+  for (const cid of matchedSession?.activeChildSessionIds ?? []) {
+    const hit = sessionByBareId.get(bareId(cid))
+    if (hit && bareId(hit.id) !== linkedChatBare) {
+      childCandidates.set(hit.id, hit)
+    }
+  }
+  if (linkedChatBare) {
+    for (const derived of derivedChildrenByParentBare.get(linkedChatBare) ?? []) {
+      if (bareId(derived.id) !== linkedChatBare) {
+        childCandidates.set(derived.id, derived)
+      }
+    }
+  }
+
+  const runningWorkers: LiveSession[] = []
+  for (const ch of childCandidates.values()) {
+    if (isSessionActivelyWorking(ch, store)) {
+      runningWorkers.push(ch)
+    }
+  }
+  const childSessionIds =
+    childCandidates.size > 0
+      ? [...childCandidates.values()]
+          .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+          .map((c) => c.id)
+      : []
+
+  const matchedRec = matchedSession ? store.records[matchedSession.id] : undefined
+  const matchedSessionRunning = matchedSession ? isSessionActivelyWorking(matchedSession, store) : false
+  const hasRunningWorkers = runningWorkers.length > 0
+
+  if (matchedSessionRunning || hasRunningWorkers) {
+    const waitingForChildren = Boolean(
+      hasRunningWorkers || (matchedSession?.activeChildCount ?? 0) > 0 || matchedRec?.waitingForChildren
+    )
+    const isDirectlyWorking = Boolean(
+      matchedSession &&
+        (matchedSession.rawState === 'working' || (matchedRec?.bucket === 'working' && !waitingForChildren))
+    )
+    const earliestWorkerStart = runningWorkers.reduce<number | null>((acc, w) => {
+      const wRec = store.records[w.id]
+      const ts =
+        wRec?.workingSinceAt ??
+        (w.stateStartedAt && w.stateStartedAt > 0 ? w.stateStartedAt : w.updatedAt > 0 ? w.updatedAt : null)
+      if (!ts) return acc
+      return acc === null ? ts : Math.min(acc, ts)
+    }, null)
+    const workingSinceAt =
+      matchedRec?.workingSinceAt ??
+      (matchedSession?.stateStartedAt && matchedSession.stateStartedAt > 0
+        ? matchedSession.stateStartedAt
+        : matchedSession?.rawState === 'working' && matchedSession.updatedAt > 0
+          ? matchedSession.updatedAt
+          : earliestWorkerStart ??
+            (matchedSession?.updatedAt && matchedSession.updatedAt > 0
+              ? matchedSession.updatedAt
+              : item.updatedAt > 0
+                ? item.updatedAt
+                : null))
+
+    return {
+      bucket: 'working',
+      matchedSession,
+      linkedChatBare,
+      runningWorkers,
+      childSessionIds,
+      isDirectlyWorking,
+      waitingForChildren,
+      workingSinceAt
+    }
+  }
+
+  return {
+    bucket: 'review',
+    matchedSession,
+    linkedChatBare,
+    runningWorkers: [],
+    childSessionIds: [],
+    isDirectlyWorking: false,
+    waitingForChildren: false,
+    workingSinceAt: null
+  }
+}
+
 export function buildCards(
   store: PersistedReviewStore,
   sessions: readonly LiveSession[],
@@ -2968,27 +3340,54 @@ export function buildCards(
   }
 
   const needsYouChatIds = new Set<string>()
+  const workingNeedsYouChatIds = new Set<string>()
   const seenItemIds = new Set<string>()
   for (const item of needsYouItems) {
     if (!item?.id || seenItemIds.has(item.id)) continue
     if (isWorkspaceHidden(item.botName, hiddenWorkspaces)) continue
     seenItemIds.add(item.id)
 
-    const linkedChatBare = bareId(item.chatId)
-    if (linkedChatBare) needsYouChatIds.add(linkedChatBare)
-    const matchedSession = linkedChatBare ? sessionByBareId.get(linkedChatBare) : undefined
+    const resolved = resolveNeedsYouItemRuntime(item, store, sessions, sessionByBareId, derivedChildrenByParentBare)
+    const { matchedSession, linkedChatBare } = resolved
+    const itemBucket = resolved.bucket
+    if (linkedChatBare) {
+      needsYouChatIds.add(linkedChatBare)
+      if (itemBucket === 'working') {
+        workingNeedsYouChatIds.add(linkedChatBare)
+      }
+    }
     const primaryQuestion = item.questions[0]?.prompt || item.questionSummary || ''
     const previewSource = primaryQuestion || item.context || ''
+    const triage = store.itemTriage?.[item.id]
+    const isArchivedItem = itemBucket === 'done' && Boolean(triage?.archivedAt && triage.archivedAt > 0)
+    const itemIsWorking = itemBucket === 'working'
+    const itemActiveChildCount = itemIsWorking
+      ? Math.max(matchedSession?.activeChildCount ?? 0, resolved.runningWorkers.length)
+      : 0
+    const itemWorkingPhase = itemIsWorking
+      ? resolved.waitingForChildren && !resolved.isDirectlyWorking
+        ? ('waiting_children' as const)
+        : matchedSession?.activeToolName
+          ? ('executing' as const)
+          : ('thinking' as const)
+      : undefined
+    const itemPromptDerived = itemIsWorking
+      ? getDerivedPromptPreview(matchedSession?.prompt || previewSource)
+      : null
+    const resolvedChatId = item.chatId || matchedSession?.id
 
-    cards.push({
+    const itemCard: ReviewCard = {
       id: item.id,
       kind: 'item',
-      agent: matchedSession?.agent || 'antigravity',
-      rawState: 'waiting',
-      bucket: 'review',
+      agent: matchedSession?.agent || resolved.runningWorkers[0]?.agent || 'antigravity',
+      rawState: itemIsWorking ? (resolved.isDirectlyWorking ? 'working' : 'done') : 'waiting',
+      bucket: itemBucket,
       needsDecision: true,
-      activeChildCount: 0,
-      waitingForChildren: false,
+      activeChildCount: itemActiveChildCount,
+      waitingForChildren: itemIsWorking && resolved.waitingForChildren,
+      ...(itemWorkingPhase ? { workingPhase: itemWorkingPhase } : {}),
+      ...(itemIsWorking && matchedSession?.activeToolName ? { activeToolName: matchedSession.activeToolName } : {}),
+      ...(itemIsWorking && resolved.childSessionIds.length > 0 ? { childSessionIds: resolved.childSessionIds } : {}),
       worktreeId: matchedSession?.worktreeId || `bot:${item.botName}`,
       workspace: item.botName,
       repo: 'Bots',
@@ -3001,18 +3400,34 @@ export function buildCards(
       botName: item.botName,
       title: item.title,
       replyPreview: compactReply(previewSource, 160),
+      ...(itemPromptDerived?.preview ? { promptPreview: itemPromptDerived.preview } : {}),
+      ...(itemPromptDerived?.truncated ? { promptTruncated: true } : {}),
       ...(item.number > 0 ? { itemNumber: item.number } : {}),
       ...(item.uid ? { itemUid: item.uid } : {}),
-      ...(item.chatId ? { itemChatId: item.chatId } : {}),
+      ...(resolvedChatId ? { itemChatId: resolvedChatId } : {}),
       ...(item.chatTitle ? { itemChatTitle: item.chatTitle } : {}),
       ...(item.context ? { itemContext: item.context } : {}),
       itemQuestions: item.questions,
       itemVersion: item.version,
       updatedAt: item.updatedAt,
-      reviewSinceAt: item.updatedAt,
-      completedAt: null,
-      snooze: null
-    })
+      workingSinceAt: itemIsWorking ? resolved.workingSinceAt : null,
+      reviewSinceAt: itemBucket === 'review' ? item.updatedAt : null,
+      completedAt: itemBucket === 'done' ? (triage?.completedAt ?? item.updatedAt) : null,
+      ...(isArchivedItem ? { archivedAt: triage!.archivedAt } : {}),
+      snooze:
+        itemBucket === 'snoozed' && triage?.snooze
+          ? {
+              mode: triage.snooze.mode,
+              snoozedAt: triage.snooze.snoozedAt,
+              untilAt: triage.snooze.untilAt
+            }
+          : null
+    }
+    if (isArchivedItem) {
+      archivedCards.push(itemCard)
+    } else {
+      cards.push(itemCard)
+    }
 
     const ws = wsMap.get(item.botName) ?? {
       name: item.botName,
@@ -3021,7 +3436,9 @@ export function buildCards(
       workingCount: 0,
       snoozedCount: 0
     }
-    ws.reviewCount += 1
+    if (itemBucket === 'review') ws.reviewCount += 1
+    if (itemBucket === 'working') ws.workingCount += 1
+    if (itemBucket === 'snoozed') ws.snoozedCount += 1
     wsMap.set(item.botName, ws)
   }
 
@@ -3038,9 +3455,10 @@ export function buildCards(
       : s.rawState === 'working' || activeChildCount > 0
         ? 'working'
         : 'review'
-    // Deduplicate: when a Bot's chat already has an active pinned `Needs you` decision card in `review`,
-    // avoid rendering a duplicate session card for the exact same chat in the `review` tab.
-    if (bucket === 'review' && needsYouChatIds.has(bareId(s.id))) {
+    if (bucket === 'review' && needsYouChatIds.has(sessionBare)) {
+      continue
+    }
+    if (bucket === 'working' && workingNeedsYouChatIds.has(sessionBare)) {
       continue
     }
     // Keep `done` focused on top-level human/Bot conversations: hide completed subordinate dispatched workers
@@ -3246,15 +3664,23 @@ export function buildCards(
     const byBare = new Map<string, ReviewCard>()
     for (const c of workingList) {
       byBare.set(bareId(c.id), c)
+      if (c.kind === 'item' && c.itemChatId) {
+        const chatBare = bareId(c.itemChatId)
+        if (chatBare && !byBare.has(chatBare)) {
+          byBare.set(chatBare, c)
+        }
+      }
     }
     const childrenByParent = new Map<string, ReviewCard[]>()
     const roots: ReviewCard[] = []
     for (const c of workingList) {
       const pb = c.parentSessionId ? bareId(c.parentSessionId) : ''
-      if (pb && pb !== bareId(c.id) && byBare.has(pb)) {
-        const list = childrenByParent.get(pb) ?? []
+      const parentCard = pb ? byBare.get(pb) : undefined
+      if (parentCard && bareId(parentCard.id) !== bareId(c.id)) {
+        const parentKey = bareId(parentCard.id)
+        const list = childrenByParent.get(parentKey) ?? []
         list.push(c)
-        childrenByParent.set(pb, list)
+        childrenByParent.set(parentKey, list)
       } else {
         roots.push(c)
       }
@@ -3284,12 +3710,13 @@ export function buildCards(
   const reviewCardsSorted = cards
     .filter((c) => c.bucket === 'review')
     .sort((a, b) => {
-      const aIsItem = a.kind === 'item'
-      const bIsItem = b.kind === 'item'
-      if (aIsItem !== bIsItem) return aIsItem ? -1 : 1
-      if (a.needsDecision !== b.needsDecision) return a.needsDecision ? -1 : 1
-      const diff = (b.reviewSinceAt ?? b.updatedAt) - (a.reviewSinceAt ?? a.updatedAt)
-      return diff !== 0 ? diff : a.id.localeCompare(b.id)
+      const aArrival = a.reviewSinceAt ?? a.updatedAt ?? 0
+      const bArrival = b.reviewSinceAt ?? b.updatedAt ?? 0
+      if (bArrival !== aArrival) return bArrival - aArrival
+      const bUpd = b.updatedAt ?? 0
+      const aUpd = a.updatedAt ?? 0
+      if (bUpd !== aUpd) return bUpd - aUpd
+      return a.id.localeCompare(b.id)
     })
   const workingCardsSorted = sortWorkingTopologically(cards.filter((c) => c.bucket === 'working'))
   const snoozedCardsSorted = cards
@@ -3434,6 +3861,13 @@ export function fitReviewStoreForStorageWithReport(
     fittedSnapshots[id] = stripEmptyFields(snap) as unknown as CompletedTurnSnapshot
   }
 
+  const fittedItemTriage: Record<string, StoredItemTriageRecord> = {}
+  for (const [id, entry] of Object.entries(store.itemTriage ?? {})) {
+    const out = stripEmptyFields(entry)
+    if (entry.snooze) out.snooze = stripEmptyFields(entry.snooze)
+    fittedItemTriage[id] = out as unknown as StoredItemTriageRecord
+  }
+
   const wrapWith = (
     records: Record<string, StoredSessionRecord>,
     snaps: Record<string, CompletedTurnSnapshot>
@@ -3443,7 +3877,8 @@ export function fitReviewStoreForStorageWithReport(
     ...(store.migratedFromLegacyV1 ? { migratedFromLegacyV1: true } : {}),
     ...(store.nonOwnerTurnSnapshotsCleanedV1 ? { nonOwnerTurnSnapshotsCleanedV1: true } : {}),
     records,
-    ...(Object.keys(snaps).length > 0 ? { turnSnapshots: snaps } : {})
+    ...(Object.keys(snaps).length > 0 ? { turnSnapshots: snaps } : {}),
+    ...(Object.keys(fittedItemTriage).length > 0 ? { itemTriage: fittedItemTriage } : {})
   })
 
   let droppedTurnSnapshots = 0

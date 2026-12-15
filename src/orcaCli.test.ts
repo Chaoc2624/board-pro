@@ -1,3 +1,7 @@
+import { execFile } from 'node:child_process'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 import { assert, describe, test } from 'orca/testing'
 import {
   clearActiveChatProbeCacheForTests,
@@ -15,6 +19,7 @@ import {
   isWorkerActivelyRunning,
   isWorkerDispatchClosed,
   parseAgentListRows,
+  readOwnerUtterancesFromDbFile,
   resolveAgentSessionKind,
   type BotChatsMeta,
   type RawDockDelegation
@@ -1285,5 +1290,87 @@ describe('Structured worker runtime liveness protection & same-worktree isolatio
       fallbackContentById: fallback
     })
     assert.equal(matched, liveWorkerId)
+  })
+})
+
+describe('readOwnerUtterancesFromDbFile (strictly read-only journal_items delta reader)', () => {
+  async function createFixtureDb(): Promise<{ dir: string; dbPath: string }> {
+    const dir = mkdtempSync(path.join(tmpdir(), 'board-pro-utt-db-'))
+    const dbPath = path.join(dir, 'agent-session-domain.db')
+    const initScript = [
+      'import json, sqlite3, sys',
+      'con = sqlite3.connect(sys.argv[1])',
+      'con.execute("CREATE TABLE journal_items (session_id TEXT, item_id TEXT, sequence INTEGER, hidden INTEGER, kind TEXT, message_role TEXT, payload_json TEXT)")',
+      'rows = [',
+      '  ("sess-1", "item-1", 1, 0, "message", "user", json.dumps({"observedAt": 1700000001000, "sequence": 1, "body": {"blocks": [{"type": "text", "text": "第一轮排查 256 KiB 崩溃"}, {"type": "image-ref", "path": "/tmp/a.png"}, {"type": "text", "text": "附带补充说明"}]}})),',
+      '  ("sess-1", "item-2", 2, 0, "message", "assistant", json.dumps({"observedAt": 1700000002000, "body": {"blocks": [{"type": "text", "text": "助手回复不应被索引"}]}})),',
+      '  ("sess-1", "item-3", 3, 1, "message", "user", json.dumps({"observedAt": 1700000003000, "body": {"blocks": [{"type": "text", "text": "隐藏消息不应被读取"}]}})),',
+      '  ("sess-2", "item-4", 4, 0, "message", "user", json.dumps({"observedAt": 1700000004000, "sequence": 4, "body": {"from": "bot:nova", "blocks": [{"type": "text", "text": "agent mail payload"}]}})),',
+      '  ("sess-3", "item-5", 5, 0, "message", "user", json.dumps({"observedAt": 1700000005000, "sequence": 5, "body": {"origin": "automation-run", "automationRun": {"id": "run-1"}, "blocks": [{"type": "text", "text": "scheduled automation"}]}})),',
+      '  ("sess-1", "item-6", 6, 0, "message", "user", json.dumps({"observedAt": 1700000006000, "sequence": 6, "body": {"blocks": [{"type": "text", "text": "第二轮改用虚拟列表指纹"}]}}))',
+      ']',
+      'con.executemany("INSERT INTO journal_items VALUES (?, ?, ?, ?, ?, ?, ?)", rows)',
+      'con.commit()'
+    ].join('\n')
+    await new Promise<void>((resolve, reject) => {
+      execFile('python3', ['-c', initScript, dbPath], { timeout: 5000 }, (err) => {
+        if (err) reject(err)
+        else resolve()
+      })
+    })
+    return { dir, dbPath }
+  }
+
+  test('reads user messages with blocks + metadata via python3, advances rowid cursor incrementally, and falls back to sqlite3 CLI', async () => {
+    const { dir, dbPath } = await createFixtureDb()
+    try {
+      const full = await readOwnerUtterancesFromDbFile(dbPath, 0)
+      assert.ok(full)
+      assert.equal(full.maxRowId, 6)
+      assert.equal(full.entries.length, 4)
+
+      assert.equal(full.entries[0].sessionId, 'sess-1')
+      assert.equal(full.entries[0].utterance.itemId, 'item-1')
+      assert.equal(full.entries[0].utterance.observedAt, 1700000001000)
+      assert.equal(full.entries[0].utterance.text, '第一轮排查 256 KiB 崩溃\n附带补充说明')
+      assert.equal(full.entries[0].meta, undefined)
+
+      assert.equal(full.entries[1].sessionId, 'sess-2')
+      assert.equal(full.entries[1].meta?.promptMailType, 'bot:nova')
+
+      assert.equal(full.entries[2].sessionId, 'sess-3')
+      assert.equal(full.entries[2].meta?.isAutomationRun, true)
+
+      assert.equal(full.entries[3].utterance.itemId, 'item-6')
+
+      const delta = await readOwnerUtterancesFromDbFile(dbPath, 4)
+      assert.ok(delta)
+      assert.equal(delta.maxRowId, 6)
+      assert.deepEqual(
+        delta.entries.map((e) => e.utterance.itemId),
+        ['item-5', 'item-6']
+      )
+
+      const viaSqlite = await readOwnerUtterancesFromDbFile(dbPath, 0, 50, {
+        pythonBin: '__nonexistent_python_bin__'
+      })
+      assert.ok(viaSqlite)
+      assert.equal(viaSqlite.maxRowId, 6)
+      assert.equal(viaSqlite.entries.length, 4)
+      assert.equal(viaSqlite.entries[0].utterance.text, '第一轮排查 256 KiB 崩溃\n附带补充说明')
+      assert.equal(viaSqlite.entries[1].meta?.promptMailType, 'bot:nova')
+      assert.equal(viaSqlite.entries[2].meta?.isAutomationRun, true)
+
+      const bothMissing = await readOwnerUtterancesFromDbFile(dbPath, 0, 50, {
+        pythonBin: '__nonexistent_python_bin__',
+        sqliteBin: '__nonexistent_sqlite_bin__'
+      })
+      assert.equal(bothMissing, null)
+
+      const missingFile = await readOwnerUtterancesFromDbFile(path.join(dir, 'nope.db'), 0)
+      assert.equal(missingFile, null)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

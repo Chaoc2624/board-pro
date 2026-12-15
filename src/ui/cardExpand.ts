@@ -4,6 +4,7 @@
 //   with zero dedicated footer row, zero double ellipses, zero clipped half-characters, and zero extra line wrap.
 // - Clicking once expands both prompt and reply together; clicking Collapse sync-collapses both.
 import { getLocale, t, type Locale } from '../i18n/index'
+import { findAllTextHighlightRanges } from '../utteranceSearch'
 import { esc } from './shared'
 
 export const PROMPT_COLLAPSED_MAX_LINES = 3
@@ -309,6 +310,59 @@ function createInlineTailElement(
   return tail
 }
 
+function appendHighlightedTextNodes(
+  doc: Document,
+  container: HTMLElement,
+  text: string,
+  searchQuery: string
+): boolean {
+  if (!text) return false
+  const q = searchQuery.trim()
+  if (!q) {
+    container.appendChild(doc.createTextNode(text))
+    return false
+  }
+  const ranges = findAllTextHighlightRanges(text, q)
+  if (ranges.length === 0) {
+    container.appendChild(doc.createTextNode(text))
+    return false
+  }
+  let cursor = 0
+  for (const r of ranges) {
+    if (r.start > cursor) {
+      container.appendChild(doc.createTextNode(text.slice(cursor, r.start)))
+    }
+    const mark = doc.createElement('mark')
+    mark.className = 'search-hl'
+    mark.textContent = text.slice(r.start, r.end)
+    container.appendChild(mark)
+    cursor = r.end
+  }
+  if (cursor < text.length) {
+    container.appendChild(doc.createTextNode(text.slice(cursor)))
+  }
+  return true
+}
+
+function setElementTextWithHighlights(
+  el: HTMLElement,
+  prefix: string,
+  body: string,
+  searchQuery: string,
+  suffix = ''
+): void {
+  const q = searchQuery.trim()
+  if (!q) {
+    el.textContent = `${prefix}${body}${suffix}`
+    return
+  }
+  const doc = el.ownerDocument
+  el.textContent = ''
+  if (prefix) el.appendChild(doc.createTextNode(prefix))
+  appendHighlightedTextNodes(doc, el, body, q)
+  if (suffix) el.appendChild(doc.createTextNode(suffix))
+}
+
 function applyBinaryTrimmedInlineExpand(
   el: HTMLElement,
   opts: {
@@ -322,37 +376,55 @@ function applyBinaryTrimmedInlineExpand(
     maxHeightPx: number
     locale: Locale
     expandLabel: string
+    searchQuery?: string
     bypassCache?: boolean
   }
 ): void {
   const doc = el.ownerDocument
+  const q = (opts.searchQuery || '').trim()
   const cacheKey = `${opts.kind}|${opts.width}|${opts.lineHeightPx}|${opts.maxLines}|${opts.locale}|${opts.expandLabel}|${opts.prefix}|${opts.rawText}`
   const cachedFitted = opts.bypassCache ? undefined : lruGet(fittedPrefixMeasureCache, cacheKey)
 
-  el.textContent = ''
-  if (opts.prefix) {
-    el.appendChild(doc.createTextNode(opts.prefix))
-  }
-
+  let fitted: string
   if (cachedFitted !== undefined) {
     cacheFittedHits += 1
-    el.appendChild(doc.createTextNode(cachedFitted))
-    el.appendChild(createInlineTailElement(doc, opts.cardId, true, opts.locale, opts.expandLabel))
-    return
+    fitted = cachedFitted
+  } else {
+    cacheFittedMisses += 1
+    el.textContent = ''
+    if (opts.prefix) {
+      el.appendChild(doc.createTextNode(opts.prefix))
+    }
+    const bodyNode = doc.createTextNode('')
+    const tailEl = createInlineTailElement(doc, opts.cardId, true, opts.locale, opts.expandLabel)
+    el.appendChild(bodyNode)
+    el.appendChild(tailEl)
+
+    fitted = findFittingPrefix(opts.rawText, (candidate) => {
+      bodyNode.nodeValue = candidate
+      return el.scrollHeight <= opts.maxHeightPx
+    })
+    bodyNode.nodeValue = fitted
+    lruSet(fittedPrefixMeasureCache, cacheKey, fitted)
+    if (!q) return
   }
 
-  cacheFittedMisses += 1
-  const bodyNode = doc.createTextNode('')
-  const tailEl = createInlineTailElement(doc, opts.cardId, true, opts.locale, opts.expandLabel)
-  el.appendChild(bodyNode)
-  el.appendChild(tailEl)
+  const renderFitted = (candidate: string): boolean => {
+    el.textContent = ''
+    if (opts.prefix) el.appendChild(doc.createTextNode(opts.prefix))
+    const highlighted = appendHighlightedTextNodes(doc, el, candidate, q)
+    el.appendChild(createInlineTailElement(doc, opts.cardId, true, opts.locale, opts.expandLabel))
+    return highlighted
+  }
 
-  const fitted = findFittingPrefix(opts.rawText, (candidate) => {
-    bodyNode.nodeValue = candidate
-    return el.scrollHeight <= opts.maxHeightPx
-  })
-  bodyNode.nodeValue = fitted
-  lruSet(fittedPrefixMeasureCache, cacheKey, fitted)
+  const hadHighlights = renderFitted(fitted)
+  if (hadHighlights && el.scrollHeight > opts.maxHeightPx) {
+    let trimmed = fitted
+    for (let step = 0; step < 8 && trimmed.length > 1 && el.scrollHeight > opts.maxHeightPx; step += 1) {
+      trimmed = trimForEllipsisJoin(trimmed.slice(0, -1))
+      renderFitted(trimmed)
+    }
+  }
 }
 
 function pinCollapseButtonIfOverflowing(container: HTMLElement, scrollEl: HTMLElement | null): void {
@@ -425,7 +497,9 @@ export function layoutCardInlineExpands(
     const width = Math.round(measureHost.clientWidth)
     if (width <= 0) continue
 
-    const sig = `${width}:${locale}`
+    const promptQuery = (promptEl?.dataset?.searchQuery || '').trim()
+    const replyQuery = (replyEl?.dataset?.searchQuery || '').trim()
+    const sig = `${width}:${locale}:${promptQuery}\x1f${replyQuery}`
     if (!bypassCache && cardEl.dataset.inlineLayoutSig === sig) continue
 
     const cardId = cardEl.dataset.cardId || measureHost.dataset.cardId || ''
@@ -518,30 +592,33 @@ export function layoutCardInlineExpands(
           maxHeightPx: promptMaxHeight,
           locale,
           expandLabel,
+          searchQuery: promptQuery,
           bypassCache
         })
       } else if (promptVisualOverflow) {
-        promptEl.textContent = `${promptPrefix}${rawPrompt}`
+        setElementTextWithHighlights(promptEl, promptPrefix, rawPrompt, promptQuery)
         promptEl.classList.add('is-clamped')
       } else if (promptTruncated) {
         const truncEllipsisKey = `${promptWidth}|${promptLineHeight}|${promptPrefix}|${rawPrompt}`
         const cachedTruncOv = bypassCache ? undefined : lruGet(truncatedPromptEllipsisOverflowCache, truncEllipsisKey)
         if (cachedTruncOv === true) {
-          promptEl.textContent = `${promptPrefix}${rawPrompt}`
+          setElementTextWithHighlights(promptEl, promptPrefix, rawPrompt, promptQuery)
           promptEl.classList.add('is-clamped')
         } else if (cachedTruncOv === false) {
-          promptEl.textContent = `${promptPrefix}${trimForEllipsisJoin(rawPrompt)}...`
+          setElementTextWithHighlights(promptEl, promptPrefix, trimForEllipsisJoin(rawPrompt), promptQuery, '...')
         } else {
           promptEl.textContent = `${promptPrefix}${trimForEllipsisJoin(rawPrompt)}...`
           const ov = promptEl.scrollHeight > promptMaxHeight
           lruSet(truncatedPromptEllipsisOverflowCache, truncEllipsisKey, ov)
           if (ov) {
-            promptEl.textContent = `${promptPrefix}${rawPrompt}`
+            setElementTextWithHighlights(promptEl, promptPrefix, rawPrompt, promptQuery)
             promptEl.classList.add('is-clamped')
+          } else if (promptQuery) {
+            setElementTextWithHighlights(promptEl, promptPrefix, trimForEllipsisJoin(rawPrompt), promptQuery, '...')
           }
         }
       } else {
-        promptEl.textContent = `${promptPrefix}${rawPrompt}`
+        setElementTextWithHighlights(promptEl, promptPrefix, rawPrompt, promptQuery)
       }
     }
 
@@ -565,17 +642,19 @@ export function layoutCardInlineExpands(
               maxHeightPx: replyMaxHeight,
               locale,
               expandLabel,
+              searchQuery: replyQuery,
               bypassCache
             })
           } else {
             const doc = replyEl.ownerDocument
             replyEl.textContent = ''
-            replyEl.appendChild(doc.createTextNode(rawReply))
+            appendHighlightedTextNodes(doc, replyEl, rawReply, replyQuery)
             replyEl.appendChild(createInlineTailElement(doc, cardId, false, locale, expandLabel))
-            if (cachedCaseBOv === undefined) {
-              // If adding the button pushed the 2-line reply onto line 3, trim a few trailing chars cleanly with `... `.
+            if (cachedCaseBOv === undefined || (replyQuery && replyEl.scrollHeight > replyMaxHeight)) {
               const overflows = replyEl.scrollHeight > replyMaxHeight
-              lruSet(caseBOverflowMeasureCache, caseBKey, overflows)
+              if (cachedCaseBOv === undefined && !replyQuery) {
+                lruSet(caseBOverflowMeasureCache, caseBKey, overflows)
+              }
               if (overflows) {
                 applyBinaryTrimmedInlineExpand(replyEl, {
                   kind: 'reply',
@@ -588,6 +667,7 @@ export function layoutCardInlineExpands(
                   maxHeightPx: replyMaxHeight,
                   locale,
                   expandLabel,
+                  searchQuery: replyQuery,
                   bypassCache
                 })
               }
@@ -606,12 +686,13 @@ export function layoutCardInlineExpands(
             maxHeightPx: replyMaxHeight,
             locale,
             expandLabel,
+            searchQuery: replyQuery,
             bypassCache
           })
         }
       } else {
         // Case D: short prompt + short reply -> clean plain text, no button
-        replyEl.textContent = rawReply
+        setElementTextWithHighlights(replyEl, '', rawReply, replyQuery)
       }
     }
 

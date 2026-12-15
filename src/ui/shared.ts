@@ -291,15 +291,16 @@ export function resolveSmartTitlePrefix(
 export function renderSmartTitleHtml(
   title: string,
   timestampMs: number,
-  opts?: { skipTime?: boolean; now?: number; locale?: Locale; cliBadgeHtml?: string }
+  opts?: { skipTime?: boolean; now?: number; locale?: Locale; cliBadgeHtml?: string; titleHtml?: string }
 ): string {
   const locale = opts?.locale ?? getLocale()
   const rawClean = stripLegacyTitlePrefix(title) || title
   const clean = localizeSentinelText(rawClean, locale) || t('common.untitledChat', undefined, locale)
   const prefix = resolveSmartTitlePrefix(title, timestampMs, opts)
   const badgeHtml = opts?.cliBadgeHtml || ''
-  if (!prefix) return `<span class="title-text">${badgeHtml}${esc(clean)}</span>`
-  return `<span class="title-time">${esc(prefix)}</span><span class="title-text">${badgeHtml}${esc(clean)}</span>`
+  const bodyHtml = opts?.titleHtml !== undefined ? opts.titleHtml : esc(clean)
+  if (!prefix) return `<span class="title-text">${badgeHtml}${bodyHtml}</span>`
+  return `<span class="title-time">${esc(prefix)}</span><span class="title-text">${badgeHtml}${bodyHtml}</span>`
 }
 
 /** Renders the retitling skeleton state while preserving the left dynamic time prefix unchanged. */
