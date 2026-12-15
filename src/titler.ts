@@ -54,6 +54,31 @@ export interface TitleConfig {
   model: string
   apiBaseUrl: string
   apiKey: string
+  /**
+   * Route resolved from the conversation being titled (its own Agent + model). Honored ONLY when the user left
+   * `titleProvider = auto` and `titleModel` blank (the defaults); any explicit provider/model choice wins.
+   * `null`/absent → straight to the legacy auto chain (claude → codex → custom API).
+   */
+  followRoute?: SessionTitleRoute | null
+}
+
+export type SessionTitleAgent = 'claude' | 'codex' | 'antigravity'
+
+/** The Agent + model a conversation itself runs on, expressed as a one-shot title generation route. */
+export interface SessionTitleRoute {
+  agent: SessionTitleAgent
+  model: string
+  /** Env var + directory of the account the conversation was launched under (e.g. `CLAUDE_CONFIG_DIR`). */
+  accountEnv?: { name: string; path: string }
+}
+
+/** Launch facts of a conversation as persisted by Orca (`agent_session_records.record_json`). */
+export interface SessionLaunchInfo {
+  provider?: string | null
+  model?: string | null
+  effort?: string | null
+  accountHomeVariable?: string | null
+  accountHomePath?: string | null
 }
 
 export interface TitleContext {
@@ -619,6 +644,42 @@ export function buildTitleContextFromTranscript(
   }
 }
 
+const FOLLOW_AGENT_BY_PROVIDER: Readonly<Record<string, SessionTitleAgent>> = {
+  claude: 'claude',
+  codex: 'codex',
+  antigravity: 'antigravity'
+}
+const MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,119}$/
+const ABSOLUTE_PATH_RE = /^(?:\/|[A-Za-z]:[\\/])/
+const ACCOUNT_ENV_NAME_RE = /^[A-Z][A-Z0-9_]{1,63}$/
+
+/**
+ * Maps the launch facts of the conversation being titled to a one-shot title route that follows ITS OWN Agent and model.
+ * Returns `null` (caller degrades to the legacy default chain) when the provider has no side-effect-free one-shot CLI
+ * here (e.g. omp / dsh / unknown), or when the conversation has no recorded model (terminals, never-launched chats) —
+ * we never guess a model for the user.
+ */
+export function resolveSessionTitleRoute(info: SessionLaunchInfo | null | undefined): SessionTitleRoute | null {
+  if (!info) return null
+  const provider = (info.provider || '').trim().toLowerCase()
+  const agent = FOLLOW_AGENT_BY_PROVIDER[provider]
+  if (!agent) return null
+  const model = (info.model || '').trim()
+  if (!model || !MODEL_ID_RE.test(model)) return null
+  const envName = (info.accountHomeVariable || '').trim()
+  const envPath = (info.accountHomePath || '').trim()
+  const accountEnv =
+    ACCOUNT_ENV_NAME_RE.test(envName) && envPath && ABSOLUTE_PATH_RE.test(envPath) && !envPath.includes('\0')
+      ? { name: envName, path: envPath }
+      : undefined
+  return { agent, model, ...(accountEnv ? { accountEnv } : {}) }
+}
+
+/** Human-readable `agent · model` label for logs and toasts. */
+export function describeSessionTitleRoute(route: SessionTitleRoute): string {
+  return `${route.agent} · ${route.model}`
+}
+
 const ASCII_TOKEN_CHAR_RE = /[A-Za-z0-9._+-]/
 const TRAILING_DANGLING_PUNCT_RE = /[\s\-_/:：·•,，、;；。!！?？(（\[【+]+$/g
 const TRAILING_DANGLING_CN_PARTICLE_RE = /[与和及并至到在为的中]+$/g
@@ -724,13 +785,14 @@ function execText(
   args: string[],
   stdinText: string | undefined,
   timeoutMs: number,
-  cwd: string = tmpdir()
+  cwd: string = tmpdir(),
+  extraEnv?: Record<string, string>
 ): Promise<{ ok: boolean; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
     const child = spawn(bin, args, {
       cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env }
+      env: { ...process.env, ...(extraEnv ?? {}) }
     })
     let stdout = ''
     let stderr = ''
@@ -796,23 +858,86 @@ export function buildCodexCliArgs(model: string): string[] {
   return args
 }
 
-async function generateViaClaudeCli(prompt: string, model: string): Promise<string | null> {
+async function generateViaClaudeCli(
+  prompt: string,
+  model: string,
+  extraEnv?: Record<string, string>
+): Promise<string | null> {
   const home = process.env.HOME || ''
   const bin = findBinaryOnPath('claude', [path.join(home, '.local/bin/claude'), '/usr/local/bin/claude', '/opt/homebrew/bin/claude'])
   if (!bin) return null
-  const res = await execText(bin, buildClaudeCliArgs(model), prompt, 20_000, tmpdir())
+  const res = await execText(bin, buildClaudeCliArgs(model), prompt, 20_000, tmpdir(), extraEnv)
   if (!res.ok) return null
   const clean = sanitizeGeneratedTitle(res.stdout)
   return clean || null
 }
 
-async function generateViaCodexCli(prompt: string, model: string): Promise<string | null> {
+async function generateViaCodexCli(
+  prompt: string,
+  model: string,
+  extraEnv?: Record<string, string>
+): Promise<string | null> {
   const bin = findBinaryOnPath('codex', ['/opt/homebrew/bin/codex', '/usr/local/bin/codex'])
   if (!bin) return null
-  const res = await execText(bin, buildCodexCliArgs(model), prompt, 25_000, tmpdir())
+  const res = await execText(bin, buildCodexCliArgs(model), prompt, 25_000, tmpdir(), extraEnv)
   if (!res.ok) return null
   const clean = sanitizeGeneratedTitle(res.stdout)
   return clean || null
+}
+
+export function buildAgyCliArgs(model: string, prompt: string): string[] {
+  // `-p` must be attached with `=`: a bare `-p` swallows the next flag (`--model`) as its prompt.
+  return ['--model', model.trim(), '--output-format', 'json', '--mode', 'plan', `-p=${prompt}`]
+}
+
+/** Parses `agy --output-format json` output; failures (quota / 429 / empty) come back as `title: null`. */
+export function parseAgyPrintJson(stdout: string): { title: string | null; conversationId: string | null } {
+  const lines = (stdout || '').split(/\r?\n/)
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i].trim()
+    if (!line.startsWith('{')) continue
+    try {
+      const obj = JSON.parse(line) as { conversation_id?: unknown; status?: unknown; response?: unknown; error?: unknown }
+      const conversationId = typeof obj.conversation_id === 'string' && obj.conversation_id ? obj.conversation_id : null
+      const failed = String(obj.status || '').toUpperCase() === 'ERROR' || Boolean(obj.error)
+      const title = !failed && typeof obj.response === 'string' ? sanitizeGeneratedTitle(obj.response) || null : null
+      return { title, conversationId }
+    } catch {
+      continue
+    }
+  }
+  return { title: null, conversationId: null }
+}
+
+function accountEnvOf(route: SessionTitleRoute): Record<string, string> | undefined {
+  return route.accountEnv && existsSync(route.accountEnv.path)
+    ? { [route.accountEnv.name]: route.accountEnv.path }
+    : undefined
+}
+
+async function generateViaAgyCli(prompt: string, route: SessionTitleRoute): Promise<string | null> {
+  const home = process.env.HOME || ''
+  const bin = findBinaryOnPath('agy', [path.join(home, '.local/bin/agy'), '/opt/homebrew/bin/agy', '/usr/local/bin/agy'])
+  if (!bin) return null
+  const res = await execText(bin, buildAgyCliArgs(route.model, prompt), undefined, 30_000, tmpdir(), accountEnvOf(route))
+  const parsed = parseAgyPrintJson(res.stdout)
+  // `agy -p` persists a conversation per call (even on failure); remove exactly the one we created so a background
+  // titler never fills the user's agy conversation list.
+  if (parsed.conversationId && /^[A-Za-z0-9-]{8,64}$/.test(parsed.conversationId)) {
+    await execText(bin, ['conversations', 'clean', '--yes', parsed.conversationId], undefined, 10_000, tmpdir(), accountEnvOf(route))
+  }
+  return parsed.title
+}
+
+/** One-shot title generation on the conversation's own Agent + model. Returns null on ANY failure (caller degrades). */
+export async function generateViaSessionRoute(prompt: string, route: SessionTitleRoute): Promise<string | null> {
+  try {
+    if (route.agent === 'claude') return await generateViaClaudeCli(prompt, route.model, accountEnvOf(route))
+    if (route.agent === 'codex') return await generateViaCodexCli(prompt, route.model, accountEnvOf(route))
+    return await generateViaAgyCli(prompt, route)
+  } catch {
+    return null
+  }
 }
 
 async function generateViaOpenAiCompatible(prompt: string, cfg: TitleConfig): Promise<string | null> {
@@ -853,8 +978,37 @@ async function generateViaOpenAiCompatible(prompt: string, cfg: TitleConfig): Pr
   }
 }
 
-export async function generateSemanticTitle(ctx: TitleContext, cfg: TitleConfig): Promise<string | null> {
+/** True when the user kept the defaults (`auto` provider, blank model) so the title should follow the conversation. */
+export function shouldFollowSessionModel(cfg: Pick<TitleConfig, 'provider' | 'model'>): boolean {
+  return cfg.provider === 'auto' && !(cfg.model || '').trim()
+}
+
+export async function generateSemanticTitle(
+  ctx: TitleContext,
+  cfg: TitleConfig,
+  hooks?: {
+    log?: (message: string) => void
+    /** Test seam: replaces the real one-shot CLI call of the follow route. */
+    viaRoute?: typeof generateViaSessionRoute
+    /** Test seam: replaces the legacy default chain used for explicit providers and for degrading. */
+    defaultChain?: (prompt: string, cfg: TitleConfig) => Promise<string | null>
+  }
+): Promise<string | null> {
   const prompt = buildTitlePrompt(ctx)
+  if (cfg.followRoute && shouldFollowSessionModel(cfg)) {
+    const via = hooks?.viaRoute ?? generateViaSessionRoute
+    const followed = await via(prompt, cfg.followRoute)
+    if (followed) {
+      hooks?.log?.(`title route: ${describeSessionTitleRoute(cfg.followRoute)} (follow session)`)
+      return followed
+    }
+    hooks?.log?.(`title route: ${describeSessionTitleRoute(cfg.followRoute)} unavailable → fallback to default chain`)
+  }
+  return (hooks?.defaultChain ?? generateViaDefaultChain)(prompt, cfg)
+}
+
+/** Legacy path: explicit provider as configured, else `auto` = claude haiku → codex → custom API. */
+async function generateViaDefaultChain(prompt: string, cfg: TitleConfig): Promise<string | null> {
   if (cfg.provider === 'openai-compatible') {
     return generateViaOpenAiCompatible(prompt, cfg)
   }

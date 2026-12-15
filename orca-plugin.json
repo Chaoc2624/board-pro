@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "board-pro",
   "name": "Board Pro",
-  "version": "0.8.21",
+  "version": "0.8.22",
   "icon": "assets/icon.png",
   "cover": {
     "path": "assets/cover.png",
@@ -214,14 +214,14 @@
       {
         "key": "autoTitleEnabled",
         "title": "Background AI Auto-Titling",
-        "description": "Off by default. When enabled, summarizes the first 1-3 turns into a concise topic title (without hardcoded dates/tags) using local CLI or custom API; you can still retitle manually via command when off.",
+        "description": "On by default. Summarizes the first 1-3 turns into a concise topic title (without hardcoded dates/tags) using the conversation's own Agent and model, or a local CLI / custom API. Turn it off here at any time; your choice is always respected, and you can still retitle manually via command.",
         "type": "boolean",
-        "default": false
+        "default": true
       },
       {
         "key": "titleProvider",
         "title": "AI Titling Provider",
-        "description": "Defaults to locally signed-in lightweight CLIs (Claude Haiku -> Codex, zero API key), or use a custom OpenAI-compatible endpoint.",
+        "description": "Auto (default) titles each conversation with the Agent and model that conversation itself uses (Claude / Codex / Antigravity), and falls back to local Claude Haiku -> Codex -> custom API when that is unavailable. Pick a specific provider to override it.",
         "type": "string",
         "default": "auto",
         "enum": [
@@ -231,7 +231,7 @@
           "openai-compatible"
         ],
         "enumLabels": [
-          "Auto (Local Claude Haiku, fallback to Codex)",
+          "Auto (Follow the conversation's own Agent & model, fallback to Claude Haiku / Codex)",
           "Local Claude CLI",
           "Local Codex CLI",
           "Custom OpenAI-Compatible API"
@@ -240,7 +240,7 @@
       {
         "key": "titleModel",
         "title": "AI Titling Model (Optional)",
-        "description": "Leave blank to use the provider default lightweight model (e.g., haiku / gpt-4o-mini), or specify a model name.",
+        "description": "Leave blank to follow the conversation's own model (Auto) or the provider default lightweight model (e.g., haiku / gpt-4o-mini). Setting a model name overrides following.",
         "type": "string",
         "default": "",
         "placeholder": "e.g., haiku or deepseek-chat"

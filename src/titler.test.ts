@@ -1,18 +1,24 @@
 import { assert, describe, test } from 'orca/testing'
-import { toReadOnlySqliteFileUri } from './orcaCli'
+import { parseSessionLaunchRecord, toReadOnlySqliteFileUri } from './orcaCli'
 import {
+  buildAgyCliArgs,
   buildClaudeCliArgs,
   buildCodexCliArgs,
   buildTitleContextFromTranscript,
   computeHomeChatTurnFingerprint,
   extractOwnerPromptText,
+  generateSemanticTitle,
   isNonOwnerPersistedTurnText,
   isNonOwnerTurnPrompt,
   isVagueOpeningMessage,
   normalizeTitleLedger,
+  parseAgyPrintJson,
   rememberTitle,
   resolveHomeChatDisplayTitle,
+  resolveSessionTitleRoute,
   sanitizeGeneratedTitle,
+  shouldFollowSessionModel,
+  type TitleConfig,
   stripLeadingSystemHints,
   stripLegacyStampPrefix,
   stripMailEnvelopeHeader,
@@ -412,5 +418,173 @@ describe('semantic AI title engine', () => {
       toReadOnlySqliteFileUri('C:\\data\\dev#1\\Orca\\a?b.db'),
       'file:/C:/data/dev%231/Orca/a%3Fb.db?mode=ro'
     )
+  })
+})
+
+describe('AI titling follows the conversation\'s own Agent and model (default)', () => {
+  const ctx = { ready: true, richEnough: true, turnCount: 1, userSamples: ['排查订单列表缓存失效导致的数据延迟'], assistantSample: '' }
+  const baseCfg: TitleConfig = { enabled: true, provider: 'auto', model: '', apiBaseUrl: '', apiKey: '' }
+
+  test('resolves claude / codex / antigravity conversations to their own agent + model', () => {
+    assert.deepEqual(resolveSessionTitleRoute({ provider: 'claude', model: 'claude-sonnet-5-5', effort: 'high' }), {
+      agent: 'claude',
+      model: 'claude-sonnet-5-5'
+    })
+    assert.deepEqual(resolveSessionTitleRoute({ provider: 'codex', model: 'codex/demo-model' }), {
+      agent: 'codex',
+      model: 'codex/demo-model'
+    })
+    assert.deepEqual(resolveSessionTitleRoute({ provider: 'Antigravity', model: 'demo-model-a' }), {
+      agent: 'antigravity',
+      model: 'demo-model-a'
+    })
+  })
+
+  test('keeps the launch account home so the title is billed to the same account', () => {
+    const route = resolveSessionTitleRoute({
+      provider: 'claude',
+      model: 'claude-opus-5-5',
+      accountHomeVariable: 'CLAUDE_CONFIG_DIR',
+      accountHomePath: '/srv/demo/claude-home'
+    })
+    assert.deepEqual(route?.accountEnv, { name: 'CLAUDE_CONFIG_DIR', path: '/srv/demo/claude-home' })
+    // malformed env var names / relative paths are dropped instead of leaking into the child environment
+    const bad = resolveSessionTitleRoute({
+      provider: 'claude',
+      model: 'claude-opus-5-5',
+      accountHomeVariable: 'bad name; rm',
+      accountHomePath: 'relative/path'
+    })
+    assert.equal(bad?.accountEnv, undefined)
+  })
+
+  test('unknown provider, missing model or hostile model id resolve to null (degrade, never guess)', () => {
+    assert.equal(resolveSessionTitleRoute(null), null)
+    assert.equal(resolveSessionTitleRoute({ provider: 'omp', model: 'demo/model' }), null)
+    assert.equal(resolveSessionTitleRoute({ provider: 'dsh', model: null }), null)
+    assert.equal(resolveSessionTitleRoute({ provider: 'claude', model: null }), null)
+    assert.equal(resolveSessionTitleRoute({ provider: 'claude', model: '  ' }), null)
+    assert.equal(resolveSessionTitleRoute({ provider: 'claude', model: '--dangerously-skip-permissions' }), null)
+    assert.equal(resolveSessionTitleRoute({ provider: 'claude', model: 'a b' }), null)
+  })
+
+  test('only follows when the user kept the defaults (auto provider, blank model)', () => {
+    assert.equal(shouldFollowSessionModel({ provider: 'auto', model: '' }), true)
+    assert.equal(shouldFollowSessionModel({ provider: 'auto', model: '   ' }), true)
+    assert.equal(shouldFollowSessionModel({ provider: 'auto', model: 'haiku' }), false)
+    assert.equal(shouldFollowSessionModel({ provider: 'claude', model: '' }), false)
+    assert.equal(shouldFollowSessionModel({ provider: 'openai-compatible', model: '' }), false)
+  })
+
+  test('uses the follow route first and never touches the default chain when it succeeds', async () => {
+    const seen: string[] = []
+    const logs: string[] = []
+    const title = await generateSemanticTitle(
+      ctx,
+      { ...baseCfg, followRoute: { agent: 'claude', model: 'claude-sonnet-5-5' } },
+      {
+        log: (m) => logs.push(m),
+        viaRoute: async (_p, route) => {
+          seen.push(`${route.agent}:${route.model}`)
+          return '修复订单列表缓存延迟'
+        },
+        defaultChain: async () => {
+          seen.push('default-chain')
+          return '不应被使用'
+        }
+      }
+    )
+    assert.equal(title, '修复订单列表缓存延迟')
+    assert.deepEqual(seen, ['claude:claude-sonnet-5-5'])
+    assert.ok(logs.some((l) => l.includes('claude · claude-sonnet-5-5') && l.includes('follow session')))
+  })
+
+  test('degrades safely to the default chain when the conversation model is unavailable or throws', async () => {
+    const chain: string[] = []
+    const viaNull = await generateSemanticTitle(
+      ctx,
+      { ...baseCfg, followRoute: { agent: 'antigravity', model: 'demo-model-a' } },
+      {
+        viaRoute: async () => null,
+        defaultChain: async () => {
+          chain.push('chain-after-null')
+          return '默认链路标题'
+        }
+      }
+    )
+    assert.equal(viaNull, '默认链路标题')
+    assert.deepEqual(chain, ['chain-after-null'])
+
+    // No route at all (terminal / unknown agent) goes straight to the default chain.
+    const noRoute = await generateSemanticTitle(ctx, { ...baseCfg, followRoute: null }, {
+      viaRoute: async () => {
+        throw new Error('must not be called without a route')
+      },
+      defaultChain: async () => '直接走默认链路'
+    })
+    assert.equal(noRoute, '直接走默认链路')
+
+    // Both failing still returns null instead of throwing.
+    const allFail = await generateSemanticTitle(ctx, { ...baseCfg, followRoute: { agent: 'codex', model: 'codex/demo' } }, {
+      viaRoute: async () => null,
+      defaultChain: async () => null
+    })
+    assert.equal(allFail, null)
+  })
+
+  test('explicit provider or model overrides following (user choice always wins)', async () => {
+    let routeCalls = 0
+    const route = { agent: 'claude' as const, model: 'claude-opus-5-5' }
+    for (const cfg of [
+      { ...baseCfg, provider: 'codex' as const },
+      { ...baseCfg, provider: 'claude' as const },
+      { ...baseCfg, model: 'haiku' }
+    ]) {
+      const title = await generateSemanticTitle(ctx, { ...cfg, followRoute: route }, {
+        viaRoute: async () => {
+          routeCalls += 1
+          return '不应跟随'
+        },
+        defaultChain: async () => '显式设置标题'
+      })
+      assert.equal(title, '显式设置标题')
+    }
+    assert.equal(routeCalls, 0)
+  })
+
+  test('agy one-shot args attach the prompt to -p and parse JSON replies; quota errors yield no title', () => {
+    const args = buildAgyCliArgs('demo-model-a', '请起标题')
+    assert.deepEqual(args, ['--model', 'demo-model-a', '--output-format', 'json', '--mode', 'plan', '-p=请起标题'])
+    const ok = parseAgyPrintJson(
+      'noise line\n{"conversation_id":"abc12345-aaaa","status":"DONE","response":"「排查订单缓存延迟」\\n多余解释"}\n'
+    )
+    assert.equal(ok.conversationId, 'abc12345-aaaa')
+    assert.equal(ok.title, '排查订单缓存延迟')
+    const quota = parseAgyPrintJson(
+      'error: Individual quota reached.\n{"conversation_id":"def67890-bbbb","status":"ERROR","response":"","error":"Individual quota reached."}'
+    )
+    assert.equal(quota.title, null)
+    assert.equal(quota.conversationId, 'def67890-bbbb')
+    assert.deepEqual(parseAgyPrintJson('not json at all'), { title: null, conversationId: null })
+  })
+
+  test('parses the persisted session record into launch facts (provider / model / account home)', () => {
+    const info = parseSessionLaunchRecord(
+      JSON.stringify({
+        provider: 'claude',
+        options: { model: 'claude-opus-5-5', effort: 'high' },
+        accountHome: { variable: 'CLAUDE_CONFIG_DIR', path: '/srv/demo/claude-home' }
+      })
+    )
+    assert.deepEqual(info, {
+      provider: 'claude',
+      model: 'claude-opus-5-5',
+      effort: 'high',
+      accountHomeVariable: 'CLAUDE_CONFIG_DIR',
+      accountHomePath: '/srv/demo/claude-home'
+    })
+    assert.equal(parseSessionLaunchRecord('{not json'), null)
+    assert.equal(parseSessionLaunchRecord('{}'), null)
+    assert.equal(parseSessionLaunchRecord(JSON.stringify({ provider: 'omp' }))?.model, null)
   })
 })

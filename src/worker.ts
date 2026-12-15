@@ -71,6 +71,8 @@ import {
   normalizeTitleLedger,
   rememberTitle,
   resolveHomeChatDisplayTitle,
+  resolveSessionTitleRoute,
+  shouldFollowSessionModel,
   titleNeedsAiUpgrade,
   type PersistedTitleLedger,
   type TitleConfig,
@@ -764,13 +766,14 @@ export default function activate(orca: OrcaWorkerApi): void {
         rawProv === 'claude' || rawProv === 'codex' || rawProv === 'openai-compatible' ? rawProv : 'auto'
       const apiKey = typeof all.titleApiKey === 'string' ? all.titleApiKey.trim() : ''
       return {
-        enabled: all.autoTitleEnabled === true,
+        enabled: all.autoTitleEnabled !== false,
         provider,
         model: typeof all.titleModel === 'string' ? all.titleModel.trim() : '',
         apiBaseUrl: typeof all.titleApiBaseUrl === 'string' ? all.titleApiBaseUrl.trim() : '',
         apiKey
       }
     } catch {
+      // Settings unreadable → we cannot verify the owner's choice, so stay quiet (no surprise model spend).
       return { enabled: false, provider: 'auto', model: '', apiBaseUrl: '', apiKey: '' }
     }
   }
@@ -857,12 +860,22 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     const cfg = await readTitleConfig()
+    // Default = follow the conversation: titling runs on the Agent + model this very conversation uses.
+    // Explicit provider / model settings win; unknown or unsupported conversations resolve to null → default chain.
+    if (shouldFollowSessionModel(cfg)) {
+      try {
+        const launchInfo = cli.readSessionLaunchInfo ? await cli.readSessionLaunchInfo(session.id) : null
+        cfg.followRoute = resolveSessionTitleRoute(launchInfo)
+      } catch {
+        cfg.followRoute = null
+      }
+    }
     activeTitlingSessionIds.add(session.id)
     await pushTransientSnapshot()
     try {
       const nextTitle = injectedTitleGenerator
         ? await injectedTitleGenerator(ctx, cfg)
-        : await generateSemanticTitle(ctx, cfg)
+        : await generateSemanticTitle(ctx, cfg, { log: (m) => orca.log(m) })
       if (!nextTitle) {
         return { ok: false, message: t('worker.err.titleGenFailed') }
       }
@@ -1017,7 +1030,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         notifyOnReviewReady: all.notifyOnReviewReady === true,
         seedExistingDoneOnFirstRun: all.seedExistingDoneOnFirstRun !== false,
         hiddenWorkspaces: parseHiddenWorkspaces(all.hiddenWorkspaces),
-        autoTitleEnabled: all.autoTitleEnabled === true,
+        autoTitleEnabled: all.autoTitleEnabled !== false,
         titleProvider,
         titleModel: typeof all.titleModel === 'string' ? all.titleModel.trim() : ''
       }
@@ -1032,7 +1045,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         notifyOnReviewReady: false,
         seedExistingDoneOnFirstRun: true,
         hiddenWorkspaces: [],
-        autoTitleEnabled: false,
+        autoTitleEnabled: true,
         titleProvider: 'auto',
         titleModel: ''
       }
@@ -2250,7 +2263,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
 
-    if ((!isTestAdapter || autoTitleEnabledInTests) && fullSettings.autoTitleEnabled === true) {
+    if ((!isTestAdapter || autoTitleEnabledInTests) && fullSettings.autoTitleEnabled !== false) {
       await ensureTitleLedgerLoaded()
       const autoTitleCandidates = new Map<string, { session: LiveSession; turnFingerprint: string | null }>()
       const considerCandidate = (s: LiveSession): void => {

@@ -28,7 +28,7 @@ import {
 import type { ResumeAgentOption } from './protocol'
 import { isQuotaErrorText, isStrongQuotaErrorText } from './quotaErrors'
 import { parseAgentAccounts, type AgentAccountInfo } from './quotaSwitch'
-import type { TranscriptMessage } from './titler'
+import type { SessionLaunchInfo, TranscriptMessage } from './titler'
 import {
   findChatFindInputInTree,
   findNativeChatAnchorInTree,
@@ -133,6 +133,8 @@ export interface OrcaCliAdapter {
   readLatestReply(sessionId: string): Promise<{ ok: boolean; text: string; prompt?: string; error?: string }>
   listBots?(): Promise<BotCatalogRow[]>
   readSessionTranscript?(sessionId: string): Promise<TranscriptMessage[]>
+  /** Launch facts (provider / model / account home) the conversation itself runs on; `null` when unknown. Never throws. */
+  readSessionLaunchInfo?(sessionId: string): Promise<SessionLaunchInfo | null>
   inspectNonOwnerSnapshotHints?(sessionIds: readonly string[]): Promise<{
     automationSessionIds: string[]
     nonOwnerPromptsBySession: Record<string, string[]>
@@ -2762,6 +2764,31 @@ function resolveSessionDbPath(): string | null {
   return resolveOrcaDbPath('agent-session-domain.db')
 }
 
+/** Parses one `agent_session_records.record_json` into the launch facts needed to follow the conversation's own model. */
+export function parseSessionLaunchRecord(recordJson: string): SessionLaunchInfo | null {
+  let rec: {
+    provider?: unknown
+    options?: { model?: unknown; effort?: unknown } | null
+    accountHome?: { variable?: unknown; path?: unknown } | null
+  }
+  try {
+    rec = JSON.parse(recordJson)
+  } catch {
+    return null
+  }
+  if (!rec || typeof rec !== 'object') return null
+  const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null)
+  const provider = str(rec.provider)
+  if (!provider) return null
+  return {
+    provider,
+    model: str(rec.options?.model),
+    effort: str(rec.options?.effort),
+    accountHomeVariable: str(rec.accountHome?.variable),
+    accountHomePath: str(rec.accountHome?.path)
+  }
+}
+
 function resolveOrchestrationDbPath(): string | null {
   return resolveOrcaDbPath('orchestration.db')
 }
@@ -5223,6 +5250,32 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
             resolve(empty)
           }
         })
+      })
+    },
+
+    async readSessionLaunchInfo(sessionId: string): Promise<SessionLaunchInfo | null> {
+      const dbPath = resolveSessionDbPath()
+      const bare = bareSessionId(sessionId)
+      if (!dbPath || !bare) return null
+      const script = [
+        'import sqlite3, sys',
+        'con = sqlite3.connect(sys.argv[1], uri=True, timeout=1.0)',
+        'row = con.execute("SELECT record_json FROM agent_session_records WHERE session_id = ?", (sys.argv[2],)).fetchone()',
+        'print(row[0] if row and row[0] else "")'
+      ].join('\n')
+      return new Promise((resolve) => {
+        execFile(
+          'python3',
+          ['-c', script, toReadOnlySqliteFileUri(dbPath), bare],
+          { timeout: 2500, maxBuffer: 1024 * 1024 },
+          (err, stdout) => {
+            if (err || !stdout?.trim()) {
+              resolve(null)
+              return
+            }
+            resolve(parseSessionLaunchRecord(stdout.trim()))
+          }
+        )
       })
     },
 

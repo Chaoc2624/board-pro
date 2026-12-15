@@ -2595,7 +2595,7 @@ test('startup one-time cleanup purges existing non-owner turn snapshots, logs re
   }
 })
 
-test('autoTitleEnabled defaults to false (opt-in) while manual title.retitle still works', async () => {
+test('autoTitleEnabled defaults to ON, an explicit OFF is respected, and manual title.retitle still works', async () => {
   const now = Date.now()
   let generatorCalls = 0
   let renamedTo: string | null = null
@@ -2638,38 +2638,141 @@ test('autoTitleEnabled defaults to false (opt-in) while manual title.retitle sti
   })
 
   try {
-    // Default settings (autoTitleEnabled not explicitly set) MUST disable background auto-titling.
-    const host = mockHost({ settings: { seedExistingDoneOnFirstRun: false } })
-    const worker = await mountWorker(workerModule, { host })
-    await worker.request('board.get', { refresh: true })
-    await new Promise((r) => setTimeout(r, 40))
-
+    // Explicit opt-OUT (`autoTitleEnabled: false`) MUST be respected: no background titling is queued.
+    const offHost = mockHost({ settings: { seedExistingDoneOnFirstRun: false, autoTitleEnabled: false } })
+    const offWorker = await mountWorker(workerModule, { host: offHost })
+    await offWorker.request('board.get', { refresh: true })
+    await new Promise((r) => setTimeout(r, 60))
     assert.equal(generatorCalls, 0)
     assert.equal(renamedTo, null)
 
     // Manual trigger (`title.retitle` / `retitle-active`) MUST still work when background auto-titling is off.
-    const manual = await worker.request('title.retitle', { sessionId: 'optin-title-1', force: true })
+    const manual = await offWorker.request('title.retitle', { sessionId: 'optin-title-1', force: true })
     assert.equal(manual.ok, true)
     assert.equal(generatorCalls, 1)
     assert.equal(renamedTo, '修复订单列表缓存失效延迟')
 
-    assert.deepEqual(worker.refusals, [])
-    await worker.deactivate()
+    assert.deepEqual(offWorker.refusals, [])
+    await offWorker.deactivate()
 
-    // Explicit opt-in (`autoTitleEnabled: true`) enables background auto-titling on poll.
+    // Default settings (autoTitleEnabled never touched) MUST now enable background auto-titling on poll.
     generatorCalls = 0
     renamedTo = null
     sessionsRef.list = [{ ...sessionsRef.list[0], id: 'optin-title-2', title: '1211 | 探索 | 排查连接池泄漏' }]
-    const optInHost = mockHost({ settings: { seedExistingDoneOnFirstRun: false, autoTitleEnabled: true } })
-    const optInWorker = await mountWorker(workerModule, { host: optInHost })
-    await optInWorker.request('board.get', { refresh: true })
-    await new Promise((r) => setTimeout(r, 50))
+    const defaultHost = mockHost({ settings: { seedExistingDoneOnFirstRun: false } })
+    const defaultWorker = await mountWorker(workerModule, { host: defaultHost })
+    await defaultWorker.request('board.get', { refresh: true })
+    await new Promise((r) => setTimeout(r, 60))
     assert.equal(generatorCalls, 1)
     assert.equal(renamedTo, '修复订单列表缓存失效延迟')
-    assert.deepEqual(optInWorker.refusals, [])
-    await optInWorker.deactivate()
+    assert.deepEqual(defaultWorker.refusals, [])
+    await defaultWorker.deactivate()
+
+    // Explicit `autoTitleEnabled: true` keeps working too.
+    generatorCalls = 0
+    renamedTo = null
+    sessionsRef.list = [{ ...sessionsRef.list[0], id: 'optin-title-3', title: '1211 | 探索 | 排查线程池耗尽' }]
+    const onHost = mockHost({ settings: { seedExistingDoneOnFirstRun: false, autoTitleEnabled: true } })
+    const onWorker = await mountWorker(workerModule, { host: onHost })
+    await onWorker.request('board.get', { refresh: true })
+    await new Promise((r) => setTimeout(r, 60))
+    assert.equal(generatorCalls, 1)
+    assert.deepEqual(onWorker.refusals, [])
+    await onWorker.deactivate()
   } finally {
     workerModule.__setAutoTitleInTestsForTests(false)
+    workerModule.__setTitleGeneratorForTests(null)
+  }
+})
+
+test('AI titling follows the titled conversation\'s own Agent + model by default and degrades safely', async () => {
+  const now = Date.now()
+  const mkSession = (id: string, agent: string): LiveSession => ({
+    id,
+    kind: 'chat',
+    agent,
+    rawState: 'done',
+    worktreeId: 'wt-1',
+    workspace: 'demo',
+    repo: 'acme-app',
+    paneKey: `p-${id}`,
+    title: '1211 | 探索 | 排查缓存失效',
+    prompt: '帮我排查并修复订单列表缓存失效导致的数据延迟',
+    lastAssistantMessage: '已定位缓存失效键并修复。',
+    updatedAt: now
+  })
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [mkSession('follow-claude', 'claude'), mkSession('follow-omp', 'omp'), mkSession('follow-term', 'claude')]
+  }
+  const launchInfoById: Record<string, unknown> = {
+    'follow-claude': { provider: 'claude', model: 'claude-sonnet-5-5', effort: 'high' },
+    'follow-omp': { provider: 'omp', model: 'demo/model-x' }
+    // 'follow-term' intentionally has no record (terminal / never launched) → degrade
+  }
+  const seenRoutes: Record<string, unknown> = {}
+  const baseCli = makeMockCli(sessionsRef)
+  workerModule.__setCliAdapterForTests({
+    ...baseCli,
+    async readSessionTranscript() {
+      return [
+        { role: 'user', text: '帮我排查并修复订单列表缓存失效导致的数据延迟' },
+        { role: 'assistant', text: '已定位缓存失效键并修复。' }
+      ]
+    },
+    async readSessionLaunchInfo(id) {
+      if (id === 'follow-throws') throw new Error('db locked')
+      return (launchInfoById[id] as never) ?? null
+    },
+    async renameSessionTitle() {
+      return true
+    }
+  })
+  let currentId = ''
+  workerModule.__setTitleGeneratorForTests(async (_ctx, cfg) => {
+    seenRoutes[currentId] = cfg.followRoute ?? null
+    return '修复订单列表缓存失效延迟'
+  })
+
+  try {
+    const host = mockHost({ settings: { seedExistingDoneOnFirstRun: false, autoTitleEnabled: false } })
+    const worker = await mountWorker(workerModule, { host })
+    await worker.request('board.get', { refresh: true })
+
+    for (const id of ['follow-claude', 'follow-omp', 'follow-term']) {
+      currentId = id
+      const res = await worker.request('title.retitle', { sessionId: id, force: true })
+      assert.equal(res.ok, true)
+    }
+    // Follows the conversation's own agent + model.
+    assert.deepEqual(seenRoutes['follow-claude'], { agent: 'claude', model: 'claude-sonnet-5-5' })
+    // Unsupported agent / no launch record → no route → generator falls back to the existing default chain.
+    assert.equal(seenRoutes['follow-omp'], null)
+    assert.equal(seenRoutes['follow-term'], null)
+
+    // A thrown launch-info lookup must never break titling.
+    sessionsRef.list = [mkSession('follow-throws', 'claude')]
+    await worker.request('board.get', { refresh: true })
+    currentId = 'follow-throws'
+    const thrown = await worker.request('title.retitle', { sessionId: 'follow-throws', force: true })
+    assert.equal(thrown.ok, true)
+    assert.equal(seenRoutes['follow-throws'], null)
+    assert.deepEqual(worker.refusals, [])
+    await worker.deactivate()
+
+    // Explicit titleProvider / titleModel overrides following: the route is not even resolved.
+    for (const settings of [{ titleProvider: 'codex' }, { titleModel: 'haiku' }] as Record<string, string>[]) {
+      sessionsRef.list = [mkSession('follow-claude', 'claude')]
+      delete seenRoutes['follow-claude']
+      currentId = 'follow-claude'
+      const overrideHost = mockHost({ settings: { seedExistingDoneOnFirstRun: false, autoTitleEnabled: false, ...settings } })
+      const overrideWorker = await mountWorker(workerModule, { host: overrideHost })
+      await overrideWorker.request('board.get', { refresh: true })
+      const res = await overrideWorker.request('title.retitle', { sessionId: 'follow-claude', force: true })
+      assert.equal(res.ok, true)
+      assert.equal(seenRoutes['follow-claude'], null)
+      await overrideWorker.deactivate()
+    }
+  } finally {
     workerModule.__setTitleGeneratorForTests(null)
   }
 })
