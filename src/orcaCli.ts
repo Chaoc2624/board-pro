@@ -2408,7 +2408,33 @@ export function applyWorktreeHierarchy(
     effectiveRawStateById.set(sid, effectiveRawState)
   }
 
+  // Unified active-descendant propagation across BOTH direct execution edges (`parentIdsByChild`)
+  // and validated cross-Bot handoff edges (`dockParentById`), with full cycle protection.
+  // Whenever any descendant in a session's subtask tree (direct worker, cross-Bot handoff target,
+  // or multi-level nested worker) is still active, every ancestor stays active (`activeChildCount > 0`)
+  // so it remains in `working` as the parent group root instead of dropping prematurely into `review`.
+  // Crossing a cross-Bot handoff edge also attributes the handoff target itself to its upstream Bot(s).
+  // Once all descendants finish, `activeDescendantsById` clears naturally and the parent resumes its normal flow.
   const activeDescendantsById = new Map<string, Set<string>>()
+  const enqueueParents = (
+    fromSid: string,
+    visited: ReadonlySet<string>,
+    queue: Array<{ childSid: string; parentSid: string; viaDock: boolean }>
+  ): void => {
+    for (const p of parentIdsByChild.get(fromSid) ?? []) {
+      if (p && p !== fromSid && !visited.has(p)) {
+        queue.push({ childSid: fromSid, parentSid: p, viaDock: false })
+      }
+    }
+    const dock = dockParentById.get(fromSid)
+    if (dock) {
+      const p = bareSessionId(dock.source.id)
+      if (p && p !== fromSid && !visited.has(p)) {
+        queue.push({ childSid: fromSid, parentSid: p, viaDock: true })
+      }
+    }
+  }
+
   for (const s of sessions) {
     const sid = bareSessionId(s.id)
     const ownDirect = directChildrenById.get(sid) ?? 0
@@ -2421,76 +2447,20 @@ export function applyWorktreeHierarchy(
     if (!isActiveSource) continue
 
     const visited = new Set<string>([sid])
-    const queue: string[] = [...(parentIdsByChild.get(sid) ?? [])]
+    const queue: Array<{ childSid: string; parentSid: string; viaDock: boolean }> = []
+    enqueueParents(sid, visited, queue)
     while (queue.length > 0) {
-      const ancId = queue.shift()!
-      if (visited.has(ancId)) continue
-      visited.add(ancId)
-      let desc = activeDescendantsById.get(ancId)
+      const { childSid, parentSid, viaDock } = queue.shift()!
+      if (visited.has(parentSid)) continue
+      visited.add(parentSid)
+      let desc = activeDescendantsById.get(parentSid)
       if (!desc) {
         desc = new Set<string>()
-        activeDescendantsById.set(ancId, desc)
+        activeDescendantsById.set(parentSid, desc)
       }
-      desc.add(sid)
-      for (const nextParent of parentIdsByChild.get(ancId) ?? []) {
-        if (!visited.has(nextParent)) queue.push(nextParent)
-      }
-    }
-  }
-
-  // Propagate active cross-Bot handoff children to their source ONLY when the source is itself currently active
-  // (or waiting on an unanswered open handoff). When the source Bot has already finished (`done` / reviewed),
-  // NEVER pull it back into `working`; the child Bot stays visible as a top-level orphan in `working`.
-  if (dockParentById.size > 0) {
-    const isSessionActiveNow = (sid: string): boolean => {
-      const sess = sessionById.get(sid)
-      if (!sess) return false
-      const st = effectiveRawStateById.get(sid) ?? sess.rawState
-      return (
-        st === 'working' ||
-        st === 'blocked' ||
-        st === 'waiting' ||
-        (directChildrenById.get(sid) ?? 0) > 0 ||
-        (activeDescendantsById.get(sid)?.size ?? 0) > 0
-      )
-    }
-
-    for (const [childSid, dock] of dockParentById.entries()) {
-      if (!isSessionActiveNow(childSid)) continue
-      const sourceSid = bareSessionId(dock.source.id)
-      const sourceIsLive = isSessionActiveNow(sourceSid) || dock.isOpenHandoff
-      if (!sourceIsLive) continue
-
-      const payloadIds = new Set<string>([childSid])
-      for (const nested of activeDescendantsById.get(childSid) ?? []) {
-        payloadIds.add(nested)
-      }
-
-      const visited = new Set<string>([childSid])
-      const queue: string[] = [sourceSid]
-      while (queue.length > 0) {
-        const ancId = queue.shift()!
-        if (visited.has(ancId)) continue
-        visited.add(ancId)
-        let desc = activeDescendantsById.get(ancId)
-        if (!desc) {
-          desc = new Set<string>()
-          activeDescendantsById.set(ancId, desc)
-        }
-        for (const pid of payloadIds) {
-          if (pid !== ancId) desc.add(pid)
-        }
-        for (const nextParent of parentIdsByChild.get(ancId) ?? []) {
-          if (!visited.has(nextParent)) queue.push(nextParent)
-        }
-        const nextDock = dockParentById.get(ancId)
-        if (nextDock) {
-          const nextDockSource = bareSessionId(nextDock.source.id)
-          if (!visited.has(nextDockSource) && (isSessionActiveNow(nextDockSource) || nextDock.isOpenHandoff)) {
-            queue.push(nextDockSource)
-          }
-        }
-      }
+      if (sid !== parentSid) desc.add(sid)
+      if (viaDock && childSid !== parentSid) desc.add(childSid)
+      enqueueParents(parentSid, visited, queue)
     }
   }
 

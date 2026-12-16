@@ -120,6 +120,8 @@ export const zh: Record<MessageKey, string> = {
   'card.badge.needsYou': '需你拍板',
   'card.badge.needsDecision': '待你拍板',
   'card.badge.current': '当前',
+  'card.badge.activeChild': '含当前子任务',
+  'card.badge.activeChildTitle': '正在查看子任务：{name}',
   'card.badge.new': '新',
   'card.badge.pastTurn': '旧回合',
   'card.badge.snoozed': '暂缓',

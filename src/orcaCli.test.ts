@@ -744,7 +744,7 @@ describe('Cross-Bot handoff parent resolution via worker_dock_delegations', () =
     assert.equal(unrelated.parentSessionId, undefined, 'unrelated independent Bot chat must NEVER be merged')
   })
 
-  test('does NOT pull finished parent Bot back into working, breaks mutual handoff cycles, and protects Bot Home Chats', () => {
+  test('keeps idle parent Bot in working while answered cross-Bot handoff child runs, breaks mutual handoff cycles, and protects Bot Home Chats', () => {
     const now = 1_797_281_900_000
     const rawSessions: LiveSession[] = [
       makeSession({
@@ -826,7 +826,7 @@ describe('Cross-Bot handoff parent resolution via worker_dock_delegations', () =
     ]
 
     const dockDelegations: RawDockDelegation[] = [
-      // Finished parent + answered handoff -> child keeps parentSessionId for orphan attribution, but parent stays done (activeChildCount=0).
+      // Idle parent + answered handoff with running child -> parent keeps activeChildCount=1 so it stays in working (never drops prematurely into review).
       {
         source: 'finished-bot-a',
         target: 'running-bot-b',
@@ -906,7 +906,8 @@ describe('Cross-Bot handoff parent resolution via worker_dock_delegations', () =
     const openA = enriched.find((s) => s.id === 'open-parent-a')!
     const openB = enriched.find((s) => s.id === 'open-child-b')!
 
-    assert.equal(finishedA.activeChildCount, 0, 'finished parent Bot must NOT be resurrected into working')
+    assert.equal(finishedA.activeChildCount, 1, 'idle parent Bot with running cross-Bot handoff child must stay in working')
+    assert.ok(finishedA.activeChildSessionIds?.includes('running-bot-b'))
     assert.equal(runningB.parentSessionId, 'finished-bot-a')
 
     assert.equal(mutA.parentSessionId, 'mutual-b', 'newer direction B -> A wins')
@@ -916,6 +917,167 @@ describe('Cross-Bot handoff parent resolution via worker_dock_delegations', () =
 
     assert.equal(openB.parentSessionId, 'open-parent-a')
     assert.equal(openA.activeChildCount, 1, 'open unanswered handoff keeps waiting parent visible in working')
+  })
+
+  test('propagates multi-level nested grandchildren across idle parent -> idle handoff Bot -> running workers and clears once all finish', () => {
+    const now = 1_797_282_500_000
+    const buildSessions = (workersWorking: boolean): LiveSession[] => [
+      makeSession({
+        id: 'parent-home-bot',
+        rawState: 'done',
+        worktreeId: 'folder:bot-alpha',
+        workspace: 'AlphaBot',
+        repo: 'Bots',
+        paneKey: 'structured-agent-session-parent-home-bot:p1',
+        title: '主聊天',
+        isHomeChat: true,
+        updatedAt: now - 300_000
+      }),
+      makeSession({
+        id: 'mid-handoff-bot',
+        rawState: 'done',
+        worktreeId: 'folder:bot-beta',
+        workspace: 'BetaBot',
+        repo: 'Bots',
+        paneKey: 'structured-agent-session-mid-handoff-bot:p2',
+        title: 'AlphaBot: 并行升级核心服务',
+        updatedAt: now - 60_000,
+        stateStartedAt: now - 290_000
+      }),
+      makeSession({
+        id: 'leaf-worker-1',
+        rawState: workersWorking ? 'working' : 'done',
+        worktreeId: 'wt:leaf-1',
+        workspace: 'svc-web',
+        repo: 'demo-repo',
+        paneKey: 'structured-agent-session-leaf-worker-1:p3',
+        title: '升级 svc-web',
+        updatedAt: now - 5_000
+      }),
+      makeSession({
+        id: 'leaf-worker-2',
+        rawState: workersWorking ? 'working' : 'done',
+        worktreeId: 'wt:leaf-2',
+        workspace: 'svc-api',
+        repo: 'demo-repo',
+        paneKey: 'structured-agent-session-leaf-worker-2:p4',
+        title: '升级 svc-api',
+        updatedAt: now - 4_000
+      })
+    ]
+
+    const psWorktrees = (workersWorking: boolean) => [
+      {
+        worktreeId: 'folder:bot-alpha',
+        repo: 'Bots',
+        bot: 'AlphaBot',
+        agents: [
+          {
+            orcaSessionId: 'parent-home-bot',
+            paneKey: 'structured-agent-session-parent-home-bot:p1',
+            state: 'done',
+            activity: { title: '主聊天' }
+          }
+        ]
+      },
+      {
+        worktreeId: 'folder:bot-beta',
+        repo: 'Bots',
+        bot: 'BetaBot',
+        agents: [
+          {
+            orcaSessionId: 'mid-handoff-bot',
+            paneKey: 'structured-agent-session-mid-handoff-bot:p2',
+            state: 'done',
+            stateStartedAt: now - 290_000,
+            activity: { title: 'AlphaBot: 并行升级核心服务' }
+          }
+        ]
+      },
+      {
+        worktreeId: 'wt:leaf-1',
+        repo: 'demo-repo',
+        agents: [
+          {
+            orcaSessionId: 'leaf-worker-1',
+            paneKey: 'structured-agent-session-leaf-worker-1:p3',
+            parentPaneKey: 'structured-agent-session-mid-handoff-bot:p2',
+            state: workersWorking ? 'working' : 'done'
+          }
+        ]
+      },
+      {
+        worktreeId: 'wt:leaf-2',
+        repo: 'demo-repo',
+        agents: [
+          {
+            orcaSessionId: 'leaf-worker-2',
+            paneKey: 'structured-agent-session-leaf-worker-2:p4',
+            parentPaneKey: 'structured-agent-session-mid-handoff-bot:p2',
+            state: workersWorking ? 'working' : 'done'
+          }
+        ]
+      }
+    ]
+
+    const dockDelegations: RawDockDelegation[] = [
+      {
+        source: 'parent-home-bot',
+        target: 'mid-handoff-bot',
+        lastAt: now - 295_000,
+        msgType: 'handoff',
+        purpose: 'handoff',
+        outcome: 'answered',
+        isOpenRequest: false
+      }
+    ]
+
+    // Phase 1: Both parent Bot and handoff Bot are idle, while 2 grandson workers are running.
+    const runningPhase = applyWorktreeHierarchy(
+      buildSessions(true),
+      psWorktrees(true),
+      [],
+      now,
+      [],
+      [],
+      new Map(),
+      new Map(),
+      new Map(),
+      new Map(),
+      dockDelegations
+    )
+    const p1 = runningPhase.find((s) => s.id === 'parent-home-bot')!
+    const m1 = runningPhase.find((s) => s.id === 'mid-handoff-bot')!
+    const w1 = runningPhase.find((s) => s.id === 'leaf-worker-1')!
+    const w2 = runningPhase.find((s) => s.id === 'leaf-worker-2')!
+
+    assert.equal(m1.parentSessionId, 'parent-home-bot')
+    assert.equal(m1.activeChildCount, 2, 'mid handoff Bot tracks 2 running workers')
+    assert.equal(p1.activeChildCount, 3, 'idle parent Bot tracks handoff Bot + 2 running grandson workers transitively')
+    assert.ok(p1.activeChildSessionIds?.includes('mid-handoff-bot'))
+    assert.ok(p1.activeChildSessionIds?.includes('leaf-worker-1'))
+    assert.ok(p1.activeChildSessionIds?.includes('leaf-worker-2'))
+    assert.equal(w1.parentSessionId, 'mid-handoff-bot')
+    assert.equal(w2.parentSessionId, 'mid-handoff-bot')
+
+    // Phase 2: Once all grandson workers finish, both mid and parent return to activeChildCount === 0 (no zombie).
+    const donePhase = applyWorktreeHierarchy(
+      buildSessions(false),
+      psWorktrees(false),
+      [],
+      now + 60_000,
+      [],
+      [],
+      new Map(),
+      new Map(),
+      new Map(),
+      new Map(),
+      dockDelegations
+    )
+    const p2 = donePhase.find((s) => s.id === 'parent-home-bot')!
+    const m2 = donePhase.find((s) => s.id === 'mid-handoff-bot')!
+    assert.equal(m2.activeChildCount, 0)
+    assert.equal(p2.activeChildCount, 0)
   })
 })
 

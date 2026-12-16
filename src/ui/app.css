@@ -21,6 +21,9 @@
   --green: #229a57;
   --green-soft: rgba(34, 154, 87, 0.12);
   --green-border: rgba(34, 154, 87, 0.45);
+  --green-faint: rgba(34, 154, 87, 0.045);
+  --green-faint-hover: rgba(34, 154, 87, 0.085);
+  --green-border-soft: rgba(34, 154, 87, 0.28);
   --amber: #c98512;
   --amber-soft: rgba(201, 133, 18, 0.13);
   --amber-border: rgba(201, 133, 18, 0.42);
@@ -80,6 +83,9 @@ html.dark {
   --green: #45c47c;
   --green-soft: rgba(69, 196, 124, 0.13);
   --green-border: rgba(69, 196, 124, 0.48);
+  --green-faint: rgba(69, 196, 124, 0.055);
+  --green-faint-hover: rgba(69, 196, 124, 0.095);
+  --green-border-soft: rgba(69, 196, 124, 0.3);
   --amber: #eab349;
   --amber-soft: rgba(234, 179, 73, 0.15);
   --amber-border: rgba(234, 179, 73, 0.45);
@@ -817,6 +823,26 @@ html.dark .tab-btn.is-unread-review.is-unread-danger:not(.active)::before {
   box-sizing: border-box;
   flex-shrink: 0;
 }
+/* Subtle parent badge when one of its subtasks/descendants is currently open (distinct from strong .card-current-badge) */
+.badge.card-child-current-badge {
+  height: 20px;
+  min-height: 20px;
+  max-height: 20px;
+  padding: 0 6px;
+  border-radius: 5px;
+  background: var(--green-faint);
+  color: var(--green);
+  border-color: var(--green-border-soft);
+  font-size: 10.5px;
+  line-height: 18px;
+  box-sizing: border-box;
+  flex-shrink: 0;
+}
+.badge.card-child-current-badge .dot {
+  width: 5px;
+  height: 5px;
+  opacity: 0.85;
+}
 .badge-warning { background: var(--amber-soft); color: var(--amber); border-color: var(--amber-border); }
 .badge-danger { background: var(--danger-soft); color: var(--danger); border-color: var(--danger-border); }
 
@@ -1208,6 +1234,25 @@ html.dark .card.is-subtask.is-running-beam.is-current {
 .card.is-clickable.is-current { cursor: default; }
 .card.is-clickable:not(.is-current):hover { border-color: var(--accent); background: var(--hover); }
 .card.is-current.is-clickable:hover { border-color: var(--green-border); background: var(--green-soft); }
+/* Subtle parent highlight when a child/descendant subtask is currently focused (0px shift, clearly lighter than .is-current) */
+.card.has-current-child:not(.is-current) {
+  border-color: var(--green-border-soft);
+  background: var(--green-faint);
+}
+.card.has-current-child.is-clickable:not(.is-current):hover {
+  border-color: var(--green-border);
+  background: var(--green-faint-hover);
+}
+.card.is-subtask.has-current-child:not(.is-current),
+.card.is-flat-subtask.has-current-child:not(.is-current) {
+  border-color: var(--green-border-soft);
+  background: var(--green-faint);
+}
+.card.is-subtask.has-current-child.is-clickable:not(.is-current):hover,
+.card.is-flat-subtask.has-current-child.is-clickable:not(.is-current):hover {
+  border-color: var(--green-border);
+  background: var(--green-faint-hover);
+}
 .card.is-clickable:focus:not(:focus-visible) { outline: none; box-shadow: none; }
 .card.is-clickable:focus-visible { outline: none; border-color: var(--focus-ring); box-shadow: 0 0 0 1px var(--focus-ring); }
 .card.is-clickable.is-busy { cursor: progress; opacity: 0.78; }
@@ -1267,6 +1312,13 @@ html.dark .card.is-subtask.is-running-beam.is-current {
 }
 .btn-nav-chip.has-failed-subtasks {
   border-color: var(--danger-border);
+}
+.subtasks-current-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--green);
+  flex-shrink: 0;
 }
 .running-view-switch {
   display: inline-flex;
@@ -1340,6 +1392,18 @@ html.dark .card.is-subtask.is-running-beam.is-current {
   background: var(--accent-soft-hover);
   border-color: var(--accent);
   color: var(--accent);
+}
+.btn-nav-chip.has-current-child,
+.btn-nav-chip.is-expanded.has-current-child {
+  border-color: var(--green-border-soft);
+  background: var(--green-faint);
+  color: var(--green);
+}
+.btn-nav-chip-hit:hover:not(:disabled) .btn-nav-chip.has-current-child,
+.btn-nav-chip-hit:hover:not(:disabled) .btn-nav-chip.is-expanded.has-current-child {
+  border-color: var(--green-border);
+  background: var(--green-faint-hover);
+  color: var(--green);
 }
 .btn-nav-chip-hit:active:not(:disabled) .btn-nav-chip {
   transform: scale(0.97);
@@ -2090,6 +2154,9 @@ html.dark .card.is-flat-subtask.is-running-beam:not(.is-current) {
 }
 .card.is-flat-subtask.is-current {
   border-left-color: var(--green);
+}
+.card.is-flat-subtask.has-current-child:not(.is-current) {
+  border-left-color: var(--green-border-soft);
 }
 .subtask-parent-eyebrow {
   font-size: 10.5px;

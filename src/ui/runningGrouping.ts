@@ -20,6 +20,8 @@ import {
 export type RunningViewMode = 'grouped' | 'flat'
 
 export const RUNNING_VIEW_MODE_PREF_KEY = 'running-view-mode-v1'
+export const WORKING_COLLAPSED_PARENTS_PREF_KEY = 'working-collapsed-parents-v1'
+export const MAX_PERSISTED_COLLAPSED_PARENTS = 64
 
 export interface RunningSubtaskNode {
   card: ReviewCard
@@ -143,22 +145,69 @@ export function normalizeRunningViewMode(raw: unknown): RunningViewMode {
   return raw === 'flat' ? 'flat' : 'grouped'
 }
 
+/**
+ * Parses persisted manually-collapsed parent IDs for the "Working" tab.
+ * Fresh upgrades with no stored preference default to an empty set (= all parents expanded by default).
+ */
+export function normalizeCollapsedWorkingParentIds(raw: unknown): Set<string> {
+  const out = new Set<string>()
+  if (!Array.isArray(raw)) return out
+  for (const item of raw) {
+    if (typeof item !== 'string') continue
+    const trimmed = item.trim()
+    if (!trimmed) continue
+    out.add(trimmed)
+    if (out.size >= MAX_PERSISTED_COLLAPSED_PARENTS) break
+  }
+  return out
+}
+
+export function serializeCollapsedWorkingParentIds(collapsedIds: ReadonlySet<string>): string[] {
+  const list = [...collapsedIds].filter((id) => typeof id === 'string' && id.trim().length > 0)
+  if (list.length <= MAX_PERSISTED_COLLAPSED_PARENTS) return list
+  return list.slice(list.length - MAX_PERSISTED_COLLAPSED_PARENTS)
+}
+
+/**
+ * Drops collapsed-parent entries whose sessions are no longer active in the `working` bucket
+ * so persisted UI preferences stay tiny and never accumulate finished sessions.
+ */
+export function pruneCollapsedWorkingParentIds(
+  collapsedIds: Set<string>,
+  activeWorkingIds: ReadonlySet<string>
+): boolean {
+  if (collapsedIds.size === 0) return false
+  let changed = false
+  for (const id of [...collapsedIds]) {
+    if (!activeWorkingIds.has(id)) {
+      collapsedIds.delete(id)
+      changed = true
+    }
+  }
+  return changed
+}
+
+/**
+ * Parent subtask drawers default to EXPANDED unless manually collapsed by the user.
+ * When search/workspace filtering matches child tasks (`autoExpandForFilter`), the drawer opens
+ * automatically even if the parent was manually collapsed in normal view.
+ */
 export function isWorkingGroupExpanded(
   parentId: string,
   autoExpandForFilter: boolean,
-  expandedIds: ReadonlySet<string>,
+  collapsedIds: ReadonlySet<string>,
   filterCollapsedIds: ReadonlySet<string>
 ): boolean {
   if (autoExpandForFilter) {
     return !filterCollapsedIds.has(parentId)
   }
-  return expandedIds.has(parentId)
+  return !collapsedIds.has(parentId)
 }
 
 export function toggleWorkingGroupExpanded(
   parentId: string,
   autoExpandForFilter: boolean,
-  expandedIds: Set<string>,
+  collapsedIds: Set<string>,
   filterCollapsedIds: Set<string>
 ): boolean {
   if (autoExpandForFilter) {
@@ -169,12 +218,119 @@ export function toggleWorkingGroupExpanded(
     filterCollapsedIds.add(parentId)
     return false
   }
-  if (expandedIds.has(parentId)) {
-    expandedIds.delete(parentId)
-    return false
+  if (collapsedIds.has(parentId)) {
+    collapsedIds.delete(parentId)
+    return true
   }
-  expandedIds.add(parentId)
-  return true
+  collapsedIds.add(parentId)
+  return false
+}
+
+export interface ActiveChildHighlightInfo {
+  childId: string
+  childName: string
+  tooltip: string
+}
+
+/**
+ * Resolves whether `parentId` owns the currently focused conversation as one of its descendants
+ * (direct child or multi-level nested descendant). Strictly returns `null` when the parent itself
+ * is currently focused so parent-direct strong highlight (`is-current`) never collides with subtle
+ * active-child parent highlight.
+ */
+export function resolveActiveChildHighlight(
+  parentId: string,
+  descendants: readonly ReviewCard[],
+  currentId: string | null,
+  opts?: {
+    focusedSessionId?: string | null
+    locale?: Locale
+  }
+): ActiveChildHighlightInfo | null {
+  if (descendants.length === 0) return null
+  const parentNorm = normalizeId(parentId)
+  const curNorm = normalizeId(currentId)
+  const focusNorm = normalizeId(opts?.focusedSessionId)
+  if (!curNorm && !focusNorm) return null
+
+  if (
+    (currentId && currentId === parentId) ||
+    (curNorm && parentNorm && curNorm === parentNorm) ||
+    (!curNorm && focusNorm && parentNorm && focusNorm === parentNorm)
+  ) {
+    return null
+  }
+
+  const targetNorm = curNorm || focusNorm
+  const matched = descendants.find((ch) => {
+    if (currentId && ch.id === currentId) return true
+    const chNorm = normalizeId(ch.id)
+    if (targetNorm && chNorm && chNorm === targetNorm) return true
+    if (ch.itemChatId && targetNorm && normalizeId(ch.itemChatId) === targetNorm) return true
+    return false
+  })
+  if (!matched) return null
+
+  const locale = opts?.locale ?? getLocale()
+  const childName = resolveSubtaskDisplayName(matched, locale)
+  return {
+    childId: matched.id,
+    childName,
+    tooltip: t('card.badge.activeChildTitle', { name: childName }, locale)
+  }
+}
+
+/**
+ * Computes subtle active-child highlight metadata for every ancestor card inside a running hierarchy
+ * (covers both top-level root parents and intermediate multi-level parents for flat view).
+ */
+export function buildActiveChildHighlightByParentId(
+  summary: Pick<RunningHierarchySummary, 'groups'>,
+  currentId: string | null,
+  opts?: {
+    focusedSessionId?: string | null
+    locale?: Locale
+  }
+): Map<string, ActiveChildHighlightInfo> {
+  const result = new Map<string, ActiveChildHighlightInfo>()
+  const curNorm = normalizeId(currentId)
+  const focusNorm = normalizeId(opts?.focusedSessionId)
+  if (!curNorm && !focusNorm) return result
+
+  for (const g of summary.groups) {
+    const rootHighlight = resolveActiveChildHighlight(g.card.id, g.children, currentId, opts)
+    if (!rootHighlight) continue
+    result.set(g.card.id, rootHighlight)
+
+    // Walk intermediate ancestors (e.g. A -> B -> C where C is active) so flat-mode intermediate parents also get the hint.
+    const nodes = g.childNodes ?? []
+    if (nodes.length === 0) continue
+    const parentByChildId = new Map<string, string>()
+    for (const node of nodes) {
+      if (node.card.id && node.parentId) {
+        parentByChildId.set(node.card.id, node.parentId)
+      }
+    }
+    const visited = new Set<string>([rootHighlight.childId])
+    let curParent = parentByChildId.get(rootHighlight.childId)
+    while (curParent && !visited.has(curParent)) {
+      visited.add(curParent)
+      if (curParent !== g.card.id && !result.has(curParent)) {
+        result.set(curParent, rootHighlight)
+      }
+      curParent = parentByChildId.get(curParent)
+    }
+  }
+
+  return result
+}
+
+export function renderActiveChildBadge(
+  info: ActiveChildHighlightInfo | null | undefined,
+  locale: Locale = getLocale()
+): string {
+  if (!info) return ''
+  return `<span class="badge card-child-current-badge" title="${esc(info.tooltip)}"><i class="dot" aria-hidden="true"></i><span>${esc(t('card.badge.activeChild', undefined, locale))}</span></span>`
 }
 
 export function isDirtyPromptTitle(raw: string | undefined | null): boolean {

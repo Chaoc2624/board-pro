@@ -37,6 +37,7 @@ import {
   buildCards,
   cleanPromptPreview,
   compactReply,
+  computeActiveDescendantsByBareId,
   emptyStore,
   fitReviewStoreForStorageWithReport,
   markCardDone,
@@ -4737,5 +4738,141 @@ describe('review state machine', () => {
     const builtByTitle = buildCards(recWorking.store, [workingChat], [], [titleMatchedItem])
     assert.equal(builtByTitle.cards.find((c) => c.id === 'item:302')?.bucket, 'working', 'matches linked chat by botName + chatTitle when chatId is absent')
     assert.equal(builtByTitle.cards.filter((c) => c.id === 'chat:bot-301').length, 0)
+  })
+
+  test('idle parent with running direct/cross-Bot/grandchild subtasks stays in working and recovers cleanly once all finish', () => {
+    const t0 = 1_797_300_000_000
+    const parentIdle = session({
+      id: 'chat:parent-home',
+      isBotChat: true,
+      isHomeChat: true,
+      botName: 'AlphaBot',
+      workspace: 'AlphaBot',
+      repo: 'Bots',
+      rawState: 'done',
+      activeChildCount: 0,
+      title: '协调多仓库 SDK 升级',
+      lastAssistantMessage: '已交接给 BetaBot 并行升级 2 个核心站。',
+      updatedAt: t0
+    })
+    const midHandoffIdle = session({
+      id: 'chat:mid-bot',
+      isBotChat: true,
+      botName: 'BetaBot',
+      workspace: 'BetaBot',
+      repo: 'Bots',
+      rawState: 'done',
+      activeChildCount: 0,
+      parentSessionId: 'chat:parent-home',
+      title: 'AlphaBot: 同步升级核心站',
+      lastAssistantMessage: '已派发 2 个工作者并行执行。',
+      updatedAt: t0 + 2_000
+    })
+    const leafRunning = session({
+      id: 'chat:leaf-worker-1',
+      workspace: 'demo-web-upgrade',
+      repo: 'demo-web',
+      rawState: 'working',
+      activeChildCount: 0,
+      parentSessionId: 'chat:mid-bot',
+      hasLiveParent: true,
+      isSupervisedWorker: true,
+      title: '升级 demo-web SDK',
+      updatedAt: t0 + 3_000,
+      stateStartedAt: t0 + 3_000
+    })
+
+    // 1. Transitive active-descendant detection handles 3-level idle -> idle -> working chain even when activeChildCount=0.
+    const descMap = computeActiveDescendantsByBareId([parentIdle, midHandoffIdle, leafRunning])
+    assert.deepEqual([...(descMap.get('mid-bot') ?? [])], ['leaf-worker-1'])
+    assert.deepEqual([...(descMap.get('parent-home') ?? [])], ['leaf-worker-1'])
+
+    const recRunning = reconcileSessions(emptyStore(), [parentIdle, midHandoffIdle, leafRunning], {
+      now: t0 + 5_000,
+      seedExistingDoneOnFirstRun: false
+    })
+    assert.equal(recRunning.store.records['chat:parent-home']?.bucket, 'working', 'idle parent must NOT enter review while grandchild runs')
+    assert.equal(recRunning.store.records['chat:parent-home']?.waitingForChildren, true)
+    assert.equal(recRunning.store.records['chat:mid-bot']?.bucket, 'working', 'idle intermediate handoff Bot must stay in working')
+    assert.equal(recRunning.store.records['chat:leaf-worker-1']?.bucket, 'working')
+    assert.equal(recRunning.newlyInReview.length, 0)
+
+    const builtRunning = buildCards(recRunning.store, [parentIdle, midHandoffIdle, leafRunning], [])
+    assert.equal(builtRunning.counts.review, 0)
+    assert.equal(builtRunning.counts.working, 3)
+    const parentCard = builtRunning.cards.find((c) => c.id === 'chat:parent-home')!
+    const midCard = builtRunning.cards.find((c) => c.id === 'chat:mid-bot')!
+    assert.equal(parentCard.bucket, 'working')
+    assert.equal(parentCard.waitingForChildren, true)
+    assert.equal(parentCard.workingPhase, 'waiting_children')
+    assert.equal(midCard.parentSessionId, 'chat:parent-home')
+
+    // 2. Once leaf worker finishes and handoff grace (45s) elapses, unreviewed parent naturally returns to review (no zombie).
+    const leafDone = session({
+      ...leafRunning,
+      rawState: 'done',
+      lastAssistantMessage: '已完成升级并推送。',
+      updatedAt: t0 + 20_000
+    })
+    const recGap = reconcileSessions(recRunning.store, [parentIdle, midHandoffIdle, leafDone], {
+      now: t0 + 25_000,
+      seedExistingDoneOnFirstRun: false
+    })
+    assert.equal(recGap.store.records['chat:parent-home']?.bucket, 'working', 'grace period holds briefly before settling')
+
+    const recSettled = reconcileSessions(recGap.store, [parentIdle, midHandoffIdle, leafDone], {
+      now: t0 + 75_000,
+      seedExistingDoneOnFirstRun: false
+    })
+    assert.equal(recSettled.store.records['chat:parent-home']?.bucket, 'review', 'unreviewed parent resumes review after descendants finish')
+    assert.equal(recSettled.store.records['chat:parent-home']?.waitingForChildren, false)
+
+    // 3. Previously completed (acked) parent resumes `done` instead of falsely entering review once descendants finish.
+    const ackedBase = markCardDone(recSettled.store, parentIdle, t0 + 76_000)
+    assert.equal(ackedBase.records['chat:parent-home']?.bucket, 'done')
+    const recAckedWithChild = reconcileSessions(ackedBase, [parentIdle, midHandoffIdle, leafRunning], {
+      now: t0 + 80_000,
+      seedExistingDoneOnFirstRun: false
+    })
+    assert.equal(recAckedWithChild.store.records['chat:parent-home']?.bucket, 'working')
+    const recAckedChildDone = reconcileSessions(recAckedWithChild.store, [parentIdle, midHandoffIdle, leafDone], {
+      now: t0 + 85_000,
+      seedExistingDoneOnFirstRun: false
+    })
+    const recAckedSettled = reconcileSessions(recAckedChildDone.store, [parentIdle, midHandoffIdle, leafDone], {
+      now: t0 + 135_000,
+      seedExistingDoneOnFirstRun: false
+    })
+    assert.equal(recAckedSettled.store.records['chat:parent-home']?.bucket, 'done', 'acked parent restores done without zombie or false review')
+
+    // 4. Cycle guard: mutual parentSessionId cycle never hangs and never promotes dead cycles into working.
+    const cycA = session({ id: 'chat:cyc-a', rawState: 'done', parentSessionId: 'chat:cyc-b', updatedAt: t0 })
+    const cycB = session({ id: 'chat:cyc-b', rawState: 'done', parentSessionId: 'chat:cyc-a', updatedAt: t0 })
+    const cycMap = computeActiveDescendantsByBareId([cycA, cycB])
+    assert.equal(cycMap.size, 0)
+
+    const cycWorking = session({ id: 'chat:cyc-w', rawState: 'working', parentSessionId: 'chat:cyc-a', updatedAt: t0 })
+    const cycActiveMap = computeActiveDescendantsByBareId([cycA, cycB, cycWorking])
+    assert.deepEqual([...(cycActiveMap.get('cyc-a') ?? [])], ['cyc-w'])
+    assert.deepEqual([...(cycActiveMap.get('cyc-b') ?? [])], ['cyc-w'])
+
+    // 5. Needs-you item linked to parent also switches to working when a multi-level grandson worker runs.
+    const item: NeedsYouItem = {
+      id: 'item:501',
+      number: 501,
+      uid: 'uid-501',
+      title: '确认升级后的回归策略',
+      botName: 'AlphaBot',
+      chatId: 'chat:parent-home',
+      chatTitle: '协调多仓库 SDK 升级',
+      questions: [{ prompt: '是否先灰度？', options: [{ label: '是' }, { label: '否' }] }],
+      updatedAt: t0,
+      version: 1
+    }
+    const builtWithNeedsYou = buildCards(recRunning.store, [parentIdle, midHandoffIdle, leafRunning], [], [item])
+    const itemCard = builtWithNeedsYou.cards.find((c) => c.id === 'item:501')
+    assert.equal(itemCard?.bucket, 'working', 'Needs-you item moves into working while grandson worker runs')
+    assert.equal(itemCard?.waitingForChildren, true)
+    assert.equal(builtWithNeedsYou.cards.filter((c) => c.id === 'chat:parent-home').length, 0, 'no duplicate session card')
   })
 })

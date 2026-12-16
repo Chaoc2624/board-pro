@@ -41,6 +41,7 @@ const SLOT_CLASSES = [
   'badge-running',
   'badge-warning',
   'card-current-badge',
+  'card-child-current-badge',
   'archived-item-head',
   'archived-title',
   'archived-item-foot',

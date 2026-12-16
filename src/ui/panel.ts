@@ -160,17 +160,25 @@ import {
   resolveCardListRowId
 } from './reviewTabAutoSwitch'
 import {
+  buildActiveChildHighlightByParentId,
   buildRunningHierarchy,
   formatWaitingChildrenDurationTitle,
   isWorkingGroupExpanded,
+  normalizeCollapsedWorkingParentIds,
   normalizeRunningViewMode,
+  pruneCollapsedWorkingParentIds,
+  renderActiveChildBadge,
   renderFlatSubtaskEyebrow,
   renderRunningSubbar,
   renderSubtaskTreeDrawer,
+  resolveActiveChildHighlight,
   resolveWorkingCardTopState,
   RUNNING_VIEW_MODE_PREF_KEY,
+  serializeCollapsedWorkingParentIds,
   toggleSubtaskDetailExpanded,
   toggleWorkingGroupExpanded,
+  WORKING_COLLAPSED_PARENTS_PREF_KEY,
+  type ActiveChildHighlightInfo,
   type RunningFlatItem,
   type RunningHierarchySummary,
   type RunningSubtaskNode,
@@ -373,10 +381,27 @@ let collapsedContextIds = new Set<string>()
 let expandedWlChildrenIds = new Set<string>()
 let runningViewMode: RunningViewMode = 'grouped'
 let userPickedRunningViewManually = false
-const expandedWorkingParentIds = new Set<string>()
+const collapsedWorkingParentIds = new Set<string>()
 const filterCollapsedWorkingParentIds = new Set<string>()
 const expandedSubtaskDetailIds = new Set<string>()
 let justExpandedWorkingParentId: string | null = null
+
+function persistCollapsedWorkingParentIds(): void {
+  void orca.storage
+    .set(WORKING_COLLAPSED_PARENTS_PREF_KEY, serializeCollapsedWorkingParentIds(collapsedWorkingParentIds))
+    .catch(() => undefined)
+}
+
+function pruneStaleCollapsedWorkingParents(snapshot: BoardSnapshot): void {
+  if (collapsedWorkingParentIds.size === 0 || snapshot.error) return
+  const liveWorkingIds = new Set<string>()
+  for (const c of snapshot.cards) {
+    if (c.bucket === 'working') liveWorkingIds.add(c.id)
+  }
+  if (pruneCollapsedWorkingParentIds(collapsedWorkingParentIds, liveWorkingIds)) {
+    persistCollapsedWorkingParentIds()
+  }
+}
 let userPickedTabManually = false
 let detailCache = new Map<string, { hash: string; text: string; prompt?: string; loading?: boolean }>()
 let detailCacheVersion = 0
@@ -2473,6 +2498,7 @@ interface RenderWorkingCardOptions {
   animatingDrawer?: boolean
   isOrphanSubtask?: boolean
   flatItem?: RunningFlatItem
+  activeChildHighlight?: ActiveChildHighlightInfo | null
 }
 
 function renderWorkingCard(
@@ -2481,6 +2507,8 @@ function renderWorkingCard(
   opts: RenderWorkingCardOptions = {}
 ): string {
   const isCurrent = currentId === card.id
+  const activeChildHighlight = !isCurrent ? (opts.activeChildHighlight ?? null) : null
+  const hasCurrentChild = Boolean(activeChildHighlight)
   const isNew = isRecentNew(card.id, 'working')
   const compact = getDensity() === 'compact'
   const busy = busyIds.has(card.id)
@@ -2509,6 +2537,7 @@ function renderWorkingCard(
   else if (isStandaloneSubtask) classes.push('is-orphan-subtask')
   if (isFailedFlatSubtask) classes.push('is-failed-subtask')
   if (isCurrent) classes.push('is-current')
+  else if (hasCurrentChild) classes.push('has-current-child')
   else if (isFailedFlatSubtask) {
     classes.push(card.interruption && isDangerInterruption(card.interruption.kind) ? 'is-danger' : 'is-interrupted')
   } else if (isNew) classes.push('is-new')
@@ -2518,6 +2547,7 @@ function renderWorkingCard(
   if (busy) classes.push('is-busy')
 
   const statusTag = isFailedFlatSubtask ? renderInterruptionBadge(card) : topState.statusTagHtml
+  const activeChildBadgeHtml = renderActiveChildBadge(activeChildHighlight)
 
   let navBtnHtml = ''
   let navInlineSpacerHtml = ''
@@ -2529,15 +2559,18 @@ function renderWorkingCard(
     const autoAttr = opts.autoExpandForFilter ? '1' : '0'
     const expCls = isExpanded ? ' is-expanded' : ''
     const failCls = failedChildCount > 0 ? ' has-failed-subtasks' : ''
+    const childCurCls = hasCurrentChild ? ' has-current-child' : ''
+    const chipTitleAttr = activeChildHighlight ? ` title="${esc(activeChildHighlight.tooltip)}"` : ''
+    const currentDotHtml = hasCurrentChild ? '<i class="subtasks-current-dot" aria-hidden="true"></i>' : ''
     const failedPillHtml =
       failedChildCount > 0
         ? `<span class="subtasks-failed-pill">· ${esc(t('card.subtasksFailedTag', { count: failedChildCount }))}</span>`
         : ''
     const baseChipText = runningChildCount > 0 ? `${chipLabel} (${runningChildCount})` : chipLabel
-    const chipInnerHtml = `<span>${baseChipText}</span>${failedPillHtml}${chevron}`
-    navBtnHtml = `<button class="btn-nav-chip-hit${expCls}${failCls}" type="button" data-action="toggle-working-children" data-id="${esc(card.id)}" data-auto-expand="${autoAttr}" aria-expanded="${isExpanded}" aria-label="${label}"><span class="btn btn-xs btn-nav-chip${expCls}${failCls}">${chipInnerHtml}</span></button>`
+    const chipInnerHtml = `${currentDotHtml}<span>${baseChipText}</span>${failedPillHtml}${chevron}`
+    navBtnHtml = `<button class="btn-nav-chip-hit${expCls}${failCls}${childCurCls}" type="button" data-action="toggle-working-children" data-id="${esc(card.id)}" data-auto-expand="${autoAttr}" aria-expanded="${isExpanded}" aria-label="${label}"${chipTitleAttr}><span class="btn btn-xs btn-nav-chip${expCls}${failCls}${childCurCls}">${chipInnerHtml}</span></button>`
     navInlineSpacerHtml = `<span class="preview-inline-spacer" aria-hidden="true">${chipInnerHtml}</span>`
-    navInlineHitBtnHtml = `<button class="btn-nav-chip-hit preview-inline-hit${expCls}${failCls}" type="button" data-action="toggle-working-children" data-id="${esc(card.id)}" data-auto-expand="${autoAttr}" aria-expanded="${isExpanded}" aria-label="${label}"><span class="btn btn-xs btn-nav-chip preview-inline-btn${expCls}${failCls}">${chipInnerHtml}</span></button>`
+    navInlineHitBtnHtml = `<button class="btn-nav-chip-hit preview-inline-hit${expCls}${failCls}${childCurCls}" type="button" data-action="toggle-working-children" data-id="${esc(card.id)}" data-auto-expand="${autoAttr}" aria-expanded="${isExpanded}" aria-label="${label}"${chipTitleAttr}><span class="btn btn-xs btn-nav-chip preview-inline-btn${expCls}${failCls}${childCurCls}">${chipInnerHtml}</span></button>`
   }
 
   const workingSearchSnippetHtml = renderCardSearchSnippetRow(getActiveSearchHit(card.id))
@@ -2625,6 +2658,7 @@ function renderWorkingCard(
         </div>
         <div class="card-tags">
           ${card.itemNumber ? `<span class="badge badge-neutral">#${card.itemNumber}</span>` : ''}
+          ${activeChildBadgeHtml}
           ${statusTag}
           ${
             isCurrent
@@ -2958,7 +2992,10 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
           const autoExpand = Boolean(g?.autoExpandForFilter)
           const isExpanded =
             children.length > 0 &&
-            isWorkingGroupExpanded(card.id, autoExpand, expandedWorkingParentIds, filterCollapsedWorkingParentIds)
+            isWorkingGroupExpanded(card.id, autoExpand, collapsedWorkingParentIds, filterCollapsedWorkingParentIds)
+          const activeChildHighlight = resolveActiveChildHighlight(card.id, children, currentId, {
+            focusedSessionId: board?.focusedSessionId
+          })
           return renderWorkingCard(card, currentId, {
             children,
             childNodes: g?.childNodes,
@@ -2967,7 +3004,8 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
             isExpanded,
             autoExpandForFilter: autoExpand,
             animatingDrawer: isExpanded && animateParentId === card.id,
-            isOrphanSubtask: Boolean(g?.isOrphanSubtask)
+            isOrphanSubtask: Boolean(g?.isOrphanSubtask),
+            activeChildHighlight
           })
         },
         '',
@@ -2984,10 +3022,17 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
     } else {
       const flatById = new Map(summary.flatItems.map((item) => [item.card.id, item]))
       const flatCards = summary.flatItems.map((item) => item.card)
+      const activeChildByParent = buildActiveChildHighlightByParentId(summary, currentId, {
+        focusedSessionId: board?.focusedSessionId
+      })
       syncCardListDom(
         subbar,
         flatCards,
-        (card) => renderWorkingCard(card, currentId, { flatItem: flatById.get(card.id) }),
+        (card) =>
+          renderWorkingCard(card, currentId, {
+            flatItem: flatById.get(card.id),
+            activeChildHighlight: activeChildByParent.get(card.id) ?? null
+          }),
         '',
         (el) => {
           const beamEl = el.classList.contains('is-running-beam')
@@ -4448,9 +4493,12 @@ reviewListEl.addEventListener('click', (ev) => {
     const nowExpanded = toggleWorkingGroupExpanded(
       id,
       autoExpand,
-      expandedWorkingParentIds,
+      collapsedWorkingParentIds,
       filterCollapsedWorkingParentIds
     )
+    if (!autoExpand) {
+      persistCollapsedWorkingParentIds()
+    }
     justExpandedWorkingParentId = nowExpanded ? id : null
     renderReviewView()
     return
@@ -4819,12 +4867,13 @@ function applyTheme(scheme: 'light' | 'dark'): void {
 async function boot(): Promise<void> {
   // 1. Restore saved language, last manually selected tab, and persisted view cache (~0.5ms).
   try {
-    const [savedLangRaw, savedTabRaw, savedRunningViewRaw, cached] = (await Promise.all([
+    const [savedLangRaw, savedTabRaw, savedRunningViewRaw, savedCollapsedParentsRaw, cached] = (await Promise.all([
       orca.storage.get(LANGUAGE_STORAGE_KEY).catch(() => null),
       orca.storage.get(ACTIVE_TAB_PREF_KEY).catch(() => null),
       orca.storage.get(RUNNING_VIEW_MODE_PREF_KEY).catch(() => null),
+      orca.storage.get(WORKING_COLLAPSED_PARENTS_PREF_KEY).catch(() => null),
       orca.storage.get(VIEW_CACHE_KEY).catch(() => null)
-    ])) as [unknown, unknown, unknown, BoardSnapshot | null]
+    ])) as [unknown, unknown, unknown, unknown, BoardSnapshot | null]
     const initialLocale = normalizeLocale(savedLangRaw ?? cached?.settings?.language)
     applyLocale(initialLocale, false)
     const savedTab = normalizeSavedReviewTab(savedTabRaw)
@@ -4833,6 +4882,9 @@ async function boot(): Promise<void> {
     }
     if (savedRunningViewRaw && !userPickedRunningViewManually) {
       runningViewMode = normalizeRunningViewMode(savedRunningViewRaw)
+    }
+    for (const collapsedId of normalizeCollapsedWorkingParentIds(savedCollapsedParentsRaw)) {
+      collapsedWorkingParentIds.add(collapsedId)
     }
     if (cached && Array.isArray(cached.cards)) {
       setBaseBoard({ ...cached, focusedSessionId: null })
@@ -4857,6 +4909,7 @@ async function boot(): Promise<void> {
   orca.plugin.on('board.changed', (next: BoardSnapshot) => {
     latestRequests.invalidate('board.refresh')
     setBaseBoard(next)
+    pruneStaleCollapsedWorkingParents(next)
     if (next.settings?.language) {
       const nextLoc = normalizeLocale(next.settings.language)
       if (nextLoc !== getLocale()) {

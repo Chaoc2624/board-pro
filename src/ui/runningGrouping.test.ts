@@ -11,23 +11,31 @@ import {
   isCardOpenInteractiveTarget
 } from './cardOpenInteraction'
 import {
+  buildActiveChildHighlightByParentId,
   buildRunningHierarchy,
   formatRunningSubbarStats,
   formatWaitingChildrenDurationTitle,
   isDirtyPromptTitle,
   isWorkingGroupExpanded,
+  MAX_PERSISTED_COLLAPSED_PARENTS,
+  normalizeCollapsedWorkingParentIds,
   normalizeRunningViewMode,
+  pruneCollapsedWorkingParentIds,
+  renderActiveChildBadge,
   renderFlatSubtaskEyebrow,
   renderRunningSubbar,
   renderSubtaskQuoteButton,
   renderSubtaskTreeDrawer,
+  resolveActiveChildHighlight,
   resolveParentShortTitle,
   resolveSubtaskDisplayName,
   resolveSubtaskSecondaryLabel,
   resolveWorkingCardTopState,
   RUNNING_VIEW_MODE_PREF_KEY,
+  serializeCollapsedWorkingParentIds,
   toggleSubtaskDetailExpanded,
-  toggleWorkingGroupExpanded
+  toggleWorkingGroupExpanded,
+  WORKING_COLLAPSED_PARENTS_PREF_KEY
 } from './runningGrouping'
 
 const RAW_KEY_PATTERN =
@@ -343,28 +351,50 @@ describe('ui/runningGrouping — Tab 计数、顶栏统计、归组/平铺切换
     assert.equal(emptySummary.flatItems.length, 0)
   })
 
-  test('默认收起与按主卡 ID 保持展开状态（不因轮询刷新被重置，支持筛选自动展开后手动收起）', () => {
-    const expandedIds = new Set<string>()
+  test('默认展开与按主卡 ID 记忆手动折叠状态（支持持久化清洗、自动清理已结束会话及筛选自动展开）', () => {
+    const collapsedIds = new Set<string>()
     const filterCollapsedIds = new Set<string>()
 
-    // Default collapsed.
-    assert.equal(isWorkingGroupExpanded('chat:p1', false, expandedIds, filterCollapsedIds), false)
+    // Default expanded when untouched (fresh upgrade / no collapsed preference).
+    assert.equal(isWorkingGroupExpanded('chat:p1', false, collapsedIds, filterCollapsedIds), true)
+    assert.equal(isWorkingGroupExpanded('chat:p2', false, collapsedIds, filterCollapsedIds), true)
 
-    // Click to expand -> stays expanded across repeated queries/polls.
-    assert.equal(toggleWorkingGroupExpanded('chat:p1', false, expandedIds, filterCollapsedIds), true)
-    assert.equal(isWorkingGroupExpanded('chat:p1', false, expandedIds, filterCollapsedIds), true)
-    assert.equal(isWorkingGroupExpanded('chat:p2', false, expandedIds, filterCollapsedIds), false)
+    // Click to collapse -> stays collapsed across repeated queries/polls; sibling stays expanded.
+    assert.equal(toggleWorkingGroupExpanded('chat:p1', false, collapsedIds, filterCollapsedIds), false)
+    assert.equal(isWorkingGroupExpanded('chat:p1', false, collapsedIds, filterCollapsedIds), false)
+    assert.equal(collapsedIds.has('chat:p1'), true)
+    assert.equal(isWorkingGroupExpanded('chat:p2', false, collapsedIds, filterCollapsedIds), true)
 
-    // Click again to collapse.
-    assert.equal(toggleWorkingGroupExpanded('chat:p1', false, expandedIds, filterCollapsedIds), false)
-    assert.equal(isWorkingGroupExpanded('chat:p1', false, expandedIds, filterCollapsedIds), false)
+    // Click again to re-expand -> removed from collapsedIds.
+    assert.equal(toggleWorkingGroupExpanded('chat:p1', false, collapsedIds, filterCollapsedIds), true)
+    assert.equal(isWorkingGroupExpanded('chat:p1', false, collapsedIds, filterCollapsedIds), true)
+    assert.equal(collapsedIds.has('chat:p1'), false)
 
-    // Auto-expand when filter matches a child -> starts open, user can still collapse/re-open.
-    assert.equal(isWorkingGroupExpanded('chat:p1', true, expandedIds, filterCollapsedIds), true)
-    assert.equal(toggleWorkingGroupExpanded('chat:p1', true, expandedIds, filterCollapsedIds), false)
-    assert.equal(isWorkingGroupExpanded('chat:p1', true, expandedIds, filterCollapsedIds), false)
-    assert.equal(toggleWorkingGroupExpanded('chat:p1', true, expandedIds, filterCollapsedIds), true)
-    assert.equal(isWorkingGroupExpanded('chat:p1', true, expandedIds, filterCollapsedIds), true)
+    // Even if manually collapsed in normal mode, filter match auto-expands without mutating collapsedIds.
+    assert.equal(toggleWorkingGroupExpanded('chat:p1', false, collapsedIds, filterCollapsedIds), false)
+    assert.equal(isWorkingGroupExpanded('chat:p1', true, collapsedIds, filterCollapsedIds), true)
+    assert.equal(toggleWorkingGroupExpanded('chat:p1', true, collapsedIds, filterCollapsedIds), false)
+    assert.equal(isWorkingGroupExpanded('chat:p1', true, collapsedIds, filterCollapsedIds), false)
+    assert.equal(toggleWorkingGroupExpanded('chat:p1', true, collapsedIds, filterCollapsedIds), true)
+    assert.equal(isWorkingGroupExpanded('chat:p1', true, collapsedIds, filterCollapsedIds), true)
+    assert.equal(collapsedIds.has('chat:p1'), true)
+
+    // Persistence normalization, cap, and finished-session pruning.
+    assert.equal(WORKING_COLLAPSED_PARENTS_PREF_KEY, 'working-collapsed-parents-v1')
+    assert.equal(normalizeCollapsedWorkingParentIds(null).size, 0)
+    assert.equal(normalizeCollapsedWorkingParentIds('bad').size, 0)
+    const parsed = normalizeCollapsedWorkingParentIds(['chat:p1', '', 42, ' chat:p2 ', 'chat:p1'])
+    assert.deepEqual([...parsed], ['chat:p1', 'chat:p2'])
+
+    const oversized = new Set(Array.from({ length: MAX_PERSISTED_COLLAPSED_PARENTS + 10 }, (_, i) => `chat:p-${i}`))
+    const serialized = serializeCollapsedWorkingParentIds(oversized)
+    assert.equal(serialized.length, MAX_PERSISTED_COLLAPSED_PARENTS)
+    assert.equal(serialized[serialized.length - 1], `chat:p-${MAX_PERSISTED_COLLAPSED_PARENTS + 9}`)
+
+    const pruneTarget = new Set(['chat:live-1', 'chat:finished-old'])
+    assert.equal(pruneCollapsedWorkingParentIds(pruneTarget, new Set(['chat:live-1'])), true)
+    assert.deepEqual([...pruneTarget], ['chat:live-1'])
+    assert.equal(pruneCollapsedWorkingParentIds(pruneTarget, new Set(['chat:live-1'])), false)
   })
 })
 
@@ -1420,5 +1450,119 @@ describe('ui/runningGrouping — 跨 Bot Handoff 两层嵌套归组、抽屉二�
     })
     assert.ok(nestedDrawerHtml.includes('data-subtask-depth="2" data-subtask-failed="1"'))
     assert.ok(nestedDrawerHtml.includes('data-action="resume" data-id="chat:grandson-failed"'))
+  })
+})
+
+describe('ui/runningGrouping — 打开子任务时父级浅高亮、提示徽标与明暗主题/默认展开门禁', () => {
+  test('精准识别直接子任务与多层嵌套后代焦点，并严格排除父级自身聚焦与无关焦点', () => {
+    const parent = makeWorkingCard({
+      id: 'chat:parent-alpha',
+      isBotChat: true,
+      isHomeChat: true,
+      botName: 'AlphaBot',
+      workspace: 'AlphaBot',
+      title: '主聊天',
+      waitingForChildren: true,
+      workingPhase: 'waiting_children',
+      activeChildCount: 2
+    })
+    const directChild = makeWorkingCard({
+      id: 'chat:mid-beta',
+      isBotChat: true,
+      botName: 'BetaBot',
+      workspace: 'BetaBot',
+      title: 'AlphaBot: 同步升级 6 个核心站',
+      parentSessionId: 'chat:parent-alpha'
+    })
+    const grandsonChild = makeWorkingCard({
+      id: 'chat:leaf-fe',
+      workspace: 'worker-web-fe',
+      title: '升级 demo-app 至核心 SDK',
+      parentSessionId: 'chat:mid-beta'
+    })
+    const summary = buildRunningHierarchy([parent, directChild, grandsonChild], { locale: 'zh' })
+    assert.equal(summary.mainCount, 1)
+    assert.equal(summary.subtaskCount, 2)
+    const group = summary.groups[0]
+
+    // 1. Direct child focused -> parent gets subtle highlight + localized tooltip.
+    const hitDirectZh = resolveActiveChildHighlight(parent.id, group.children, directChild.id, { locale: 'zh' })
+    assert.ok(hitDirectZh)
+    assert.equal(hitDirectZh.childId, directChild.id)
+    assert.ok(hitDirectZh.tooltip.includes(hitDirectZh.childName))
+
+    // 2. Grandson focused -> top-level parent gets subtle highlight + grandson display name in ZH & EN.
+    const hitGrandsonZh = resolveActiveChildHighlight(parent.id, group.children, grandsonChild.id, { locale: 'zh' })
+    assert.ok(hitGrandsonZh)
+    assert.equal(hitGrandsonZh.childId, grandsonChild.id)
+    assert.equal(hitGrandsonZh.childName, 'worker-web-fe')
+    assert.equal(hitGrandsonZh.tooltip, '正在查看子任务：worker-web-fe')
+
+    const hitGrandsonEn = resolveActiveChildHighlight(parent.id, group.children, grandsonChild.id, { locale: 'en' })
+    assert.ok(hitGrandsonEn)
+    assert.equal(hitGrandsonEn.tooltip, 'Viewing subtask: worker-web-fe')
+
+    // 3. Normalized focusedSessionId fallback (e.g. `orca_session_id:` prefix) also resolves cleanly.
+    const hitViaFocused = resolveActiveChildHighlight(parent.id, group.children, null, {
+      focusedSessionId: 'orca_session_id:leaf-fe',
+      locale: 'zh'
+    })
+    assert.equal(hitViaFocused?.childId, grandsonChild.id)
+
+    // 4. Parent itself focused -> strictly returns null (never collides with strong `.is-current`).
+    assert.equal(resolveActiveChildHighlight(parent.id, group.children, parent.id, { locale: 'zh' }), null)
+    assert.equal(
+      resolveActiveChildHighlight(parent.id, group.children, null, { focusedSessionId: 'parent-alpha', locale: 'zh' }),
+      null
+    )
+
+    // 5. Unrelated or null focus -> returns null.
+    assert.equal(resolveActiveChildHighlight(parent.id, group.children, 'chat:other', { locale: 'zh' }), null)
+    assert.equal(resolveActiveChildHighlight(parent.id, group.children, null, { locale: 'zh' }), null)
+
+    // 6. Flat-mode map highlights both top-level root and intermediate parent, excluding active leaf itself.
+    const mapByParent = buildActiveChildHighlightByParentId(summary, grandsonChild.id, { locale: 'zh' })
+    assert.equal(mapByParent.get(parent.id)?.childId, grandsonChild.id)
+    assert.equal(mapByParent.get(directChild.id)?.childId, grandsonChild.id)
+    assert.equal(mapByParent.has(grandsonChild.id), false)
+
+    // 7. Badge rendering in both ZH and EN with zero raw-key leaks.
+    const zhBadge = renderActiveChildBadge(hitGrandsonZh, 'zh')
+    const enBadge = renderActiveChildBadge(hitGrandsonEn, 'en')
+    assert.ok(zhBadge.includes('card-child-current-badge'))
+    assert.ok(zhBadge.includes('含当前子任务'))
+    assert.ok(zhBadge.includes('正在查看子任务：worker-web-fe'))
+    assert.equal(RAW_KEY_PATTERN.test(zhBadge), false)
+    assert.ok(enBadge.includes('Active child'))
+    assert.ok(enBadge.includes('Viewing subtask: worker-web-fe'))
+    assert.equal(RAW_KEY_PATTERN.test(enBadge), false)
+    assert.equal(renderActiveChildBadge(null, 'zh'), '')
+  })
+
+  test('源码与样式门禁：默认展开记忆独立小 key 隔离 triage-store-v2，双主题浅高亮与强高亮层次分明', () => {
+    const uiDir = path.dirname(fileURLToPath(import.meta.url))
+    const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
+    const cssSrc = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
+
+    // Panel stores collapsed parent IDs under dedicated tiny pref key and prunes stale IDs on board.changed.
+    assert.ok(panelSrc.includes('collapsedWorkingParentIds'))
+    assert.ok(panelSrc.includes('WORKING_COLLAPSED_PARENTS_PREF_KEY'))
+    assert.ok(panelSrc.includes('pruneStaleCollapsedWorkingParents(next)'))
+    assert.equal(panelSrc.includes('expandedWorkingParentIds'), false)
+
+    // Working card applies subtle `has-current-child` mutually exclusively with `is-current` and marks drawer chip.
+    assert.ok(panelSrc.includes("else if (hasCurrentChild) classes.push('has-current-child')"))
+    assert.ok(panelSrc.includes('subtasks-current-dot'))
+    assert.ok(panelSrc.includes('renderActiveChildBadge(activeChildHighlight)'))
+
+    // Light & dark theme subtle highlight tokens and rules exist without breaking strong `.card.is-current`.
+    assert.ok(cssSrc.includes('--green-faint: rgba(34, 154, 87, 0.045);'))
+    assert.ok(cssSrc.includes('--green-faint: rgba(69, 196, 124, 0.055);'))
+    assert.ok(cssSrc.includes('--green-border-soft: rgba(34, 154, 87, 0.28);'))
+    assert.ok(cssSrc.includes('--green-border-soft: rgba(69, 196, 124, 0.3);'))
+    assert.ok(cssSrc.includes('.card.has-current-child:not(.is-current)'))
+    assert.ok(cssSrc.includes('.badge.card-child-current-badge'))
+    assert.ok(cssSrc.includes('.btn-nav-chip.has-current-child'))
+    assert.ok(cssSrc.includes('.card.is-clickable.is-current { cursor: default; }'))
   })
 })

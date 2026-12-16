@@ -1562,6 +1562,79 @@ function shouldRestoreSnoozeOrDone(
   return null
 }
 
+/**
+ * Computes transitive active descendant bare IDs for every session in `sessions` using both
+ * `parentSessionId` and `activeChildSessionIds` edges, with full cycle protection.
+ * Guarantees that even multi-level chains (`A (done) -> B (done) -> C (working)`) keep
+ * every ancestor in `working` (`waitingForChildren`) until all descendants finish.
+ */
+export function computeActiveDescendantsByBareId(
+  sessions: readonly LiveSession[]
+): Map<string, Set<string>> {
+  const validSessions: LiveSession[] = []
+  const sessionByBareId = new Map<string, LiveSession>()
+  for (const s of sessions) {
+    if (!s?.id || isTidyUpBotChat(s)) continue
+    const b = bareId(s.id)
+    if (!b || sessionByBareId.has(b)) continue
+    sessionByBareId.set(b, s)
+    validSessions.push(s)
+  }
+
+  const parentsByChild = new Map<string, Set<string>>()
+  const linkParent = (childBare: string, parentBare: string): void => {
+    if (!childBare || !parentBare || childBare === parentBare) return
+    if (!sessionByBareId.has(childBare) || !sessionByBareId.has(parentBare)) return
+    let set = parentsByChild.get(childBare)
+    if (!set) {
+      set = new Set<string>()
+      parentsByChild.set(childBare, set)
+    }
+    set.add(parentBare)
+  }
+
+  for (const s of validSessions) {
+    const sb = bareId(s.id)
+    if (s.parentSessionId) {
+      linkParent(sb, bareId(s.parentSessionId))
+    }
+    for (const cid of s.activeChildSessionIds ?? []) {
+      const cb = bareId(cid)
+      if (cb) linkParent(cb, sb)
+    }
+  }
+
+  const descendantsByBare = new Map<string, Set<string>>()
+  for (const s of validSessions) {
+    const sb = bareId(s.id)
+    const isDirectlyActive =
+      s.rawState === 'working' ||
+      s.rawState === 'blocked' ||
+      s.rawState === 'waiting' ||
+      (s.activeChildCount ?? 0) > 0
+    if (!isDirectlyActive) continue
+
+    const visited = new Set<string>([sb])
+    const queue = [...(parentsByChild.get(sb) ?? [])]
+    while (queue.length > 0) {
+      const anc = queue.shift()!
+      if (visited.has(anc)) continue
+      visited.add(anc)
+      let desc = descendantsByBare.get(anc)
+      if (!desc) {
+        desc = new Set<string>()
+        descendantsByBare.set(anc, desc)
+      }
+      desc.add(sb)
+      for (const nextParent of parentsByChild.get(anc) ?? []) {
+        if (!visited.has(nextParent)) queue.push(nextParent)
+      }
+    }
+  }
+
+  return descendantsByBare
+}
+
 export function reconcileSessions(
   prevInput: PersistedReviewStoreInput,
   sessions: readonly LiveSession[],
@@ -1575,6 +1648,7 @@ export function reconcileSessions(
   const newlyInReview: LiveSession[] = []
   const isFirstRun = !prev.bootstrapped
   let dirty = purgedRawTidyUp
+  const activeDescendantsByBare = computeActiveDescendantsByBareId(sessions)
 
   for (const s of sessions) {
     if (isTidyUpBotChat(s)) continue
@@ -1582,7 +1656,10 @@ export function reconcileSessions(
     const old = prev.records[s.id]
     const normHash = normalizeReplyHash(s.lastAssistantMessage)
     const rawHash = isSilentReply(s.lastAssistantMessage) ? '' : hashText(s.lastAssistantMessage)
-    const activeChildren = s.activeChildCount ?? 0
+    const activeChildren = Math.max(
+      s.activeChildCount ?? 0,
+      activeDescendantsByBare.get(bareId(s.id))?.size ?? 0
+    )
     const { activeTurn, snapshotAdded } = updateActiveTurnAndCaptureSnapshot(
       s,
       old,
@@ -1711,9 +1788,13 @@ export function reconcileSessions(
     }
 
     // Rule B2: Backfilled offline Bot chat (absent from `orca agent list`, fetched via `orca bot chats`).
-    // Preserve `review` if already in `review`; otherwise converge cleanly to `done` without resurrecting or spamming.
+    // Preserve `review` if already in `review` (or returning from `waitingForChildren` with an unreviewed turn);
+    // otherwise converge cleanly to `done` without resurrecting or spamming.
     if (s.isBackfilledBotChat) {
-      if (old?.bucket === 'review') {
+      const wasUnreviewedBeforeWaitingChildren = Boolean(
+        old?.bucket === 'working' && old.waitingForChildren && !old.ackCursor && old.reviewSinceAt != null
+      )
+      if (old?.bucket === 'review' || wasUnreviewedBeforeWaitingChildren) {
         record = {
           ...old,
           bucket: 'review',
@@ -3171,8 +3252,13 @@ export interface NeedsYouItemRuntimeResolution {
   workingSinceAt: number | null
 }
 
-function isSessionActivelyWorking(session: LiveSession, store: PersistedReviewStore): boolean {
+function isSessionActivelyWorking(
+  session: LiveSession,
+  store: PersistedReviewStore,
+  activeDescendantsByBare?: ReadonlyMap<string, ReadonlySet<string>>
+): boolean {
   if (session.rawState === 'working' || (session.activeChildCount ?? 0) > 0) return true
+  if ((activeDescendantsByBare?.get(bareId(session.id))?.size ?? 0) > 0) return true
   return store.records[session.id]?.bucket === 'working'
 }
 
@@ -3202,7 +3288,8 @@ export function resolveNeedsYouItemRuntime(
   store: PersistedReviewStore,
   sessions: readonly LiveSession[],
   sessionByBareId: ReadonlyMap<string, LiveSession>,
-  derivedChildrenByParentBare: ReadonlyMap<string, readonly LiveSession[]>
+  derivedChildrenByParentBare: ReadonlyMap<string, readonly LiveSession[]>,
+  activeDescendantsByBare?: ReadonlyMap<string, ReadonlySet<string>>
 ): NeedsYouItemRuntimeResolution {
   const matchedSession = findLinkedSessionForNeedsYouItem(item, sessions, sessionByBareId)
   const linkedChatBare = bareId(matchedSession?.id) || bareId(item.chatId)
@@ -3229,6 +3316,12 @@ export function resolveNeedsYouItemRuntime(
     }
   }
   if (linkedChatBare) {
+    for (const descBare of activeDescendantsByBare?.get(linkedChatBare) ?? []) {
+      const hit = sessionByBareId.get(descBare)
+      if (hit && bareId(hit.id) !== linkedChatBare) {
+        childCandidates.set(hit.id, hit)
+      }
+    }
     for (const derived of derivedChildrenByParentBare.get(linkedChatBare) ?? []) {
       if (bareId(derived.id) !== linkedChatBare) {
         childCandidates.set(derived.id, derived)
@@ -3238,7 +3331,7 @@ export function resolveNeedsYouItemRuntime(
 
   const runningWorkers: LiveSession[] = []
   for (const ch of childCandidates.values()) {
-    if (isSessionActivelyWorking(ch, store)) {
+    if (isSessionActivelyWorking(ch, store, activeDescendantsByBare)) {
       runningWorkers.push(ch)
     }
   }
@@ -3250,7 +3343,9 @@ export function resolveNeedsYouItemRuntime(
       : []
 
   const matchedRec = matchedSession ? store.records[matchedSession.id] : undefined
-  const matchedSessionRunning = matchedSession ? isSessionActivelyWorking(matchedSession, store) : false
+  const matchedSessionRunning = matchedSession
+    ? isSessionActivelyWorking(matchedSession, store, activeDescendantsByBare)
+    : false
   const hasRunningWorkers = runningWorkers.length > 0
 
   if (matchedSessionRunning || hasRunningWorkers) {
@@ -3322,6 +3417,7 @@ export function buildCards(
   const wsMap = new Map<string, WorkspaceOption>()
   const sessionByBareId = new Map<string, LiveSession>()
   const derivedChildrenByParentBare = new Map<string, LiveSession[]>()
+  const activeDescendantsByBare = computeActiveDescendantsByBareId(sessions)
   for (const s of sessions) {
     sessionByBareId.set(bareId(s.id), s)
   }
@@ -3330,8 +3426,13 @@ export function buildCards(
     const pb = bareId(s.parentSessionId)
     if (!pb || pb === bareId(s.id)) continue
     const rec = store.records[s.id]
+    const sb = bareId(s.id)
     const isActiveChild =
-      s.rawState === 'working' || s.rawState === 'blocked' || s.rawState === 'waiting' || (s.activeChildCount ?? 0) > 0
+      s.rawState === 'working' ||
+      s.rawState === 'blocked' ||
+      s.rawState === 'waiting' ||
+      (s.activeChildCount ?? 0) > 0 ||
+      (activeDescendantsByBare.get(sb)?.size ?? 0) > 0
     const isUnackedFailedChild = Boolean(s.interruption) && (!rec || rec.bucket === 'review')
     if (!isActiveChild && !isUnackedFailedChild) continue
     const list = derivedChildrenByParentBare.get(pb) ?? []
@@ -3347,7 +3448,14 @@ export function buildCards(
     if (isWorkspaceHidden(item.botName, hiddenWorkspaces)) continue
     seenItemIds.add(item.id)
 
-    const resolved = resolveNeedsYouItemRuntime(item, store, sessions, sessionByBareId, derivedChildrenByParentBare)
+    const resolved = resolveNeedsYouItemRuntime(
+      item,
+      store,
+      sessions,
+      sessionByBareId,
+      derivedChildrenByParentBare,
+      activeDescendantsByBare
+    )
     const { matchedSession, linkedChatBare } = resolved
     const itemBucket = resolved.bucket
     if (linkedChatBare) {
@@ -3449,7 +3557,8 @@ export function buildCards(
     if (sessionBare && seenSessionBareIds.has(sessionBare)) continue
     if (sessionBare) seenSessionBareIds.add(sessionBare)
     const rec = store.records[s.id]
-    const activeChildCount = s.activeChildCount ?? 0
+    const effectiveDescBareIds = sessionBare ? activeDescendantsByBare.get(sessionBare) : undefined
+    const activeChildCount = Math.max(s.activeChildCount ?? 0, effectiveDescBareIds?.size ?? 0)
     const bucket: ReviewBucket = rec
       ? rec.bucket
       : s.rawState === 'working' || activeChildCount > 0
@@ -3494,6 +3603,10 @@ export function buildCards(
     const childCandidates = new Map<string, LiveSession>()
     for (const cid of s.activeChildSessionIds ?? []) {
       const hit = sessionByBareId.get(bareId(cid))
+      if (hit && bareId(hit.id) !== bareId(s.id)) childCandidates.set(hit.id, hit)
+    }
+    for (const descBare of effectiveDescBareIds ?? []) {
+      const hit = sessionByBareId.get(descBare)
       if (hit && bareId(hit.id) !== bareId(s.id)) childCandidates.set(hit.id, hit)
     }
     for (const derived of derivedChildrenByParentBare.get(bareId(s.id)) ?? []) {

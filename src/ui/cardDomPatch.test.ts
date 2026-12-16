@@ -670,4 +670,46 @@ describe('ui/cardDomPatch — 流光 CSS 0% 零瞬闪与 panel.ts 接入不变�
     assert.ok(css.includes('animation: subtask-sheen-sweep var(--sub-sheen-period, 5.4s) linear var(--beam-delay, 0ms) infinite;'))
     assert.ok(css.includes(".subtask-tree-row[data-subtask-sheen='1'] .subtask-tree-main::before {\n    animation: none;\n    opacity: 0;\n  }"))
   })
+
+  test('父卡在常态 ↔ 含当前子任务浅高亮 ↔ 折叠抽屉切换时，外层 .card 原地复用且保留 --beam-delay 相位', () => {
+    const doc = { activeElement: null as MiniElement | null }
+    const parent = new MiniElement('div', doc)
+    const cache = new WeakMap<HTMLElement, string>()
+
+    const normalHtml = `<article class="card is-clickable is-running-beam" data-card-id="chat:p1" data-duration-tier="normal"><div class="card-meta"><div class="card-meta-main"><span>AlphaBot</span></div><div class="card-tags"><span class="badge badge-running"><i class="dot"></i><span data-live-since="1000"></span></span></div></div><div class="card-title">主任务</div><div class="btn-row nav-chip-bar"><button class="btn-nav-chip-hit is-expanded" type="button" data-action="toggle-working-children" data-id="chat:p1" aria-expanded="true"><span class="btn btn-xs btn-nav-chip is-expanded"><span>子任务 (1)</span></span></button></div><div class="subtask-drawer" data-subtask-drawer="chat:p1"><div class="subtask-tree-row" data-subtask-row="1" style="--beam-delay: 0ms;"><div class="subtask-tree-top"><div class="subtask-tree-main" data-subtask-open="chat:c1">c1</div></div></div></div></article>`
+
+    const childFocusedExpandedHtml = `<article class="card is-clickable has-current-child is-running-beam" data-card-id="chat:p1" data-duration-tier="normal"><div class="card-meta"><div class="card-meta-main"><span>AlphaBot</span></div><div class="card-tags"><span class="badge card-child-current-badge" title="正在查看子任务：c1"><i class="dot"></i><span>含当前子任务</span></span><span class="badge badge-running"><i class="dot"></i><span data-live-since="1000"></span></span></div></div><div class="card-title">主任务</div><div class="btn-row nav-chip-bar"><button class="btn-nav-chip-hit is-expanded has-current-child" type="button" data-action="toggle-working-children" data-id="chat:p1" aria-expanded="true"><span class="btn btn-xs btn-nav-chip is-expanded has-current-child"><i class="subtasks-current-dot"></i><span>子任务 (1)</span></span></button></div><div class="subtask-drawer" data-subtask-drawer="chat:p1"><div class="subtask-tree-row is-current" data-subtask-row="1" style="--beam-delay: 0ms;"><div class="subtask-tree-top"><div class="subtask-tree-main" data-subtask-open="chat:c1">c1</div></div></div></div></article>`
+
+    const childFocusedCollapsedHtml = `<article class="card is-clickable has-current-child is-running-beam" data-card-id="chat:p1" data-duration-tier="normal"><div class="card-meta"><div class="card-meta-main"><span>AlphaBot</span></div><div class="card-tags"><span class="badge card-child-current-badge" title="正在查看子任务：c1"><i class="dot"></i><span>含当前子任务</span></span><span class="badge badge-running"><i class="dot"></i><span data-live-since="1000"></span></span></div></div><div class="card-title">主任务</div><div class="btn-row nav-chip-bar"><button class="btn-nav-chip-hit has-current-child" type="button" data-action="toggle-working-children" data-id="chat:p1" aria-expanded="false"><span class="btn btn-xs btn-nav-chip has-current-child"><i class="subtasks-current-dot"></i><span>子任务 (1)</span></span></button></div></article>`
+
+    const parse = (h: string) => parseMiniHtml(h, doc) as unknown as HTMLElement
+    const first = reconcileCardNodeInPlace(parent as unknown as HTMLElement, undefined, normalHtml, {
+      cache,
+      parseHtml: parse,
+      replaceInPlace: (p, f, e) => p.replaceChild(f, e)
+    })
+    parent.appendChild(first.el as unknown as MiniNode)
+    const rootCard = first.el
+    rootCard.setAttribute('style', '--beam-delay: -2345.6ms;')
+
+    const step2 = reconcileCardNodeInPlace(parent as unknown as HTMLElement, rootCard, childFocusedExpandedHtml, {
+      cache,
+      parseHtml: parse,
+      replaceInPlace: (p, f, e) => p.replaceChild(f, e)
+    })
+    assert.equal(step2.el, rootCard, '切换至含当前子任务浅高亮时必须原地复用外层 <article>')
+    assert.equal(step2.mountedFresh, false)
+    assert.ok(rootCard.classList.contains('has-current-child'))
+    assert.equal(rootCard.classList.contains('is-current'), false)
+    assert.equal(rootCard.getAttribute('style'), '--beam-delay: -2345.6ms;')
+
+    const step3 = reconcileCardNodeInPlace(parent as unknown as HTMLElement, rootCard, childFocusedCollapsedHtml, {
+      cache,
+      parseHtml: parse,
+      replaceInPlace: (p, f, e) => p.replaceChild(f, e)
+    })
+    assert.equal(step3.el, rootCard, '手动折叠子任务抽屉时必须原地复用外层 <article>')
+    assert.ok(rootCard.classList.contains('has-current-child'), '折叠后父级浅高亮依然保持')
+    assert.equal(rootCard.getAttribute('style'), '--beam-delay: -2345.6ms;')
+  })
 })

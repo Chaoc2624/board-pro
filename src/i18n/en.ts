@@ -118,6 +118,8 @@ export const en = {
   'card.badge.needsYou': 'Needs you',
   'card.badge.needsDecision': 'Action',
   'card.badge.current': 'Current',
+  'card.badge.activeChild': 'Active child',
+  'card.badge.activeChildTitle': 'Viewing subtask: {name}',
   'card.badge.new': 'New',
   'card.badge.pastTurn': 'Past',
   'card.badge.snoozed': 'Snoozed',
