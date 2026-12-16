@@ -5,6 +5,9 @@
 
 export const SCROLL_TOP_PIN_THRESHOLD_PX = 8
 export const POINTER_FOCUS_GUARD_WINDOW_MS = 180
+export const FLOATING_BANNER_CLICK_COOLDOWN_MS = 360
+export const FLOATING_BANNER_IMMEDIATE_LOCK_MS = 180
+export const FLOATING_BANNER_RECT_MARGIN_PX = 16
 
 export interface CardRectLike {
   cardId: string
@@ -186,6 +189,90 @@ export function createPointerFocusScrollGuard(
     isArmed(now = Date.now()): boolean {
       if (!armed) return false
       if (now - armed.at > windowMs) {
+        armed = null
+        return false
+      }
+      return true
+    }
+  }
+}
+
+export interface FloatingBannerRectLike {
+  left: number
+  right: number
+  top: number
+  bottom: number
+}
+
+export interface FloatingBannerClickGuard {
+  /** Arm when the floating banner is clicked so rapid follow-up or stray events cannot fall through onto underlying card buttons. */
+  arm(now?: number, rect?: FloatingBannerRectLike | null): void
+  /** Returns true when a pointer/mouse/click event on the list underneath should be suppressed. */
+  shouldSuppress(point?: { clientX?: number; clientY?: number } | null, now?: number): boolean
+  disarm(): void
+  isArmed(now?: number): boolean
+}
+
+/**
+ * Prevents click-through from a floating overlay banner (e.g. `↑ N new pending`) onto card action buttons
+ * positioned underneath right as the banner hides and the list begins smooth-scrolling back to the top.
+ */
+export function createFloatingBannerClickGuard(
+  cooldownMs: number = FLOATING_BANNER_CLICK_COOLDOWN_MS,
+  immediateLockMs: number = FLOATING_BANNER_IMMEDIATE_LOCK_MS,
+  rectMarginPx: number = FLOATING_BANNER_RECT_MARGIN_PX
+): FloatingBannerClickGuard {
+  let armed: { at: number; rect: FloatingBannerRectLike | null } | null = null
+
+  const normalizeRect = (rect?: FloatingBannerRectLike | null): FloatingBannerRectLike | null => {
+    if (!rect) return null
+    const { left, right, top, bottom } = rect
+    if (
+      !Number.isFinite(left) ||
+      !Number.isFinite(right) ||
+      !Number.isFinite(top) ||
+      !Number.isFinite(bottom) ||
+      right <= left ||
+      bottom <= top
+    ) {
+      return null
+    }
+    return { left, right, top, bottom }
+  }
+
+  return {
+    arm(now = Date.now(), rect?: FloatingBannerRectLike | null): void {
+      armed = { at: now, rect: normalizeRect(rect) }
+    },
+    shouldSuppress(point?: { clientX?: number; clientY?: number } | null, now = Date.now()): boolean {
+      if (!armed) return false
+      const elapsed = now - armed.at
+      if (elapsed < 0 || elapsed > cooldownMs) {
+        armed = null
+        return false
+      }
+      if (elapsed <= immediateLockMs) return true
+      if (!armed.rect || !point) return true
+      const cx = point.clientX
+      const cy = point.clientY
+      if (typeof cx !== 'number' || typeof cy !== 'number' || !Number.isFinite(cx) || !Number.isFinite(cy)) {
+        return true
+      }
+      if (cx === 0 && cy === 0) return true
+      return (
+        cx >= armed.rect.left - rectMarginPx &&
+        cx <= armed.rect.right + rectMarginPx &&
+        cy >= armed.rect.top - rectMarginPx &&
+        cy <= armed.rect.bottom + rectMarginPx
+      )
+    },
+    disarm(): void {
+      armed = null
+    },
+    isArmed(now = Date.now()): boolean {
+      if (!armed) return false
+      const elapsed = now - armed.at
+      if (elapsed < 0 || elapsed > cooldownMs) {
         armed = null
         return false
       }

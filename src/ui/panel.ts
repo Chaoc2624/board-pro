@@ -71,6 +71,7 @@ import {
   captureScrollAnchorFromRects,
   computeScrollAnchorResult,
   computeVirtualTopInsertDelta,
+  createFloatingBannerClickGuard,
   createPointerFocusScrollGuard,
   SCROLL_TOP_PIN_THRESHOLD_PX,
   type CapturedScrollAnchor,
@@ -475,6 +476,7 @@ const virtualListEngine = new VirtualListEngine({
 })
 const tabScrollMemory = createTabScrollMemory()
 const pointerFocusScrollGuard = createPointerFocusScrollGuard()
+const newAboveClickGuard = createFloatingBannerClickGuard()
 let activeVirtualSession: VirtualListSession | null = null
 let virtualScrollRaf = 0
 let lastKnownListWidth = 300
@@ -496,6 +498,8 @@ const viewTodos = document.getElementById('view-todos') as HTMLElement
 const searchInput = document.getElementById('review-search') as HTMLInputElement
 const workspaceSelect = document.getElementById('review-workspace') as HTMLSelectElement
 const reviewListEl = document.getElementById('review-list') as HTMLElement
+const newAboveDockEl = document.getElementById('new-above-dock') as HTMLElement | null
+const newAbovePillEl = document.getElementById('new-above-pill') as HTMLButtonElement | null
 const worklogListEl = document.getElementById('worklog-list') as HTMLElement
 const todoListEl = document.getElementById('todo-list') as HTMLElement
 const todoQuickForm = document.getElementById('todo-quick-form') as HTMLFormElement
@@ -996,23 +1000,46 @@ function captureDomListScrollAnchor(): CapturedScrollAnchor {
 }
 
 function syncNewAboveBannerDom(): void {
-  const existing = reviewListEl.querySelector<HTMLButtonElement>('button.new-above-pill')
-  if (activeTab !== 'review' || newPendingAboveCount <= 0 || reviewListEl.scrollTop <= SCROLL_TOP_PIN_THRESHOLD_PX) {
+  // Clean up any stray in-flow pill inside `#review-list` so the floating pill never shares scroll flow or stacking with cards.
+  reviewListEl.querySelector<HTMLButtonElement>('button.new-above-pill')?.remove()
+  if (
+    activeMode !== 'review' ||
+    activeTab !== 'review' ||
+    newPendingAboveCount <= 0 ||
+    reviewListEl.scrollTop <= SCROLL_TOP_PIN_THRESHOLD_PX
+  ) {
     newPendingAboveCount = 0
-    existing?.remove()
+    if (newAboveDockEl) newAboveDockEl.hidden = true
+    if (newAbovePillEl && newAbovePillEl.textContent) newAbovePillEl.textContent = ''
     return
   }
   const label = t('panel.review.newAboveBanner', { count: newPendingAboveCount })
-  if (existing) {
-    if (existing.textContent !== label) existing.textContent = label
-    return
+  if (newAbovePillEl) {
+    if (newAbovePillEl.textContent !== label) newAbovePillEl.textContent = label
+    newAbovePillEl.dataset.action = 'scroll-review-top'
   }
-  const pill = document.createElement('button')
-  pill.className = 'new-above-pill'
-  pill.type = 'button'
-  pill.dataset.action = 'scroll-review-top'
-  pill.textContent = label
-  reviewListEl.insertBefore(pill, reviewListEl.firstChild)
+  if (newAboveDockEl) {
+    newAboveDockEl.hidden = false
+  }
+}
+
+function activateNewAboveBanner(ev?: Event): void {
+  ev?.preventDefault()
+  ev?.stopPropagation()
+  const rect =
+    newAbovePillEl && typeof newAbovePillEl.getBoundingClientRect === 'function'
+      ? newAbovePillEl.getBoundingClientRect()
+      : null
+  newAboveClickGuard.arm(Date.now(), rect)
+  cardPointerTracker.onPointerCancel()
+  pointerFocusScrollGuard.disarm()
+  newPendingAboveCount = 0
+  syncNewAboveBannerDom()
+  if (typeof reviewListEl.scrollTo === 'function') {
+    reviewListEl.scrollTo({ top: 0, behavior: 'smooth' })
+  } else {
+    reviewListEl.scrollTop = 0
+  }
 }
 
 function applyDomListScrollAnchor(
@@ -2938,6 +2965,8 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
     lastListSubbarHtml = ''
     lastListTailHtml = ''
     lastStaticListHtml = ''
+    newPendingAboveCount = 0
+    syncNewAboveBannerDom()
     reviewListEl.innerHTML = renderReviewListSkeleton(3, { compact: getDensity() === 'compact' })
     return
   }
@@ -2980,6 +3009,8 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
         <div class="empty-title">${info.title}</div>
         <div class="empty-desc">${info.desc}</div>
       </div>`
+    newPendingAboveCount = 0
+    syncNewAboveBannerDom()
     transitionReviewListToEmpty(emptyHtml, allowExitAnimation)
     return
   }
@@ -3003,8 +3034,14 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
     if (pendingRestoreScrollTop !== null) {
       reviewListEl.scrollTop = pendingRestoreScrollTop
       pendingRestoreScrollTop = null
+      syncNewAboveBannerDom()
     }
     return
+  }
+
+  if (newPendingAboveCount > 0 || (newAboveDockEl && !newAboveDockEl.hidden)) {
+    newPendingAboveCount = 0
+    syncNewAboveBannerDom()
   }
 
   if (activeTab === 'working') {
@@ -4034,6 +4071,9 @@ document.querySelectorAll<HTMLButtonElement>('.mode-btn').forEach((btn) => {
     activeMode = next
     if (next === 'review') {
       pendingRestoreScrollTop = tabScrollMemory.get(getCurrentReviewScrollKey())
+    } else {
+      newPendingAboveCount = 0
+      syncNewAboveBannerDom()
     }
     cardExitController.cancelAll()
     lastExitContext = captureExitContext()
@@ -4131,6 +4171,7 @@ document.querySelectorAll<HTMLButtonElement>('.tab-btn').forEach((btn) => {
     activeTab = next
     showingArchivedDone = false
     newPendingAboveCount = 0
+    syncNewAboveBannerDom()
     pendingRestoreScrollTop = tabScrollMemory.get(getCurrentReviewScrollKey())
     void orca.storage.set(ACTIVE_TAB_PREF_KEY, next).catch(() => undefined)
     renderReviewView()
@@ -4167,6 +4208,7 @@ reviewListEl.addEventListener(
   'wheel',
   () => {
     pointerFocusScrollGuard.disarm()
+    newAboveClickGuard.disarm()
   },
   { passive: true }
 )
@@ -4233,10 +4275,44 @@ todoQuickForm.addEventListener('submit', async (ev) => {
   })
 })
 
+// Floating "↑ N new pending" overlay banner: isolated outside `#review-list` so pointer/click sequences never reach cards underneath.
+if (newAboveDockEl) {
+  newAboveDockEl.addEventListener('pointerdown', (ev) => {
+    ev.stopPropagation()
+  })
+  newAboveDockEl.addEventListener('mousedown', (ev) => {
+    ev.stopPropagation()
+  })
+  newAboveDockEl.addEventListener('click', (ev) => {
+    ev.stopPropagation()
+  })
+}
+if (newAbovePillEl) {
+  newAbovePillEl.addEventListener('pointerdown', (ev) => {
+    ev.stopPropagation()
+    cardPointerTracker.onPointerCancel()
+  })
+  newAbovePillEl.addEventListener('mousedown', (ev) => {
+    ev.preventDefault()
+    ev.stopPropagation()
+    cardPointerTracker.onPointerCancel()
+  })
+  newAbovePillEl.addEventListener('pointerup', (ev) => {
+    ev.stopPropagation()
+  })
+  newAbovePillEl.addEventListener('mouseup', (ev) => {
+    ev.stopPropagation()
+  })
+  newAbovePillEl.addEventListener('click', (ev) => {
+    activateNewAboveBanner(ev)
+  })
+}
+
 // Toast actions
 toastDockEl.addEventListener('click', (ev) => {
   const target = (ev.target as HTMLElement).closest<HTMLElement>('[data-toast-action],[data-toast-close]')
   if (!target) return
+  ev.stopPropagation()
   if (target.dataset.toastClose) {
     dismissToast(target.dataset.toastClose)
     return
@@ -4385,6 +4461,12 @@ reviewListEl.addEventListener('keydown', (ev) => {
 })
 
 reviewListEl.addEventListener('pointerdown', (ev) => {
+  if (newAboveClickGuard.shouldSuppress(ev, Date.now())) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    cardPointerTracker.onPointerCancel()
+    return
+  }
   pointerFocusScrollGuard.arm(reviewListEl.scrollTop, ev.target as HTMLElement | null, Date.now())
   cardPointerTracker.onPointerDown(ev)
   const sliderEl = (ev.target as HTMLElement).closest<HTMLElement>('[data-rs-slider]')
@@ -4398,6 +4480,14 @@ reviewListEl.addEventListener('pointerdown', (ev) => {
   }
   sliderEl.classList.add('is-dragging')
   applySwitcherSliderPointer(sliderEl, ev.clientX)
+})
+
+reviewListEl.addEventListener('mousedown', (ev) => {
+  if (newAboveClickGuard.shouldSuppress(ev, Date.now())) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    cardPointerTracker.onPointerCancel()
+  }
 })
 
 reviewListEl.addEventListener('pointermove', (ev) => {
@@ -4423,6 +4513,12 @@ reviewListEl.addEventListener('pointercancel', (ev) => {
 })
 
 reviewListEl.addEventListener('click', (ev) => {
+  if (newAboveClickGuard.shouldSuppress(ev, Date.now())) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    cardPointerTracker.onPointerCancel()
+    return
+  }
   const copyLink = (ev.target as HTMLElement).closest<HTMLElement>('[data-copy-path]')
   if (copyLink?.dataset.copyPath) {
     cardPointerTracker.onPointerCancel()
@@ -4480,14 +4576,7 @@ reviewListEl.addEventListener('click', (ev) => {
   const id = btn.dataset.id || ''
 
   if (action === 'scroll-review-top') {
-    ev.stopPropagation()
-    newPendingAboveCount = 0
-    syncNewAboveBannerDom()
-    if (typeof reviewListEl.scrollTo === 'function') {
-      reviewListEl.scrollTo({ top: 0, behavior: 'smooth' })
-    } else {
-      reviewListEl.scrollTop = 0
-    }
+    activateNewAboveBanner(ev)
     return
   }
   if (action === 'clear-non-blocking') {

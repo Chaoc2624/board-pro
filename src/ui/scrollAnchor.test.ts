@@ -6,7 +6,10 @@ import {
   captureScrollAnchorFromRects,
   computeScrollAnchorResult,
   computeVirtualTopInsertDelta,
+  createFloatingBannerClickGuard,
   createPointerFocusScrollGuard,
+  FLOATING_BANNER_CLICK_COOLDOWN_MS,
+  FLOATING_BANNER_IMMEDIATE_LOCK_MS,
   POINTER_FOCUS_GUARD_WINDOW_MS,
   SCROLL_TOP_PIN_THRESHOLD_PX
 } from './scrollAnchor'
@@ -103,15 +106,74 @@ describe('ui/scrollAnchor — 视觉锚点锁定与防点击跳动', () => {
     assert.equal(SCROLL_TOP_PIN_THRESHOLD_PX, 8)
   })
 
-  test('panel.ts 与 app.css 防跳动不变量：关闭浏览器 overflow-anchor、原位 replaceChild、监听 pointerdown/focusin/wheel', () => {
+  test('FloatingBannerClickGuard：点击悬浮胶囊后短窗内阻止穿透至底层按钮，超时或主动滚轮立即放行', () => {
+    const guard = createFloatingBannerClickGuard(FLOATING_BANNER_CLICK_COOLDOWN_MS, FLOATING_BANNER_IMMEDIATE_LOCK_MS, 16)
+    const bannerRect = { left: 100, right: 220, top: 80, bottom: 106 }
+
+    assert.equal(guard.isArmed(1000), false)
+    assert.equal(guard.shouldSuppress({ clientX: 150, clientY: 92 }, 1000), false)
+
+    // 1. 刚点完悬浮胶囊：即时锁窗（<=180ms）内任何底层点击均被拦截，避免平滑滚顶首帧误触卡片按钮
+    guard.arm(1000, bannerRect)
+    assert.equal(guard.isArmed(1050), true)
+    assert.equal(guard.shouldSuppress({ clientX: 150, clientY: 92 }, 1050), true)
+    assert.equal(guard.shouldSuppress({ clientX: 30, clientY: 420 }, 1180), true)
+
+    // 2. 超过即时锁窗但在冷却窗内（181ms~360ms）：仍拦截原胶囊热区（±16px）内的连点/穿透，远处有意操作放行
+    assert.equal(guard.shouldSuppress({ clientX: 110, clientY: 118 }, 1250), true)
+    assert.equal(guard.shouldSuppress({ clientX: 40, clientY: 360 }, 1250), false)
+    // 无坐标合成事件（0, 0）在冷却窗内同样拦截
+    assert.equal(guard.shouldSuppress({ clientX: 0, clientY: 0 }, 1250), true)
+
+    // 3. 超出冷却窗口自动解除
+    assert.equal(guard.shouldSuppress({ clientX: 150, clientY: 92 }, 1000 + FLOATING_BANNER_CLICK_COOLDOWN_MS + 1), false)
+    assert.equal(guard.isArmed(1000 + FLOATING_BANNER_CLICK_COOLDOWN_MS + 1), false)
+
+    // 4. 用户主动滚轮后立即解除，不干扰正常点击
+    guard.arm(2000, bannerRect)
+    guard.disarm()
+    assert.equal(guard.shouldSuppress({ clientX: 150, clientY: 92 }, 2010), false)
+  })
+
+  test('panel.html / panel.ts / app.css 层叠隔离与防穿透不变量：胶囊移出滚动列表流、独立覆盖层、实底不透字', () => {
     const uiDir = path.dirname(fileURLToPath(import.meta.url))
+    const htmlSrc = readFileSync(path.join(uiDir, 'panel.html'), 'utf8')
     const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
     const cssSrc = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
 
+    // 1. HTML 结构：#new-above-dock 独立位于 .review-list-stage 内、与 #review-list 同级而非子元素
+    assert.ok(htmlSrc.includes('<div class="review-list-stage">'))
+    const stageBlock = htmlSrc.slice(htmlSrc.indexOf('<div class="review-list-stage">'))
+    assert.ok(stageBlock.includes('<div id="review-list" class="scroll-pane"></div>'))
+    assert.ok(stageBlock.includes('<div id="new-above-dock" class="new-above-dock" hidden>'))
+    assert.ok(stageBlock.includes('<button id="new-above-pill" class="new-above-pill" type="button" data-action="scroll-review-top"></button>'))
+
+    // 2. CSS 层叠隔离与视觉实底：
+    //    - .review-list-stage > .scroll-pane 独立 stacking context (isolation: isolate; z-index: 0)
+    //    - .new-above-dock 绝对定位高 z-index 且容器 pointer-events: none，胶囊本身 pointer-events: auto
+    //    - 彻底移除旧的 position: sticky 与半透明 hover(--accent-soft) 透底规则
     assert.ok(cssSrc.includes('overflow-anchor: none;'))
+    assert.ok(cssSrc.includes('.review-list-stage > .scroll-pane {'))
+    assert.ok(cssSrc.includes('.new-above-dock {'))
     assert.ok(cssSrc.includes('.new-above-pill {'))
+    const dockRule = cssSrc.slice(cssSrc.indexOf('.new-above-dock {'), cssSrc.indexOf('.new-above-pill {'))
+    assert.ok(dockRule.includes('position: absolute;'))
+    assert.ok(dockRule.includes('z-index: 40;'))
+    assert.ok(dockRule.includes('pointer-events: none;'))
+    assert.ok(dockRule.includes('isolation: isolate;'))
+
+    const pillSection = cssSrc.slice(cssSrc.indexOf('.new-above-pill {'), cssSrc.indexOf('.scroll-pane::-webkit-scrollbar'))
+    assert.ok(pillSection.includes('pointer-events: auto;'))
+    assert.ok(!pillSection.includes('position: sticky'), 'new-above-pill must not live inside scroll flow as sticky')
+    assert.ok(!pillSection.includes('var(--accent-soft)'), 'new-above-pill hover/base must never use translucent --accent-soft')
+    assert.ok(!pillSection.includes('scale(0.97)'), 'new-above-pill active must not shrink hit target box')
+    assert.ok(pillSection.includes('html.dark .new-above-pill {'))
+    assert.ok(pillSection.includes('html.dark .new-above-pill:hover {'))
+
+    // 3. panel.ts 防跳动与防穿透钩子
     assert.ok(panelSrc.includes("from './scrollAnchor'"))
     assert.ok(panelSrc.includes('createPointerFocusScrollGuard()'))
+    assert.ok(panelSrc.includes('createFloatingBannerClickGuard()'))
     assert.ok(panelSrc.includes("reviewListEl.addEventListener('focusin'"))
     assert.ok(panelSrc.includes("reviewListEl.addEventListener(\n  'wheel'"))
     assert.ok(panelSrc.includes('replaceChildInPlace(reviewListEl, freshEl, existingEl)'))

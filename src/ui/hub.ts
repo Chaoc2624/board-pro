@@ -1497,7 +1497,10 @@ kanbanGridEl.addEventListener('click', async (ev) => {
 
 toastDockEl.addEventListener('click', (ev) => {
   const btn = (ev.target as HTMLElement).closest<HTMLElement>('[data-toast-close]')
-  if (btn?.dataset.toastClose) dismissToast(btn.dataset.toastClose)
+  if (btn?.dataset.toastClose) {
+    ev.stopPropagation()
+    dismissToast(btn.dataset.toastClose)
+  }
 })
 
 // --- Bootstrap ---
