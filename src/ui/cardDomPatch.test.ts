@@ -9,7 +9,8 @@ import { patchCardElementInPlace, reconcileCardNodeInPlace } from './cardDomPatc
 import {
   GROUPED_SUBTASK_SHEEN_STAGGER_MS,
   renderSubtaskTreeDrawer,
-  resolveGroupedSubtaskSheenDelayMs
+  resolveGroupedSubtaskSheenDelayMs,
+  toggleWorkingSubtaskDetailExpanded
 } from './runningGrouping'
 
 const UI_DIR = path.dirname(fileURLToPath(import.meta.url))
@@ -598,7 +599,7 @@ describe('ui/cardDomPatch — 流光 CSS 0% 零瞬闪与 panel.ts 接入不变�
       compact: false,
       now: 1_700_000_120_000,
       locale: 'zh',
-      expandedDetailIds: new Set<string>(),
+      collapsedDetailIds: new Set<string>(),
       isBusy: () => false,
       resolveQuoteState: () => 'idle',
       isCurrentConversation: (c) => c.id === 'sub-c'
@@ -636,7 +637,7 @@ describe('ui/cardDomPatch — 流光 CSS 0% 零瞬闪与 panel.ts 接入不变�
       compact: false,
       now: 1_700_000_125_000,
       locale: 'zh',
-      expandedDetailIds: new Set<string>(),
+      collapsedDetailIds: new Set<string>(),
       isBusy: () => false,
       resolveQuoteState: () => 'idle',
       isCurrentConversation: (c) => c.id === 'sub-c'
@@ -711,5 +712,100 @@ describe('ui/cardDomPatch — 流光 CSS 0% 零瞬闪与 panel.ts 接入不变�
     assert.equal(step3.el, rootCard, '手动折叠子任务抽屉时必须原地复用外层 <article>')
     assert.ok(rootCard.classList.contains('has-current-child'), '折叠后父级浅高亮依然保持')
     assert.equal(rootCard.getAttribute('style'), '--beam-delay: -2345.6ms;')
+  })
+
+  test('默认展开的子任务进度/详情区手动折叠后，轮询局部 patch 不反弹、新子任务默认展开且保留外层 <article> 与 --beam-delay', () => {
+    const mkSub = (id: string, overrides: Partial<ReviewCard> = {}): ReviewCard => ({
+      id,
+      kind: 'chat',
+      agent: 'antigravity',
+      rawState: 'working',
+      bucket: 'working',
+      needsDecision: false,
+      activeChildCount: 0,
+      waitingForChildren: false,
+      worktreeId: `wt-${id}`,
+      workspace: id,
+      repo: 'demo-repo',
+      paneKey: `pane-${id}`,
+      title: `任务 ${id}`,
+      promptPreview: `执行 ${id} 的任务摘要`,
+      replyPreview: '',
+      updatedAt: 1_700_000_000_000,
+      workingSinceAt: 1_700_000_000_000,
+      reviewSinceAt: null,
+      completedAt: null,
+      ...overrides
+    })
+
+    const subSteps = mkSub('sub-steps', {
+      taskSteps: [
+        { title: '步骤 1', status: 'done' },
+        { title: '步骤 2', status: 'in_progress' }
+      ]
+    })
+    const subDetail = mkSub('sub-detail')
+    const subNew = mkSub('sub-new', {
+      taskSteps: [{ title: '新子任务步骤', status: 'in_progress' }]
+    })
+
+    const collapsed = new Set<string>()
+    const renderCardHtml = (children: ReviewCard[], now: number): string => {
+      const drawer = renderSubtaskTreeDrawer('parent-p', children, {
+        currentId: null,
+        compact: false,
+        now,
+        locale: 'zh',
+        collapsedDetailIds: collapsed,
+        isBusy: () => false,
+        resolveQuoteState: () => 'idle',
+        isCurrentConversation: () => false
+      })
+      return `<article class="card is-clickable is-running-beam" data-card-id="parent-p"><div class="card-title">父任务</div>${drawer}</article>`
+    }
+
+    const doc = { activeElement: null as MiniElement | null }
+    const listEl = new MiniElement('div', doc)
+    const cache = new WeakMap<HTMLElement, string>()
+    const parse = (h: string) => parseMiniHtml(h, doc) as unknown as HTMLElement
+
+    // 1. 首次挂载：带 checklist 与仅详情两个子任务全部默认展开
+    const mount = reconcileCardNodeInPlace(
+      listEl as unknown as HTMLElement,
+      undefined,
+      renderCardHtml([subSteps, subDetail], 1_700_000_060_000),
+      { cache, parseHtml: parse, replaceInPlace: (p, f, e) => p.replaceChild(f, e) }
+    )
+    listEl.appendChild(mount.el as unknown as MiniNode)
+    const cardEl = mount.el as unknown as MiniElement
+    cardEl.setAttribute('style', '--beam-delay: -1800ms;')
+    assert.ok(cardEl.querySelector('[data-subtask-detail="sub-steps"]'), '步骤子任务默认展开')
+    assert.ok(cardEl.querySelector('[data-subtask-detail="sub-detail"]'), '仅详情子任务默认展开')
+
+    // 2. 手动折叠 sub-steps 后局部 patch：原地移除 sub-steps 详情面板，保留 sub-detail 展开与外层 <article> / --beam-delay
+    assert.equal(toggleWorkingSubtaskDetailExpanded('sub-steps', collapsed), false)
+    const afterCollapse = reconcileCardNodeInPlace(
+      listEl as unknown as HTMLElement,
+      cardEl as unknown as HTMLElement,
+      renderCardHtml([subSteps, subDetail], 1_700_000_065_000),
+      { cache, parseHtml: parse, replaceInPlace: (p, f, e) => p.replaceChild(f, e) }
+    )
+    assert.equal(afterCollapse.el, cardEl as unknown as HTMLElement)
+    assert.equal(cardEl.getAttribute('style'), '--beam-delay: -1800ms;')
+    assert.equal(cardEl.querySelector('[data-subtask-detail="sub-steps"]'), null, '手动折叠后应收起')
+    assert.ok(cardEl.querySelector('[data-subtask-detail="sub-detail"]'), '未折叠的同级子任务保持展开')
+
+    // 3. 轮询刷新并新增进行中子任务 sub-new：sub-steps 绝不反弹展开，sub-new 自动默认展开
+    const afterPoll = reconcileCardNodeInPlace(
+      listEl as unknown as HTMLElement,
+      cardEl as unknown as HTMLElement,
+      renderCardHtml([subSteps, subDetail, subNew], 1_700_000_120_000),
+      { cache, parseHtml: parse, replaceInPlace: (p, f, e) => p.replaceChild(f, e) }
+    )
+    assert.equal(afterPoll.el, cardEl as unknown as HTMLElement)
+    assert.equal(cardEl.getAttribute('style'), '--beam-delay: -1800ms;')
+    assert.equal(cardEl.querySelector('[data-subtask-detail="sub-steps"]'), null, '轮询刷新绝不反弹展开')
+    assert.ok(cardEl.querySelector('[data-subtask-detail="sub-detail"]'))
+    assert.ok(cardEl.querySelector('[data-subtask-detail="sub-new"]'), '新出现的进行中子任务自动默认展开')
   })
 })

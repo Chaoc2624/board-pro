@@ -162,11 +162,14 @@ import {
 import {
   buildActiveChildHighlightByParentId,
   buildRunningHierarchy,
+  collectActiveWorkingProgressIds,
   formatWaitingChildrenDurationTitle,
   isWorkingGroupExpanded,
   normalizeCollapsedWorkingParentIds,
+  normalizeCollapsedWorkingProgressIds,
   normalizeRunningViewMode,
   pruneCollapsedWorkingParentIds,
+  pruneCollapsedWorkingProgressIds,
   renderActiveChildBadge,
   renderFlatSubtaskEyebrow,
   renderRunningSubbar,
@@ -175,9 +178,11 @@ import {
   resolveWorkingCardTopState,
   RUNNING_VIEW_MODE_PREF_KEY,
   serializeCollapsedWorkingParentIds,
-  toggleSubtaskDetailExpanded,
+  serializeCollapsedWorkingProgressIds,
   toggleWorkingGroupExpanded,
+  toggleWorkingSubtaskDetailExpanded,
   WORKING_COLLAPSED_PARENTS_PREF_KEY,
+  WORKING_COLLAPSED_PROGRESS_PREF_KEY,
   type ActiveChildHighlightInfo,
   type RunningFlatItem,
   type RunningHierarchySummary,
@@ -185,8 +190,12 @@ import {
   type RunningViewMode
 } from './runningGrouping'
 import {
+  hydrateCollapsedWorkingTaskSteps,
   isTaskStepsDefaultOpen,
+  pruneLeftWorkingTaskStepsOverrides,
   resolveTaskStepsExpanded,
+  syncWorkingSubtaskDetailToTaskStepsOverride,
+  syncWorkingTaskStepsToggle,
   toggleTaskStepsOverride
 } from './taskStepsState'
 import {
@@ -383,12 +392,19 @@ let runningViewMode: RunningViewMode = 'grouped'
 let userPickedRunningViewManually = false
 const collapsedWorkingParentIds = new Set<string>()
 const filterCollapsedWorkingParentIds = new Set<string>()
-const expandedSubtaskDetailIds = new Set<string>()
+const collapsedWorkingProgressIds = new Set<string>()
+const knownWorkingProgressIds = new Set<string>()
 let justExpandedWorkingParentId: string | null = null
 
 function persistCollapsedWorkingParentIds(): void {
   void orca.storage
     .set(WORKING_COLLAPSED_PARENTS_PREF_KEY, serializeCollapsedWorkingParentIds(collapsedWorkingParentIds))
+    .catch(() => undefined)
+}
+
+function persistCollapsedWorkingProgressIds(): void {
+  void orca.storage
+    .set(WORKING_COLLAPSED_PROGRESS_PREF_KEY, serializeCollapsedWorkingProgressIds(collapsedWorkingProgressIds))
     .catch(() => undefined)
 }
 
@@ -400,6 +416,25 @@ function pruneStaleCollapsedWorkingParents(snapshot: BoardSnapshot): void {
   }
   if (pruneCollapsedWorkingParentIds(collapsedWorkingParentIds, liveWorkingIds)) {
     persistCollapsedWorkingParentIds()
+  }
+}
+
+function pruneStaleWorkingProgressStates(snapshot: BoardSnapshot): void {
+  if (snapshot.error) return
+  const liveWorkingProgressIds = collectActiveWorkingProgressIds(snapshot.cards)
+  const prunedCollapsedIds: string[] = []
+  if (pruneCollapsedWorkingProgressIds(collapsedWorkingProgressIds, liveWorkingProgressIds, prunedCollapsedIds)) {
+    persistCollapsedWorkingProgressIds()
+  }
+  pruneLeftWorkingTaskStepsOverrides(
+    taskStepsOpenOverride,
+    knownWorkingProgressIds,
+    liveWorkingProgressIds,
+    prunedCollapsedIds
+  )
+  knownWorkingProgressIds.clear()
+  for (const id of liveWorkingProgressIds) {
+    knownWorkingProgressIds.add(id)
   }
 }
 let userPickedTabManually = false
@@ -2633,7 +2668,7 @@ function renderWorkingCard(
           currentId,
           compact,
           animating: Boolean(opts.animatingDrawer),
-          expandedDetailIds: expandedSubtaskDetailIds,
+          collapsedDetailIds: collapsedWorkingProgressIds,
           childNodes: opts.childNodes,
           parentBotName: card.botName,
           isBusy: (cid) => busyIds.has(cid),
@@ -4483,7 +4518,10 @@ reviewListEl.addEventListener('click', (ev) => {
   if (action === 'toggle-steps') {
     ev.stopPropagation()
     const defaultOpen = btn.dataset.defaultOpen === 'true'
-    toggleTaskStepsOverride(id, defaultOpen, taskStepsOpenOverride)
+    const nextExpanded = toggleTaskStepsOverride(id, defaultOpen, taskStepsOpenOverride)
+    if (syncWorkingTaskStepsToggle(id, defaultOpen, nextExpanded, collapsedWorkingProgressIds)) {
+      persistCollapsedWorkingProgressIds()
+    }
     renderReviewView()
     return
   }
@@ -4505,7 +4543,9 @@ reviewListEl.addEventListener('click', (ev) => {
   }
   if (action === 'toggle-subtask-detail') {
     ev.stopPropagation()
-    toggleSubtaskDetailExpanded(id, expandedSubtaskDetailIds)
+    const nowExpanded = toggleWorkingSubtaskDetailExpanded(id, collapsedWorkingProgressIds)
+    syncWorkingSubtaskDetailToTaskStepsOverride(id, nowExpanded, taskStepsOpenOverride)
+    persistCollapsedWorkingProgressIds()
     renderReviewView()
     return
   }
@@ -4867,13 +4907,21 @@ function applyTheme(scheme: 'light' | 'dark'): void {
 async function boot(): Promise<void> {
   // 1. Restore saved language, last manually selected tab, and persisted view cache (~0.5ms).
   try {
-    const [savedLangRaw, savedTabRaw, savedRunningViewRaw, savedCollapsedParentsRaw, cached] = (await Promise.all([
+    const [
+      savedLangRaw,
+      savedTabRaw,
+      savedRunningViewRaw,
+      savedCollapsedParentsRaw,
+      savedCollapsedProgressRaw,
+      cached
+    ] = (await Promise.all([
       orca.storage.get(LANGUAGE_STORAGE_KEY).catch(() => null),
       orca.storage.get(ACTIVE_TAB_PREF_KEY).catch(() => null),
       orca.storage.get(RUNNING_VIEW_MODE_PREF_KEY).catch(() => null),
       orca.storage.get(WORKING_COLLAPSED_PARENTS_PREF_KEY).catch(() => null),
+      orca.storage.get(WORKING_COLLAPSED_PROGRESS_PREF_KEY).catch(() => null),
       orca.storage.get(VIEW_CACHE_KEY).catch(() => null)
-    ])) as [unknown, unknown, unknown, unknown, BoardSnapshot | null]
+    ])) as [unknown, unknown, unknown, unknown, unknown, BoardSnapshot | null]
     const initialLocale = normalizeLocale(savedLangRaw ?? cached?.settings?.language)
     applyLocale(initialLocale, false)
     const savedTab = normalizeSavedReviewTab(savedTabRaw)
@@ -4886,7 +4934,14 @@ async function boot(): Promise<void> {
     for (const collapsedId of normalizeCollapsedWorkingParentIds(savedCollapsedParentsRaw)) {
       collapsedWorkingParentIds.add(collapsedId)
     }
+    for (const collapsedId of normalizeCollapsedWorkingProgressIds(savedCollapsedProgressRaw)) {
+      collapsedWorkingProgressIds.add(collapsedId)
+    }
+    hydrateCollapsedWorkingTaskSteps(collapsedWorkingProgressIds, taskStepsOpenOverride)
     if (cached && Array.isArray(cached.cards)) {
+      for (const activeId of collectActiveWorkingProgressIds(cached.cards)) {
+        knownWorkingProgressIds.add(activeId)
+      }
       setBaseBoard({ ...cached, focusedSessionId: null })
       if (cached.settings.workspaceScope === 'focused' && cached.focusedWorkspace) {
         workspaceFilter = cached.focusedWorkspace
@@ -4910,6 +4965,7 @@ async function boot(): Promise<void> {
     latestRequests.invalidate('board.refresh')
     setBaseBoard(next)
     pruneStaleCollapsedWorkingParents(next)
+    pruneStaleWorkingProgressStates(next)
     if (next.settings?.language) {
       const nextLoc = normalizeLocale(next.settings.language)
       if (nextLoc !== getLocale()) {

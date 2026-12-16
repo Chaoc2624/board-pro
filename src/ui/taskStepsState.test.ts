@@ -3,8 +3,12 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, describe, test } from 'orca/testing'
 import {
+  hydrateCollapsedWorkingTaskSteps,
   isTaskStepsDefaultOpen,
+  pruneLeftWorkingTaskStepsOverrides,
   resolveTaskStepsExpanded,
+  syncWorkingSubtaskDetailToTaskStepsOverride,
+  syncWorkingTaskStepsToggle,
   toggleTaskStepsOverride
 } from './taskStepsState'
 
@@ -91,5 +95,57 @@ describe('ui/taskStepsState', () => {
     assert.equal(panelSrc.includes('renderTaskStepsBlock(card, { isSubtask })'), false)
     assert.ok(panelSrc.includes("const defaultOpen = btn.dataset.defaultOpen === 'true'"))
     assert.ok(panelSrc.includes('toggleTaskStepsOverride(id, defaultOpen, taskStepsOpenOverride)'))
+  })
+
+  test('persisted working collapse hydration, grouped/flat sync, and leaving-working cleanup preserve non-working tabs', () => {
+    const collapsedWorking = new Set<string>(['chat:work-persisted', 'chat:stale-finished'])
+    const overrides = new Map<string, boolean>([
+      ['chat:review-manual-open', true],
+      ['chat:done-manual-open', true]
+    ])
+
+    // 1. Hydrate persisted collapsed IDs at boot without clobbering existing runtime overrides.
+    hydrateCollapsedWorkingTaskSteps(collapsedWorking, overrides)
+    assert.equal(resolveTaskStepsExpanded('chat:work-persisted', true, overrides), false)
+    assert.equal(resolveTaskStepsExpanded('chat:work-fresh', true, overrides), true)
+    assert.equal(resolveTaskStepsExpanded('chat:review-manual-open', false, overrides), true)
+
+    // 2. Manual collapse & reopen on a working card updates persisted collapsedWorking set; non-working never touches it.
+    const afterCollapse = toggleTaskStepsOverride('chat:work-fresh', true, overrides)
+    assert.equal(afterCollapse, false)
+    assert.equal(syncWorkingTaskStepsToggle('chat:work-fresh', true, afterCollapse, collapsedWorking), true)
+    assert.equal(collapsedWorking.has('chat:work-fresh'), true)
+
+    const afterReopen = toggleTaskStepsOverride('chat:work-fresh', true, overrides)
+    assert.equal(afterReopen, true)
+    assert.equal(syncWorkingTaskStepsToggle('chat:work-fresh', true, afterReopen, collapsedWorking), true)
+    assert.equal(collapsedWorking.has('chat:work-fresh'), false)
+    assert.equal(overrides.get('chat:work-fresh'), true)
+
+    const nonWorkingToggle = toggleTaskStepsOverride('chat:snoozed-1', false, overrides)
+    assert.equal(nonWorkingToggle, true)
+    assert.equal(syncWorkingTaskStepsToggle('chat:snoozed-1', false, nonWorkingToggle, collapsedWorking), false)
+    assert.equal(collapsedWorking.has('chat:snoozed-1'), false)
+
+    // 3. Grouped subtask detail toggle mirrors cleanly into taskStepsOpenOverride for flat-view consistency.
+    syncWorkingSubtaskDetailToTaskStepsOverride('chat:sub-1', false, overrides)
+    assert.equal(resolveTaskStepsExpanded('chat:sub-1', true, overrides), false)
+    syncWorkingSubtaskDetailToTaskStepsOverride('chat:sub-1', true, overrides)
+    assert.equal(overrides.has('chat:sub-1'), false)
+    assert.equal(resolveTaskStepsExpanded('chat:sub-1', true, overrides), true)
+
+    // 4. Leaving working cleans both transitioned cards (even if reopened to true while working) and pruned persisted IDs,
+    //    while keeping review/done/snoozed manual overrides untouched.
+    const previousWorking = new Set(['chat:work-persisted', 'chat:work-fresh'])
+    const activeWorking = new Set(['chat:work-persisted'])
+    const prunedChanged = pruneLeftWorkingTaskStepsOverrides(overrides, previousWorking, activeWorking, ['chat:stale-finished'])
+    assert.equal(prunedChanged, true)
+    assert.equal(overrides.has('chat:work-fresh'), false, 'left working -> returns to default collapsed in review/done')
+    assert.equal(overrides.has('chat:stale-finished'), false, 'stale hydrated working collapse cleared on live snapshot')
+    assert.equal(resolveTaskStepsExpanded('chat:work-fresh', false, overrides), false)
+    assert.equal(resolveTaskStepsExpanded('chat:work-persisted', true, overrides), false, 'still working -> stays collapsed')
+    assert.equal(resolveTaskStepsExpanded('chat:review-manual-open', false, overrides), true, 'review tab untouched')
+    assert.equal(resolveTaskStepsExpanded('chat:done-manual-open', false, overrides), true, 'done tab untouched')
+    assert.equal(resolveTaskStepsExpanded('chat:snoozed-1', false, overrides), true, 'snoozed tab untouched')
   })
 })

@@ -22,6 +22,8 @@ export type RunningViewMode = 'grouped' | 'flat'
 export const RUNNING_VIEW_MODE_PREF_KEY = 'running-view-mode-v1'
 export const WORKING_COLLAPSED_PARENTS_PREF_KEY = 'working-collapsed-parents-v1'
 export const MAX_PERSISTED_COLLAPSED_PARENTS = 64
+export const WORKING_COLLAPSED_PROGRESS_PREF_KEY = 'working-collapsed-progress-v1'
+export const MAX_PERSISTED_COLLAPSED_PROGRESS = 128
 
 export interface RunningSubtaskNode {
   card: ReviewCard
@@ -223,6 +225,119 @@ export function toggleWorkingGroupExpanded(
     return true
   }
   collapsedIds.add(parentId)
+  return false
+}
+
+/**
+ * Parses persisted manually-collapsed progress/detail card IDs for the "Working" tab
+ * (shared across main-task step checklists and grouped/flat subtask progress/detail panels).
+ * Fresh upgrades default to an empty set (= all working progress/detail panels expanded by default).
+ */
+export function normalizeCollapsedWorkingProgressIds(raw: unknown): Set<string> {
+  const out = new Set<string>()
+  if (!Array.isArray(raw)) return out
+  for (const item of raw) {
+    if (typeof item !== 'string') continue
+    const trimmed = item.trim()
+    if (!trimmed) continue
+    out.add(trimmed)
+    if (out.size >= MAX_PERSISTED_COLLAPSED_PROGRESS) break
+  }
+  return out
+}
+
+export function serializeCollapsedWorkingProgressIds(collapsedIds: ReadonlySet<string>): string[] {
+  const list = [...collapsedIds].filter((id) => typeof id === 'string' && id.trim().length > 0)
+  if (list.length <= MAX_PERSISTED_COLLAPSED_PROGRESS) return list
+  return list.slice(list.length - MAX_PERSISTED_COLLAPSED_PROGRESS)
+}
+
+/**
+ * Collects all session IDs currently surfaced in the "Working" tab:
+ * - every card in `bucket === 'working'` (main tasks, orphan subtasks, active subtasks)
+ * - every unacknowledged failed/interrupted child subtask attached under an active `working` parent
+ */
+export function collectActiveWorkingProgressIds(cards: readonly ReviewCard[]): Set<string> {
+  const activeIds = new Set<string>()
+  const activeNormIds = new Set<string>()
+  const activeReferencedChildIds = new Set<string>()
+  const activeReferencedChildNormIds = new Set<string>()
+
+  for (const card of cards) {
+    if (!card?.id || card.bucket !== 'working') continue
+    activeIds.add(card.id)
+    const norm = normalizeId(card.id)
+    if (norm) activeNormIds.add(norm)
+    for (const rawCid of card.childSessionIds ?? []) {
+      if (!rawCid) continue
+      activeReferencedChildIds.add(rawCid)
+      const cNorm = normalizeId(rawCid)
+      if (cNorm) activeReferencedChildNormIds.add(cNorm)
+    }
+  }
+
+  for (const card of cards) {
+    if (!card?.id || activeIds.has(card.id) || !isFailedSubtaskCard(card)) continue
+    const parentId = card.parentSessionId
+    const parentNorm = normalizeId(parentId)
+    const cardNorm = normalizeId(card.id)
+    const attachedByParent = Boolean(
+      (parentId && activeIds.has(parentId)) || (parentNorm && activeNormIds.has(parentNorm))
+    )
+    const attachedByChildList =
+      activeReferencedChildIds.has(card.id) || Boolean(cardNorm && activeReferencedChildNormIds.has(cardNorm))
+    if (attachedByParent || attachedByChildList) {
+      activeIds.add(card.id)
+    }
+  }
+
+  return activeIds
+}
+
+/**
+ * Drops collapsed progress/detail entries whose sessions are no longer active in the "Working" tab
+ * so persisted UI preferences stay tiny and never accumulate finished sessions.
+ */
+export function pruneCollapsedWorkingProgressIds(
+  collapsedIds: Set<string>,
+  activeWorkingIds: ReadonlySet<string>,
+  removedOut?: string[]
+): boolean {
+  if (collapsedIds.size === 0) return false
+  let changed = false
+  for (const id of [...collapsedIds]) {
+    if (!activeWorkingIds.has(id)) {
+      collapsedIds.delete(id)
+      removedOut?.push(id)
+      changed = true
+    }
+  }
+  return changed
+}
+
+/**
+ * Working subtask progress/detail panels default to EXPANDED unless manually collapsed by the user.
+ */
+export function isWorkingSubtaskDetailExpanded(
+  cardId: string,
+  collapsedIds?: ReadonlySet<string>
+): boolean {
+  return !collapsedIds?.has(cardId)
+}
+
+/**
+ * Toggles a working subtask's progress/detail panel against `collapsedIds` (default-expanded semantics).
+ * Returns the new expanded state (`false` when manually collapsed, `true` when restored to expanded).
+ */
+export function toggleWorkingSubtaskDetailExpanded(
+  cardId: string,
+  collapsedIds: Set<string>
+): boolean {
+  if (collapsedIds.has(cardId)) {
+    collapsedIds.delete(cardId)
+    return true
+  }
+  collapsedIds.add(cardId)
   return false
 }
 
@@ -916,15 +1031,6 @@ export function renderSubtaskQuoteButton(cardId: string, opts: SubtaskQuoteButto
   return `<button class="${classes.join(' ')}" type="button" data-action="quote" data-quote-btn="1" data-id="${idAttr}" title="${esc(quoteTitle)}" aria-label="${esc(quoteLabel)}" ${disabledAttr}><span class="subtask-quote-box" aria-hidden="true"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 7.8h3.4v3.8H3.2V7.8Zm0 0c0-2.1 1.1-3.4 2.9-3.9M9.4 7.8h3.4v3.8H9.4V7.8Zm0 0c0-2.1 1.1-3.4 2.9-3.9" /></svg></span></button>`
 }
 
-export function toggleSubtaskDetailExpanded(cardId: string, expandedIds: Set<string>): boolean {
-  if (expandedIds.has(cardId)) {
-    expandedIds.delete(cardId)
-    return false
-  }
-  expandedIds.add(cardId)
-  return true
-}
-
 function renderSubtaskStepStatusIcon(status: string): string {
   if (status === 'done') {
     return `<svg class="task-step-ico is-done" viewBox="0 0 14 14" aria-hidden="true"><path d="M3.2 7.3 5.8 9.9 10.8 4.4" /></svg>`
@@ -951,7 +1057,8 @@ export interface SubtaskTreeDrawerOptions {
   animating?: boolean
   now?: number
   locale?: Locale
-  expandedDetailIds?: ReadonlySet<string>
+  /** Manually collapsed subtask progress/detail IDs (default-open: subtasks with steps/detail expand unless present here). */
+  collapsedDetailIds?: ReadonlySet<string>
   /** Optional pre-computed tree depth metadata from `buildRunningHierarchy`. Auto-derived when omitted. */
   childNodes?: readonly RunningSubtaskNode[]
   /** Optional parent Bot name used to strip redundant `<parentBotName>: ` prefix on cross-Bot subtask subtitles. */
@@ -1233,7 +1340,7 @@ export function renderSubtaskTreeDrawer(
       const failedTooltip = interruptionDetail || interruptionFullLabel
       const hasSteps = Boolean(stepsSummary && child.taskSteps && child.taskSteps.length > 0)
       const hasDetailContent = hasSteps || Boolean(detailPrompt) || Boolean(isFailed && (interruptionDetail || interruptionFullLabel))
-      const isDetailExpanded = hasDetailContent && Boolean(opts.expandedDetailIds?.has(child.id))
+      const isDetailExpanded = hasDetailContent && isWorkingSubtaskDetailExpanded(child.id, opts.collapsedDetailIds)
 
       const detailToggleAria = t(
         isDetailExpanded ? 'card.subtaskDetailCollapseAria' : 'card.subtaskDetailExpandAria',

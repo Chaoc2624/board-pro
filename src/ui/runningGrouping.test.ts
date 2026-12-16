@@ -13,14 +13,19 @@ import {
 import {
   buildActiveChildHighlightByParentId,
   buildRunningHierarchy,
+  collectActiveWorkingProgressIds,
   formatRunningSubbarStats,
   formatWaitingChildrenDurationTitle,
   isDirtyPromptTitle,
   isWorkingGroupExpanded,
+  isWorkingSubtaskDetailExpanded,
   MAX_PERSISTED_COLLAPSED_PARENTS,
+  MAX_PERSISTED_COLLAPSED_PROGRESS,
   normalizeCollapsedWorkingParentIds,
+  normalizeCollapsedWorkingProgressIds,
   normalizeRunningViewMode,
   pruneCollapsedWorkingParentIds,
+  pruneCollapsedWorkingProgressIds,
   renderActiveChildBadge,
   renderFlatSubtaskEyebrow,
   renderRunningSubbar,
@@ -33,9 +38,11 @@ import {
   resolveWorkingCardTopState,
   RUNNING_VIEW_MODE_PREF_KEY,
   serializeCollapsedWorkingParentIds,
-  toggleSubtaskDetailExpanded,
+  serializeCollapsedWorkingProgressIds,
   toggleWorkingGroupExpanded,
-  WORKING_COLLAPSED_PARENTS_PREF_KEY
+  toggleWorkingSubtaskDetailExpanded,
+  WORKING_COLLAPSED_PARENTS_PREF_KEY,
+  WORKING_COLLAPSED_PROGRESS_PREF_KEY
 } from './runningGrouping'
 
 const RAW_KEY_PATTERN =
@@ -669,13 +676,36 @@ describe('ui/runningGrouping — cardOpenInteraction 防冒泡白名单与 panel
       ]
     })
 
-    const expanded = new Set<string>()
-    // 折叠态：步骤胶囊为可点击按钮（data-action="toggle-subtask-detail"），不渲染详情面板
+    const collapsed = new Set<string>()
+    // 默认展开态：有步骤 checklist 的子任务默认展开显示进度条、6 条步骤清单与任务摘要
+    assert.equal(isWorkingSubtaskDetailExpanded(sub.id, collapsed), true)
+    const defaultExpandedHtml = renderSubtaskTreeDrawer('chat:p1', [sub], {
+      currentId: null,
+      compact: false,
+      locale: 'zh',
+      collapsedDetailIds: collapsed,
+      isBusy: () => false,
+      resolveQuoteState: () => 'idle',
+      isCurrentConversation: () => false
+    })
+    assert.equal(RAW_KEY_PATTERN.test(defaultExpandedHtml), false)
+    assert.ok(defaultExpandedHtml.includes('data-action="toggle-subtask-detail"'))
+    assert.ok(defaultExpandedHtml.includes('aria-expanded="true"'))
+    assert.ok(defaultExpandedHtml.includes('>2/6</span>'))
+    assert.ok(defaultExpandedHtml.includes('class="subtask-detail-panel"'))
+    assert.ok(defaultExpandedHtml.includes('剖析前后端性能并固化基线数据'))
+    assert.ok(defaultExpandedHtml.includes('优化 cardExpand 缓存与防回流'))
+    assert.ok(defaultExpandedHtml.includes('通过五项门禁并提交隔离分支'))
+    assert.ok(defaultExpandedHtml.includes('Board Pro 全插件性能深度剖析与「已完成」大列表虚拟滚动改造'))
+
+    // 手动点击收起：加入 collapsed 集合，不渲染详情面板且 aria-expanded="false"
+    assert.equal(toggleWorkingSubtaskDetailExpanded(sub.id, collapsed), false)
+    assert.equal(collapsed.has(sub.id), true)
     const collapsedHtml = renderSubtaskTreeDrawer('chat:p1', [sub], {
       currentId: null,
       compact: false,
       locale: 'zh',
-      expandedDetailIds: expanded,
+      collapsedDetailIds: collapsed,
       isBusy: () => false,
       resolveQuoteState: () => 'idle',
       isCurrentConversation: () => false
@@ -685,28 +715,57 @@ describe('ui/runningGrouping — cardOpenInteraction 防冒泡白名单与 panel
     assert.ok(collapsedHtml.includes('>2/6</span>'))
     assert.equal(collapsedHtml.includes('class="subtask-detail-panel"'), false)
 
-    // 切换展开态：展示 6 条步骤清单（含状态图标）与完整任务正文
-    assert.equal(toggleSubtaskDetailExpanded(sub.id, expanded), true)
-    const expandedHtml = renderSubtaskTreeDrawer('chat:p1', [sub], {
+    // 再次点击恢复展开：从 collapsed 集合移除，重新渲染详情面板
+    assert.equal(toggleWorkingSubtaskDetailExpanded(sub.id, collapsed), true)
+    assert.equal(collapsed.has(sub.id), false)
+    const reopenedHtml = renderSubtaskTreeDrawer('chat:p1', [sub], {
       currentId: null,
       compact: false,
       locale: 'zh',
-      expandedDetailIds: expanded,
+      collapsedDetailIds: collapsed,
       isBusy: () => false,
       resolveQuoteState: () => 'idle',
       isCurrentConversation: () => false
     })
-    assert.equal(RAW_KEY_PATTERN.test(expandedHtml), false)
-    assert.ok(expandedHtml.includes('aria-expanded="true"'))
-    assert.ok(expandedHtml.includes('class="subtask-detail-panel"'))
-    assert.ok(expandedHtml.includes('剖析前后端性能并固化基线数据'))
-    assert.ok(expandedHtml.includes('优化 cardExpand 缓存与防回流'))
-    assert.ok(expandedHtml.includes('通过五项门禁并提交隔离分支'))
-    assert.ok(expandedHtml.includes('Board Pro 全插件性能深度剖析与「已完成」大列表虚拟滚动改造'))
+    assert.ok(reopenedHtml.includes('aria-expanded="true"'))
+    assert.ok(reopenedHtml.includes('class="subtask-detail-panel"'))
 
-    // 再次点击收起
-    assert.equal(toggleSubtaskDetailExpanded(sub.id, expanded), false)
-    assert.equal(expanded.has(sub.id), false)
+    // 无步骤清单但有任务摘要的子任务（「详情 ^」形态）同样默认展开，可手动收起并再次展开
+    const detailOnlySub = makeWorkingCard({
+      id: 'chat:sub-detail-only',
+      parentSessionId: 'chat:p1',
+      workspace: 'main',
+      title: 'BetaBot',
+      promptPreview: '核查测试环境部署配置并确认健康检查指标'
+    })
+    const detailOnlyHtml = renderSubtaskTreeDrawer('chat:p1', [detailOnlySub], {
+      currentId: null,
+      compact: false,
+      locale: 'zh',
+      collapsedDetailIds: collapsed,
+      isBusy: () => false,
+      resolveQuoteState: () => 'idle',
+      isCurrentConversation: () => false
+    })
+    assert.equal(RAW_KEY_PATTERN.test(detailOnlyHtml), false)
+    assert.ok(detailOnlyHtml.includes('class="subtask-steps-hit is-info-only is-expanded"'))
+    assert.ok(detailOnlyHtml.includes('>详情</span>'))
+    assert.ok(detailOnlyHtml.includes('aria-expanded="true"'))
+    assert.ok(detailOnlyHtml.includes('class="subtask-detail-panel"'))
+    assert.ok(detailOnlyHtml.includes('核查测试环境部署配置并确认健康检查指标'))
+
+    assert.equal(toggleWorkingSubtaskDetailExpanded(detailOnlySub.id, collapsed), false)
+    const detailOnlyCollapsedHtml = renderSubtaskTreeDrawer('chat:p1', [detailOnlySub], {
+      currentId: null,
+      compact: false,
+      locale: 'zh',
+      collapsedDetailIds: collapsed,
+      isBusy: () => false,
+      resolveQuoteState: () => 'idle',
+      isCurrentConversation: () => false
+    })
+    assert.ok(detailOnlyCollapsedHtml.includes('aria-expanded="false"'))
+    assert.equal(detailOnlyCollapsedHtml.includes('class="subtask-detail-panel"'), false)
 
     // panel.ts 必须处理 toggle-subtask-detail 并阻止冒泡
     const uiDir = path.dirname(fileURLToPath(import.meta.url))
@@ -741,7 +800,7 @@ describe('ui/runningGrouping — cardOpenInteraction 防冒泡白名单与 panel
         compact: false,
         now: 1_700_000_180_000,
         locale,
-        expandedDetailIds: new Set<string>(),
+        collapsedDetailIds: new Set<string>(),
         isBusy: () => false,
         resolveQuoteState: () => 'idle',
         isCurrentConversation: () => false
@@ -753,11 +812,12 @@ describe('ui/runningGrouping — cardOpenInteraction 防冒泡白名单与 panel
       const rowWithSteps = rows[1]
       const rowNoSteps = rows[2]
 
-      // 有步骤子行：渲染弹性步骤热区、胶囊内部包装、左侧跳转头与右侧全高引用盒
+      // 有步骤子行：默认展开，渲染弹性步骤热区、胶囊内部包装、左侧跳转头、详情面板与右侧全高引用盒
       assert.ok(rowWithSteps.includes('class="subtask-tree-main has-steps-hit"'))
       assert.ok(rowWithSteps.includes('class="subtask-open-head"'))
-      assert.ok(rowWithSteps.includes('class="subtask-steps-hit"'))
-      assert.ok(rowWithSteps.includes('class="subtask-steps subtask-steps-btn"'))
+      assert.ok(rowWithSteps.includes('class="subtask-steps-hit is-expanded"'))
+      assert.ok(rowWithSteps.includes('class="subtask-steps subtask-steps-btn is-expanded"'))
+      assert.ok(rowWithSteps.includes('class="subtask-detail-panel"'))
       assert.ok(rowWithSteps.includes('class="subtask-quote-btn"'))
       assert.ok(rowWithSteps.includes('class="subtask-quote-box"'))
 
@@ -842,7 +902,7 @@ describe('ui/runningGrouping — cardOpenInteraction 防冒泡白名单与 panel
         compact: false,
         now: 1_700_000_180_000,
         locale,
-        expandedDetailIds: new Set<string>(),
+        collapsedDetailIds: new Set<string>(),
         isBusy: () => false,
         resolveQuoteState: () => 'idle',
         isCurrentConversation: () => false
@@ -863,8 +923,8 @@ describe('ui/runningGrouping — cardOpenInteraction 防冒泡白名单与 panel
       assert.ok(rowCli.includes(`>&gt;_</span><span class="cli-badge-text">${expectedText}</span>`))
       assert.ok(rowCli.indexOf('subtask-dot') < rowCli.indexOf('class="cli-badge'))
       assert.ok(rowCli.indexOf('class="cli-badge') < rowCli.indexOf('class="subtask-name"'))
-      // 保留 v0.8.12 步骤弹性热区与右侧全高引用盒
-      assert.ok(rowCli.includes('class="subtask-steps-hit"'))
+      // 保留 v0.8.12 步骤弹性热区与右侧全高引用盒（且有步骤默认展开）
+      assert.ok(rowCli.includes('class="subtask-steps-hit is-expanded"'))
       assert.ok(rowCli.includes('class="subtask-quote-btn"'))
 
       assert.ok(rowCliByPane.includes('class="cli-badge is-subtask"'))
@@ -1310,7 +1370,7 @@ describe('ui/runningGrouping — 跨 Bot Handoff 两层嵌套归组、抽屉二�
         now,
         locale: loc,
         childNodes: summary.groups[0].childNodes,
-        expandedDetailIds: new Set(['chat:worker-failed']),
+        collapsedDetailIds: new Set<string>(),
         isBusy: () => false,
         isResuming: () => false,
         resolveQuoteState: () => 'idle',
@@ -1544,11 +1604,17 @@ describe('ui/runningGrouping — 打开子任务时父级浅高亮、提示徽�
     const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
     const cssSrc = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
 
-    // Panel stores collapsed parent IDs under dedicated tiny pref key and prunes stale IDs on board.changed.
+    // Panel stores collapsed parent & progress IDs under dedicated tiny pref keys and prunes stale IDs on board.changed.
     assert.ok(panelSrc.includes('collapsedWorkingParentIds'))
     assert.ok(panelSrc.includes('WORKING_COLLAPSED_PARENTS_PREF_KEY'))
     assert.ok(panelSrc.includes('pruneStaleCollapsedWorkingParents(next)'))
     assert.equal(panelSrc.includes('expandedWorkingParentIds'), false)
+
+    assert.ok(panelSrc.includes('collapsedWorkingProgressIds'))
+    assert.ok(panelSrc.includes('WORKING_COLLAPSED_PROGRESS_PREF_KEY'))
+    assert.ok(panelSrc.includes('pruneStaleWorkingProgressStates(next)'))
+    assert.ok(panelSrc.includes('collapsedDetailIds: collapsedWorkingProgressIds'))
+    assert.equal(panelSrc.includes('expandedSubtaskDetailIds'), false)
 
     // Working card applies subtle `has-current-child` mutually exclusively with `is-current` and marks drawer chip.
     assert.ok(panelSrc.includes("else if (hasCurrentChild) classes.push('has-current-child')"))
@@ -1564,5 +1630,67 @@ describe('ui/runningGrouping — 打开子任务时父级浅高亮、提示徽�
     assert.ok(cssSrc.includes('.badge.card-child-current-badge'))
     assert.ok(cssSrc.includes('.btn-nav-chip.has-current-child'))
     assert.ok(cssSrc.includes('.card.is-clickable.is-current { cursor: default; }'))
+  })
+
+  test('进行中进度/详情默认展开持久化键规范化、上限截断、活跃集合收集与离场自动清理', () => {
+    assert.equal(WORKING_COLLAPSED_PROGRESS_PREF_KEY, 'working-collapsed-progress-v1')
+    assert.equal(normalizeCollapsedWorkingProgressIds(null).size, 0)
+    assert.equal(normalizeCollapsedWorkingProgressIds({ bad: true }).size, 0)
+    const parsed = normalizeCollapsedWorkingProgressIds(['chat:m1', '', 99, ' chat:s1 ', 'chat:m1'])
+    assert.deepEqual([...parsed], ['chat:m1', 'chat:s1'])
+
+    const oversized = new Set(Array.from({ length: MAX_PERSISTED_COLLAPSED_PROGRESS + 15 }, (_, i) => `chat:prog-${i}`))
+    const serialized = serializeCollapsedWorkingProgressIds(oversized)
+    assert.equal(serialized.length, MAX_PERSISTED_COLLAPSED_PROGRESS)
+    assert.equal(serialized[serialized.length - 1], `chat:prog-${MAX_PERSISTED_COLLAPSED_PROGRESS + 14}`)
+
+    // collectActiveWorkingProgressIds retains working main/subtasks + failed subtasks attached under active parents,
+    // and excludes ordinary review/done/snoozed sessions so leaving working auto-prunes stale collapse records.
+    const parentWorking = makeWorkingCard({
+      id: 'chat:p-live',
+      childSessionIds: ['chat:sub-live', 'chat:sub-failed']
+    })
+    const subWorking = makeWorkingCard({
+      id: 'chat:sub-live',
+      parentSessionId: 'chat:p-live'
+    })
+    const subFailedAttached = makeWorkingCard({
+      id: 'chat:sub-failed',
+      bucket: 'review',
+      rawState: 'done',
+      parentSessionId: 'chat:p-live',
+      interruption: { kind: 'failed', label: 'Failed', detail: 'Worker crashed' }
+    })
+    const standaloneReviewFailed = makeWorkingCard({
+      id: 'chat:review-failed-standalone',
+      bucket: 'review',
+      rawState: 'done',
+      parentSessionId: 'chat:finished-parent',
+      interruption: { kind: 'failed', label: 'Failed', detail: 'Old failure' }
+    })
+    const doneCard = makeWorkingCard({ id: 'chat:done-1', bucket: 'done', rawState: 'done' })
+    const snoozedCard = makeWorkingCard({ id: 'chat:snoozed-1', bucket: 'snoozed', rawState: 'done' })
+
+    const activeIds = collectActiveWorkingProgressIds([
+      parentWorking,
+      subWorking,
+      subFailedAttached,
+      standaloneReviewFailed,
+      doneCard,
+      snoozedCard
+    ])
+    assert.equal(activeIds.has('chat:p-live'), true)
+    assert.equal(activeIds.has('chat:sub-live'), true)
+    assert.equal(activeIds.has('chat:sub-failed'), true)
+    assert.equal(activeIds.has('chat:review-failed-standalone'), false)
+    assert.equal(activeIds.has('chat:done-1'), false)
+    assert.equal(activeIds.has('chat:snoozed-1'), false)
+
+    const collapsed = new Set(['chat:p-live', 'chat:sub-failed', 'chat:done-1', 'chat:removed-old'])
+    const removed: string[] = []
+    assert.equal(pruneCollapsedWorkingProgressIds(collapsed, activeIds, removed), true)
+    assert.deepEqual([...collapsed], ['chat:p-live', 'chat:sub-failed'])
+    assert.deepEqual(removed, ['chat:done-1', 'chat:removed-old'])
+    assert.equal(pruneCollapsedWorkingProgressIds(collapsed, activeIds), false)
   })
 })
