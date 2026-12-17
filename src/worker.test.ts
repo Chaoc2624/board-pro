@@ -3857,7 +3857,7 @@ test('Needs-you item cards support card.snooze, card.unsnooze, card.complete, an
     number: 273,
     uid: 'uid-273',
     title: '体验后是否发布 v0.8.23',
-    botName: '美国大豆包',
+    botName: 'ShipBot',
     chatId: 'chat:bot-273',
     questions: [{ prompt: '是否发布？', options: [{ label: '发布' }, { label: '暂缓' }] }],
     updatedAt: 1_800_000_000_000,

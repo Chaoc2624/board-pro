@@ -67,7 +67,7 @@ In addition to Orca Host APIs, Board Pro performs the following local data looku
      - unresolved `kind='question'` elicitation prompts (`Needs You` pending questions);
      - latest task step tool calls, turn anchors/outcomes, and owner prompt positions (for live progress steps and multi-turn snapshot cards);
      - non-owner system/automation prompt classification (used to keep automated/system turns out of owner turn-snapshot cards and clean up legacy misclassified snapshot cards on startup).
-   - It also runs strictly read-only (`?mode=ro`, parameterized `?` bindings) queries against Orca's local `orchestration.db` (`worker_dock_delegations`, `messages`, `bot_requests`, `bot_request_outcomes`, `open_bot_requests`) to detect active cross-Bot handoff parent/child links for two-level subtask grouping.
+   - It also runs strictly read-only (`?mode=ro`, parameterized `?` bindings) queries against Orca's local `orchestration.db` (`worker_dock_delegations`, `messages`, `bot_requests`, `bot_request_outcomes`, `open_bot_requests`, `runs`) to detect active cross-Bot handoff/question parent/child links for multi-level subtask grouping.
 2. **UI automation via `orca computer` (user-triggered only; may prompt for macOS Accessibility permission)**
    - **Chat tab focusing**: when you click a chat card, Board Pro runs `orca computer get-app-state` and `orca computer click` targeting `com.stablyai.orca` to focus the corresponding native Orca chat tab or sidebar row (until a public Host API exists).
    - **In-chat turn locator (macOS-only)**: when you click a historical turn-snapshot card, Board Pro runs `orca computer` (`list-windows`, `get-app-state`, `click`, `hotkey`, `set-value`, `paste-text`, `type-text`, `press-key`) against the Orca window to open Orca's native "Find in chat" bar (`Cmd+F`), verify Accessibility focus is inside the Find-in-chat input before entering text, and step to the matching turn. Both flows run strictly on user clicks (never in background polls).
@@ -148,7 +148,7 @@ Board Pro 运行在 `trusted-worker` 模式，申请的最小必要权限如下�
      - 读取未解决的 `kind='question'` 提问内容（待答 `Needs You` 问题）；
      - 读取任务步骤调用记录、回合锚点与结果、以及真实用户提问位置（用于进度步骤与多回合快照分流）；
      - 识别非主人触发的系统/定时自动化回合（用于将系统通知回合排除在旧回合快照卡外，并在启动时清理历史误收的脏卡）。
-   - 同时以严格只读模式（`?mode=ro`、全参数化 `?` 绑定）查询 Orca 本地 `orchestration.db`（`worker_dock_delegations`、`messages`、`bot_requests`、`bot_request_outcomes`、`open_bot_requests` 表），用于识别跨 Bot Handoff 的父子归属关系并完成两层嵌套子任务归组。
+   - 同时以严格只读模式（`?mode=ro`、全参数化 `?` 绑定）查询 Orca 本地 `orchestration.db`（`worker_dock_delegations`、`messages`、`bot_requests`、`bot_request_outcomes`、`open_bot_requests`、`runs` 表），用于识别跨 Bot Handoff / Question 的父子归属关系并完成多层嵌套子任务归组。
 2. **`orca computer` 界面自动化（仅用户点击触发，可能触发 macOS 辅助功能权限提示）**
    - **点击卡片聚焦聊天标签**：用户点击普通聊天卡片时，调用 `orca computer get-app-state` 与 `orca computer click` 作用于 `com.stablyai.orca` 窗口以聚焦目标原生聊天标签或侧栏项（待公开 Host API 提供后迁移）。
    - **旧回合快照卡对话内查找定位（仅 macOS）**：用户点击历史旧回合快照卡时，调用 `orca computer`（`list-windows`、`get-app-state`、`click`、`hotkey`、`set-value`、`paste-text`、`type-text`、`press-key`）作用于 Orca 窗口，自动呼出原生「在聊天中查找」（`Cmd+F`）、输入前严格校验辅助功能焦点位于查找输入框内，再步进高亮匹配的历史回合。上述操作均仅在用户主动点击时触发，绝不在后台轮询执行。

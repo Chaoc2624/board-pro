@@ -1597,6 +1597,8 @@ export interface RawDockDelegation {
   purpose?: string | null
   outcome?: string | null
   isOpenRequest?: boolean
+  answersRequest?: string | null
+  endedAt?: number | null
 }
 
 export interface RawPendingBotAsk {
@@ -1653,6 +1655,28 @@ function extractAnswersRequestFromRecord(recordJson: unknown): string | null {
     // ignore malformed record json
   }
   return null
+}
+
+function extractSessionIdFromPrefixedHandle(raw: unknown, prefix: 'orca_session_id:' | 'session:'): string {
+  if (typeof raw !== 'string') return ''
+  const trimmed = raw.trim()
+  if (!trimmed.toLowerCase().startsWith(prefix)) return ''
+  return bareSessionId(trimmed.slice(prefix.length))
+}
+
+function resolveBotRequestTargetSessionId(
+  takenBy: unknown,
+  toHandle: unknown,
+  runCoordSessionId: unknown
+): string {
+  const fromTaken = extractSessionIdFromPrefixedHandle(takenBy, 'session:')
+  if (fromTaken) return fromTaken
+  const fromToHandle = extractSessionIdFromPrefixedHandle(toHandle, 'orca_session_id:')
+  if (fromToHandle) return fromToHandle
+  if (typeof runCoordSessionId === 'string' && runCoordSessionId.trim()) {
+    return bareSessionId(runCoordSessionId)
+  }
+  return ''
 }
 
 /**
@@ -2371,13 +2395,15 @@ export function applyWorktreeHierarchy(
     resolvedTitleById.set(sid, resolvedTitle)
   }
 
-  // Cross-Bot handoff parent resolution from Orca's native `worker_dock_delegations` table.
+  // Cross-Bot delegation parent resolution from Orca's native `worker_dock_delegations` + `bot_requests`/`messages`.
   // Safety guards:
-  // 1. Only accept handoff delegations where both endpoints are distinct live sessions.
-  // 2. Break mutual A <-> B handoffs by keeping ONLY the strictly newer direction (drop equal-timestamp ties).
-  // 3. For multi-source targets, keep ONLY the latest source by `lastAt`.
-  // 4. Never attach Bot Home Chats or stale (>12h) reopened independent turns unless an open handoff is still pending.
-  // 5. Reject any edge that would introduce a cycle with existing `parentIdsByChild` or already-accepted dock edges.
+  // 1. Only accept `handoff`/`question` delegations where both endpoints are distinct live sessions.
+  // 2. Ignore reverse completion callbacks (`answersRequest` pointing to an opposite-direction edge) so replies never flip parent/child.
+  // 3. Break mutual A <-> B delegations by keeping ONLY the strictly newer direction (drop equal-timestamp ties).
+  // 4. For multi-source targets, keep ONLY the latest source by `lastAt`.
+  // 5. Never attach explicitly ended delegations reused in a later turn, Bot Home Chats on newer turns, or stale (>12h) reopened turns.
+  // 6. Reject any edge that would introduce a cycle with existing `parentIdsByChild` or already-accepted cross-Bot edges.
+  const CROSS_BOT_DELEGATION_TYPES = new Set(['handoff', 'question'])
   const DOCK_HOME_CHAT_RECENCY_MS = 60 * 60 * 1000
   const DOCK_TOPIC_STALE_TURN_MS = 12 * 60 * 60 * 1000
   const dockParentById = new Map<string, { source: LiveSession; isOpenHandoff: boolean; lastAt: number }>()
@@ -2387,9 +2413,12 @@ export function applyWorktreeHierarchy(
       source: string
       target: string
       lastAt: number
+      messageId: string
+      answersRequest: string
+      endedAt: number
       isOpenHandoff: boolean
     }
-    const validEdges: NormDockEdge[] = []
+    const candidateEdges: NormDockEdge[] = []
     for (const raw of dockDelegations) {
       const source = bareSessionId(raw.source)
       const target = bareSessionId(raw.target)
@@ -2397,12 +2426,39 @@ export function applyWorktreeHierarchy(
       if (!sessionById.has(source) || !sessionById.has(target)) continue
       const purpose = (raw.purpose || '').trim().toLowerCase()
       const msgType = (raw.msgType || '').trim().toLowerCase()
-      if ((purpose && purpose !== 'handoff') || (msgType && msgType !== 'handoff')) continue
+      if ((purpose && !CROSS_BOT_DELEGATION_TYPES.has(purpose)) || (msgType && !CROSS_BOT_DELEGATION_TYPES.has(msgType))) {
+        continue
+      }
       const lastAt = typeof raw.lastAt === 'number' && Number.isFinite(raw.lastAt) ? raw.lastAt : 0
       const outcome = (raw.outcome || '').trim().toLowerCase()
-      const isOpenHandoff = Boolean(raw.isOpenRequest) || (purpose === 'handoff' && outcome === '')
-      validEdges.push({ source, target, lastAt, isOpenHandoff })
+      const isOpenHandoff = Boolean(raw.isOpenRequest) || (Boolean(purpose) && outcome === '')
+      const endedAt = typeof raw.endedAt === 'number' && Number.isFinite(raw.endedAt) && raw.endedAt > 0 ? raw.endedAt : 0
+      candidateEdges.push({
+        source,
+        target,
+        lastAt,
+        messageId: (raw.messageId || '').trim(),
+        answersRequest: (raw.answersRequest || '').trim(),
+        endedAt,
+        isOpenHandoff
+      })
     }
+
+    const edgeByMessageId = new Map<string, NormDockEdge>()
+    for (const edge of candidateEdges) {
+      if (edge.messageId && !edgeByMessageId.has(edge.messageId)) {
+        edgeByMessageId.set(edge.messageId, edge)
+      }
+    }
+    const validEdges = candidateEdges.filter((edge) => {
+      if (!edge.answersRequest) return true
+      const answered = edgeByMessageId.get(edge.answersRequest)
+      // A completion wake-up answering an opposite-direction request is a reply callback, NOT a child delegation.
+      if (answered && answered.source === edge.target && answered.target === edge.source) {
+        return false
+      }
+      return true
+    })
 
     // Deduplicate same directed edge (keep latest `lastAt`) and resolve mutual A <-> B pairs by latest `lastAt`.
     const directedLatest = new Map<string, NormDockEdge>()
@@ -2466,10 +2522,18 @@ export function applyWorktreeHierarchy(
         typeof targetPs?.stateStartedAt === 'number' && Number.isFinite(targetPs.stateStartedAt)
           ? targetPs.stateStartedAt
           : targetSess.stateStartedAt
+      const targetTurnAt = targetStartedAt || targetSess.updatedAt
+
+      // Once Orca records an explicit `ended_at` on the outcome, a fresh turn started afterwards is an independent reuse.
+      if (!edge.isOpenHandoff && edge.endedAt > 0 && targetTurnAt && targetTurnAt > edge.endedAt + 60_000) {
+        continue
+      }
 
       if (isHomeChatById.get(edge.target)) {
-        // Bot Home Chats are reused for independent human conversations; only bind during an active/recent handoff.
-        if (!edge.isOpenHandoff) {
+        // Bot Home Chats are reused for independent human conversations; only bind during an active/recent delegation.
+        if (edge.isOpenHandoff) {
+          if (edge.lastAt > 0 && nowMs - edge.lastAt > PENDING_BOT_ASK_MAX_AGE_MS) continue
+        } else {
           const startedAfterHandoff = Boolean(
             edge.lastAt > 0 && targetStartedAt && targetStartedAt > edge.lastAt + 60_000
           )
@@ -3171,8 +3235,23 @@ export async function readOrchestrationCrossBotSignals(
       const hasBr = tables.has('bot_requests')
       const hasBro = tables.has('bot_request_outcomes')
       const hasObr = tables.has('open_bot_requests')
+      const hasRuns = tables.has('runs')
+      const getTableCols = (tbl: string): Set<string> => {
+        try {
+          return new Set(db!.prepare(`PRAGMA table_info(${tbl})`).all().map((r) => String(r.name || '')))
+        } catch {
+          return new Set()
+        }
+      }
+      const brCols = hasBr ? getTableCols('bot_requests') : new Set<string>()
+      const broCols = hasBro ? getTableCols('bot_request_outcomes') : new Set<string>()
+      const runsCols = hasRuns ? getTableCols('runs') : new Set<string>()
+      const hasBrTakenBy = brCols.has('taken_by')
+      const hasBroEndedAt = broCols.has('ended_at')
+      const hasRunsCoord = runsCols.has('coordinator_orca_session_id')
 
       const dockDelegations: RawDockDelegation[] = []
+      const seenDockMessageIds = new Set<string>()
       const CHUNK = 400
       if (tables.has('worker_dock_delegations')) {
         const cols = ['d.source AS source', 'd.target AS target', 'd.last_at AS last_at', 'd.message_id AS message_id']
@@ -3184,16 +3263,16 @@ export async function readOrchestrationCrossBotSignals(
           cols.push('NULL AS msg_type')
         }
         if (hasBr) {
-          cols.push('br.purpose AS purpose')
+          cols.push('br.purpose AS purpose', 'br.record AS record_json')
           joins.push('LEFT JOIN bot_requests br ON br.message_id = d.message_id')
         } else {
-          cols.push('NULL AS purpose')
+          cols.push('NULL AS purpose', 'NULL AS record_json')
         }
         if (hasBro) {
-          cols.push('bro.outcome AS outcome')
+          cols.push('bro.outcome AS outcome', hasBroEndedAt ? 'bro.ended_at AS ended_at' : 'NULL AS ended_at')
           joins.push('LEFT JOIN bot_request_outcomes bro ON bro.message_id = d.message_id')
         } else {
-          cols.push('NULL AS outcome')
+          cols.push('NULL AS outcome', 'NULL AS ended_at')
         }
         if (hasObr) {
           cols.push('EXISTS(SELECT 1 FROM open_bot_requests obr WHERE obr.message_id = d.message_id) AS is_open')
@@ -3208,15 +3287,101 @@ export async function readOrchestrationCrossBotSignals(
             const src = typeof row.source === 'string' ? row.source : ''
             const tgt = typeof row.target === 'string' ? row.target : ''
             if (!src || !tgt) continue
+            const mid = typeof row.message_id === 'string' ? row.message_id : ''
+            if (mid) seenDockMessageIds.add(mid)
+            const endedAtMs = parseSqliteTimestampMs(
+              typeof row.ended_at === 'string' || typeof row.ended_at === 'number' ? row.ended_at : null
+            )
             dockDelegations.push({
               source: src,
               target: tgt,
               lastAt: Number(row.last_at || 0),
-              messageId: typeof row.message_id === 'string' ? row.message_id : '',
+              messageId: mid,
               msgType: typeof row.msg_type === 'string' ? row.msg_type : null,
               purpose: typeof row.purpose === 'string' ? row.purpose : null,
               outcome: typeof row.outcome === 'string' ? row.outcome : null,
-              isOpenRequest: Boolean(row.is_open)
+              isOpenRequest: Boolean(row.is_open),
+              answersRequest: extractAnswersRequestFromRecord(row.record_json),
+              endedAt: endedAtMs > 0 ? endedAtMs : null
+            })
+          }
+        }
+      }
+
+      // Supplement with `bot_requests` JOIN `messages` so cross-Bot `question` delegations (and any non-backfilled
+      // `handoff` delegations) that Orca does not mirror into `worker_dock_delegations` still resolve their parent.
+      if (hasBr && hasMsg) {
+        const cols = [
+          'm.from_handle AS from_handle',
+          'm.to_handle AS to_handle',
+          'br.message_id AS message_id',
+          'm.type AS msg_type',
+          'br.purpose AS purpose',
+          'br.created_at AS created_at',
+          'm.created_at AS msg_created_at',
+          'br.record AS record_json',
+          hasBrTakenBy ? 'br.taken_by AS taken_by' : 'NULL AS taken_by',
+          hasRunsCoord ? 'r.coordinator_orca_session_id AS run_coord_sid' : 'NULL AS run_coord_sid'
+        ]
+        const joins = ['JOIN messages m ON m.id = br.message_id']
+        if (hasRunsCoord) {
+          joins.push("LEFT JOIN runs r ON m.to_handle = 'run:' || r.id")
+        }
+        if (hasBro) {
+          cols.push('bro.outcome AS outcome', hasBroEndedAt ? 'bro.ended_at AS ended_at' : 'NULL AS ended_at')
+          joins.push('LEFT JOIN bot_request_outcomes bro ON bro.message_id = br.message_id')
+        } else {
+          cols.push('NULL AS outcome', 'NULL AS ended_at')
+        }
+        if (hasObr) {
+          cols.push('EXISTS(SELECT 1 FROM open_bot_requests obr WHERE obr.message_id = br.message_id) AS is_open')
+        } else {
+          cols.push('0 AS is_open')
+        }
+        const BR_CHUNK = 200
+        for (let i = 0; i < bareIds.length; i += BR_CHUNK) {
+          const chunk = bareIds.slice(i, i + BR_CHUNK)
+          const ph = chunk.map(() => '?').join(',')
+          const toHandles = chunk.map((id) => `orca_session_id:${id}`)
+          const predicates = [`m.to_handle IN (${ph})`]
+          const params: unknown[] = [...toHandles]
+          if (hasBrTakenBy) {
+            predicates.push(`br.taken_by IN (${ph})`)
+            params.push(...chunk.map((id) => `session:${id}`))
+          }
+          if (hasRunsCoord) {
+            predicates.push(`r.coordinator_orca_session_id IN (${ph})`)
+            params.push(...chunk)
+          }
+          const sql = `SELECT ${cols.join(', ')} FROM bot_requests br ${joins.join(' ')} WHERE br.purpose IN ('handoff', 'question') AND m.from_handle LIKE 'orca_session_id:%' AND (${predicates.join(' OR ')}) ORDER BY br.created_at DESC LIMIT 200`
+          for (const row of db.prepare(sql).all(...params)) {
+            const mid = typeof row.message_id === 'string' ? row.message_id : ''
+            if (mid && seenDockMessageIds.has(mid)) continue
+            const src = extractSessionIdFromPrefixedHandle(row.from_handle, 'orca_session_id:')
+            const tgt = resolveBotRequestTargetSessionId(row.taken_by, row.to_handle, row.run_coord_sid)
+            if (!src || !tgt || src === tgt) continue
+            if (mid) seenDockMessageIds.add(mid)
+            const lastAtMs = parseSqliteTimestampMs(
+              typeof row.created_at === 'string' || typeof row.created_at === 'number'
+                ? row.created_at
+                : typeof row.msg_created_at === 'string' || typeof row.msg_created_at === 'number'
+                  ? row.msg_created_at
+                  : null
+            )
+            const endedAtMs = parseSqliteTimestampMs(
+              typeof row.ended_at === 'string' || typeof row.ended_at === 'number' ? row.ended_at : null
+            )
+            dockDelegations.push({
+              source: src,
+              target: tgt,
+              lastAt: lastAtMs,
+              messageId: mid,
+              msgType: typeof row.msg_type === 'string' ? row.msg_type : null,
+              purpose: typeof row.purpose === 'string' ? row.purpose : null,
+              outcome: typeof row.outcome === 'string' ? row.outcome : null,
+              isOpenRequest: Boolean(row.is_open),
+              answersRequest: extractAnswersRequestFromRecord(row.record_json),
+              endedAt: endedAtMs > 0 ? endedAtMs : null
             })
           }
         }
@@ -3316,7 +3481,7 @@ export async function readOrchestrationCrossBotSignals(
   // Tier 2: Read-only python3 sqlite3 (~30ms) when in-process `node:sqlite` is unavailable.
   const uri = toReadOnlySqliteFileUri(dbPath)
   const script = [
-    'import json, sqlite3, sys',
+    'import datetime, json, sqlite3, sys',
     'uri = sys.argv[1]',
     'ids = json.loads(sys.argv[2])',
     'handles = [f"orca_session_id:{i}" for i in ids]',
@@ -3326,7 +3491,44 @@ export async function readOrchestrationCrossBotSignals(
     'has_br = "bot_requests" in tables',
     'has_bro = "bot_request_outcomes" in tables',
     'has_obr = "open_bot_requests" in tables',
+    'has_runs = "runs" in tables',
+    'def get_cols(tbl):',
+    '    try:',
+    '        return {r[1] for r in con.execute(f"PRAGMA table_info({tbl})")}',
+    '    except Exception:',
+    '        return set()',
+    'def parse_ts_ms(v):',
+    '    if isinstance(v, (int, float)) and v > 0:',
+    '        return int(v * 1000) if v < 1e12 else int(v)',
+    '    if not isinstance(v, str) or not v.strip():',
+    '        return 0',
+    '    s = v.strip()',
+    '    try:',
+    '        if "T" not in s and " " in s and not s.endswith("Z"):',
+    '            s = s.replace(" ", "T") + "+00:00"',
+    '        elif s.endswith("Z"):',
+    '            s = s[:-1] + "+00:00"',
+    '        return int(datetime.datetime.fromisoformat(s).timestamp() * 1000)',
+    '    except Exception:',
+    '        return 0',
+    'def parse_ans(rec):',
+    '    if not rec:',
+    '        return None',
+    '    try:',
+    '        obj = json.loads(rec)',
+    '        if isinstance(obj, dict) and isinstance(obj.get("answersRequest"), str) and obj.get("answersRequest").strip():',
+    '            return obj.get("answersRequest").strip()',
+    '    except Exception:',
+    '        pass',
+    '    return None',
+    'br_cols = get_cols("bot_requests") if has_br else set()',
+    'bro_cols = get_cols("bot_request_outcomes") if has_bro else set()',
+    'runs_cols = get_cols("runs") if has_runs else set()',
+    'has_br_taken = "taken_by" in br_cols',
+    'has_bro_ended = "ended_at" in bro_cols',
+    'has_runs_coord = "coordinator_orca_session_id" in runs_cols',
     'dock = []',
+    'seen_dock_mids = set()',
     'asks = []',
     'CHUNK = 400',
     'if "worker_dock_delegations" in tables:',
@@ -3338,15 +3540,15 @@ export async function readOrchestrationCrossBotSignals(
     '    else:',
     '        cols.append("NULL")',
     '    if has_br:',
-    '        cols.append("br.purpose")',
+    '        cols.extend(["br.purpose", "br.record"])',
     '        joins.append("LEFT JOIN bot_requests br ON br.message_id = d.message_id")',
     '    else:',
-    '        cols.append("NULL")',
+    '        cols.extend(["NULL", "NULL"])',
     '    if has_bro:',
-    '        cols.append("bro.outcome")',
+    '        cols.extend(["bro.outcome", "bro.ended_at" if has_bro_ended else "NULL"])',
     '        joins.append("LEFT JOIN bot_request_outcomes bro ON bro.message_id = d.message_id")',
     '    else:',
-    '        cols.append("NULL")',
+    '        cols.extend(["NULL", "NULL"])',
     '    if has_obr:',
     '        cols.append("EXISTS(SELECT 1 FROM open_bot_requests obr WHERE obr.message_id = d.message_id)")',
     '    else:',
@@ -3355,9 +3557,58 @@ export async function readOrchestrationCrossBotSignals(
     '        chunk = ids[i:i+CHUNK]',
     '        ph = ",".join("?" for _ in chunk)',
     '        sql = f"SELECT {\', \'.join(cols)} FROM worker_dock_delegations d {\' \'.join(joins)} WHERE d.target IN ({ph}) ORDER BY d.last_at DESC LIMIT 200"',
-    '        for src, tgt, last_at, mid, mtype, purp, outcome, is_open in con.execute(sql, chunk):',
+    '        for src, tgt, last_at, mid, mtype, purp, rec, outcome, ended_at, is_open in con.execute(sql, chunk):',
     '            if src and tgt:',
-    '                dock.append({"source": src, "target": tgt, "lastAt": int(last_at or 0), "messageId": mid or "", "msgType": mtype, "purpose": purp, "outcome": outcome, "isOpenRequest": bool(is_open)})',
+    '                if mid:',
+    '                    seen_dock_mids.add(mid)',
+    '                end_ms = parse_ts_ms(ended_at)',
+    '                dock.append({"source": src, "target": tgt, "lastAt": int(last_at or 0), "messageId": mid or "", "msgType": mtype, "purpose": purp, "outcome": outcome, "isOpenRequest": bool(is_open), "answersRequest": parse_ans(rec), "endedAt": end_ms if end_ms > 0 else None})',
+    'if has_br and has_msg:',
+    '    cols = ["m.from_handle", "m.to_handle", "br.message_id", "m.type", "br.purpose", "br.created_at", "m.created_at", "br.record", "br.taken_by" if has_br_taken else "NULL", "r.coordinator_orca_session_id" if has_runs_coord else "NULL"]',
+    '    joins = ["JOIN messages m ON m.id = br.message_id"]',
+    '    if has_runs_coord:',
+    '        joins.append("LEFT JOIN runs r ON m.to_handle = \'run:\' || r.id")',
+    '    if has_bro:',
+    '        cols.extend(["bro.outcome", "bro.ended_at" if has_bro_ended else "NULL"])',
+    '        joins.append("LEFT JOIN bot_request_outcomes bro ON bro.message_id = br.message_id")',
+    '    else:',
+    '        cols.extend(["NULL", "NULL"])',
+    '    if has_obr:',
+    '        cols.append("EXISTS(SELECT 1 FROM open_bot_requests obr WHERE obr.message_id = br.message_id)")',
+    '    else:',
+    '        cols.append("0")',
+    '    BR_CHUNK = 200',
+    '    for i in range(0, len(ids), BR_CHUNK):',
+    '        chunk = ids[i:i+BR_CHUNK]',
+    '        ph = ",".join("?" for _ in chunk)',
+    '        preds = [f"m.to_handle IN ({ph})"]',
+    '        params = [f"orca_session_id:{x}" for x in chunk]',
+    '        if has_br_taken:',
+    '            preds.append(f"br.taken_by IN ({ph})")',
+    '            params.extend([f"session:{x}" for x in chunk])',
+    '        if has_runs_coord:',
+    '            preds.append(f"r.coordinator_orca_session_id IN ({ph})")',
+    '            params.extend(chunk)',
+    '        sql = f"SELECT {\', \'.join(cols)} FROM bot_requests br {\' \'.join(joins)} WHERE br.purpose IN (\'handoff\', \'question\') AND m.from_handle LIKE \'orca_session_id:%\' AND ({\' OR \'.join(preds)}) ORDER BY br.created_at DESC LIMIT 200"',
+    '        for fh, toh, mid, mtype, purp, bcat, mcat, rec, taken, rcoord, outcome, ended_at, is_open in con.execute(sql, params):',
+    '            if mid and mid in seen_dock_mids:',
+    '                continue',
+    '            if not isinstance(fh, str) or not fh.lower().startswith("orca_session_id:"):',
+    '                continue',
+    '            src = fh[len("orca_session_id:"):].strip().lower()',
+    '            tgt = ""',
+    '            if isinstance(taken, str) and taken.lower().startswith("session:"):',
+    '                tgt = taken[len("session:"):].strip().lower()',
+    '            elif isinstance(toh, str) and toh.lower().startswith("orca_session_id:"):',
+    '                tgt = toh[len("orca_session_id:"):].strip().lower()',
+    '            elif isinstance(rcoord, str) and rcoord.strip():',
+    '                tgt = rcoord.strip().lower()',
+    '            if not src or not tgt or src == tgt:',
+    '                continue',
+    '            if mid:',
+    '                seen_dock_mids.add(mid)',
+    '            end_ms = parse_ts_ms(ended_at)',
+    '            dock.append({"source": src, "target": tgt, "lastAt": parse_ts_ms(bcat or mcat), "messageId": mid or "", "msgType": mtype, "purpose": purp, "outcome": outcome, "isOpenRequest": bool(is_open), "answersRequest": parse_ans(rec), "endedAt": end_ms if end_ms > 0 else None})',
     'if has_obr:',
     '    cols = ["obr.from_handle", "obr.message_id"]',
     '    joins = []',

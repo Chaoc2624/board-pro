@@ -4462,7 +4462,7 @@ describe('review state machine', () => {
       number: 273,
       uid: 'uid-273',
       title: 'Board Pro 模糊搜索体验确认',
-      botName: '美国大豆包',
+      botName: 'ShipBot',
       chatId: 'chat:bot-273',
       questions: [{ prompt: '是否发布 v0.8.23？', options: [{ label: '发布' }, { label: '暂留本地' }] }],
       updatedAt: t0,
@@ -4470,10 +4470,10 @@ describe('review state machine', () => {
     }
     const linkedChat = session({
       id: 'chat:bot-273',
-      workspace: '美国大豆包',
+      workspace: 'ShipBot',
       repo: 'Bots',
       isBotChat: true,
-      botName: '美国大豆包',
+      botName: 'ShipBot',
       rawState: 'done',
       updatedAt: t0 - 1000
     })
@@ -4524,7 +4524,7 @@ describe('review state machine', () => {
       number: 100,
       uid: 'uid-100',
       title: '较早到达的拍板项',
-      botName: '美国大豆包',
+      botName: 'ShipBot',
       questions: [{ prompt: '确认吗？', options: [{ label: '确认' }] }],
       updatedAt: t0 + 1000,
       version: 1
@@ -4880,15 +4880,15 @@ describe('review state machine', () => {
 
   test('new human turn after linked Needs-you item is snoozed/done/archived enters review without being swallowed, while active review/working item still suppresses duplicates', () => {
     const t0 = 1_797_429_879_773
-    const chatId = 'ca923152-daf4-4e69-8497-c2299c5b26ae'
+    const chatId = 'demo-bot-chat-291'
     const item291: NeedsYouItem = {
       id: 'item:291',
       number: 291,
       uid: 'uid-291',
-      title: '拆解 newsiteradar.app 的数据来源并给出自用复刻方案',
-      botName: '增长老师',
+      title: '调研数据源并给出复刻方案',
+      botName: 'GrowthBot',
       chatId,
-      chatTitle: 'newsiteradar数据来源与复刻',
+      chatTitle: '数据源调研与复刻方案',
       questions: [{ prompt: '下一步选哪种方案？', options: [{ label: '方案 A' }, { label: '方案 B' }] }],
       updatedAt: t0,
       version: 16
@@ -4896,11 +4896,11 @@ describe('review state machine', () => {
 
     const turn1Done = session({
       id: chatId,
-      workspace: '增长老师',
+      workspace: 'GrowthBot',
       repo: 'Bots',
       isBotChat: true,
-      botName: '增长老师',
-      title: 'newsiteradar数据来源与复刻',
+      botName: 'GrowthBot',
+      title: '数据源调研与复刻方案',
       rawState: 'done',
       prompt: '刚刚我没拆内存条显卡和纽扣电池的时候直接插键盘usb，键盘灯还是亮的，现在搞完这些插键盘键盘都不亮了',
       lastAssistantMessage: '别慌，这个现象反而把原因缩得很小了！大概率是内存条没插到底，请断电重新插紧内存条。',

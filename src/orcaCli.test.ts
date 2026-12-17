@@ -32,7 +32,8 @@ import {
   type RawDockDelegation,
   type RawPendingBotAsk
 } from './orcaCli'
-import type { LiveSession } from './protocol'
+import type { LiveSession, ReviewCard } from './protocol'
+import { buildRunningHierarchy } from './ui/runningGrouping'
 
 const LONG_TIDY_UP_PROMPT =
   'Tidy-up: tidy your memory using your chats since your last tidy-up. You have no tools in this run: everything you need is below, and Orca writes your files from your reply. - Keep MEMORY.md a short in'
@@ -871,13 +872,13 @@ describe('Cross-Bot handoff parent resolution via worker_dock_delegations', () =
         outcome: 'answered',
         isOpenRequest: false
       },
-      // Non-handoff purpose (`question`) -> must be ignored.
+      // Non-delegation purpose (`status`) -> must be ignored.
       {
         source: 'mutual-b',
         target: 'home-bot-b',
         lastAt: now - 10_000,
-        msgType: 'question',
-        purpose: 'question',
+        msgType: 'status',
+        purpose: 'status',
         isOpenRequest: true
       },
       // Open unanswered handoff -> waiting parent keeps activeChildCount > 0.
@@ -2556,5 +2557,389 @@ describe('Cross-Bot pending ask & Waiting Item external wait tracking', () => {
       else process.env.ORCA_USER_DATA_PATH = prevUserData
       rmSync(tmpDir, { recursive: true, force: true })
     }
+  })
+
+  test('extracts cross-Bot question delegations from bot_requests (absent from worker_dock_delegations) and folds 3-level hierarchy after early ack', async () => {
+    const tmpDir = mkdtempSync(path.join(tmpdir(), 'board-pro-crossbot-q-'))
+    const prevUserData = process.env.ORCA_USER_DATA_PATH
+    try {
+      const orchPath = path.join(tmpDir, 'orchestration.db')
+      const nowMs = Date.now()
+      const tAskIso = new Date(nowMs - 18 * 60_000).toISOString().replace('T', ' ').slice(0, 19)
+      const tExistingIso = new Date(nowMs - 10 * 60_000).toISOString().replace('T', ' ').slice(0, 19)
+      const tFallbackIso = new Date(nowMs - 8 * 60_000).toISOString().replace('T', ' ').slice(0, 19)
+
+      await new Promise<void>((resolve, reject) => {
+        const py = [
+          'import json, sqlite3, sys',
+          'orch = sqlite3.connect(sys.argv[1])',
+          'orch.executescript("""',
+          '  CREATE TABLE worker_dock_delegations (source TEXT NOT NULL, target TEXT NOT NULL, last_at INTEGER NOT NULL, message_id TEXT NOT NULL, PRIMARY KEY(source, target));',
+          '  CREATE TABLE open_bot_requests (from_handle TEXT NOT NULL, message_id TEXT NOT NULL, PRIMARY KEY(from_handle, message_id)) WITHOUT ROWID;',
+          '  CREATE TABLE bot_requests (message_id TEXT PRIMARY KEY, root_key TEXT NOT NULL, from_bot_id TEXT, to_bot_id TEXT NOT NULL, purpose TEXT NOT NULL, depth INTEGER NOT NULL, record TEXT NOT NULL, created_at TEXT NOT NULL, taken_by TEXT);',
+          '  CREATE TABLE bot_request_outcomes (message_id TEXT PRIMARY KEY, outcome TEXT NOT NULL, recorded_at TEXT, ended_at TEXT);',
+          '  CREATE TABLE messages (id TEXT NOT NULL, from_handle TEXT NOT NULL, to_handle TEXT NOT NULL, type TEXT NOT NULL, read INTEGER NOT NULL DEFAULT 0, thread_id TEXT, reply_to TEXT, created_at TEXT NOT NULL);',
+          '  CREATE TABLE runs (id TEXT PRIMARY KEY, coordinator_orca_session_id TEXT);',
+          '""")',
+          't_ask, t_existing, t_fallback = sys.argv[2], sys.argv[3], sys.argv[4]',
+          // 1. Non-Home Chat AlphaBot topic -> BetaBot new chat via purpose=question (NOT in worker_dock_delegations, already acked so NOT in open_bot_requests, outcome=unanswered, ended_at=NULL)
+          'orch.execute("INSERT INTO bot_requests VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", ("msg_q_child", "rk_q1", "bot-alpha", "bot-beta", "question", 1, json.dumps({"purpose":"question"}), t_ask, "session:beta-child-1"))',
+          'orch.execute("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?)", ("msg_q_child", "orca_session_id:alpha-topic-1", "orca_session_id:beta-child-1", "question", 1, None, None, t_ask))',
+          'orch.execute("INSERT INTO bot_request_outcomes VALUES (?, ?, ?, ?)", ("msg_q_child", "unanswered", t_ask, None))',
+          // 2. Cross-Bot question targeting an existing run resolved via taken_by
+          'orch.execute("INSERT INTO bot_requests VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", ("msg_q_run_taken", "rk_q2", "bot-alpha", "bot-gamma", "question", 1, json.dumps({"purpose":"question"}), t_existing, "session:gamma-existing-1"))',
+          'orch.execute("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?)", ("msg_q_run_taken", "orca_session_id:alpha-topic-1", "run:run_gamma_1", "question", 1, None, None, t_existing))',
+          // 3. Cross-Bot question targeting an existing run with NULL taken_by, resolved via runs.coordinator_orca_session_id
+          'orch.execute("INSERT INTO runs VALUES (?, ?)", ("run_delta_1", "delta-run-coord-1"))',
+          'orch.execute("INSERT INTO bot_requests VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", ("msg_q_run_fallback", "rk_q3", "bot-alpha", "bot-delta", "question", 1, json.dumps({"purpose":"question"}), t_fallback, None))',
+          'orch.execute("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?)", ("msg_q_run_fallback", "orca_session_id:alpha-topic-1", "run:run_delta_1", "question", 1, None, None, t_fallback))',
+          // 4. Noise rows that MUST be ignored: purpose=status and plugin sender
+          'orch.execute("INSERT INTO bot_requests VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", ("msg_status_noise", "rk_s1", "bot-alpha", "bot-beta", "status", 1, json.dumps({"purpose":"status"}), t_ask, "session:beta-child-1"))',
+          'orch.execute("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?)", ("msg_status_noise", "orca_session_id:alpha-topic-1", "orca_session_id:beta-child-1", "status", 1, None, None, t_ask))',
+          'orch.execute("INSERT INTO bot_requests VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", ("msg_plugin_noise", "rk_p1", None, "bot-beta", "handoff", 1, json.dumps({"purpose":"handoff"}), t_ask, None))',
+          'orch.execute("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?)", ("msg_plugin_noise", "plugin:board-pro", "orca_session_id:beta-child-1", "handoff", 1, None, None, t_ask))',
+          'orch.commit(); orch.close()'
+        ].join('\n')
+        execFile('python3', ['-c', py, orchPath, tAskIso, tExistingIso, tFallbackIso], {}, (err) => {
+          if (err) reject(err)
+          else resolve()
+        })
+      })
+
+      process.env.ORCA_USER_DATA_PATH = tmpDir
+      const sessionIds = ['alpha-topic-1', 'beta-child-1', 'gamma-existing-1', 'delta-run-coord-1', 'worker-web-1']
+      const signals = await readOrchestrationCrossBotSignals(sessionIds)
+      assert.equal(signals.ok, true)
+
+      const qChildEdge = signals.dockDelegations.find((d) => d.messageId === 'msg_q_child')
+      assert.ok(qChildEdge, 'must extract cross-Bot question edge from bot_requests even when absent from worker_dock_delegations')
+      assert.equal(qChildEdge?.source, 'alpha-topic-1')
+      assert.equal(qChildEdge?.target, 'beta-child-1')
+      assert.equal(qChildEdge?.purpose, 'question')
+
+      const qRunTaken = signals.dockDelegations.find((d) => d.messageId === 'msg_q_run_taken')
+      assert.equal(qRunTaken?.source, 'alpha-topic-1')
+      assert.equal(qRunTaken?.target, 'gamma-existing-1')
+
+      const qRunFallback = signals.dockDelegations.find((d) => d.messageId === 'msg_q_run_fallback')
+      assert.equal(qRunFallback?.source, 'alpha-topic-1')
+      assert.equal(qRunFallback?.target, 'delta-run-coord-1')
+
+      assert.equal(signals.dockDelegations.some((d) => d.messageId === 'msg_status_noise'), false)
+      assert.equal(signals.dockDelegations.some((d) => d.messageId === 'msg_plugin_noise'), false)
+
+      // Now verify full 3-level hierarchy: non-Home Chat AlphaBot -> acked BetaBot (prompt overwritten by worker_done) -> running grandchild worker
+      const rawSessions: LiveSession[] = [
+        {
+          id: 'alpha-topic-1',
+          kind: 'chat',
+          agent: 'antigravity',
+          rawState: 'done',
+          worktreeId: 'folder:bot-alpha',
+          workspace: 'AlphaBot',
+          repo: 'Bots',
+          paneKey: 'structured-agent-session-alpha-topic-1:p1',
+          title: '排查并修复多处数据缺失',
+          lastAssistantMessage: '',
+          updatedAt: nowMs - 60_000,
+          stateStartedAt: nowMs - 25 * 60_000
+        },
+        {
+          id: 'beta-child-1',
+          kind: 'chat',
+          agent: 'antigravity',
+          rawState: 'done',
+          worktreeId: 'folder:bot-beta',
+          workspace: 'BetaBot',
+          repo: 'Bots',
+          paneKey: 'structured-agent-session-beta-child-1:p2',
+          title: 'AlphaBot: 修复全景页字段错配与表格错位',
+          lastAssistantMessage: '',
+          updatedAt: nowMs - 15_000,
+          stateStartedAt: nowMs - 17 * 60_000
+        },
+        {
+          id: 'worker-web-1',
+          kind: 'chat',
+          agent: 'antigravity',
+          rawState: 'working',
+          worktreeId: 'wt:demo-web',
+          workspace: 'fix-demo-web',
+          repo: 'demo-board',
+          paneKey: 'structured-agent-session-worker-web-1:p3',
+          title: '修复 Web 全景页字段错配',
+          lastAssistantMessage: '',
+          updatedAt: nowMs - 2_000,
+          stateStartedAt: nowMs - 2 * 60_000
+        }
+      ]
+      const worktrees = [
+        {
+          worktreeId: 'folder:bot-alpha',
+          bot: 'AlphaBot',
+          botHome: true,
+          repo: 'Bots',
+          agents: [
+            {
+              orcaSessionId: 'alpha-topic-1',
+              paneKey: 'structured-agent-session-alpha-topic-1:p1',
+              state: 'done',
+              activity: { title: '排查并修复多处数据缺失' }
+            }
+          ]
+        },
+        {
+          worktreeId: 'folder:bot-beta',
+          bot: 'BetaBot',
+          botHome: true,
+          repo: 'Bots',
+          agents: [
+            {
+              orcaSessionId: 'beta-child-1',
+              paneKey: 'structured-agent-session-beta-child-1:p2',
+              state: 'done',
+              stateStartedAt: nowMs - 17 * 60_000,
+              activity: { title: 'AlphaBot: 修复全景页字段错配与表格错位' },
+              prompt: '──── From: STRUCTWORKER_IOS (worker_done) ──── Subject: ios fix done'
+            }
+          ]
+        },
+        {
+          worktreeId: 'wt:demo-web',
+          repo: 'demo-board',
+          agents: [
+            {
+              orcaSessionId: 'worker-web-1',
+              paneKey: 'structured-agent-session-worker-web-1:p3',
+              parentPaneKey: 'structured-agent-session-beta-child-1:p2',
+              state: 'working'
+            }
+          ]
+        }
+      ]
+
+      const enriched = applyWorktreeHierarchy(
+        rawSessions,
+        worktrees,
+        [],
+        nowMs,
+        [],
+        [],
+        new Map(),
+        new Map(),
+        new Map(),
+        new Map(),
+        signals.dockDelegations
+      )
+
+      const alpha = enriched.find((s) => s.id === 'alpha-topic-1')!
+      const beta = enriched.find((s) => s.id === 'beta-child-1')!
+      const leaf = enriched.find((s) => s.id === 'worker-web-1')!
+
+      assert.equal(beta.parentSessionId, 'alpha-topic-1')
+      assert.equal(beta.parentSessionTitle, '排查并修复多处数据缺失')
+      assert.equal(leaf.parentSessionId, 'beta-child-1')
+      assert.equal(beta.activeChildCount, 1)
+      assert.equal(alpha.activeChildCount, 2)
+      assert.ok(alpha.activeChildSessionIds?.includes('beta-child-1'))
+      assert.ok(alpha.activeChildSessionIds?.includes('worker-web-1'))
+
+      // Verify UI runningGrouping folds all 3 into 1 top-level root with depth=1 and depth=2 descendants
+      const toWorkingCard = (s: LiveSession): ReviewCard => ({
+        id: s.id,
+        kind: s.kind,
+        agent: s.agent,
+        worktreeId: s.worktreeId,
+        workspace: s.workspace,
+        repo: s.repo,
+        paneKey: s.paneKey,
+        title: s.title,
+        replyPreview: s.lastAssistantMessage,
+        needsDecision: false,
+        waitingForChildren: (s.activeChildCount ?? 0) > 0 && s.rawState === 'done',
+        bucket: 'working',
+        rawState: s.rawState,
+        updatedAt: s.updatedAt,
+        isBotChat: s.isBotChat,
+        botName: s.botName,
+        parentSessionId: s.parentSessionId,
+        parentSessionTitle: s.parentSessionTitle,
+        childSessionIds: s.activeChildSessionIds,
+        activeChildCount: s.activeChildCount ?? 0,
+        reviewSinceAt: null,
+        completedAt: null
+      })
+      // Deliberately put child Bot BEFORE parent Bot in input order (reproducing the screenshot bug!)
+      const summary = buildRunningHierarchy([toWorkingCard(beta), toWorkingCard(alpha), toWorkingCard(leaf)], {
+        locale: 'zh'
+      })
+      assert.equal(summary.mainCount, 1, 'cross-Bot question child + grandchild must fold into 1 main task')
+      assert.equal(summary.subtaskCount, 2)
+      assert.equal(summary.totalCount, 3)
+      assert.equal(summary.groups[0]?.card.id, 'alpha-topic-1')
+      assert.deepEqual(
+        summary.groups[0]?.childNodes?.map((n) => ({ id: n.card.id, depth: n.depth, parentId: n.parentId })),
+        [
+          { id: 'beta-child-1', depth: 1, parentId: 'alpha-topic-1' },
+          { id: 'worker-web-1', depth: 2, parentId: 'beta-child-1' }
+        ]
+      )
+    } finally {
+      if (prevUserData === undefined) delete process.env.ORCA_USER_DATA_PATH
+      else process.env.ORCA_USER_DATA_PATH = prevUserData
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test('guards cross-Bot question/handoff edges against cycles, reverse answersRequest callbacks, endedAt reuse, and Home Chat new turns', () => {
+    const now = 1_797_490_000_000
+    const mk = (id: string, overrides: Partial<LiveSession> = {}): LiveSession => ({
+      id,
+      kind: 'chat',
+      agent: 'antigravity',
+      rawState: 'working',
+      worktreeId: 'folder:bot',
+      workspace: 'Bot',
+      repo: 'Bots',
+      paneKey: `structured-agent-session-${id}:p`,
+      title: id,
+      lastAssistantMessage: '',
+      updatedAt: now - 2_000,
+      stateStartedAt: now - 120_000,
+      ...overrides
+    })
+
+    const sessions: LiveSession[] = [
+      mk('cb-parent', { rawState: 'done', workspace: 'AlphaBot', title: '上游派发' }),
+      mk('cb-child', { rawState: 'working', workspace: 'BetaBot', title: '下游接单' }),
+      mk('downstream-a', { rawState: 'done', workspace: 'AlphaBot', title: '中转 A' }),
+      mk('downstream-b', { rawState: 'working', workspace: 'BetaBot', title: '执行 B' }),
+      mk('cyc-q-a', { rawState: 'working', workspace: 'AlphaBot', title: '互问 A' }),
+      mk('cyc-q-b', { rawState: 'working', workspace: 'BetaBot', title: '互问 B' }),
+      mk('ended-parent', { rawState: 'done', workspace: 'AlphaBot', title: '旧父任务' }),
+      mk('reused-topic', {
+        rawState: 'working',
+        workspace: 'BetaBot',
+        title: '主人新开一轮独立需求',
+        stateStartedAt: now - 30_000,
+        updatedAt: now - 1_000
+      }),
+      mk('home-stale-parent', { rawState: 'done', workspace: 'AlphaBot', title: '旧提问父会话' }),
+      mk('home-stale-target', {
+        rawState: 'working',
+        workspace: 'BetaBot',
+        title: '主聊天',
+        isHomeChat: true,
+        stateStartedAt: now - 20_000,
+        updatedAt: now - 1_000
+      })
+    ]
+
+    const dockDelegations: RawDockDelegation[] = [
+      // 1. Reverse completion callback: cb-parent -> cb-child (older), then cb-child -> cb-parent answering msg_cb_1 (newer).
+      // Callback MUST NOT flip parent/child!
+      {
+        source: 'cb-parent',
+        target: 'cb-child',
+        lastAt: now - 600_000,
+        messageId: 'msg_cb_1',
+        msgType: 'handoff',
+        purpose: 'handoff',
+        outcome: 'answered',
+        isOpenRequest: false
+      },
+      {
+        source: 'cb-child',
+        target: 'cb-parent',
+        lastAt: now - 100_000,
+        messageId: 'msg_cb_2',
+        msgType: 'handoff',
+        purpose: 'handoff',
+        answersRequest: 'msg_cb_1',
+        outcome: null,
+        isOpenRequest: true
+      },
+      // 2. Downstream delegation carrying upstream answersRequest to a third-party message -> MUST STILL BIND!
+      {
+        source: 'downstream-a',
+        target: 'downstream-b',
+        lastAt: now - 200_000,
+        messageId: 'msg_down_2',
+        msgType: 'handoff',
+        purpose: 'handoff',
+        answersRequest: 'msg_third_party_0',
+        outcome: 'answered',
+        isOpenRequest: false
+      },
+      // 3. Mutual question cycle A <-> B: newer direction wins, older dropped, zero cycle.
+      {
+        source: 'cyc-q-a',
+        target: 'cyc-q-b',
+        lastAt: now - 300_000,
+        messageId: 'msg_cyc_1',
+        msgType: 'question',
+        purpose: 'question',
+        outcome: 'unanswered',
+        isOpenRequest: false
+      },
+      {
+        source: 'cyc-q-b',
+        target: 'cyc-q-a',
+        lastAt: now - 50_000,
+        messageId: 'msg_cyc_2',
+        msgType: 'question',
+        purpose: 'question',
+        outcome: 'unanswered',
+        isOpenRequest: false
+      },
+      // 4. Ended historical handoff (endedAt 2h ago) on a topic chat reused by owner 30s ago -> MUST NOT bind!
+      {
+        source: 'ended-parent',
+        target: 'reused-topic',
+        lastAt: now - 7_500_000,
+        messageId: 'msg_ended_1',
+        msgType: 'handoff',
+        purpose: 'handoff',
+        outcome: 'answered',
+        isOpenRequest: false,
+        endedAt: now - 6_000_000
+      },
+      // 5. Stale answered question on a Bot Home Chat that started a fresh turn -> MUST NOT bind!
+      {
+        source: 'home-stale-parent',
+        target: 'home-stale-target',
+        lastAt: now - 5_400_000,
+        messageId: 'msg_home_q_1',
+        msgType: 'question',
+        purpose: 'question',
+        outcome: 'answered',
+        isOpenRequest: false
+      }
+    ]
+
+    const enriched = applyWorktreeHierarchy(
+      sessions,
+      [],
+      [],
+      now,
+      [],
+      [],
+      new Map(),
+      new Map(),
+      new Map(),
+      new Map(),
+      dockDelegations
+    )
+
+    assert.equal(enriched.find((s) => s.id === 'cb-child')?.parentSessionId, 'cb-parent')
+    assert.equal(enriched.find((s) => s.id === 'cb-parent')?.parentSessionId, undefined, 'reverse answersRequest callback must NOT flip parent/child')
+
+    assert.equal(enriched.find((s) => s.id === 'downstream-b')?.parentSessionId, 'downstream-a', 'third-party answersRequest must keep downstream delegation')
+
+    assert.equal(enriched.find((s) => s.id === 'cyc-q-a')?.parentSessionId, 'cyc-q-b')
+    assert.equal(enriched.find((s) => s.id === 'cyc-q-b')?.parentSessionId, undefined, 'mutual question cycle must be broken')
+
+    assert.equal(enriched.find((s) => s.id === 'reused-topic')?.parentSessionId, undefined, 'topic chat reused after endedAt must NOT stick to old finished parent')
+    assert.equal(enriched.find((s) => s.id === 'home-stale-target')?.parentSessionId, undefined, 'Bot Home Chat with fresh human turn must NOT bind to stale question')
   })
 })
