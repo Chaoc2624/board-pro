@@ -3659,8 +3659,159 @@ html.dark .card.is-flat-subtask.is-running-beam:not(.is-current) {
   stroke-linejoin: round;
 }
 .subbar-toggle-num {
+  display: inline-block;
+  min-width: 1ch;
+  text-align: center;
   font-family: var(--mono);
   font-variant-numeric: tabular-nums;
+}
+
+/* --- Done subheader 3-way segmented view switch (Done | Past Turns | Archived) --- */
+.done-subbar {
+  min-height: 26px;
+  justify-content: flex-start;
+}
+.done-view-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  max-width: 100%;
+}
+.done-view-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 20px;
+  color: var(--text-2);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 120ms var(--ease), color 120ms var(--ease);
+}
+.done-view-btn:hover:not(.is-active) {
+  color: var(--text);
+  background: var(--hover);
+}
+.done-view-btn.is-muted {
+  color: var(--text-3);
+}
+.done-view-btn.is-active {
+  background: var(--active);
+  color: var(--text);
+  font-weight: 600;
+  cursor: default;
+}
+.done-view-btn.is-active .subbar-toggle-num {
+  color: var(--text);
+}
+
+/* --- Independent Past Turns (`TurnHistoryCard`) list & live source-running linkage --- */
+.turn-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.turn-history-card.is-source-running {
+  border-color: var(--accent-border);
+}
+.turn-history-bot-badge {
+  font-weight: 600;
+}
+.turn-source-running-badge {
+  flex-shrink: 0;
+}
+
+/* --- Polymorphic DecisionCard collapsed unread linked-session summary --- */
+.decision-linked-session {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--surface-sub);
+  cursor: default;
+}
+.decision-linked-session.is-alert {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+}
+.decision-linked-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+.decision-linked-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.decision-linked-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+.decision-linked-session.is-alert .decision-linked-dot {
+  background: var(--danger);
+}
+.decision-linked-alert {
+  font-size: 10px;
+  height: 16px;
+  padding: 0 5px;
+}
+.decision-linked-open-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background 120ms var(--ease), color 120ms var(--ease), border-color 120ms var(--ease);
+}
+.decision-linked-open-btn:hover:not(:disabled) {
+  background: var(--hover);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.decision-linked-open-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.decision-linked-preview {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--text-2);
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  word-break: break-word;
 }
 .archived-list {
   display: flex;

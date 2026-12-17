@@ -19,6 +19,7 @@ import type {
   BoardSearchResult,
   BoardSettingsView,
   BoardSnapshot,
+  BoardSnapshotCounts,
   CardQuoteResult,
   ClearNonBlockingResult,
   CommandRoomSnapshot,
@@ -80,7 +81,7 @@ import {
 } from './resumeSwitch'
 import { buildQuotaSwitchTargets, isCrossAgentQuotaTarget } from './quotaSwitch'
 import { isQuotaFailure } from './quotaErrors'
-import { isBatchRelayEligibleInterruption, isSystemNoticeSession } from './batchRelay'
+import { isBatchRelayEligibleInterruption } from './batchRelay'
 import {
   buildNeedsYouRelayPrompt,
   buildNeedsYouRerouteBody,
@@ -93,6 +94,8 @@ import {
   emptyTitleLedger,
   fitTitleLedgerForStorage,
   generateSemanticTitle,
+  isNonOwnerPersistedTurnText,
+  isNonOwnerTurnPrompt,
   normalizeTitleLedger,
   rememberTitle,
   resolveHomeChatDisplayTitle,
@@ -113,51 +116,72 @@ import {
   bareSessionId,
   createOrcaCliAdapter,
   resumeCatalogFingerprint,
+  type CollectedWorldFacts,
   type FocusNativeChatOptions,
   type ListSessionsOptions,
   type OrcaCliAdapter
 } from './orcaCli'
 import {
+  STORAGE_V3_LEDGER_KEY,
+  STORAGE_V3_TURNS_KEY,
+  buildRawInterruption,
+  collectedFactsToRawWorldSnapshot,
+  createEmptyCarryState,
+  emptyLedgerV3,
+  emptyTurnHistoryV3,
+  fitLedgerV3ToBudget,
+  fitTurnHistoryV3ToBudget,
+  isRunningLiveness,
+  liveSessionsToRawWorldSnapshot,
+  migrateV2ToV3,
+  normalizeBareSessionId,
+  type ActiveTurnTracker,
+  type BoardModel,
+  type EngineCarryState,
+  type HistoricalTurn,
+  type RawSessionFact,
+  type RawWorldSnapshot,
+  type SessionIntentRecord,
+  type TurnHistoryStoreV3,
+  type UserIntentLedger
+} from './domain/index'
+import {
   serializeQuestionAnswerEntries,
   validateStructuredAnswers
 } from './ui/questionAnswerState'
 import {
-  archiveCard,
-  archiveNeedsYouItem,
-  buildCards,
+  archiveDecisionIntent,
+  archiveHistoricalTurn,
+  archiveSessionIntent,
   cleanFullPromptText,
-  clearNonBlockingCards,
-  emptyStore,
-  fitReviewStoreForStorage,
-  hasRawTidyUpRecords,
+  clearNonBlockingIntents,
+  completeDecisionIntent,
+  completeSessionIntent,
+  deriveBoardState,
   isTurnSnapshotId,
   isWorkspaceHidden,
-  markCardDone,
-  markCardWorking,
-  markNeedsYouItemDone,
-  migrateLegacyV1Store,
+  migrateLegacyV1ToV3,
+  normalizeLedgerV3,
   normalizeReplyHash,
-  normalizeStore,
+  normalizeTurnHistoryV3,
   parseHiddenWorkspaces,
-  purgeNonOwnerTurnSnapshots,
-  reconcileNeedsYouItems,
-  reconcileSessions,
-  renameTurnSnapshot,
-  reopenCardToReview,
-  reopenNeedsYouItem,
-  snoozeCard,
-  snoozeNeedsYouItem,
-  unarchiveCard,
-  unarchiveNeedsYouItem,
-  undoClearCards,
-  unsnoozeCard,
-  type CompletedTurnSnapshot,
-  type PersistedReviewStore,
-  type StoredSessionRecord
+  projectBoardSnapshotData,
+  renameHistoricalTurn,
+  reopenDecisionIntent,
+  reopenSessionIntent,
+  snoozeDecisionIntent,
+  snoozeSessionIntent,
+  unarchiveDecisionIntent,
+  unarchiveHistoricalTurn,
+  unarchiveSessionIntent,
+  undoClearIntents,
+  unsnoozeSessionIntent,
+  type ProjectedBoardData
 } from './state'
 import {
   fitBoardViewCacheForStorage,
   measureJsonBytes,
+  PANEL_MESSAGE_SAFE_BUDGET_BYTES,
   safeStorageSet,
   STORAGE_SAFE_BUDGET_BYTES,
   type StorageFitFn
@@ -190,7 +214,12 @@ import {
   type WorkspaceMeta
 } from './worklog'
 
+export const LEDGER_KEY = STORAGE_V3_LEDGER_KEY
+export const TURN_HISTORY_KEY = STORAGE_V3_TURNS_KEY
+/** Legacy v2 storage key — read-only migration source, NEVER modified or deleted by Storage v3. */
 export const STORE_KEY = 'triage-store-v2'
+export const LEGACY_MIGRATION_FLAG_KEY = 'legacy-migration-v3-done'
+export const NON_OWNER_TURNS_CLEANED_KEY = 'turn-history-v3-non-owner-cleaned'
 export const VIEW_CACHE_KEY = 'board-view-cache-v1'
 export const WORKLOG_STORE_KEY = 'worklog-store-v1'
 export const TODO_STORE_KEY = 'todo-store-v1'
@@ -358,7 +387,7 @@ interface UndoEntry {
   batchId: string
   clearedIds: string[]
   skippedDecisionCount: number
-  previousRecords: Record<string, StoredSessionRecord | null>
+  previousIntents: Record<string, SessionIntentRecord | null>
   expiresAt: number
 }
 
@@ -385,6 +414,8 @@ function snapshotSemanticDigest(snap: BoardSnapshot): string {
   return JSON.stringify({
     cards: snap.cards,
     archivedCards: snap.archivedCards ?? [],
+    turnHistoryCards: snap.turnHistoryCards ?? [],
+    workingTree: snap.workingTree ?? null,
     workspaces: snap.workspaces,
     focusedWorkspace: snap.focusedWorkspace,
     focusedWorkspaceId: snap.focusedWorkspaceId ?? null,
@@ -407,22 +438,82 @@ function snapshotCachePersistDigest(snap: BoardSnapshot): string {
       id: c.id,
       bucket: c.bucket,
       rawState: c.rawState,
+      liveness: c.liveness,
       activeChildCount: c.activeChildCount,
       waitingForChildren: c.waitingForChildren,
       waitingForExternal: Boolean(c.waitingForExternal),
+      parentSessionId: c.parentSessionId ?? null,
       title: c.title,
       workspace: c.workspace
     }))
     .sort((a, b) => a.id.localeCompare(b.id))
+  const turnStable = (snap.turnHistoryCards ?? []).map((t) => ({
+    id: t.id,
+    title: t.turn.title,
+    completedAt: t.turn.completedAt,
+    archivedAt: t.turn.archivedAt,
+    sourceSessionRunning: t.sourceSessionRunning
+  }))
   return JSON.stringify({
     nonWorking,
-    archivedCards: snap.archivedCards ?? [],
     workingStable,
+    archivedCards: snap.archivedCards ?? [],
+    turnStable,
+    workingTreeRoots: snap.workingTree?.roots ?? [],
     workspaces: snap.workspaces,
     settings: snap.settings,
     counts: snap.counts,
     error: snap.error
   })
+}
+
+/**
+ * Sanitizes a persisted `board-view-cache-v1` snapshot on cold boot so legacy v2 caches
+ * never leak `isTurnSnapshot: true` cards into `done` and always carry complete `counts`.
+ */
+function sanitizeHydratedViewCache(raw: BoardSnapshot): BoardSnapshot {
+  const rawCards = raw.cards ?? []
+  const strippedDoneTurnCount = rawCards.filter((c) => c.bucket === 'done' && c.isTurnSnapshot).length
+  const cleanCards = rawCards.filter((c) => !c.isTurnSnapshot)
+  const cleanArchived = (raw.archivedCards ?? []).filter((c) => !c.isTurnSnapshot)
+  const turnHistoryCards = Array.isArray(raw.turnHistoryCards) ? raw.turnHistoryCards : []
+  const workingCards = cleanCards.filter((c) => c.bucket === 'working')
+  const workingRoots = raw.counts?.workingRoots ?? raw.workingTree?.counts.workingRoots ?? raw.counts?.working ?? workingCards.length
+  const workingTotal = Math.max(
+    workingRoots,
+    raw.counts?.workingTotal ?? raw.workingTree?.counts.workingTotal ?? workingCards.length
+  )
+  const workingSubtasks = Math.max(0, workingTotal - workingRoots)
+  const reviewCards = cleanCards.filter((c) => c.bucket === 'review')
+  const cleanDoneCount = cleanCards.filter((c) => c.bucket === 'done').length
+  const preservedDoneCount =
+    typeof raw.counts?.done === 'number'
+      ? Math.max(cleanDoneCount, raw.counts.done - strippedDoneTurnCount)
+      : cleanDoneCount
+  const preservedTurnHistoryCount =
+    typeof raw.counts?.turnHistory === 'number'
+      ? Math.max(turnHistoryCards.length, raw.counts.turnHistory)
+      : turnHistoryCards.length
+  const counts: BoardSnapshotCounts = {
+    review: reviewCards.length,
+    needsDecision: reviewCards.filter((c) => c.needsDecision).length,
+    working: workingRoots,
+    workingRoots,
+    workingSubtasks,
+    workingTotal,
+    snoozed: cleanCards.filter((c) => c.bucket === 'snoozed').length,
+    done: preservedDoneCount,
+    turnHistory: preservedTurnHistoryCount,
+    archived: cleanArchived.length
+  }
+  return {
+    ...raw,
+    cards: cleanCards,
+    archivedCards: cleanArchived,
+    turnHistoryCards,
+    counts,
+    focusedSessionId: null
+  }
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
@@ -503,7 +594,16 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   let storeLoaded = false
-  let cachedStore: PersistedReviewStore = emptyStore()
+  let storeLoadPromise: Promise<UserIntentLedger> | null = null
+  let cachedLedger: UserIntentLedger = emptyLedgerV3(false)
+  let cachedTurnHistory: TurnHistoryStoreV3 = emptyTurnHistoryV3()
+  let carryState: EngineCarryState = createEmptyCarryState()
+  let latestBoardModel: BoardModel | null = null
+  let lastCollectedFacts: CollectedWorldFacts | null = null
+  let lastPartialSnapshot = false
+  let legacyDirMigrationDone = false
+  let nonOwnerTurnsCleaned = false
+  const pendingReplyAtById = new Map<string, { at: number; baseReplyHash: string; baseUpdatedAt: number }>()
   let cachedResume: ResumeSwitchStore = emptyResumeSwitchStore()
   let worklogLoaded = false
   let cachedWorklog: PersistedWorklogStore = emptyWorklogStore()
@@ -577,8 +677,6 @@ export default function activate(orca: OrcaWorkerApi): void {
   let arrivalBaselineEstablished = false
   let baselineReviewIds = new Set<string>()
   let baselineWorkingIds = new Set<string>()
-  let baselineReviewCount = 0
-  let baselineWorkingCount = 0
   let activeArrivalReviewMap = new Map<string, number>()
   let activeArrivalWorkingMap = new Map<string, number>()
   let activeArrivalReviewDelta = 0
@@ -589,7 +687,6 @@ export default function activate(orca: OrcaWorkerApi): void {
   let consecutiveIdlePolls = 0
   let knownSessionIds = new Set<string>()
   let lastRawStateById = new Map<string, RawAgentState>()
-  const stableWorkingParentById = new Map<string, { parentSessionId: string; parentSessionTitle?: string }>()
 
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
   let pollTimer: ReturnType<typeof setTimeout> | null = null
@@ -609,7 +706,6 @@ export default function activate(orca: OrcaWorkerApi): void {
   const replyDetailCache = new Map<string, { text: string; prompt?: string }>()
   let migrationRetryPending = false
   let startupMigrationInFlight: Promise<void> | null = null
-  let pendingCleanedStorePersist = false
 
   // Storage persistence queue ONLY for storage.set calls (NEVER wraps CLI subprocess calls!).
   let persistChain: Promise<unknown> = Promise.resolve()
@@ -644,15 +740,76 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   }
 
-  async function ensureStoreLoaded(): Promise<PersistedReviewStore> {
-    if (storeLoaded) return cachedStore
-    const raw = await orca.storage.get(STORE_KEY)
-    if (hasRawTidyUpRecords(raw)) {
-      pendingCleanedStorePersist = true
+  async function persistLedgerV3Only(ledgerToSave: UserIntentLedger): Promise<boolean> {
+    let ok = false
+    await enqueuePersist(async () => {
+      ok = await guardedStorageSet(LEDGER_KEY, ledgerToSave, fitLedgerV3ToBudget)
+    })
+    return ok
+  }
+
+  async function persistTurnHistoryV3Only(turnsToSave: TurnHistoryStoreV3): Promise<boolean> {
+    let ok = false
+    await enqueuePersist(async () => {
+      ok = await guardedStorageSet(TURN_HISTORY_KEY, turnsToSave, fitTurnHistoryV3ToBudget)
+    })
+    return ok
+  }
+
+  async function ensureStoreLoaded(): Promise<UserIntentLedger> {
+    if (storeLoaded) return cachedLedger
+    if (storeLoadPromise) return storeLoadPromise
+    storeLoadPromise = loadStoreOnce().finally(() => {
+      storeLoadPromise = null
+    })
+    return storeLoadPromise
+  }
+
+  async function loadStoreOnce(): Promise<UserIntentLedger> {
+    if (storeLoaded) return cachedLedger
+    const [rawLedgerV3, rawTurnsV3, rawLegacyDone, rawNonOwnerCleaned] = await Promise.all([
+      orca.storage.get(LEDGER_KEY),
+      orca.storage.get(TURN_HISTORY_KEY),
+      orca.storage.get(LEGACY_MIGRATION_FLAG_KEY).catch(() => null),
+      orca.storage.get(NON_OWNER_TURNS_CLEANED_KEY).catch(() => null)
+    ])
+    legacyDirMigrationDone = Boolean(rawLegacyDone)
+    nonOwnerTurnsCleaned = Boolean(rawNonOwnerCleaned)
+
+    if (!rawLedgerV3) {
+      const rawV2 = await orca.storage.get(STORE_KEY)
+      if (rawV2 && typeof rawV2 === 'object') {
+        const rawViewCache = await orca.storage.get(VIEW_CACHE_KEY).catch(() => null)
+        const mig = migrateV2ToV3(rawV2, rawViewCache, { now: Date.now() })
+        cachedLedger = normalizeLedgerV3(mig.ledger)
+        cachedTurnHistory = normalizeTurnHistoryV3(mig.turnHistory)
+        storeLoaded = true
+        // Preserve legacy `triage-store-v2` untouched as a read-only backup while persisting v3 keys.
+        await enqueuePersist(async () => {
+          await guardedStorageSet(LEDGER_KEY, cachedLedger, fitLedgerV3ToBudget)
+          await guardedStorageSet(TURN_HISTORY_KEY, cachedTurnHistory, fitTurnHistoryV3ToBudget)
+        })
+        orca.log(
+          `[storage-v3] lossless v2->v3 migration done: v2=${mig.stats.sourceV2Bytes}B -> ` +
+            `ledger=${mig.stats.ledgerBytes}B (${mig.stats.migratedSessionIntents} sessions, ${mig.stats.migratedDecisionIntents} decisions), ` +
+            `turns=${mig.stats.turnHistoryBytes}B (store=${mig.stats.migratedTurnsFromStore}, rescued=${mig.stats.rescuedTurnsFromViewCache}), ` +
+            `droppedDeadWorking=${mig.stats.droppedDeadWorkingRecords}`
+        )
+      } else {
+        cachedLedger = emptyLedgerV3(false)
+        cachedTurnHistory = rawTurnsV3 ? normalizeTurnHistoryV3(rawTurnsV3) : emptyTurnHistoryV3()
+        storeLoaded = true
+      }
+    } else {
+      cachedLedger = normalizeLedgerV3(rawLedgerV3)
+      cachedTurnHistory = normalizeTurnHistoryV3(rawTurnsV3)
+      storeLoaded = true
+      healOversizedOnLoad(LEDGER_KEY, rawLedgerV3, cachedLedger, fitLedgerV3ToBudget)
+      if (rawTurnsV3) {
+        healOversizedOnLoad(TURN_HISTORY_KEY, rawTurnsV3, cachedTurnHistory, fitTurnHistoryV3ToBudget)
+      }
     }
-    cachedStore = normalizeStore(raw)
-    storeLoaded = true
-    healOversizedOnLoad(STORE_KEY, raw, cachedStore, fitReviewStoreForStorage)
+
     try {
       cachedResume = normalizeResumeSwitchStore(await orca.storage.get(RESUME_SWITCH_STORE_KEY))
     } catch {
@@ -670,7 +827,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     } catch {
       // Missing or corrupted catalog cache is non-fatal; warmup or first RPC will rebuild it.
     }
-    return cachedStore
+    return cachedLedger
   }
 
   async function persistResumeCatalogIfChanged(): Promise<boolean> {
@@ -986,12 +1143,15 @@ export default function activate(orca: OrcaWorkerApi): void {
   function computeSessionTurnFingerprint(
     session: LiveSession,
     ledgerRec?: TitleLedgerRecord,
-    storedRec?: StoredSessionRecord
+    activeTurn?: ActiveTurnTracker
   ): string | null {
+    const existingFp =
+      ledgerRec?.turnFingerprint ??
+      (activeTurn?.fingerprint && !activeTurn.fingerprint.startsWith('p:') ? activeTurn.fingerprint : undefined)
     return computeHomeChatTurnFingerprint({
       prompt: session.prompt,
       lastAssistantMessage: session.lastAssistantMessage,
-      existingFingerprint: storedRec?.activeTurn?.fingerprint ?? ledgerRec?.turnFingerprint,
+      existingFingerprint: existingFp,
       isAutomationRun: session.isAutomationRun,
       promptMailType: session.promptMailType,
       isDispatchedWorkerPrompt: session.isDispatchedWorkerPrompt
@@ -1001,11 +1161,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   function hasSessionTurnTitleDiverged(
     session: LiveSession,
     ledgerRec: TitleLedgerRecord | undefined,
-    storedRec: StoredSessionRecord | undefined
+    activeTurn: ActiveTurnTracker | undefined
   ): boolean {
     if (session.isHomeChat) return false
     if (ledgerRec?.turnFingerprint) return false
-    const activeTitle = (storedRec?.activeTurn?.title || '').trim()
+    const activeTitle = (activeTurn?.title || '').trim()
     if (!activeTitle) return false
     const cleanNative = stripLegacyStampPrefix(session.title).trim() || (session.title || '').trim()
     if (!cleanNative || activeTitle === cleanNative) return false
@@ -1031,9 +1191,9 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     await ensureTitleLedgerLoaded()
     const ledgerRec = cachedTitleLedger.records[bare]
-    const storedRec = cachedStore.records[session.id]
-    const sessionTurnFingerprint = computeSessionTurnFingerprint(session, ledgerRec, storedRec)
-    const turnTitleDiverged = hasSessionTurnTitleDiverged(session, ledgerRec, storedRec)
+    const activeTurn = carryState.activeTurns[session.id]
+    const sessionTurnFingerprint = computeSessionTurnFingerprint(session, ledgerRec, activeTurn)
+    const turnTitleDiverged = hasSessionTurnTitleDiverged(session, ledgerRec, activeTurn)
     const upgradeOpts = {
       isHomeChat: Boolean(session.isHomeChat),
       turnFingerprint: sessionTurnFingerprint,
@@ -1058,7 +1218,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       isHomeChat: Boolean(session.isHomeChat),
       preferLatestTurn,
       currentPrompt: session.prompt,
-      fallbackPrompt: storedRec?.activeTurn?.promptPreview,
+      fallbackPrompt: activeTurn?.prompt,
       currentAssistantMessage: session.lastAssistantMessage,
       previousTitle: previousTitleRef,
       isAutomationRun: session.isAutomationRun,
@@ -1156,25 +1316,19 @@ export default function activate(orca: OrcaWorkerApi): void {
               }
             : s
         )
+        lastCollectedFacts = null
       }
-      const existingRec = cachedStore.records[session.id]
-      const nextStore: PersistedReviewStore = existingRec
-        ? {
-            ...cachedStore,
-            records: {
-              ...cachedStore.records,
-              [session.id]: {
-                ...existingRec,
-                ...(nativeSynced ? { title: nextTitle } : {}),
-                ...(existingRec.activeTurn
-                  ? { activeTurn: { ...existingRec.activeTurn, title: nextTitle } }
-                  : {})
-              }
-            }
+      if (carryState.activeTurns[session.id]) {
+        carryState = {
+          ...carryState,
+          activeTurns: {
+            ...carryState.activeTurns,
+            [session.id]: { ...carryState.activeTurns[session.id], title: nextTitle }
           }
-        : cachedStore
+        }
+      }
       activeTitlingSessionIds.delete(session.id)
-      const snapshot = await commitUserMutation(nextStore)
+      const snapshot = await commitUserMutation(cachedLedger)
       return { ok: true, title: nextTitle, message: t('worker.ok.titleUpdated', { title: nextTitle }), snapshot }
     } finally {
       if (activeTitlingSessionIds.delete(session.id)) {
@@ -1199,10 +1353,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     if (isTurnSnapshotId(cardId)) {
-      const existingSnap = cachedStore.turnSnapshots?.[cardId]
-      if (!existingSnap) return { ok: false, message: t('worker.err.cardMissing') }
-      const nextStore = renameTurnSnapshot(cachedStore, cardId, cleanTitle)
-      const snapshot = await commitUserMutation(nextStore)
+      const renamed = renameHistoricalTurn(cachedTurnHistory, cardId, cleanTitle)
+      if (!renamed.found) return { ok: false, message: t('worker.err.cardMissing') }
+      const snapshot = await commitUserMutation(cachedLedger, renamed.store)
       return { ok: true, title: cleanTitle, message: t('worker.ok.titleUpdated', { title: cleanTitle }), snapshot }
     }
 
@@ -1225,9 +1378,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
 
-    const existingRec = cachedStore.records[session.id]
+    const activeTurn = carryState.activeTurns[session.id]
     const prevLedger = cachedTitleLedger.records[bare]
-    const curFp = computeSessionTurnFingerprint(session, prevLedger, existingRec)
+    const curFp = computeSessionTurnFingerprint(session, prevLedger, activeTurn)
     const now = Date.now()
     const nextLedger = rememberTitle(cachedTitleLedger, bare, {
       title: cleanTitle,
@@ -1255,24 +1408,19 @@ export default function activate(orca: OrcaWorkerApi): void {
             }
           : s
       )
+      lastCollectedFacts = null
     }
-    const nextStore: PersistedReviewStore = existingRec
-      ? {
-          ...cachedStore,
-          records: {
-            ...cachedStore.records,
-            [session.id]: {
-              ...existingRec,
-              ...(nativeSynced ? { title: cleanTitle } : {}),
-              ...(existingRec.activeTurn
-                ? { activeTurn: { ...existingRec.activeTurn, title: cleanTitle } }
-                : {})
-            }
-          }
+    if (carryState.activeTurns[session.id]) {
+      carryState = {
+        ...carryState,
+        activeTurns: {
+          ...carryState.activeTurns,
+          [session.id]: { ...carryState.activeTurns[session.id], title: cleanTitle }
         }
-      : cachedStore
+      }
+    }
     activeTitlingSessionIds.delete(session.id)
-    const snapshot = await commitUserMutation(nextStore)
+    const snapshot = await commitUserMutation(cachedLedger)
     return { ok: true, title: cleanTitle, message: t('worker.ok.titleUpdated', { title: cleanTitle }), snapshot }
   }
 
@@ -1340,10 +1488,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function buildCommandRoomView(): Promise<CommandRoomSnapshot> {
     const settings = await readSettings()
     const bots = cli.listBots ? await cli.listBots() : []
+    const model = ensureCurrentBoardModel(Date.now())
     return buildCommandRoomSnapshot({
       bots,
-      sessions: liveSessions,
-      needsYouItems: getActiveNeedsYouItems(Date.now()),
+      model,
       hiddenWorkspaces: settings.hiddenWorkspaces,
       now: Date.now(),
       locale: settings.language
@@ -1644,25 +1792,23 @@ export default function activate(orca: OrcaWorkerApi): void {
   function buildProbeFallbackContentMap(sessions: readonly LiveSession[]): Map<string, SessionFallbackContent> {
     const out = new Map<string, SessionFallbackContent>()
     const latestSnapBySession = new Map<string, { completedAt: number; prompt?: string; reply?: string }>()
-    if (cachedStore?.turnSnapshots) {
-      for (const snap of Object.values(cachedStore.turnSnapshots)) {
-        if (!snap?.sessionId) continue
-        const cur = latestSnapBySession.get(snap.sessionId)
-        if (!cur || snap.completedAt > cur.completedAt) {
-          latestSnapBySession.set(snap.sessionId, {
-            completedAt: snap.completedAt,
-            prompt: snap.promptPreview,
-            reply: snap.replyPreview
-          })
-        }
+    for (const turn of cachedTurnHistory.turns) {
+      if (!turn?.sessionId) continue
+      const cur = latestSnapBySession.get(turn.sessionId)
+      if (!cur || turn.completedAt > cur.completedAt) {
+        latestSnapBySession.set(turn.sessionId, {
+          completedAt: turn.completedAt,
+          prompt: turn.prompt,
+          reply: turn.reply
+        })
       }
     }
     for (const s of sessions) {
       const mem = sessionPriorContentById.get(s.id)
-      const activeTurn = cachedStore?.records?.[s.id]?.activeTurn
+      const activeTurn = carryState.activeTurns[s.id]
       const snap = latestSnapBySession.get(s.id)
-      const prompt = mem?.prompt || activeTurn?.promptPreview || snap?.prompt
-      const reply = mem?.reply || activeTurn?.replyPreview || snap?.reply
+      const prompt = mem?.prompt || activeTurn?.prompt || snap?.prompt
+      const reply = mem?.reply || activeTurn?.reply || snap?.reply
       if (prompt || reply) {
         out.set(s.id, { prompt, reply })
       }
@@ -1821,49 +1967,6 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   }
 
-  function stabilizeWorkingParents(sessions: LiveSession[]): LiveSession[] {
-    const byId = new Map<string, LiveSession>()
-    for (const s of sessions) byId.set(s.id, s)
-    for (const sid of [...stableWorkingParentById.keys()]) {
-      const live = byId.get(sid)
-      const entry = stableWorkingParentById.get(sid)
-      if (!live || live.rawState !== 'working' || !entry || !byId.has(entry.parentSessionId)) {
-        stableWorkingParentById.delete(sid)
-      }
-    }
-    return sessions.map((s) => {
-      if (s.rawState !== 'working') return s
-      const existing = stableWorkingParentById.get(s.id)
-      const hasStrongParent = Boolean(
-        s.parentSessionId &&
-          byId.has(s.parentSessionId) &&
-          (s.hasLiveParent || s.isAgentLaunchedDelegation || Boolean(s.promptMailType))
-      )
-      if (hasStrongParent && s.parentSessionId) {
-        stableWorkingParentById.set(s.id, {
-          parentSessionId: s.parentSessionId,
-          parentSessionTitle: s.parentSessionTitle
-        })
-        return s
-      }
-      if (existing && byId.has(existing.parentSessionId)) {
-        if (s.parentSessionId === existing.parentSessionId) return s
-        return {
-          ...s,
-          parentSessionId: existing.parentSessionId,
-          ...(existing.parentSessionTitle ? { parentSessionTitle: existing.parentSessionTitle } : {})
-        }
-      }
-      if (s.parentSessionId && byId.has(s.parentSessionId)) {
-        stableWorkingParentById.set(s.id, {
-          parentSessionId: s.parentSessionId,
-          parentSessionTitle: s.parentSessionTitle
-        })
-      }
-      return s
-    })
-  }
-
   function clearArrivalTimer(): void {
     if (arrivalExpiryTimer) {
       clearTimeout(arrivalExpiryTimer)
@@ -1923,14 +2026,14 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (disposed) return
       pruneActiveArrivals(Date.now())
       if (latestSnapshot) {
-        void buildSnapshot(cachedStore)
+        void buildSnapshot()
           .then(async (snap) => {
             latestSnapshot = snap
             await updateStatusBar(snap.counts)
             const digest = snapshotSemanticDigest(snap)
             if (digest !== lastPublishedDigest) {
               lastPublishedDigest = digest
-              orca.panels.post('board.changed', snap)
+              postBoardChanged(snap)
             }
           })
           .catch((err) => {
@@ -1948,15 +2051,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   ): void {
     const nextReviewIds = new Set(cards.filter((c) => c.bucket === 'review').map((c) => c.id))
     const nextWorkingIds = new Set(cards.filter((c) => c.bucket === 'working').map((c) => c.id))
-    const nextReviewCount = nextReviewIds.size
-    const nextWorkingCount = nextWorkingIds.size
 
     if (!arrivalBaselineEstablished) {
       arrivalBaselineEstablished = true
       baselineReviewIds = nextReviewIds
       baselineWorkingIds = nextWorkingIds
-      baselineReviewCount = nextReviewCount
-      baselineWorkingCount = nextWorkingCount
       return
     }
 
@@ -1981,37 +2080,41 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     baselineReviewIds = nextReviewIds
     baselineWorkingIds = nextWorkingIds
-    baselineReviewCount = nextReviewCount
-    baselineWorkingCount = nextWorkingCount
   }
 
   async function updateStatusBar(
-    counts: { review: number; needsDecision: number; working: number },
+    counts: Pick<BoardSnapshotCounts, 'review' | 'needsDecision' | 'working'> &
+      Partial<Pick<BoardSnapshotCounts, 'workingRoots' | 'workingSubtasks' | 'workingTotal'>>,
     locale: Locale = getLocale()
   ): Promise<void> {
+    const workingCount = counts.workingRoots ?? counts.working
+    const subtasks = counts.workingSubtasks ?? 0
+    const subtaskNote =
+      subtasks > 0 ? t('worker.status.tooltipSubtaskSuffix', { subtasks }, locale) : ''
     const payload =
       counts.review > 0
         ? {
             id: 'review-badge',
             text:
-              counts.working > 0
-                ? t('worker.status.reviewWorking', { review: counts.review, working: counts.working }, locale)
+              workingCount > 0
+                ? t('worker.status.reviewWorking', { review: counts.review, working: workingCount }, locale)
                 : t('worker.status.reviewOnly', { review: counts.review }, locale),
             icon: 'layers' as const,
             tone: (counts.needsDecision > 0 ? 'danger' : 'warning') as 'danger' | 'warning',
             tooltip:
-              counts.needsDecision > 0
+              (counts.needsDecision > 0
                 ? t('worker.status.tooltipDecision', { decisions: counts.needsDecision, review: counts.review }, locale)
-                : t('worker.status.tooltipReview', { review: counts.review }, locale),
+                : t('worker.status.tooltipReview', { review: counts.review }, locale)) +
+              (workingCount > 0 ? subtaskNote : ''),
             visible: true
           }
-        : counts.working > 0
+        : workingCount > 0
           ? {
               id: 'review-badge',
-              text: t('worker.status.workingOnly', { working: counts.working }, locale),
+              text: t('worker.status.workingOnly', { working: workingCount }, locale),
               icon: 'activity' as const,
               tone: 'accent' as const,
-              tooltip: t('worker.status.tooltipWorking', { working: counts.working }, locale),
+              tooltip: `${t('worker.status.tooltipWorking', { working: workingCount }, locale)}${subtaskNote}`,
               visible: true
             }
           : {
@@ -2033,51 +2136,101 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  async function buildSnapshot(
-    store: PersistedReviewStore,
-    prebuilt?: {
-      built: ReturnType<typeof buildCards>
-      fullSettings: Awaited<ReturnType<typeof readSettings>>
+  function resolveActivePendingReplyMap(now: number): Map<string, number> {
+    const out = new Map<string, number>()
+    const liveById = new Map<string, LiveSession>()
+    for (const s of liveSessions) liveById.set(s.id, s)
+    for (const [id, entry] of pendingReplyAtById.entries()) {
+      if (now - entry.at >= 20_000) {
+        pendingReplyAtById.delete(id)
+        continue
+      }
+      const live = liveById.get(id)
+      if (live && live.rawState !== 'working') {
+        const curNorm = normalizeReplyHash(live.lastAssistantMessage)
+        const replyChanged = Boolean(curNorm && curNorm !== entry.baseReplyHash)
+        const advancedAfterSend = live.updatedAt > entry.baseUpdatedAt && curNorm !== ''
+        if (replyChanged || advancedAfterSend) {
+          pendingReplyAtById.delete(id)
+          continue
+        }
+      }
+      out.set(id, entry.at)
     }
-  ): Promise<BoardSnapshot> {
+    return out
+  }
+
+  function buildCurrentWorldSnapshot(now = Date.now()): RawWorldSnapshot {
+    const activePending = resolveActivePendingReplyMap(now)
+    const activeNeedsYou = getActiveNeedsYouItems(now)
+    if (lastCollectedFacts) {
+      return collectedFactsToRawWorldSnapshot(lastCollectedFacts, {
+        needsYouItems: activeNeedsYou,
+        liveSessions,
+        pendingReplyAtById: activePending,
+        capturedAt: now
+      })
+    }
+    return liveSessionsToRawWorldSnapshot(liveSessions, activeNeedsYou, {
+      capturedAt: now,
+      partialSnapshot: lastPartialSnapshot,
+      pendingReplyAtById: activePending
+    })
+  }
+
+  function ensureCurrentBoardModel(now = Date.now()): BoardModel {
+    if (latestBoardModel) return latestBoardModel
+    const derived = deriveBoardState(buildCurrentWorldSnapshot(now), cachedLedger, carryState, {
+      now,
+      turnHistory: cachedTurnHistory.turns
+    })
+    carryState = derived.carryState
+    latestBoardModel = derived.model
+    return derived.model
+  }
+
+  function buildItemReplyRouteMap(activeItems: readonly NeedsYouItem[]): ReadonlyMap<string, NeedsYouReplyRoute> | undefined {
+    if (activeItems.length === 0) return undefined
+    const map = new Map<string, NeedsYouReplyRoute>()
+    for (const item of activeItems) {
+      map.set(
+        item.id,
+        resolveNeedsYouReplyRoute({
+          item,
+          liveSessions,
+          bots: cachedBots,
+          rateLimits: cachedAgentQuotas
+        })
+      )
+    }
+    return map
+  }
+
+  async function buildSnapshot(prebuilt?: {
+    projected?: ProjectedBoardData
+    model?: BoardModel
+    fullSettings?: Awaited<ReturnType<typeof readSettings>>
+  }): Promise<BoardSnapshot> {
     const fullSettings = prebuilt?.fullSettings ?? (await readSettings())
     if (!titleLedgerLoaded) await ensureTitleLedgerLoaded()
-    const built =
-      prebuilt?.built ??
-      buildCards(
-        store,
-        liveSessions,
-        fullSettings.hiddenWorkspaces,
-        getActiveNeedsYouItems(),
-        cachedTitleLedger.records
-      )
-    const { archivedCards, workspaces, counts } = built
+    const model = prebuilt?.model ?? ensureCurrentBoardModel(Date.now())
     const activeItems = getActiveNeedsYouItems()
-    const activeItemById = activeItems.length > 0 ? new Map(activeItems.map((it) => [it.id, it])) : null
-    const handoffs = cachedResume.handoffs
-    const hasHandoffs = Object.keys(handoffs).length > 0
-    const cards =
-      !hasHandoffs && !activeItemById
-        ? built.cards
-        : built.cards.map((c) => {
-            if (c.kind === 'item') {
-              const item = activeItemById?.get(c.id)
-              if (!item) return c
-              const itemReplyRoute = resolveNeedsYouReplyRoute({
-                item,
-                liveSessions,
-                bots: cachedBots,
-                rateLimits: cachedAgentQuotas
-              })
-              return { ...c, itemReplyRoute }
-            }
-            const h = hasHandoffs ? handoffs[bareSessionId(c.id)] : undefined
-            return h ? { ...c, handoff: h } : c
-          })
+    const projected =
+      prebuilt?.projected ??
+      projectBoardSnapshotData(model, {
+        hiddenWorkspaces: fullSettings.hiddenWorkspaces,
+        titleLedger: cachedTitleLedger.records,
+        activeTurns: carryState.activeTurns,
+        itemReplyRoutes: buildItemReplyRouteMap(activeItems),
+        handoffs: cachedResume.handoffs,
+        locale: fullSettings.language
+      })
     return {
-      cards,
-      archivedCards,
-      workspaces,
+      cards: projected.cards,
+      archivedCards: projected.archivedCards,
+      turnHistoryCards: projected.turnHistoryCards,
+      workingTree: projected.workingTree,
+      workspaces: projected.workspaces,
       focusedWorkspace,
       focusedWorkspaceId,
       focusedSessionId,
@@ -2092,65 +2245,99 @@ export default function activate(orca: OrcaWorkerApi): void {
         notifyOnReviewReady: fullSettings.notifyOnReviewReady,
         hiddenWorkspaces: fullSettings.hiddenWorkspaces
       },
-      counts,
+      counts: projected.counts,
       revision: stateRevision,
       refreshedAt,
       error: lastError
     }
   }
 
-  async function persistReviewStoreOnly(storeToSave: PersistedReviewStore): Promise<boolean> {
-    let ok = false
+  async function persistV3AndViewCache(opts: {
+    ledger?: UserIntentLedger | null
+    turnHistory?: TurnHistoryStoreV3 | null
+    snapshotToCache?: BoardSnapshot | null
+  }): Promise<void> {
     await enqueuePersist(async () => {
-      ok = await guardedStorageSet(STORE_KEY, storeToSave, fitReviewStoreForStorage)
+      if (opts.ledger) {
+        await guardedStorageSet(LEDGER_KEY, opts.ledger, fitLedgerV3ToBudget)
+      }
+      if (opts.turnHistory) {
+        await guardedStorageSet(TURN_HISTORY_KEY, opts.turnHistory, fitTurnHistoryV3ToBudget)
+      }
+      if (opts.snapshotToCache) {
+        await guardedStorageSet(VIEW_CACHE_KEY, opts.snapshotToCache, fitBoardViewCacheForStorage)
+      }
     })
-    return ok
   }
 
-  async function persistStoreAndViewCache(
-    storeToSave: PersistedReviewStore | null,
-    snapshotToCache: BoardSnapshot | null
-  ): Promise<void> {
-    await enqueuePersist(async () => {
-      if (storeToSave) {
-        await guardedStorageSet(STORE_KEY, storeToSave, fitReviewStoreForStorage)
-      }
-      if (snapshotToCache) {
-        await guardedStorageSet(VIEW_CACHE_KEY, snapshotToCache, fitBoardViewCacheForStorage)
-      }
-    })
+  function toPanelWireSnapshot(snapshot: BoardSnapshot): BoardSnapshot {
+    return fitBoardViewCacheForStorage(snapshot, PANEL_MESSAGE_SAFE_BUDGET_BYTES)
+  }
+
+  function postBoardChanged(snapshot: BoardSnapshot): void {
+    orca.panels.post('board.changed', toPanelWireSnapshot(snapshot))
   }
 
   async function pushTransientSnapshot(): Promise<void> {
     if (disposed) return
-    const snapshot = await buildSnapshot(cachedStore)
+    const snapshot = await buildSnapshot()
     latestSnapshot = snapshot
     const digest = snapshotSemanticDigest(snapshot)
     if (digest === lastPublishedDigest) return
     lastPublishedDigest = digest
-    orca.panels.post('board.changed', snapshot)
+    postBoardChanged(snapshot)
   }
 
-  async function commitUserMutation(nextStore: PersistedReviewStore): Promise<BoardSnapshot> {
-    cachedStore = nextStore
+  async function commitUserMutation(
+    nextLedger: UserIntentLedger,
+    nextTurnHistory?: TurnHistoryStoreV3
+  ): Promise<BoardSnapshot> {
+    const now = Date.now()
+    const ledgerChanged = nextLedger !== cachedLedger
+    const turnsChanged = nextTurnHistory !== undefined && nextTurnHistory !== cachedTurnHistory
+    cachedLedger = nextLedger
+    if (nextTurnHistory !== undefined) {
+      cachedTurnHistory = nextTurnHistory
+    }
     stateRevision += 1
+
+    const derived = deriveBoardState(buildCurrentWorldSnapshot(now), cachedLedger, carryState, {
+      now,
+      turnHistory: cachedTurnHistory.turns
+    })
+    carryState = derived.carryState
+    latestBoardModel = derived.model
+    if (derived.ledgerDirty) {
+      cachedLedger = derived.ledger
+    }
+    if (derived.turnHistoryDirty) {
+      cachedTurnHistory = { version: 3, turns: derived.turnHistory }
+    }
+
     const fullSettings = await readSettings()
-    const previewBuild = buildCards(
-      cachedStore,
-      liveSessions,
-      fullSettings.hiddenWorkspaces,
-      getActiveNeedsYouItems()
-    )
+    if (!titleLedgerLoaded) await ensureTitleLedgerLoaded()
+    const activeItems = getActiveNeedsYouItems(now)
+    const projected = projectBoardSnapshotData(latestBoardModel, {
+      hiddenWorkspaces: fullSettings.hiddenWorkspaces,
+      titleLedger: cachedTitleLedger.records,
+      activeTurns: carryState.activeTurns,
+      itemReplyRoutes: buildItemReplyRouteMap(activeItems),
+      handoffs: cachedResume.handoffs,
+      locale: fullSettings.language
+    })
     // User's own actions (reopen/unsnooze/reply/undo) update baseline quietly without triggering fake external arrival alerts.
-    trackBucketArrivals(previewBuild.cards, Date.now(), { suppress: true })
-    const snapshot = await buildSnapshot(cachedStore, { built: previewBuild, fullSettings })
+    trackBucketArrivals(projected.cards, now, { suppress: true })
+    const snapshot = await buildSnapshot({ projected, model: latestBoardModel, fullSettings })
     latestSnapshot = snapshot
     lastPublishedDigest = snapshotSemanticDigest(snapshot)
     lastPersistedCacheDigest = snapshotCachePersistDigest(snapshot)
     await updateStatusBar(snapshot.counts)
-    orca.panels.post('board.changed', snapshot)
-    // Persist asynchronously in ordered queue (await in tests/actions so callers observe durable writes).
-    await persistStoreAndViewCache(cachedStore, snapshot)
+    postBoardChanged(snapshot)
+    await persistV3AndViewCache({
+      ledger: ledgerChanged || derived.ledgerDirty ? cachedLedger : null,
+      turnHistory: turnsChanged || derived.turnHistoryDirty ? cachedTurnHistory : null,
+      snapshotToCache: snapshot
+    })
     return snapshot
   }
 
@@ -2174,14 +2361,47 @@ export default function activate(orca: OrcaWorkerApi): void {
     return copied
   }
 
+  function mergeLedgersPreferExisting(
+    imported: UserIntentLedger,
+    existing: UserIntentLedger
+  ): UserIntentLedger {
+    return {
+      version: 3,
+      bootstrapped: imported.bootstrapped || existing.bootstrapped || Object.keys(imported.sessionIntents).length > 0,
+      sessionIntents: { ...imported.sessionIntents, ...existing.sessionIntents },
+      decisionIntents: { ...imported.decisionIntents, ...existing.decisionIntents }
+    }
+  }
+
+  function mergeTurnStores(
+    imported: TurnHistoryStoreV3,
+    existing: TurnHistoryStoreV3
+  ): TurnHistoryStoreV3 {
+    const byId = new Map<string, HistoricalTurn>()
+    for (const t of imported.turns) byId.set(t.id, t)
+    for (const t of existing.turns) byId.set(t.id, t)
+    const turns = [...byId.values()].sort((a, b) => {
+      if (a.completedAt !== b.completedAt) return b.completedAt - a.completedAt
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+    })
+    return { version: 3, turns }
+  }
+
+  async function markLegacyMigrationDone(): Promise<void> {
+    legacyDirMigrationDone = true
+    await enqueuePersist(async () => {
+      await guardedStorageSet(LEGACY_MIGRATION_FLAG_KEY, true)
+    })
+  }
+
   async function tryOneTimeLegacyMigration(
     sessions: readonly LiveSession[],
     now: number,
     options: { v2Only?: boolean } = {}
-  ): Promise<{ migrated: boolean; store: PersistedReviewStore }> {
+  ): Promise<{ migrated: boolean; ledger: UserIntentLedger; turnHistory: TurnHistoryStoreV3 }> {
     const candidates = resolveLegacyDataCandidates(isTestAdapter)
     if (candidates.length === 0) {
-      return { migrated: false, store: cachedStore }
+      return { migrated: false, ledger: cachedLedger, turnHistory: cachedTurnHistory }
     }
 
     const ALL_V2_SETTING_KEYS = [
@@ -2224,7 +2444,8 @@ export default function activate(orca: OrcaWorkerApi): void {
 
       const looksLikeV2 =
         rawObj !== null &&
-        (rawObj[STORE_KEY] !== undefined ||
+        (rawObj[LEDGER_KEY] !== undefined ||
+          rawObj[STORE_KEY] !== undefined ||
           rawObj[WORKLOG_STORE_KEY] !== undefined ||
           rawObj[TODO_STORE_KEY] !== undefined ||
           rawObj[TITLE_LEDGER_KEY] !== undefined ||
@@ -2315,104 +2536,132 @@ export default function activate(orca: OrcaWorkerApi): void {
 
         if (!allPersisted) {
           migrationRetryPending = true
-          const unflagged: PersistedReviewStore = { ...cachedStore, migratedFromLegacyV1: false }
-          cachedStore = unflagged
-          orca.log('legacy v2 read-only migration incomplete (persist failed); keeping migratedFromLegacyV1=false for retry')
-          return { migrated: false, store: unflagged }
+          orca.log('legacy v2 read-only migration incomplete (persist failed); keeping legacy migration pending for retry')
+          return { migrated: false, ledger: cachedLedger, turnHistory: cachedTurnHistory }
         }
 
-        const importedReview = normalizeStore(rawObj[STORE_KEY])
-        const mergedReviewRecords: Record<string, StoredSessionRecord> = { ...importedReview.records }
-        for (const [id, curRec] of Object.entries(cachedStore.records)) {
-          const prevRec = mergedReviewRecords[id]
-          if (!prevRec || (curRec.lastUpdatedAt ?? 0) >= (prevRec.lastUpdatedAt ?? 0)) {
-            mergedReviewRecords[id] = curRec
-          }
-        }
-        const hasReviewRecords = Object.keys(mergedReviewRecords).length > 0
-        const migratedReview: PersistedReviewStore = {
-          ...importedReview,
-          records: mergedReviewRecords,
-          bootstrapped: importedReview.bootstrapped || cachedStore.bootstrapped || hasReviewRecords,
-          migratedFromLegacyV1: true
+        let importedLedger: UserIntentLedger
+        let importedTurns: TurnHistoryStoreV3
+        if (rawObj[LEDGER_KEY] !== undefined) {
+          importedLedger = normalizeLedgerV3(rawObj[LEDGER_KEY])
+          importedTurns = normalizeTurnHistoryV3(rawObj[TURN_HISTORY_KEY])
+        } else {
+          const mig = migrateV2ToV3(rawObj[STORE_KEY], rawObj[VIEW_CACHE_KEY], { now })
+          importedLedger = mig.ledger
+          importedTurns = mig.turnHistory
         }
 
-        const reviewOk = await persistReviewStoreOnly(migratedReview)
-        if (!reviewOk) {
+        const mergedLedger = mergeLedgersPreferExisting(importedLedger, cachedLedger)
+        const mergedTurns = mergeTurnStores(importedTurns, cachedTurnHistory)
+
+        const ledgerOk = await persistLedgerV3Only(mergedLedger)
+        const turnsOk = mergedTurns.turns.length > 0 ? await persistTurnHistoryV3Only(mergedTurns) : true
+        if (!ledgerOk || !turnsOk) {
           migrationRetryPending = true
-          const unflagged: PersistedReviewStore = { ...cachedStore, migratedFromLegacyV1: false }
-          cachedStore = unflagged
-          orca.log('legacy v2 read-only migration triage-store persist failed; keeping migratedFromLegacyV1=false for retry')
-          return { migrated: false, store: unflagged }
+          orca.log('legacy v2 read-only migration v3 ledger persist failed; will retry')
+          return { migrated: false, ledger: cachedLedger, turnHistory: cachedTurnHistory }
         }
 
         migrationRetryPending = false
-        cachedStore = migratedReview
+        cachedLedger = mergedLedger
+        cachedTurnHistory = mergedTurns
+        await markLegacyMigrationDone()
         orca.log(
-          `legacy v2 read-only migration done: triage=${Object.keys(migratedReview.records).length}, ` +
+          `legacy v2->v3 read-only migration done: intents=${Object.keys(mergedLedger.sessionIntents).length}, ` +
+            `turns=${mergedTurns.turns.length}, ` +
             `worklog=${worklogMergedTotal} (imported=${worklogImported}, fitted=${worklogFittedCount}, trimmed=${worklogTrimmedCount}), ` +
             `todos=${todoCount}, titles=${titleCount}, resume=${resumeCount}, settings=${settingsCopied}`
         )
-        return { migrated: true, store: migratedReview }
+        return { migrated: true, ledger: mergedLedger, turnHistory: mergedTurns }
       }
 
       if (options.v2Only) {
-        return { migrated: false, store: cachedStore }
+        return { migrated: false, ledger: cachedLedger, turnHistory: cachedTurnHistory }
       }
 
-      // Fallback: legacy v1 (`ahang008.review-board`) store migration.
+      // Fallback: legacy v1 (`ahang008.review-board`) store migration directly to Storage v3.
       await copyLegacySettingsReadOnly(legacySettingsPath, V1_SETTING_KEYS)
       if (!legacyRaw) {
-        const marked: PersistedReviewStore = { ...cachedStore, migratedFromLegacyV1: true }
-        return { migrated: false, store: marked }
+        await markLegacyMigrationDone()
+        return { migrated: false, ledger: cachedLedger, turnHistory: cachedTurnHistory }
       }
 
-      const { store: migratedStore, stats } = migrateLegacyV1Store(legacyRaw, sessions, now)
-      orca.log(
-        `legacy v1 read-only migration done: total=${stats.totalLegacyRecords}, reviewKept=${stats.reviewKept}, ` +
-          `cleanedM1Lag=${stats.reviewCleanedM1Lag}, cleanedM2Stale=${stats.reviewCleanedM2Stale}, ` +
-          `cleanedM3Offline=${stats.reviewCleanedM3Offline}, workingKept=${stats.workingKept}, ` +
-          `workingOfflineM4=${stats.workingOfflineCleanedM4}, doneAnchorsM5=${stats.doneAnchorKeptM5}`
-      )
-      return { migrated: true, store: migratedStore }
+      const { ledger: v1Ledger, migratedCount } = migrateLegacyV1ToV3(legacyRaw, now, sessions)
+      const mergedLedger = mergeLedgersPreferExisting(v1Ledger, cachedLedger)
+      const ledgerOk = await persistLedgerV3Only(mergedLedger)
+      if (!ledgerOk) {
+        migrationRetryPending = true
+        return { migrated: false, ledger: cachedLedger, turnHistory: cachedTurnHistory }
+      }
+      cachedLedger = mergedLedger
+      await markLegacyMigrationDone()
+      orca.log(`legacy v1->v3 read-only migration done: migratedIntents=${migratedCount}`)
+      return { migrated: true, ledger: mergedLedger, turnHistory: cachedTurnHistory }
     }
 
     if (options.v2Only) {
-      return { migrated: false, store: cachedStore }
+      return { migrated: false, ledger: cachedLedger, turnHistory: cachedTurnHistory }
     }
 
-    const marked: PersistedReviewStore = { ...cachedStore, migratedFromLegacyV1: true }
-    return { migrated: false, store: marked }
+    await markLegacyMigrationDone()
+    return { migrated: false, ledger: cachedLedger, turnHistory: cachedTurnHistory }
   }
 
   async function runOneTimeNonOwnerTurnSnapshotCleanup(): Promise<void> {
-    if (cachedStore.nonOwnerTurnSnapshotsCleanedV1) return
+    if (nonOwnerTurnsCleaned) return
     const candidateIds = new Set<string>()
-    for (const snap of Object.values(cachedStore.turnSnapshots ?? {})) {
-      if (snap.sessionId) candidateIds.add(snap.sessionId)
-    }
-    for (const [sid, rec] of Object.entries(cachedStore.records)) {
-      if (rec.activeTurn) candidateIds.add(sid)
+    for (const turn of cachedTurnHistory.turns) {
+      if (turn.sessionId) candidateIds.add(turn.sessionId)
     }
     let hints: { automationSessionIds: string[]; nonOwnerPromptsBySession: Record<string, string[]> } | undefined
-    if (cli.inspectNonOwnerSnapshotHints) {
+    if (candidateIds.size > 0 && cli.inspectNonOwnerSnapshotHints) {
       try {
         hints = await cli.inspectNonOwnerSnapshotHints([...candidateIds])
       } catch (err) {
         orca.log(`[turn-snapshot-cleanup] inspectNonOwnerSnapshotHints fallback: ${(err as Error).message}`)
       }
     }
-    const res = purgeNonOwnerTurnSnapshots(cachedStore, hints)
-    const ok = await persistReviewStoreOnly(res.store)
-    if (!ok) {
-      orca.log('[turn-snapshot-cleanup] persist failed; will retry on next startup')
-      return
+    const autoSet = new Set((hints?.automationSessionIds ?? []).map((id) => normalizeBareSessionId(id).toLowerCase()))
+    const nonOwnerPromptMap = new Map<string, string[]>()
+    for (const [sid, list] of Object.entries(hints?.nonOwnerPromptsBySession ?? {})) {
+      nonOwnerPromptMap.set(normalizeBareSessionId(sid).toLowerCase(), list)
     }
-    cachedStore = res.store
-    const removedTitles = res.removedSnapshots.map((s) => `${s.id}("${s.title}")`).join(', ')
+
+    const removed: HistoricalTurn[] = []
+    const kept: HistoricalTurn[] = []
+    for (const turn of cachedTurnHistory.turns) {
+      const bare = normalizeBareSessionId(turn.sessionId).toLowerCase()
+      const isAuto = autoSet.has(bare)
+      const isNonOwnerText =
+        isNonOwnerTurnPrompt(turn.prompt) ||
+        isNonOwnerPersistedTurnText(turn.prompt) ||
+        isNonOwnerPersistedTurnText(turn.title)
+      const matchedHintPrompt = (nonOwnerPromptMap.get(bare) ?? []).some(
+        (p) => p && turn.prompt && p.trim().startsWith(turn.prompt.trim().slice(0, 48))
+      )
+      if (isAuto || isNonOwnerText || matchedHintPrompt) {
+        removed.push(turn)
+      } else {
+        kept.push(turn)
+      }
+    }
+
+    if (removed.length > 0) {
+      const nextTurns: TurnHistoryStoreV3 = { version: 3, turns: kept }
+      const ok = await persistTurnHistoryV3Only(nextTurns)
+      if (!ok) {
+        orca.log('[turn-snapshot-cleanup] persist failed; will retry on next startup')
+        return
+      }
+      cachedTurnHistory = nextTurns
+    }
+    nonOwnerTurnsCleaned = true
+    await enqueuePersist(async () => {
+      await guardedStorageSet(NON_OWNER_TURNS_CLEANED_KEY, true)
+    })
+    const removedTitles = removed.map((s) => `${s.id}("${s.title}")`).join(', ')
     orca.log(
-      `[turn-snapshot-cleanup] startup cleanup removed ${res.removedSnapshots.length} non-owner turn snapshot(s)` +
-        (res.clearedActiveTurnCount > 0 ? ` and cleared ${res.clearedActiveTurnCount} polluted activeTurn(s)` : '') +
+      `[turn-snapshot-cleanup] startup cleanup removed ${removed.length} non-owner turn snapshot(s)` +
         (removedTitles ? `: ${removedTitles}` : '')
     )
   }
@@ -2424,7 +2673,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     const run = (async () => {
       await ensureStoreLoaded()
-      if (!cachedStore.migratedFromLegacyV1 && (Object.keys(cachedStore.records).length === 0 || migrationRetryPending)) {
+      if (!legacyDirMigrationDone && (Object.keys(cachedLedger.sessionIntents).length === 0 || migrationRetryPending)) {
         await tryOneTimeLegacyMigration([], Date.now(), { v2Only: true })
       }
       await runOneTimeNonOwnerTurnSnapshotCleanup()
@@ -2469,6 +2718,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     const fullSettings = await readSettings()
 
     let fetched: LiveSession[] = []
+    let collectedFacts: CollectedWorldFacts | null = null
+    let isPartialSnapshot = effectiveTrack === 'fast'
     let fetchedNeedsYou: NeedsYouItem[] = liveNeedsYouItems
     let fetchFailed = false
     const needsYouPromise = cli
@@ -2479,11 +2730,27 @@ export default function activate(orca: OrcaWorkerApi): void {
         return liveNeedsYouItems
       })
     try {
-      const [sessionsRes, itemsRes] = await Promise.all([
-        cli.listSessions({ track: effectiveTrack, forceOrchestration }),
-        needsYouPromise
-      ])
-      fetched = sessionsRes
+      const fetchSessions = async (): Promise<{
+        sessions: LiveSession[]
+        facts: CollectedWorldFacts | null
+        partialSnapshot: boolean
+      }> => {
+        if (cli.listSessionsWithMeta) {
+          const res = await cli.listSessionsWithMeta({ track: effectiveTrack, forceOrchestration })
+          return { sessions: res.sessions, facts: res.facts, partialSnapshot: res.partialSnapshot }
+        }
+        const list = await cli.listSessions({ track: effectiveTrack, forceOrchestration })
+        const facts = cli.getLastCollectedWorldFacts?.() ?? null
+        return {
+          sessions: list,
+          facts,
+          partialSnapshot: facts ? facts.partialSnapshot : effectiveTrack === 'fast'
+        }
+      }
+      const [sessionsRes, itemsRes] = await Promise.all([fetchSessions(), needsYouPromise])
+      fetched = sessionsRes.sessions
+      collectedFacts = sessionsRes.facts
+      isPartialSnapshot = sessionsRes.partialSnapshot
       fetchedNeedsYou = itemsRes
       lastError = null
     } catch (err) {
@@ -2494,18 +2761,18 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     // Fencing check #1: if user mutated state while CLI was running, drop stale poll result!
     if (stateRevision !== startRev) {
-      return latestSnapshot ?? buildSnapshot(cachedStore)
+      return latestSnapshot ?? buildSnapshot()
     }
 
     if (fetchFailed) {
       const nextFocused = await readFocusedContext()
       reconcileFocusedSession(nextFocused.workspace, nextFocused.workspaceId, nextFocused.terminals, 'poll')
-      const snap = await buildSnapshot(cachedStore)
+      const snap = await buildSnapshot()
       latestSnapshot = snap
       const digest = snapshotSemanticDigest(snap)
       if (digest !== lastPublishedDigest) {
         lastPublishedDigest = digest
-        if (push) orca.panels.post('board.changed', snap)
+        if (push) postBoardChanged(snap)
       }
       return snap
     }
@@ -2526,16 +2793,31 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       if (hasNewSession || hasStateTransition) {
         try {
+          const fetchSlow = async (): Promise<{
+            sessions: LiveSession[]
+            facts: CollectedWorldFacts | null
+            partialSnapshot: boolean
+          }> => {
+            if (cli.listSessionsWithMeta) {
+              const res = await cli.listSessionsWithMeta({ track: 'slow', forceOrchestration: hasWorkingToDone })
+              return { sessions: res.sessions, facts: res.facts, partialSnapshot: res.partialSnapshot }
+            }
+            const list = await cli.listSessions({ track: 'slow', forceOrchestration: hasWorkingToDone })
+            const facts = cli.getLastCollectedWorldFacts?.() ?? null
+            return { sessions: list, facts, partialSnapshot: false }
+          }
           const [upgraded, refreshedItems] = await Promise.all([
-            cli.listSessions({ track: 'slow', forceOrchestration: hasWorkingToDone }),
+            fetchSlow(),
             liveNeedsYouItems.length > 0 || fetchedNeedsYou.length > 0
               ? cli.listNeedsYouItems().catch(() => fetchedNeedsYou)
               : Promise.resolve(fetchedNeedsYou)
           ])
           if (stateRevision !== startRev) {
-            return latestSnapshot ?? buildSnapshot(cachedStore)
+            return latestSnapshot ?? buildSnapshot()
           }
-          fetched = upgraded
+          fetched = upgraded.sessions
+          collectedFacts = upgraded.facts
+          isPartialSnapshot = upgraded.partialSnapshot
           fetchedNeedsYou = refreshedItems
           effectiveTrack = 'slow'
           lastSlowTrackAt = Date.now()
@@ -2549,37 +2831,47 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     // Fencing check #2 before touching state.
     if (stateRevision !== startRev) {
-      return latestSnapshot ?? buildSnapshot(cachedStore)
+      return latestSnapshot ?? buildSnapshot()
     }
 
     const now = Date.now()
     let didMigrate = false
-    if (!cachedStore.migratedFromLegacyV1 && (Object.keys(cachedStore.records).length === 0 || migrationRetryPending)) {
+    if (!legacyDirMigrationDone && (Object.keys(cachedLedger.sessionIntents).length === 0 || migrationRetryPending)) {
       const mig = await tryOneTimeLegacyMigration(fetched, now)
       if (stateRevision !== startRev) {
-        return latestSnapshot ?? buildSnapshot(cachedStore)
+        return latestSnapshot ?? buildSnapshot()
       }
-      cachedStore = mig.store
+      cachedLedger = mig.ledger
+      cachedTurnHistory = mig.turnHistory
       didMigrate = mig.migrated
     }
 
     await ensureTitleLedgerLoaded()
-    fetched = stabilizeWorkingParents(applyHomeChatTitleOverrides(fetched, cachedTitleLedger))
+    fetched = applyHomeChatTitleOverrides(fetched, cachedTitleLedger)
 
-    // Update live Needs-you list BEFORE reconciling sessions so high-priority owner decision items
-    // always override cross-Bot external waiting (`waitingForExternal`).
     const prevNeedsYouSig = [...knownNeedsYouIds].sort().join('|')
     liveNeedsYouItems = fetchedNeedsYou
     const activeNeedsYou = getActiveNeedsYouItems(now)
 
-    const reconciled = reconcileSessions(cachedStore, fetched, {
-      now,
-      seedExistingDoneOnFirstRun: fullSettings.seedExistingDoneOnFirstRun,
-      activeNeedsYouItems: activeNeedsYou
-    })
-
-    // Update live session & Needs you item tracking maps.
     liveSessions = fetched
+    lastCollectedFacts = collectedFacts
+    lastPartialSnapshot = isPartialSnapshot
+
+    const worldSnapshot = buildCurrentWorldSnapshot(now)
+    const derived = deriveBoardState(worldSnapshot, cachedLedger, carryState, {
+      now,
+      turnHistory: cachedTurnHistory.turns,
+      seedExistingOnBootstrap: fullSettings.seedExistingDoneOnFirstRun
+    })
+    carryState = derived.carryState
+    latestBoardModel = derived.model
+    if (derived.ledgerDirty) {
+      cachedLedger = derived.ledger
+    }
+    if (derived.turnHistoryDirty) {
+      cachedTurnHistory = { version: 3, turns: derived.turnHistory }
+    }
+
     if (effectiveTrack === 'slow' && activeNeedsYou.length > 0 && cachedBots.length === 0 && cli.listBots) {
       await cli
         .listBots()
@@ -2590,11 +2882,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     rememberSessionPriorContent(fetched)
     feedLiveSessionPromptsToIndex(fetched)
-    const itemReconciled = reconcileNeedsYouItems(reconciled.store, activeNeedsYou, now)
-    const reviewNeedsYou = activeNeedsYou.filter((item) => {
-      const triage = itemReconciled.store.itemTriage?.[item.id]
-      return !triage || item.version > triage.ackedVersion
-    })
+
+    const unreadDecisionIds = new Set(
+      derived.model.decisions.filter((d) => d.attention === 'unread').map((d) => d.id)
+    )
+    const reviewNeedsYou = activeNeedsYou.filter((item) => unreadDecisionIds.has(item.id))
     const newlyArrivedItems = needsYouBaselineEstablished
       ? reviewNeedsYou.filter((item) => !knownNeedsYouIds.has(item.id))
       : []
@@ -2607,22 +2899,25 @@ export default function activate(orca: OrcaWorkerApi): void {
     reconcileFocusedSession(nextFocused.workspace, nextFocused.workspaceId, nextFocused.terminals, 'poll')
     knownSessionIds = new Set(fetched.map((s) => s.id))
     lastRawStateById = new Map(fetched.map((s) => [s.id, s.rawState]))
-    cachedStore = itemReconciled.store
     refreshedAt = now
 
-    const hasActiveWorking = fetched.some(
-      (s) => s.rawState === 'working' || (s.activeChildCount ?? 0) > 0 || Boolean(s.waitingForExternal)
-    )
+    const hasActiveWorking = derived.model.sessions.some((s) => isRunningLiveness(s.liveness))
     const hasActiveNeedsYou = reviewNeedsYou.length > 0
-    const stateDirty = didMigrate || reconciled.dirty || itemReconciled.dirty || pendingCleanedStorePersist
-    if (!stateDirty && !hasActiveWorking && !hasActiveNeedsYou && !needsYouChanged) {
+    const ledgerDirty = didMigrate || derived.ledgerDirty
+    const turnsDirty = didMigrate || derived.turnHistoryDirty
+    if (!ledgerDirty && !turnsDirty && !hasActiveWorking && !hasActiveNeedsYou && !needsYouChanged) {
       consecutiveIdlePolls += 1
     } else {
       consecutiveIdlePolls = 0
     }
 
-    if (fullSettings.notifyOnReviewReady && (reconciled.newlyInReview.length > 0 || newlyArrivedItems.length > 0)) {
-      const visibleNew = reconciled.newlyInReview.filter(
+    const sessionById = new Map(fetched.map((s) => [s.id, s]))
+    const newlyInReviewLive = derived.newlyInReview
+      .map((ent) => sessionById.get(ent.id))
+      .filter((s): s is LiveSession => Boolean(s))
+
+    if (fullSettings.notifyOnReviewReady && (newlyInReviewLive.length > 0 || newlyArrivedItems.length > 0)) {
+      const visibleNew = newlyInReviewLive.filter(
         (s) => !isWorkspaceHidden(s.workspace, fullSettings.hiddenWorkspaces)
       )
       const visibleNewItems = newlyArrivedItems.filter(
@@ -2667,9 +2962,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         const bare = bareSessionId(s.id)
         if (!bare) return
         const ledgerRec = cachedTitleLedger.records[bare]
-        const storedRec = cachedStore.records[s.id]
-        const turnFingerprint = computeSessionTurnFingerprint(s, ledgerRec, storedRec)
-        const turnTitleDiverged = hasSessionTurnTitleDiverged(s, ledgerRec, storedRec)
+        const activeTurn = carryState.activeTurns[s.id]
+        const turnFingerprint = computeSessionTurnFingerprint(s, ledgerRec, activeTurn)
+        const turnTitleDiverged = hasSessionTurnTitleDiverged(s, ledgerRec, activeTurn)
         const upgradeOpts = {
           isHomeChat: Boolean(s.isHomeChat),
           turnFingerprint,
@@ -2679,13 +2974,14 @@ export default function activate(orca: OrcaWorkerApi): void {
           autoTitleCandidates.set(s.id, { session: s, turnFingerprint })
         }
       }
-      for (const s of reconciled.newlyInReview) {
+      for (const s of newlyInReviewLive) {
         considerCandidate(s)
       }
-      for (const s of liveSessions) {
-        const rec = cachedStore.records[s.id]
-        if (s.rawState === 'working' || rec?.bucket === 'working' || rec?.bucket === 'review') {
-          considerCandidate(s)
+      for (const ent of derived.model.sessions) {
+        const live = sessionById.get(ent.id)
+        if (!live) continue
+        if (isRunningLiveness(ent.liveness) || ent.attention === 'unread' || ent.hasUnackedHardHealth) {
+          considerCandidate(live)
         }
       }
       for (const { session, turnFingerprint } of autoTitleCandidates.values()) {
@@ -2693,12 +2989,12 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
 
-    if (reconciled.newlyInReview.length > 0 && !isTestAdapter) {
+    if (newlyInReviewLive.length > 0 && !isTestAdapter) {
       void ensureWorklogLoaded()
         .then(async () => {
           let wl = cachedWorklog
           let wlChanged = false
-          for (const s of reconciled.newlyInReview) {
+          for (const s of newlyInReviewLive) {
             if (!s.lastAssistantMessage?.trim()) continue
             const res = recordSessionToWorklog(wl, s, 'live', now)
             wl = res.store
@@ -2714,38 +3010,40 @@ export default function activate(orca: OrcaWorkerApi): void {
         })
     }
 
-    const nextBuild = buildCards(
-      cachedStore,
-      liveSessions,
-      fullSettings.hiddenWorkspaces,
-      activeNeedsYou,
-      cachedTitleLedger.records
-    )
-    trackBucketArrivals(nextBuild.cards, now)
+    const projected = projectBoardSnapshotData(derived.model, {
+      hiddenWorkspaces: fullSettings.hiddenWorkspaces,
+      titleLedger: cachedTitleLedger.records,
+      activeTurns: carryState.activeTurns,
+      itemReplyRoutes: buildItemReplyRouteMap(activeNeedsYou),
+      handoffs: cachedResume.handoffs,
+      locale: fullSettings.language
+    })
+    trackBucketArrivals(projected.cards, now)
 
-    const snapshot = await buildSnapshot(cachedStore, { built: nextBuild, fullSettings })
+    const snapshot = await buildSnapshot({ projected, model: derived.model, fullSettings })
     latestSnapshot = snapshot
     const digest = snapshotSemanticDigest(snapshot)
     const viewChanged = digest !== lastPublishedDigest
-    // Semantic digest is strictly finer than cache digest: skip the second full JSON.stringify on idle unchanged polls.
-    const shouldCheckCacheDigest = viewChanged || stateDirty || !lastPersistedCacheDigest
+    const shouldCheckCacheDigest = viewChanged || ledgerDirty || turnsDirty || !lastPersistedCacheDigest
     const cacheDigest = shouldCheckCacheDigest ? snapshotCachePersistDigest(snapshot) : lastPersistedCacheDigest
     const cacheChanged = shouldCheckCacheDigest && cacheDigest !== lastPersistedCacheDigest
 
     // ZERO-IDLE-WRITE INVARIANT:
-    // Only persist store on semantic state changes, and only persist view cache on durable visual changes
-    // (ignoring transient working-card timestamp/preview ticks).
-    if (stateDirty || cacheChanged) {
+    // Persist each Storage v3 key independently ONLY when its own slice changed.
+    if (ledgerDirty || turnsDirty || cacheChanged) {
       lastPersistedCacheDigest = cacheDigest
-      await persistStoreAndViewCache(stateDirty ? cachedStore : null, cacheChanged ? snapshot : null)
-      if (stateDirty) pendingCleanedStorePersist = false
+      await persistV3AndViewCache({
+        ledger: ledgerDirty ? cachedLedger : null,
+        turnHistory: turnsDirty ? cachedTurnHistory : null,
+        snapshotToCache: cacheChanged ? snapshot : null
+      })
     }
 
     await updateStatusBar(snapshot.counts)
     if (viewChanged) {
       lastPublishedDigest = digest
       if (push) {
-        orca.panels.post('board.changed', snapshot)
+        postBoardChanged(snapshot)
         if (!isTestAdapter) {
           void buildCommandRoomView()
             .then((roomSnap) => orca.panels.post('room.changed', roomSnap))
@@ -2756,7 +3054,9 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     if (panelVisible && cli.probeActiveChatTab && !isTestAdapter) {
       const probeMinInterval =
-        viewChanged || stateDirty ? ACTIVE_TAB_PROBE_MIN_INTERVAL_MS : ACTIVE_TAB_PROBE_IDLE_POLL_INTERVAL_MS
+        viewChanged || ledgerDirty || turnsDirty
+          ? ACTIVE_TAB_PROBE_MIN_INTERVAL_MS
+          : ACTIVE_TAB_PROBE_IDLE_POLL_INTERVAL_MS
       void syncActiveChatFromHost({ force: false, push: true, minIntervalMs: probeMinInterval })
     }
 
@@ -2818,17 +3118,34 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  function sessionFactForIntent(
+    session: LiveSession
+  ): Pick<RawSessionFact, 'id' | 'reply' | 'replyHash' | 'normalizedReplyHash' | 'prompt' | 'updatedAt' | 'interruption'> {
+    const reply = (session.lastAssistantMessage || '').trim()
+    const normalizedReplyHash = normalizeReplyHash(reply)
+    return {
+      id: session.id,
+      reply,
+      normalizedReplyHash,
+      prompt: session.prompt,
+      updatedAt: session.updatedAt,
+      interruption: buildRawInterruption(session.interruption, session.updatedAt, normalizedReplyHash)
+    }
+  }
+
   // --- Panel RPC handlers ---
 
   orca.panels.handle('board.get', async (input) => {
     panelVisible = true
     // Explicit forced refresh (e.g. user clicked manual Refresh icon or test explicitly requests refresh: true).
     if (input?.refresh) {
-      return refreshInternal({
-        track: input.track ?? 'slow',
-        forceOrchestration: true,
-        push: false
-      })
+      return toPanelWireSnapshot(
+        await refreshInternal({
+          track: input.track ?? 'slow',
+          forceOrchestration: true,
+          push: false
+        })
+      )
     }
 
     // Hot memory hit: sub-millisecond return + non-blocking async SWR!
@@ -2836,22 +3153,24 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!isTestAdapter) {
         enqueueCoalescedRefresh({ track: 'fast' })
       }
-      return latestSnapshot
+      return toPanelWireSnapshot(latestSnapshot)
     }
 
     // Cold worker boot: check persisted view cache first (~0.5 ms) before falling back to live CLI fetch.
     const cachedView = (await orca.storage.get(VIEW_CACHE_KEY)) as BoardSnapshot | null
     if (cachedView && Array.isArray(cachedView.cards)) {
-      // Never hydrate stale `focusedSessionId` from a previous run onto cold boot.
-      const hydrated: BoardSnapshot = { ...cachedView, focusedSessionId: null }
+      // Never hydrate stale `focusedSessionId` or legacy v2 `isTurnSnapshot` cards onto cold boot.
+      const hydrated = sanitizeHydratedViewCache(cachedView)
       latestSnapshot = hydrated
       if (!isTestAdapter) {
         enqueueCoalescedRefresh({ track: 'slow' })
       }
-      return hydrated
+      return toPanelWireSnapshot(hydrated)
     }
 
-    return refreshInternal({ track: 'slow', forceOrchestration: true, push: false })
+    return toPanelWireSnapshot(
+      await refreshInternal({ track: 'slow', forceOrchestration: true, push: false })
+    )
   })
 
   orca.panels.handle('board.search', async (input): Promise<BoardSearchResult> => {
@@ -2860,9 +3179,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!snap) {
       const cachedView = (await orca.storage.get(VIEW_CACHE_KEY)) as BoardSnapshot | null
       if (cachedView && Array.isArray(cachedView.cards)) {
-        snap = cachedView
+        snap = sanitizeHydratedViewCache(cachedView)
       } else {
-        snap = await buildSnapshot(cachedStore)
+        snap = await buildSnapshot()
       }
     }
     if (!query) {
@@ -2943,14 +3262,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (needsYouItem) {
       const now = Date.now()
       activeArrivalReviewMap.delete(id)
-      const nextStore = markNeedsYouItemDone(cachedStore, needsYouItem, now)
-      const snapshot = await commitUserMutation(nextStore)
+      const nextLedger = completeDecisionIntent(cachedLedger, needsYouItem, now)
+      const snapshot = await commitUserMutation(nextLedger)
       return { ok: true, message: t('worker.ok.completed'), snapshot }
     }
-    const turnSnap = cachedStore.turnSnapshots?.[id]
-    if (turnSnap) {
-      const nextStore = archiveCard(cachedStore, id, Date.now())
-      const snapshot = await commitUserMutation(nextStore)
+    if (isTurnSnapshotId(id)) {
+      const archived = archiveHistoricalTurn(cachedTurnHistory, id, Date.now())
+      if (!archived.found) return { ok: false, message: t('worker.err.cardMissing') }
+      const snapshot = await commitUserMutation(cachedLedger, archived.store)
       return { ok: true, message: t('worker.ok.archivedPastTurn'), snapshot }
     }
     const session = liveSessions.find((s) => s.id === id)
@@ -2960,8 +3279,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     const now = Date.now()
     activeArrivalReviewMap.delete(id)
-    const nextStore = markCardDone(cachedStore, session, now)
-    const snapshot = await commitUserMutation(nextStore)
+    const nextLedger = completeSessionIntent(cachedLedger, sessionFactForIntent(session), now)
+    const snapshot = await commitUserMutation(nextLedger)
 
     // Record completion into daily worklog and auto-complete any linked dispatched todo.
     await ensureWorklogLoaded()
@@ -2999,8 +3318,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       const settings = await readSettings()
       const effectiveMode = mode ?? settings.defaultSnoozeMode
       activeArrivalReviewMap.delete(id)
-      const nextStore = snoozeNeedsYouItem(cachedStore, needsYouItem, effectiveMode, Date.now())
-      const snapshot = await commitUserMutation(nextStore)
+      const nextLedger = snoozeDecisionIntent(cachedLedger, needsYouItem, effectiveMode, Date.now())
+      const snapshot = await commitUserMutation(nextLedger)
       return { ok: true, message: t('worker.ok.snoozed'), snapshot }
     }
     const session = liveSessions.find((s) => s.id === id)
@@ -3011,8 +3330,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     const settings = await readSettings()
     const effectiveMode = mode ?? settings.defaultSnoozeMode
     activeArrivalReviewMap.delete(id)
-    const nextStore = snoozeCard(cachedStore, session, effectiveMode, Date.now())
-    const snapshot = await commitUserMutation(nextStore)
+    const nextLedger = snoozeSessionIntent(cachedLedger, sessionFactForIntent(session), effectiveMode, Date.now())
+    const snapshot = await commitUserMutation(nextLedger)
     return { ok: true, message: t('worker.ok.snoozed'), snapshot }
   })
 
@@ -3021,15 +3340,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (refreshedAt === 0 && liveSessions.length === 0) {
       await refreshInternal({ track: 'slow', push: false })
     }
-    if (cachedStore.itemTriage?.[id]) {
-      const nextStore = reopenNeedsYouItem(cachedStore, id)
-      const snapshot = await commitUserMutation(nextStore)
+    if (cachedLedger.decisionIntents[id]) {
+      const nextLedger = reopenDecisionIntent(cachedLedger, id)
+      const snapshot = await commitUserMutation(nextLedger)
       return { ok: true, message: t('worker.ok.unsnoozed'), snapshot }
     }
     const session = liveSessions.find((s) => s.id === id)
     if (!session) return { ok: false, message: t('worker.err.chatMissing') }
-    const nextStore = unsnoozeCard(cachedStore, session, Date.now())
-    const snapshot = await commitUserMutation(nextStore)
+    const nextLedger = unsnoozeSessionIntent(cachedLedger, session.id, Date.now())
+    const snapshot = await commitUserMutation(nextLedger)
     return { ok: true, message: t('worker.ok.unsnoozed'), snapshot }
   })
 
@@ -3038,15 +3357,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (refreshedAt === 0 && liveSessions.length === 0) {
       await refreshInternal({ track: 'slow', push: false })
     }
-    if (cachedStore.itemTriage?.[id]) {
-      const nextStore = reopenNeedsYouItem(cachedStore, id)
-      const snapshot = await commitUserMutation(nextStore)
+    if (cachedLedger.decisionIntents[id]) {
+      const nextLedger = reopenDecisionIntent(cachedLedger, id)
+      const snapshot = await commitUserMutation(nextLedger)
       return { ok: true, message: t('worker.ok.reopened'), snapshot }
     }
     const session = liveSessions.find((s) => s.id === id)
     if (!session) return { ok: false, message: t('worker.err.chatMissing') }
-    const nextStore = reopenCardToReview(cachedStore, session, Date.now())
-    const snapshot = await commitUserMutation(nextStore)
+    const nextLedger = reopenSessionIntent(cachedLedger, session.id, Date.now())
+    const snapshot = await commitUserMutation(nextLedger)
     return { ok: true, message: t('worker.ok.reopened'), snapshot }
   })
 
@@ -3055,22 +3374,46 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (refreshedAt === 0 && liveSessions.length === 0) {
       await refreshInternal({ track: 'slow', push: false })
     }
-    const itemRec = cachedStore.itemTriage?.[id]
-    if (itemRec) {
-      if (itemRec.bucket !== 'done') {
+    const now = Date.now()
+    const decisionIntent = cachedLedger.decisionIntents[id]
+    if (decisionIntent) {
+      if (decisionIntent.status !== 'done') {
         return { ok: false, message: t('worker.err.archiveOnlyDone') }
       }
-      const nextStore = archiveNeedsYouItem(cachedStore, id, Date.now())
-      const snapshot = await commitUserMutation(nextStore)
+      const item = liveNeedsYouItems.find((it) => it.id === id) ?? {
+        id,
+        version: decisionIntent.ackedVersion,
+        updatedAt: decisionIntent.updatedAt
+      }
+      const nextLedger = archiveDecisionIntent(cachedLedger, item, now)
+      const snapshot = await commitUserMutation(nextLedger)
       return { ok: true, message: t('worker.ok.archived'), snapshot }
     }
-    const turnSnap = cachedStore.turnSnapshots?.[id]
-    const rec = cachedStore.records[id]
-    if (!turnSnap && (!rec || rec.bucket !== 'done')) {
+    if (isTurnSnapshotId(id)) {
+      const archived = archiveHistoricalTurn(cachedTurnHistory, id, now)
+      if (!archived.found) return { ok: false, message: t('worker.err.archiveOnlyDone') }
+      const snapshot = await commitUserMutation(cachedLedger, archived.store)
+      return { ok: true, message: t('worker.ok.archived'), snapshot }
+    }
+    const model = ensureCurrentBoardModel(now)
+    const entity = model.sessionsById[id]
+    if (!entity || isRunningLiveness(entity.liveness) || entity.attention !== 'acked') {
       return { ok: false, message: t('worker.err.archiveOnlyDone') }
     }
-    const nextStore = archiveCard(cachedStore, id, Date.now())
-    const snapshot = await commitUserMutation(nextStore)
+    const live = liveSessions.find((s) => s.id === id)
+    const fact = live
+      ? sessionFactForIntent(live)
+      : {
+          id: entity.id,
+          reply: entity.reply,
+          replyHash: entity.replyHash,
+          normalizedReplyHash: entity.normalizedReplyHash,
+          prompt: entity.prompt,
+          updatedAt: entity.updatedAt,
+          interruption: null
+        }
+    const nextLedger = archiveSessionIntent(cachedLedger, fact, now)
+    const snapshot = await commitUserMutation(nextLedger)
     return { ok: true, message: t('worker.ok.archived'), snapshot }
   })
 
@@ -3079,22 +3422,31 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (refreshedAt === 0 && liveSessions.length === 0) {
       await refreshInternal({ track: 'slow', push: false })
     }
-    const itemRec = cachedStore.itemTriage?.[id]
-    if (itemRec) {
-      if (!itemRec.archivedAt) {
+    const now = Date.now()
+    const decisionIntent = cachedLedger.decisionIntents[id]
+    if (decisionIntent) {
+      if (decisionIntent.status !== 'archived') {
         return { ok: false, message: t('worker.err.notArchived') }
       }
-      const nextStore = unarchiveNeedsYouItem(cachedStore, id, Date.now())
-      const snapshot = await commitUserMutation(nextStore)
+      const nextLedger = unarchiveDecisionIntent(cachedLedger, id, now)
+      const snapshot = await commitUserMutation(nextLedger)
       return { ok: true, message: t('worker.ok.unarchived'), snapshot }
     }
-    const turnSnap = cachedStore.turnSnapshots?.[id]
-    const rec = cachedStore.records[id]
-    if (!(turnSnap && turnSnap.archivedAt) && (!rec || !rec.archivedAt)) {
+    if (isTurnSnapshotId(id)) {
+      const existingTurn = cachedTurnHistory.turns.find((tr) => tr.id === id)
+      if (!existingTurn || existingTurn.archivedAt == null) {
+        return { ok: false, message: t('worker.err.notArchived') }
+      }
+      const restored = unarchiveHistoricalTurn(cachedTurnHistory, id)
+      const snapshot = await commitUserMutation(cachedLedger, restored.store)
+      return { ok: true, message: t('worker.ok.unarchived'), snapshot }
+    }
+    const intent = cachedLedger.sessionIntents[id]
+    if (!intent || intent.archivedAt == null) {
       return { ok: false, message: t('worker.err.notArchived') }
     }
-    const nextStore = unarchiveCard(cachedStore, id, Date.now())
-    const snapshot = await commitUserMutation(nextStore)
+    const nextLedger = unarchiveSessionIntent(cachedLedger, id, now)
+    const snapshot = await commitUserMutation(nextLedger)
     return { ok: true, message: t('worker.ok.unarchived'), snapshot }
   })
 
@@ -3105,11 +3457,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     const now = Date.now()
     const ids = Array.isArray(sessionIds) ? sessionIds : []
-    const activeItems = getActiveNeedsYouItems(now)
-    const activeItemIds = new Set(activeItems.map((i) => i.id))
-    const skippedNeedsYouCount = ids.filter((id) => activeItemIds.has(id)).length
-    const outcome = clearNonBlockingCards(cachedStore, liveSessions, ids, now)
-    const totalSkippedDecision = outcome.skippedDecisionIds.length + skippedNeedsYouCount
+    const model = ensureCurrentBoardModel(now)
+    const outcome = clearNonBlockingIntents(cachedLedger, model, ids, now)
+    const totalSkippedDecision = outcome.skippedDecisionIds.length
     if (outcome.clearedIds.length === 0) {
       return {
         ok: true,
@@ -3119,7 +3469,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           totalSkippedDecision > 0
             ? t('worker.clear.skippedOnly', { skipped: totalSkippedDecision })
             : t('worker.clear.none'),
-        snapshot: latestSnapshot ?? (await buildSnapshot(cachedStore))
+        snapshot: latestSnapshot ?? (await buildSnapshot())
       }
     }
 
@@ -3129,11 +3479,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       batchId,
       clearedIds: outcome.clearedIds,
       skippedDecisionCount: totalSkippedDecision,
-      previousRecords: outcome.previousRecords,
+      previousIntents: outcome.previousIntents,
       expiresAt
     }
 
-    const snapshot = await commitUserMutation(outcome.store)
+    const snapshot = await commitUserMutation(outcome.ledger)
     return {
       ok: true,
       batchId,
@@ -3154,7 +3504,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       lastUndoEntry = null
       return { ok: false, message: t('worker.undo.expired') }
     }
-    const restored = undoClearCards(cachedStore, lastUndoEntry.previousRecords)
+    const restored = undoClearIntents(cachedLedger, lastUndoEntry.previousIntents)
     lastUndoEntry = null
     const snapshot = await commitUserMutation(restored)
     return { ok: true, message: t('worker.undo.ok'), snapshot }
@@ -3162,7 +3512,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   async function markOpenedFocus(session: LiveSession, reqSeq?: number): Promise<BoardSnapshot> {
     if (reqSeq !== undefined && reqSeq !== openFocusSeq) {
-      return latestSnapshot ?? buildSnapshot(cachedStore)
+      return latestSnapshot ?? buildSnapshot()
     }
     pendingOpenFocus = null
     focusedSessionId = session.id
@@ -3175,12 +3525,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     )
     activeArrivalReviewMap.delete(session.id)
     activeArrivalWorkingMap.delete(session.id)
-    const snapshot = await buildSnapshot(cachedStore)
+    const snapshot = await buildSnapshot()
     latestSnapshot = snapshot
     const digest = snapshotSemanticDigest(snapshot)
     if (digest !== lastPublishedDigest) {
       lastPublishedDigest = digest
-      orca.panels.post('board.changed', snapshot)
+      postBoardChanged(snapshot)
     }
     return snapshot
   }
@@ -3325,12 +3675,12 @@ export default function activate(orca: OrcaWorkerApi): void {
             focusedSessionId = nextId
             setExplicitFocusWorkspace(nextWt, needsYouItem.botName)
             recordSettledOpenFocus(nextId, nextWt, needsYouItem.botName, true)
-            const snapshot = await buildSnapshot(cachedStore)
+            const snapshot = await buildSnapshot()
             latestSnapshot = snapshot
             const digest = snapshotSemanticDigest(snapshot)
             if (digest !== lastPublishedDigest) {
               lastPublishedDigest = digest
-              orca.panels.post('board.changed', snapshot)
+              postBoardChanged(snapshot)
             }
             return { ok: true, snapshot }
           }
@@ -3349,7 +3699,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             focusedSessionId = nextId
             setExplicitFocusWorkspace(target.id, needsYouItem.botName)
             recordSettledOpenFocus(nextId, target.id, needsYouItem.botName, true)
-            const snapshot = await buildSnapshot(cachedStore)
+            const snapshot = await buildSnapshot()
             latestSnapshot = snapshot
             return {
               ok: true,
@@ -3366,10 +3716,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
 
       let session = liveSessions.find((s) => s.id === id)
-      let turnSnap: CompletedTurnSnapshot | undefined
+      let turnSnap: HistoricalTurn | undefined
       if (!session) {
         await ensureStoreLoaded()
-        turnSnap = cachedStore.turnSnapshots?.[id]
+        turnSnap = cachedTurnHistory.turns.find((tr) => tr.id === id)
         if (turnSnap) {
           session =
             liveSessions.find((s) => bareSessionId(s.id) === bareSessionId(turnSnap!.sessionId)) ?? {
@@ -3377,12 +3727,12 @@ export default function activate(orca: OrcaWorkerApi): void {
               kind: 'chat',
               agent: turnSnap.agent,
               rawState: 'done',
-              worktreeId: turnSnap.worktreeId,
+              worktreeId: turnSnap.worktreeId ?? '',
               workspace: turnSnap.workspace,
-              repo: turnSnap.repo,
+              repo: turnSnap.repo ?? '',
               paneKey: '',
               title: turnSnap.title,
-              lastAssistantMessage: turnSnap.replyPreview,
+              lastAssistantMessage: turnSnap.reply,
               updatedAt: turnSnap.completedAt,
               ...(turnSnap.isBotChat ? { isBotChat: true } : {}),
               ...(turnSnap.botName ? { botName: turnSnap.botName } : {})
@@ -3455,8 +3805,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (disposed || reqSeq !== openFocusSeq) return { ok: true }
 
         const snippet = pickTurnSearchSnippet({
-          promptPreview: turnSnap.promptPreview,
-          replyPreview: turnSnap.replyPreview,
+          promptPreview: turnSnap.prompt,
+          replyPreview: turnSnap.reply,
           title: turnSnap.title,
           turnFingerprint: turnSnap.turnFingerprint,
           transcript
@@ -3689,7 +4039,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     const sent = await cli.sendReply(original, text)
     if (!sent.ok) return sent
     const now = Date.now()
-    const nextStore = markCardWorking(cachedStore, original, now)
+    pendingReplyAtById.set(original.id, {
+      at: now,
+      baseReplyHash: normalizeReplyHash(original.lastAssistantMessage),
+      baseUpdatedAt: original.updatedAt || 0
+    })
+    const nextLedger = completeSessionIntent(cachedLedger, sessionFactForIntent(original), now)
     liveSessions = liveSessions.map((s) =>
       s.id === id
         ? {
@@ -3706,8 +4061,9 @@ export default function activate(orca: OrcaWorkerApi): void {
           }
         : s
     )
+    lastCollectedFacts = null
     consecutiveIdlePolls = 0
-    const snapshot = await commitUserMutation(nextStore)
+    const snapshot = await commitUserMutation(nextLedger)
     return { ok: true, message: sent.message, snapshot }
   })
 
@@ -3722,7 +4078,12 @@ export default function activate(orca: OrcaWorkerApi): void {
       return { ok: false, message: sent.message || t('worker.resume.sendFailed') }
     }
     const now = Date.now()
-    const nextStore = markCardWorking(cachedStore, original, now)
+    pendingReplyAtById.set(original.id, {
+      at: now,
+      baseReplyHash: normalizeReplyHash(original.lastAssistantMessage),
+      baseUpdatedAt: original.updatedAt || 0
+    })
+    const nextLedger = completeSessionIntent(cachedLedger, sessionFactForIntent(original), now)
     liveSessions = liveSessions.map((s) =>
       s.id === id
         ? {
@@ -3739,8 +4100,9 @@ export default function activate(orca: OrcaWorkerApi): void {
           }
         : s
     )
+    lastCollectedFacts = null
     consecutiveIdlePolls = 0
-    const snapshot = await commitUserMutation(nextStore)
+    const snapshot = await commitUserMutation(nextLedger)
     return { ok: true, message: t('worker.resume.sent'), snapshot }
   }
 
@@ -4103,8 +4465,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         launched.handoffInfo
       )
     )
-    const nextStore = markCardDone(cachedStore, original, launched.handoffInfo.at)
-    const snapshot = await commitUserMutation(nextStore)
+    const nextLedger = completeSessionIntent(cachedLedger, sessionFactForIntent(original), launched.handoffInfo.at)
+    const snapshot = await commitUserMutation(nextLedger)
     return {
       ok: true,
       message: launched.message,
@@ -4383,14 +4745,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!checked.ok) return emptyFail(checked.message)
 
     const fullSettings = await readSettings()
-    const currentBuild = buildCards(
-      cachedStore,
-      liveSessions,
-      fullSettings.hiddenWorkspaces,
-      getActiveNeedsYouItems(),
-      cachedTitleLedger.records
-    )
-    const reviewCardIds = new Set(currentBuild.cards.filter((c) => c.bucket === 'review').map((c) => c.id))
+    const currentModel = ensureCurrentBoardModel(Date.now())
+    const currentProjected = projectBoardSnapshotData(currentModel, {
+      hiddenWorkspaces: fullSettings.hiddenWorkspaces,
+      titleLedger: cachedTitleLedger.records,
+      activeTurns: carryState.activeTurns,
+      handoffs: cachedResume.handoffs,
+      locale: fullSettings.language
+    })
+    const reviewCardIds = new Set(currentProjected.cards.filter((c) => c.bucket === 'review').map((c) => c.id))
     const sessionById = new Map(liveSessions.map((s) => [s.id, s]))
 
     const results: BatchRelayItemResult[] = new Array(uniqueIds.length)
@@ -4487,13 +4850,13 @@ export default function activate(orca: OrcaWorkerApi): void {
         model: checked.model,
         effort: checked.effort
       })
-      let nextReview = cachedStore
+      let nextLedger = cachedLedger
       for (const entry of succeededEntries) {
         nextResume = recordHandoff(nextResume, entry.session.id, entry.handoffInfo)
-        nextReview = markCardDone(nextReview, entry.session, entry.handoffInfo.at)
+        nextLedger = completeSessionIntent(nextLedger, sessionFactForIntent(entry.session), entry.handoffInfo.at)
       }
       await persistResumeStore(nextResume)
-      snapshot = await commitUserMutation(nextReview)
+      snapshot = await commitUserMutation(nextLedger)
     } else if (latestSnapshot) {
       snapshot = latestSnapshot
     }
@@ -4720,21 +5083,27 @@ export default function activate(orca: OrcaWorkerApi): void {
     activeArrivalReviewMap.delete(item.id)
     consecutiveIdlePolls = 0
 
-    let nextStore = reopenNeedsYouItem(cachedStore, item.id)
+    let nextLedger = reopenDecisionIntent(cachedLedger, item.id)
     if (optimisticTargetChatId) {
       const targetBare = bareSessionId(optimisticTargetChatId)
       const matched = liveSessions.find((s) => bareSessionId(s.id) === targetBare)
       if (matched) {
-        nextStore = markCardWorking(nextStore, matched, now)
+        pendingReplyAtById.set(matched.id, {
+          at: now,
+          baseReplyHash: normalizeReplyHash(matched.lastAssistantMessage),
+          baseUpdatedAt: matched.updatedAt || 0
+        })
+        nextLedger = completeSessionIntent(nextLedger, sessionFactForIntent(matched), now)
         liveSessions = liveSessions.map((s) =>
           bareSessionId(s.id) === targetBare
             ? { ...s, rawState: 'working', updatedAt: now, stateStartedAt: now }
             : s
         )
+        lastCollectedFacts = null
       }
     }
 
-    const snapshot = await commitUserMutation(nextStore)
+    const snapshot = await commitUserMutation(nextLedger)
 
     await ensureWorklogLoaded()
     const wlDecision = recordDecisionToWorklog(cachedWorklog, item, text, now)
@@ -4762,12 +5131,12 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('card.detail', async ({ id }): Promise<ReplyDetailResult> => {
-    const turnSnap = cachedStore.turnSnapshots?.[id]
+    const turnSnap = cachedTurnHistory.turns.find((tr) => tr.id === id)
     if (turnSnap) {
       return {
         ok: true,
-        text: turnSnap.replyPreview,
-        ...(turnSnap.promptPreview ? { prompt: turnSnap.promptPreview } : {}),
+        text: turnSnap.reply,
+        ...(turnSnap.prompt ? { prompt: turnSnap.prompt } : {}),
         cached: true
       }
     }
@@ -4799,10 +5168,40 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (refreshedAt === 0 && liveSessions.length === 0 && liveNeedsYouItems.length === 0) {
       await refreshInternal({ track: 'slow', push: false })
     }
-    const snap = latestSnapshot ?? (await buildSnapshot(cachedStore))
-    const card =
+    const snap = latestSnapshot ?? (await buildSnapshot())
+    let card =
       snap.cards.find((c) => c.id === id) ??
       snap.archivedCards?.find((c) => c.id === id)
+    if (!card && snap.turnHistoryCards) {
+      const turnCard = snap.turnHistoryCards.find((tc) => tc.id === id)
+      if (turnCard) {
+        card = {
+          id: turnCard.id,
+          cardType: 'session',
+          kind: 'chat',
+          agent: turnCard.turn.agent,
+          rawState: 'done',
+          bucket: 'done',
+          needsDecision: false,
+          activeChildCount: 0,
+          waitingForChildren: false,
+          worktreeId: turnCard.turn.worktreeId ?? '',
+          workspace: turnCard.turn.workspace,
+          repo: turnCard.turn.repo ?? '',
+          paneKey: '',
+          ...(turnCard.turn.isBotChat ? { isBotChat: true } : {}),
+          ...(turnCard.turn.botName ? { botName: turnCard.turn.botName } : {}),
+          isTurnSnapshot: true,
+          sourceSessionId: turnCard.turn.sessionId,
+          title: turnCard.turn.title,
+          replyPreview: turnCard.turn.reply,
+          ...(turnCard.turn.prompt ? { promptPreview: turnCard.turn.prompt } : {}),
+          updatedAt: turnCard.turn.completedAt,
+          reviewSinceAt: null,
+          completedAt: turnCard.turn.completedAt
+        }
+      }
+    }
     if (!card) {
       return { ok: false, message: t('worker.err.cardMissing') }
     }
@@ -5178,13 +5577,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       await guardedStorageSet(LANGUAGE_STORAGE_KEY, normalized)
     })
     orca.panels.post('language.changed', { language: normalized })
-    const snap = await buildSnapshot(cachedStore)
+    const snap = await buildSnapshot()
     latestSnapshot = snap
     lastPublishedDigest = snapshotSemanticDigest(snap)
     lastPersistedCacheDigest = snapshotCachePersistDigest(snap)
     await updateStatusBar(snap.counts, normalized)
-    await persistStoreAndViewCache(null, snap)
-    orca.panels.post('board.changed', snap)
+    await persistV3AndViewCache({ snapshotToCache: snap })
+    postBoardChanged(snap)
     if (!isTestAdapter) {
       void buildCommandRoomView()
         .then((roomSnap) => orca.panels.post('room.changed', roomSnap))
@@ -5256,13 +5655,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       'event'
     )
     if (refreshedAt > 0 && latestSnapshot) {
-      void buildSnapshot(cachedStore)
+      void buildSnapshot()
         .then((snap) => {
           latestSnapshot = snap
           const digest = snapshotSemanticDigest(snap)
           if (digest !== lastPublishedDigest) {
             lastPublishedDigest = digest
-            orca.panels.post('board.changed', snap)
+            postBoardChanged(snap)
           }
         })
         .catch((err) => {
@@ -5289,14 +5688,14 @@ export default function activate(orca: OrcaWorkerApi): void {
         orca.panels.post('language.changed', { language: settings.language })
       }
       if (refreshedAt > 0 || langChanged) {
-        const snap = await buildSnapshot(cachedStore)
+        const snap = await buildSnapshot()
         latestSnapshot = snap
         await updateStatusBar(snap.counts, settings.language)
         const digest = snapshotSemanticDigest(snap)
         if (digest !== lastPublishedDigest) {
           lastPublishedDigest = digest
-          await persistStoreAndViewCache(null, snap)
-          orca.panels.post('board.changed', snap)
+          await persistV3AndViewCache({ snapshotToCache: snap })
+          postBoardChanged(snap)
         }
         if (langChanged && !isTestAdapter) {
           void buildCommandRoomView()

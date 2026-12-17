@@ -58,7 +58,18 @@ function makeBoard(cards: ReviewCard[], archivedCards: ReviewCard[] = []): Board
       notifyOnReviewReady: false,
       hiddenWorkspaces: []
     },
-    counts: { review: 0, needsDecision: 0, working: 0, snoozed: 0, done: cards.length },
+    counts: {
+      review: 0,
+      needsDecision: 0,
+      working: 0,
+      workingRoots: 0,
+      workingSubtasks: 0,
+      workingTotal: 0,
+      snoozed: 0,
+      done: cards.length,
+      turnHistory: 0,
+      archived: 0
+    },
     revision: 1,
     refreshedAt: 1_700_000_000_000,
     error: null

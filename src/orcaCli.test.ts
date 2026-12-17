@@ -2773,8 +2773,78 @@ describe('Cross-Bot pending ask & Waiting Item external wait tracking', () => {
         reviewSinceAt: null,
         completedAt: null
       })
-      // Deliberately put child Bot BEFORE parent Bot in input order (reproducing the screenshot bug!)
-      const summary = buildRunningHierarchy([toWorkingCard(beta), toWorkingCard(alpha), toWorkingCard(leaf)], {
+      const alphaCard = toWorkingCard(alpha)
+      const betaCard = toWorkingCard(beta)
+      const leafCard = toWorkingCard(leaf)
+      // Feed the domain engine's ExecutionTree shape produced from the resolved hierarchy into pure UI adapter.
+      const mkTreeNode = (
+        card: ReviewCard,
+        depth: number,
+        parentId: string | null,
+        childIds: string[]
+      ) => ({
+        sessionId: card.id,
+        depth,
+        parentId,
+        edgeKind: parentId ? ('cross_bot_delegation' as const) : null,
+        childIds,
+        subtreeStats: { running: childIds.length, blocked: 0, interrupted: 0, total: childIds.length },
+        card: {
+          cardType: 'session' as const,
+          id: card.id,
+          needsDecision: false,
+          hasUnackedHardHealth: false,
+          session: {
+            id: card.id,
+            bareId: card.id,
+            kind: 'chat' as const,
+            origin: 'human' as const,
+            title: card.title,
+            workspace: card.workspace,
+            agent: card.agent,
+            isBotChat: Boolean(card.isBotChat),
+            isHomeChat: false,
+            isBackfilledBotChat: false,
+            isSupervisedWorker: false,
+            isDispatchedWorkerPrompt: false,
+            hadHumanInteraction: true,
+            rawState: card.rawState,
+            updatedAt: card.updatedAt,
+            replyHash: '',
+            normalizedReplyHash: '',
+            activeBgTaskCount: 0,
+            ownActiveChildCount: childIds.length,
+            liveness: 'running_self' as const,
+            health: { kind: 'ok' as const },
+            attention: 'acked' as const,
+            hiddenInDone: false,
+            hasUnackedHardHealth: false,
+            hasGenuineNewReply: false,
+            workingSinceAt: card.updatedAt,
+            reviewSinceAt: null,
+            completedAt: null,
+            archivedAt: null,
+            snooze: null,
+            linkedDecisionIds: [],
+            parentEdge: null,
+            childNodeIds: childIds,
+            subtreeStats: { running: childIds.length, blocked: 0, interrupted: 0, total: childIds.length },
+            depth
+          }
+        },
+        interruptedChildRefs: []
+      })
+      const workingTree = {
+        roots: [alphaCard.id],
+        orphanRoots: [],
+        nodesById: {
+          [alphaCard.id]: mkTreeNode(alphaCard, 0, null, [betaCard.id]),
+          [betaCard.id]: mkTreeNode(betaCard, 1, alphaCard.id, [leafCard.id]),
+          [leafCard.id]: mkTreeNode(leafCard, 2, betaCard.id, [])
+        },
+        counts: { workingRoots: 1, workingSubtasks: 2, workingTotal: 3 }
+      }
+      const summary = buildRunningHierarchy(workingTree, [betaCard, alphaCard, leafCard], {
         locale: 'zh'
       })
       assert.equal(summary.mainCount, 1, 'cross-Bot question child + grandchild must fold into 1 main task')

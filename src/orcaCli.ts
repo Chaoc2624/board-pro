@@ -35,7 +35,12 @@ import type {
 } from './protocol'
 import { isQuotaErrorText, isStrongQuotaErrorText } from './quotaErrors'
 import { parseAgentAccounts, type AgentAccountInfo } from './quotaSwitch'
-import type { SessionLaunchInfo, TranscriptMessage } from './titler'
+import {
+  computeHomeChatTurnFingerprint,
+  isNonOwnerTurnPrompt,
+  type SessionLaunchInfo,
+  type TranscriptMessage
+} from './titler'
 import {
   findChatFindInputInTree,
   findNativeChatAnchorInTree,
@@ -51,7 +56,13 @@ import {
   parseActiveChatFromAxTree,
   type ActiveChatTabProbeResult
 } from './activeChatProbe'
-import { isTidyUpBotChat, type TidyUpBotChatInput } from './state'
+import {
+  hashText,
+  isSilentReply,
+  isTidyUpBotChat,
+  normalizeReplyHash,
+  type TidyUpBotChatInput
+} from './state'
 import {
   runNativeMacTurnLocate,
   type NativeTurnLocateOptions,
@@ -121,6 +132,12 @@ export interface AnswerNeedsYouItemOptions {
 
 export interface OrcaCliAdapter {
   listSessions(options?: ListSessionsOptions): Promise<LiveSession[]>
+  /** Dual-track session collection returning explicit `partialSnapshot` flag and pure `CollectedWorldFacts`. */
+  listSessionsWithMeta?(options?: ListSessionsOptions): Promise<CollectedSessionsResult>
+  /** Collects a pure, bucket-free `CollectedWorldFacts` snapshot (Fast Track sets `partialSnapshot: true`). */
+  collectWorldFacts?(options?: ListSessionsOptions): Promise<CollectedWorldFacts>
+  /** Returns the most recently built `CollectedWorldFacts` from the last `listSessions` / `collectWorldFacts` call. */
+  getLastCollectedWorldFacts?(): CollectedWorldFacts | null
   listNeedsYouItems(): Promise<NeedsYouItem[]>
   answerNeedsYouItem(
     item: NeedsYouItem,
@@ -674,6 +691,9 @@ type RawTerminalRow = {
 type RawPsChild = {
   state?: string
   membership?: string
+  orcaSessionId?: string | null
+  sessionId?: string | null
+  paneKey?: string | null
 }
 
 type RawPsAgent = {
@@ -1651,6 +1671,16 @@ export interface RawDockDelegation {
   isOpenRequest?: boolean
   answersRequest?: string | null
   endedAt?: number | null
+  /** Causal root chain key from `bot_requests.root_key`. */
+  rootKey?: string | null
+  /** Causal hop depth from `bot_requests.depth` (1 = root delegation, 2+ = nested hop). */
+  depth?: number | null
+  /** True when `messages` contains a reply row (`reply_to = message_id`, `id != message_id`). */
+  hasReply?: boolean
+  /** Epoch ms of the latest `messages.created_at` matching `reply_to = message_id`, if any. */
+  repliedAt?: number | null
+  /** Creation timestamp ms from `bot_requests.created_at` / `messages.created_at` when available. */
+  createdAt?: number | null
 }
 
 export interface RawPendingBotAsk {
@@ -1707,6 +1737,24 @@ function extractAnswersRequestFromRecord(recordJson: unknown): string | null {
     // ignore malformed record json
   }
   return null
+}
+
+function parseOptionalInt(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return Math.trunc(value)
+  if (typeof value === 'string' && /^-?\d+$/.test(value.trim())) return Number.parseInt(value.trim(), 10)
+  return null
+}
+
+function extractRootSessionIdFromRootKey(rootKey: string | null | undefined): string {
+  if (!rootKey) return ''
+  const trimmed = rootKey.trim()
+  const colonIdx = trimmed.indexOf(':')
+  if (colonIdx <= 0) return ''
+  const prefix = trimmed.slice(0, colonIdx).trim()
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(prefix)) {
+    return bareSessionId(prefix)
+  }
+  return ''
 }
 
 function extractSessionIdFromPrefixedHandle(raw: unknown, prefix: 'orca_session_id:' | 'session:'): string {
@@ -2467,7 +2515,12 @@ export function applyWorktreeHierarchy(
       lastAt: number
       messageId: string
       answersRequest: string
+      rootKey: string
+      depth: number | null
+      hasReply: boolean
+      repliedAt: number
       endedAt: number
+      effectiveEndedAt: number
       isOpenHandoff: boolean
     }
     const candidateEdges: NormDockEdge[] = []
@@ -2483,34 +2536,93 @@ export function applyWorktreeHierarchy(
       }
       const lastAt = typeof raw.lastAt === 'number' && Number.isFinite(raw.lastAt) ? raw.lastAt : 0
       const outcome = (raw.outcome || '').trim().toLowerCase()
-      const isOpenHandoff = Boolean(raw.isOpenRequest) || (Boolean(purpose) && outcome === '')
       const endedAt = typeof raw.endedAt === 'number' && Number.isFinite(raw.endedAt) && raw.endedAt > 0 ? raw.endedAt : 0
+      const hasReply = Boolean(raw.hasReply)
+      const repliedAt =
+        typeof raw.repliedAt === 'number' && Number.isFinite(raw.repliedAt) && raw.repliedAt > 0 ? raw.repliedAt : 0
+      const effectiveEndedAt = endedAt > 0 ? endedAt : hasReply && repliedAt > 0 ? repliedAt : 0
+      const closedByReplyOrOutcome = hasReply || endedAt > 0 || outcome !== ''
+      const isOpenHandoff = !closedByReplyOrOutcome && (Boolean(raw.isOpenRequest) || Boolean(purpose))
+      const rootKey = (raw.rootKey || '').trim()
+      const depth = parseOptionalInt(raw.depth)
       candidateEdges.push({
         source,
         target,
         lastAt,
         messageId: (raw.messageId || '').trim(),
         answersRequest: (raw.answersRequest || '').trim(),
+        rootKey,
+        depth,
+        hasReply,
+        repliedAt,
         endedAt,
+        effectiveEndedAt,
         isOpenHandoff
       })
     }
 
     const edgeByMessageId = new Map<string, NormDockEdge>()
+    const minDepthByRootKey = new Map<string, Map<string, number>>()
+    const recordNodeDepth = (rootKey: string, sid: string, depthVal: number): void => {
+      if (!rootKey || !sid || depthVal < 0) return
+      let map = minDepthByRootKey.get(rootKey)
+      if (!map) {
+        map = new Map<string, number>()
+        minDepthByRootKey.set(rootKey, map)
+      }
+      const prev = map.get(sid)
+      if (prev === undefined || depthVal < prev) {
+        map.set(sid, depthVal)
+      }
+    }
     for (const edge of candidateEdges) {
       if (edge.messageId && !edgeByMessageId.has(edge.messageId)) {
         edgeByMessageId.set(edge.messageId, edge)
       }
-    }
-    const validEdges = candidateEdges.filter((edge) => {
-      if (!edge.answersRequest) return true
-      const answered = edgeByMessageId.get(edge.answersRequest)
-      // A completion wake-up answering an opposite-direction request is a reply callback, NOT a child delegation.
-      if (answered && answered.source === edge.target && answered.target === edge.source) {
-        return false
+      if (edge.rootKey) {
+        const rootSid = extractRootSessionIdFromRootKey(edge.rootKey)
+        if (rootSid) recordNodeDepth(edge.rootKey, rootSid, 0)
+        if (edge.depth !== null && edge.depth >= 1) {
+          recordNodeDepth(edge.rootKey, edge.source, edge.depth - 1)
+          recordNodeDepth(edge.rootKey, edge.target, edge.depth)
+        }
       }
-      return true
-    })
+    }
+
+    const isReverseAnswersRequestCallback = (edge: NormDockEdge): boolean => {
+      if (!edge.answersRequest) return false
+      const visited = new Set<string>()
+      if (edge.messageId) visited.add(edge.messageId)
+      let curId = edge.answersRequest
+      let hops = 0
+      while (curId && !visited.has(curId) && hops < 32) {
+        visited.add(curId)
+        hops += 1
+        const anc = edgeByMessageId.get(curId)
+        if (!anc) break
+        if (edge.rootKey && anc.rootKey && anc.rootKey !== edge.rootKey) break
+        // 2-hop or N-hop callback pointing back to an upstream initiator along the same causal chain.
+        if (anc.source === edge.target) return true
+        curId = anc.answersRequest
+      }
+      return false
+    }
+
+    const isShallowerAncestorCallback = (edge: NormDockEdge): boolean => {
+      if (!edge.rootKey || edge.depth === null) return false
+      const depthMap = minDepthByRootKey.get(edge.rootKey)
+      if (!depthMap) return false
+      const targetDepth = depthMap.get(edge.target)
+      if (targetDepth === undefined) return false
+      const sourceDepth = depthMap.get(edge.source)
+      if (sourceDepth !== undefined && targetDepth < sourceDepth) return true
+      if (edge.depth >= 2 && targetDepth < edge.depth - 1) return true
+      return false
+    }
+
+    const validEdges = candidateEdges.filter(
+      (edge) => !isReverseAnswersRequestCallback(edge) && !isShallowerAncestorCallback(edge)
+    )
 
     // Deduplicate same directed edge (keep latest `lastAt`) and resolve mutual A <-> B pairs by latest `lastAt`.
     const directedLatest = new Map<string, NormDockEdge>()
@@ -2576,8 +2688,14 @@ export function applyWorktreeHierarchy(
           : targetSess.stateStartedAt
       const targetTurnAt = targetStartedAt || targetSess.updatedAt
 
-      // Once Orca records an explicit `ended_at` on the outcome, a fresh turn started afterwards is an independent reuse.
-      if (!edge.isOpenHandoff && edge.endedAt > 0 && targetTurnAt && targetTurnAt > edge.endedAt + 60_000) {
+      // Once Orca records an explicit `ended_at` on the outcome OR a matching `messages.reply_to` reply closes the ask,
+      // a fresh turn started afterwards is an independent reuse (never locked by 12h topic-stale window).
+      if (
+        !edge.isOpenHandoff &&
+        edge.effectiveEndedAt > 0 &&
+        targetTurnAt &&
+        targetTurnAt > edge.effectiveEndedAt + 60_000
+      ) {
         continue
       }
 
@@ -3298,9 +3416,16 @@ export async function readOrchestrationCrossBotSignals(
       const brCols = hasBr ? getTableCols('bot_requests') : new Set<string>()
       const broCols = hasBro ? getTableCols('bot_request_outcomes') : new Set<string>()
       const runsCols = hasRuns ? getTableCols('runs') : new Set<string>()
+      const msgCols = hasMsg ? getTableCols('messages') : new Set<string>()
       const hasBrTakenBy = brCols.has('taken_by')
+      const hasBrRootKey = brCols.has('root_key')
+      const hasBrDepth = brCols.has('depth')
+      const hasBrAnswersRequest = brCols.has('answers_request')
+      const hasBrCreatedAt = brCols.has('created_at')
       const hasBroEndedAt = broCols.has('ended_at')
       const hasRunsCoord = runsCols.has('coordinator_orca_session_id')
+      const hasMsgReplyTo = hasMsg && msgCols.has('reply_to')
+      const hasMsgCreatedAt = hasMsg && msgCols.has('created_at')
 
       const dockDelegations: RawDockDelegation[] = []
       const seenDockMessageIds = new Set<string>()
@@ -3309,16 +3434,40 @@ export async function readOrchestrationCrossBotSignals(
         const cols = ['d.source AS source', 'd.target AS target', 'd.last_at AS last_at', 'd.message_id AS message_id']
         const joins: string[] = []
         if (hasMsg) {
-          cols.push('m.type AS msg_type')
+          cols.push('m.type AS msg_type', hasMsgCreatedAt ? 'm.created_at AS msg_created_at' : 'NULL AS msg_created_at')
           joins.push('LEFT JOIN messages m ON m.id = d.message_id')
         } else {
-          cols.push('NULL AS msg_type')
+          cols.push('NULL AS msg_type', 'NULL AS msg_created_at')
+        }
+        if (hasMsgReplyTo) {
+          cols.push(
+            "EXISTS(SELECT 1 FROM messages r WHERE d.message_id != '' AND r.reply_to = d.message_id AND r.id != d.message_id) AS has_reply",
+            hasMsgCreatedAt
+              ? "(SELECT MAX(r.created_at) FROM messages r WHERE d.message_id != '' AND r.reply_to = d.message_id AND r.id != d.message_id) AS replied_at"
+              : 'NULL AS replied_at'
+          )
+        } else {
+          cols.push('0 AS has_reply', 'NULL AS replied_at')
         }
         if (hasBr) {
-          cols.push('br.purpose AS purpose', 'br.record AS record_json')
+          cols.push(
+            'br.purpose AS purpose',
+            'br.record AS record_json',
+            hasBrRootKey ? 'br.root_key AS root_key' : 'NULL AS root_key',
+            hasBrDepth ? 'br.depth AS depth' : 'NULL AS depth',
+            hasBrAnswersRequest ? 'br.answers_request AS answers_request_col' : 'NULL AS answers_request_col',
+            hasBrCreatedAt ? 'br.created_at AS br_created_at' : 'NULL AS br_created_at'
+          )
           joins.push('LEFT JOIN bot_requests br ON br.message_id = d.message_id')
         } else {
-          cols.push('NULL AS purpose', 'NULL AS record_json')
+          cols.push(
+            'NULL AS purpose',
+            'NULL AS record_json',
+            'NULL AS root_key',
+            'NULL AS depth',
+            'NULL AS answers_request_col',
+            'NULL AS br_created_at'
+          )
         }
         if (hasBro) {
           cols.push('bro.outcome AS outcome', hasBroEndedAt ? 'bro.ended_at AS ended_at' : 'NULL AS ended_at')
@@ -3341,20 +3490,42 @@ export async function readOrchestrationCrossBotSignals(
             if (!src || !tgt) continue
             const mid = typeof row.message_id === 'string' ? row.message_id : ''
             if (mid) seenDockMessageIds.add(mid)
+            const lastAtNum = Number(row.last_at || 0)
             const endedAtMs = parseSqliteTimestampMs(
               typeof row.ended_at === 'string' || typeof row.ended_at === 'number' ? row.ended_at : null
             )
+            const repliedAtMs = parseSqliteTimestampMs(
+              typeof row.replied_at === 'string' || typeof row.replied_at === 'number' ? row.replied_at : null
+            )
+            const createdAtMs = parseSqliteTimestampMs(
+              typeof row.br_created_at === 'string' || typeof row.br_created_at === 'number'
+                ? row.br_created_at
+                : typeof row.msg_created_at === 'string' || typeof row.msg_created_at === 'number'
+                  ? row.msg_created_at
+                  : null
+            )
+            const answersRequest =
+              (typeof row.answers_request_col === 'string' && row.answers_request_col.trim()
+                ? row.answers_request_col.trim()
+                : null) ?? extractAnswersRequestFromRecord(row.record_json)
+            const rootKey = typeof row.root_key === 'string' && row.root_key.trim() ? row.root_key.trim() : null
+            const depth = parseOptionalInt(row.depth)
             dockDelegations.push({
               source: src,
               target: tgt,
-              lastAt: Number(row.last_at || 0),
+              lastAt: lastAtNum,
               messageId: mid,
               msgType: typeof row.msg_type === 'string' ? row.msg_type : null,
               purpose: typeof row.purpose === 'string' ? row.purpose : null,
               outcome: typeof row.outcome === 'string' ? row.outcome : null,
               isOpenRequest: Boolean(row.is_open),
-              answersRequest: extractAnswersRequestFromRecord(row.record_json),
-              endedAt: endedAtMs > 0 ? endedAtMs : null
+              answersRequest,
+              endedAt: endedAtMs > 0 ? endedAtMs : null,
+              rootKey,
+              depth,
+              hasReply: Boolean(row.has_reply),
+              repliedAt: repliedAtMs > 0 ? repliedAtMs : null,
+              createdAt: createdAtMs > 0 ? createdAtMs : lastAtNum > 0 ? lastAtNum : null
             })
           }
         }
@@ -3369,11 +3540,20 @@ export async function readOrchestrationCrossBotSignals(
           'br.message_id AS message_id',
           'm.type AS msg_type',
           'br.purpose AS purpose',
-          'br.created_at AS created_at',
-          'm.created_at AS msg_created_at',
+          hasBrCreatedAt ? 'br.created_at AS created_at' : 'NULL AS created_at',
+          hasMsgCreatedAt ? 'm.created_at AS msg_created_at' : 'NULL AS msg_created_at',
           'br.record AS record_json',
+          hasBrRootKey ? 'br.root_key AS root_key' : 'NULL AS root_key',
+          hasBrDepth ? 'br.depth AS depth' : 'NULL AS depth',
+          hasBrAnswersRequest ? 'br.answers_request AS answers_request_col' : 'NULL AS answers_request_col',
           hasBrTakenBy ? 'br.taken_by AS taken_by' : 'NULL AS taken_by',
-          hasRunsCoord ? 'r.coordinator_orca_session_id AS run_coord_sid' : 'NULL AS run_coord_sid'
+          hasRunsCoord ? 'r.coordinator_orca_session_id AS run_coord_sid' : 'NULL AS run_coord_sid',
+          hasMsgReplyTo
+            ? "EXISTS(SELECT 1 FROM messages r WHERE br.message_id != '' AND r.reply_to = br.message_id AND r.id != br.message_id) AS has_reply"
+            : '0 AS has_reply',
+          hasMsgReplyTo && hasMsgCreatedAt
+            ? "(SELECT MAX(r.created_at) FROM messages r WHERE br.message_id != '' AND r.reply_to = br.message_id AND r.id != br.message_id) AS replied_at"
+            : 'NULL AS replied_at'
         ]
         const joins = ['JOIN messages m ON m.id = br.message_id']
         if (hasRunsCoord) {
@@ -3405,7 +3585,8 @@ export async function readOrchestrationCrossBotSignals(
             predicates.push(`r.coordinator_orca_session_id IN (${ph})`)
             params.push(...chunk)
           }
-          const sql = `SELECT ${cols.join(', ')} FROM bot_requests br ${joins.join(' ')} WHERE br.purpose IN ('handoff', 'question') AND m.from_handle LIKE 'orca_session_id:%' AND (${predicates.join(' OR ')}) ORDER BY br.created_at DESC LIMIT 200`
+          const orderCol = hasBrCreatedAt ? 'br.created_at' : hasMsgCreatedAt ? 'm.created_at' : 'br.rowid'
+          const sql = `SELECT ${cols.join(', ')} FROM bot_requests br ${joins.join(' ')} WHERE br.purpose IN ('handoff', 'question') AND m.from_handle LIKE 'orca_session_id:%' AND (${predicates.join(' OR ')}) ORDER BY ${orderCol} DESC LIMIT 200`
           for (const row of db.prepare(sql).all(...params)) {
             const mid = typeof row.message_id === 'string' ? row.message_id : ''
             if (mid && seenDockMessageIds.has(mid)) continue
@@ -3423,6 +3604,15 @@ export async function readOrchestrationCrossBotSignals(
             const endedAtMs = parseSqliteTimestampMs(
               typeof row.ended_at === 'string' || typeof row.ended_at === 'number' ? row.ended_at : null
             )
+            const repliedAtMs = parseSqliteTimestampMs(
+              typeof row.replied_at === 'string' || typeof row.replied_at === 'number' ? row.replied_at : null
+            )
+            const answersRequest =
+              (typeof row.answers_request_col === 'string' && row.answers_request_col.trim()
+                ? row.answers_request_col.trim()
+                : null) ?? extractAnswersRequestFromRecord(row.record_json)
+            const rootKey = typeof row.root_key === 'string' && row.root_key.trim() ? row.root_key.trim() : null
+            const depth = parseOptionalInt(row.depth)
             dockDelegations.push({
               source: src,
               target: tgt,
@@ -3432,8 +3622,13 @@ export async function readOrchestrationCrossBotSignals(
               purpose: typeof row.purpose === 'string' ? row.purpose : null,
               outcome: typeof row.outcome === 'string' ? row.outcome : null,
               isOpenRequest: Boolean(row.is_open),
-              answersRequest: extractAnswersRequestFromRecord(row.record_json),
-              endedAt: endedAtMs > 0 ? endedAtMs : null
+              answersRequest,
+              endedAt: endedAtMs > 0 ? endedAtMs : null,
+              rootKey,
+              depth,
+              hasReply: Boolean(row.has_reply),
+              repliedAt: repliedAtMs > 0 ? repliedAtMs : null,
+              createdAt: lastAtMs > 0 ? lastAtMs : null
             })
           }
         }
@@ -3576,9 +3771,16 @@ export async function readOrchestrationCrossBotSignals(
     'br_cols = get_cols("bot_requests") if has_br else set()',
     'bro_cols = get_cols("bot_request_outcomes") if has_bro else set()',
     'runs_cols = get_cols("runs") if has_runs else set()',
+    'msg_cols = get_cols("messages") if has_msg else set()',
     'has_br_taken = "taken_by" in br_cols',
+    'has_br_rk = "root_key" in br_cols',
+    'has_br_depth = "depth" in br_cols',
+    'has_br_ans = "answers_request" in br_cols',
+    'has_br_cat = "created_at" in br_cols',
     'has_bro_ended = "ended_at" in bro_cols',
     'has_runs_coord = "coordinator_orca_session_id" in runs_cols',
+    'has_msg_reply_to = has_msg and ("reply_to" in msg_cols)',
+    'has_msg_cat = has_msg and ("created_at" in msg_cols)',
     'dock = []',
     'seen_dock_mids = set()',
     'asks = []',
@@ -3587,15 +3789,19 @@ export async function readOrchestrationCrossBotSignals(
     '    cols = ["d.source", "d.target", "d.last_at", "d.message_id"]',
     '    joins = []',
     '    if has_msg:',
-    '        cols.append("m.type")',
+    '        cols.extend(["m.type", "m.created_at" if has_msg_cat else "NULL"])',
     '        joins.append("LEFT JOIN messages m ON m.id = d.message_id")',
     '    else:',
-    '        cols.append("NULL")',
+    '        cols.extend(["NULL", "NULL"])',
+    '    if has_msg_reply_to:',
+    '        cols.extend(["EXISTS(SELECT 1 FROM messages r WHERE d.message_id != \'\' AND r.reply_to = d.message_id AND r.id != d.message_id)", "(SELECT MAX(r.created_at) FROM messages r WHERE d.message_id != \'\' AND r.reply_to = d.message_id AND r.id != d.message_id)" if has_msg_cat else "NULL"])',
+    '    else:',
+    '        cols.extend(["0", "NULL"])',
     '    if has_br:',
-    '        cols.extend(["br.purpose", "br.record"])',
+    '        cols.extend(["br.purpose", "br.record", "br.root_key" if has_br_rk else "NULL", "br.depth" if has_br_depth else "NULL", "br.answers_request" if has_br_ans else "NULL", "br.created_at" if has_br_cat else "NULL"])',
     '        joins.append("LEFT JOIN bot_requests br ON br.message_id = d.message_id")',
     '    else:',
-    '        cols.extend(["NULL", "NULL"])',
+    '        cols.extend(["NULL", "NULL", "NULL", "NULL", "NULL", "NULL"])',
     '    if has_bro:',
     '        cols.extend(["bro.outcome", "bro.ended_at" if has_bro_ended else "NULL"])',
     '        joins.append("LEFT JOIN bot_request_outcomes bro ON bro.message_id = d.message_id")',
@@ -3609,14 +3815,20 @@ export async function readOrchestrationCrossBotSignals(
     '        chunk = ids[i:i+CHUNK]',
     '        ph = ",".join("?" for _ in chunk)',
     '        sql = f"SELECT {\', \'.join(cols)} FROM worker_dock_delegations d {\' \'.join(joins)} WHERE d.target IN ({ph}) ORDER BY d.last_at DESC LIMIT 200"',
-    '        for src, tgt, last_at, mid, mtype, purp, rec, outcome, ended_at, is_open in con.execute(sql, chunk):',
+    '        for src, tgt, last_at, mid, mtype, mcat, has_rep, rep_at, purp, rec, rk, depth, ans_col, bcat, outcome, ended_at, is_open in con.execute(sql, chunk):',
     '            if src and tgt:',
     '                if mid:',
     '                    seen_dock_mids.add(mid)',
+    '                last_ms = int(last_at or 0)',
     '                end_ms = parse_ts_ms(ended_at)',
-    '                dock.append({"source": src, "target": tgt, "lastAt": int(last_at or 0), "messageId": mid or "", "msgType": mtype, "purpose": purp, "outcome": outcome, "isOpenRequest": bool(is_open), "answersRequest": parse_ans(rec), "endedAt": end_ms if end_ms > 0 else None})',
+    '                rep_ms = parse_ts_ms(rep_at)',
+    '                cat_ms = parse_ts_ms(bcat or mcat)',
+    '                ans_req = (ans_col.strip() if isinstance(ans_col, str) and ans_col.strip() else None) or parse_ans(rec)',
+    '                rk_val = rk.strip() if isinstance(rk, str) and rk.strip() else None',
+    '                depth_val = int(depth) if isinstance(depth, (int, float)) else (int(depth.strip()) if isinstance(depth, str) and depth.strip().lstrip("-").isdigit() else None)',
+    '                dock.append({"source": src, "target": tgt, "lastAt": last_ms, "messageId": mid or "", "msgType": mtype, "purpose": purp, "outcome": outcome, "isOpenRequest": bool(is_open), "answersRequest": ans_req, "endedAt": end_ms if end_ms > 0 else None, "rootKey": rk_val, "depth": depth_val, "hasReply": bool(has_rep), "repliedAt": rep_ms if rep_ms > 0 else None, "createdAt": cat_ms if cat_ms > 0 else (last_ms if last_ms > 0 else None)})',
     'if has_br and has_msg:',
-    '    cols = ["m.from_handle", "m.to_handle", "br.message_id", "m.type", "br.purpose", "br.created_at", "m.created_at", "br.record", "br.taken_by" if has_br_taken else "NULL", "r.coordinator_orca_session_id" if has_runs_coord else "NULL"]',
+    '    cols = ["m.from_handle", "m.to_handle", "br.message_id", "m.type", "br.purpose", "br.created_at" if has_br_cat else "NULL", "m.created_at" if has_msg_cat else "NULL", "br.record", "br.root_key" if has_br_rk else "NULL", "br.depth" if has_br_depth else "NULL", "br.answers_request" if has_br_ans else "NULL", "br.taken_by" if has_br_taken else "NULL", "r.coordinator_orca_session_id" if has_runs_coord else "NULL", "EXISTS(SELECT 1 FROM messages r WHERE br.message_id != \'\' AND r.reply_to = br.message_id AND r.id != br.message_id)" if has_msg_reply_to else "0", "(SELECT MAX(r.created_at) FROM messages r WHERE br.message_id != \'\' AND r.reply_to = br.message_id AND r.id != br.message_id)" if (has_msg_reply_to and has_msg_cat) else "NULL"]',
     '    joins = ["JOIN messages m ON m.id = br.message_id"]',
     '    if has_runs_coord:',
     '        joins.append("LEFT JOIN runs r ON m.to_handle = \'run:\' || r.id")',
@@ -3630,6 +3842,7 @@ export async function readOrchestrationCrossBotSignals(
     '    else:',
     '        cols.append("0")',
     '    BR_CHUNK = 200',
+    '    order_col = "br.created_at" if has_br_cat else ("m.created_at" if has_msg_cat else "br.rowid")',
     '    for i in range(0, len(ids), BR_CHUNK):',
     '        chunk = ids[i:i+BR_CHUNK]',
     '        ph = ",".join("?" for _ in chunk)',
@@ -3641,8 +3854,8 @@ export async function readOrchestrationCrossBotSignals(
     '        if has_runs_coord:',
     '            preds.append(f"r.coordinator_orca_session_id IN ({ph})")',
     '            params.extend(chunk)',
-    '        sql = f"SELECT {\', \'.join(cols)} FROM bot_requests br {\' \'.join(joins)} WHERE br.purpose IN (\'handoff\', \'question\') AND m.from_handle LIKE \'orca_session_id:%\' AND ({\' OR \'.join(preds)}) ORDER BY br.created_at DESC LIMIT 200"',
-    '        for fh, toh, mid, mtype, purp, bcat, mcat, rec, taken, rcoord, outcome, ended_at, is_open in con.execute(sql, params):',
+    '        sql = f"SELECT {\', \'.join(cols)} FROM bot_requests br {\' \'.join(joins)} WHERE br.purpose IN (\'handoff\', \'question\') AND m.from_handle LIKE \'orca_session_id:%\' AND ({\' OR \'.join(preds)}) ORDER BY {order_col} DESC LIMIT 200"',
+    '        for fh, toh, mid, mtype, purp, bcat, mcat, rec, rk, depth, ans_col, taken, rcoord, has_rep, rep_at, outcome, ended_at, is_open in con.execute(sql, params):',
     '            if mid and mid in seen_dock_mids:',
     '                continue',
     '            if not isinstance(fh, str) or not fh.lower().startswith("orca_session_id:"):',
@@ -3659,8 +3872,13 @@ export async function readOrchestrationCrossBotSignals(
     '                continue',
     '            if mid:',
     '                seen_dock_mids.add(mid)',
+    '            last_ms = parse_ts_ms(bcat or mcat)',
     '            end_ms = parse_ts_ms(ended_at)',
-    '            dock.append({"source": src, "target": tgt, "lastAt": parse_ts_ms(bcat or mcat), "messageId": mid or "", "msgType": mtype, "purpose": purp, "outcome": outcome, "isOpenRequest": bool(is_open), "answersRequest": parse_ans(rec), "endedAt": end_ms if end_ms > 0 else None})',
+    '            rep_ms = parse_ts_ms(rep_at)',
+    '            ans_req = (ans_col.strip() if isinstance(ans_col, str) and ans_col.strip() else None) or parse_ans(rec)',
+    '            rk_val = rk.strip() if isinstance(rk, str) and rk.strip() else None',
+    '            depth_val = int(depth) if isinstance(depth, (int, float)) else (int(depth.strip()) if isinstance(depth, str) and depth.strip().lstrip("-").isdigit() else None)',
+    '            dock.append({"source": src, "target": tgt, "lastAt": last_ms, "messageId": mid or "", "msgType": mtype, "purpose": purp, "outcome": outcome, "isOpenRequest": bool(is_open), "answersRequest": ans_req, "endedAt": end_ms if end_ms > 0 else None, "rootKey": rk_val, "depth": depth_val, "hasReply": bool(has_rep), "repliedAt": rep_ms if rep_ms > 0 else None, "createdAt": last_ms if last_ms > 0 else None})',
     'if has_obr:',
     '    cols = ["obr.from_handle", "obr.message_id"]',
     '    joins = []',
@@ -4189,6 +4407,21 @@ export interface TaskStepTurnCheckInput {
   latestUserPromptPos?: TaskStepTurnPosition | null
 }
 
+export interface BackgroundTaskFact {
+  taskId: string
+  state: string
+  kind?: string | null
+  label?: string | null
+  startedAt?: number | null
+  settledAt?: number | null
+}
+
+export interface SessionBackgroundTasksSummary {
+  activeBgTaskCount: number
+  activeBgTaskLabels: string[]
+  activeTasks: BackgroundTaskFact[]
+}
+
 export interface TaskStepsLookupEntry {
   steps: TaskStepItem[]
   turnItemId?: string | null
@@ -4203,6 +4436,351 @@ export interface TaskStepsLookupEntry {
   statusErrorText?: string | null
   /** True when the session's latest prompt in agent-session-domain.db was triggered by an Orca automation. */
   latestPromptIsAutomation?: boolean
+  /** Count of unsettled active `background-task` entries in `agent-session-domain.db` for this session. */
+  activeBgTaskCount?: number
+  /** Compact single-line labels for currently active background tasks (up to 5). */
+  activeBgTaskLabels?: string[]
+}
+
+const TERMINAL_BG_TASK_STATES = new Set([
+  'done',
+  'completed',
+  'complete',
+  'finished',
+  'success',
+  'succeeded',
+  'failed',
+  'fail',
+  'error',
+  'errored',
+  'cancelled',
+  'canceled',
+  'aborted',
+  'stopped',
+  'exited',
+  'idle',
+  'settled',
+  'unverifiable'
+])
+
+const ACTIVE_BG_TASK_STATES = new Set([
+  'running',
+  'working',
+  'blocked',
+  'waiting',
+  'pending',
+  'active',
+  'in_progress',
+  'in-progress',
+  'started',
+  'queued'
+])
+
+function compactBgTaskLabel(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const firstNonEmpty = raw
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.trim())
+    .find(Boolean)
+  if (!firstNonEmpty) return null
+  const compact = firstNonEmpty.replace(/\s+/g, ' ').trim()
+  if (!compact) return null
+  return compact.length > 80 ? `${compact.slice(0, 79)}…` : compact
+}
+
+function isSettledTimestamp(value: unknown): boolean {
+  if (typeof value === 'number') return Number.isFinite(value) && value > 0
+  if (typeof value === 'string') return value.trim().length > 0 && parseSqliteTimestampMs(value) > 0
+  return false
+}
+
+function isActiveBackgroundTaskFact(task: BackgroundTaskFact): boolean {
+  if (task.settledAt != null && task.settledAt > 0) return false
+  const normState = (task.state || '').trim().toLowerCase()
+  if (normState && TERMINAL_BG_TASK_STATES.has(normState)) return false
+  return normState === '' || ACTIVE_BG_TASK_STATES.has(normState)
+}
+
+/**
+ * Extracts `background-task` entries from a `journal_items` row's `payload_json`.
+ * Supports both Orca's native `kind='message'` `body.blocks[]` (`type='background-task'`)
+ * and direct `kind='background-task'` payloads (`body` or top-level).
+ */
+export function parseBackgroundTaskBlocksFromPayload(
+  rawPayload: unknown,
+  itemId?: string | null
+): BackgroundTaskFact[] {
+  let obj: Record<string, unknown> | null = null
+  if (typeof rawPayload === 'string') {
+    if (!rawPayload.trim()) return []
+    try {
+      const parsed = JSON.parse(rawPayload)
+      if (parsed && typeof parsed === 'object') obj = parsed as Record<string, unknown>
+    } catch {
+      return []
+    }
+  } else if (rawPayload && typeof rawPayload === 'object') {
+    obj = rawPayload as Record<string, unknown>
+  }
+  if (!obj) return []
+
+  const toFact = (rec: Record<string, unknown>, fallbackId: string): BackgroundTaskFact | null => {
+    const taskId =
+      (typeof rec.taskId === 'string' && rec.taskId.trim()) ||
+      (typeof rec.task_id === 'string' && rec.task_id.trim()) ||
+      (typeof rec.callId === 'string' && rec.callId.trim()) ||
+      fallbackId
+    if (!taskId) return null
+    const state = typeof rec.state === 'string' ? rec.state.trim() : typeof rec.status === 'string' ? rec.status.trim() : ''
+    const kind = typeof rec.kind === 'string' && rec.kind.trim() ? rec.kind.trim() : null
+    const label = compactBgTaskLabel(rec.label ?? rec.command ?? rec.title ?? rec.name)
+    const startedRaw = rec.startedAt ?? rec.started_at
+    const settledRaw = rec.settledAt ?? rec.settled_at
+    const startedMs =
+      typeof startedRaw === 'number' || typeof startedRaw === 'string' ? parseSqliteTimestampMs(startedRaw) : 0
+    const settledMs = isSettledTimestamp(settledRaw)
+      ? parseSqliteTimestampMs(settledRaw as string | number)
+      : 0
+    return {
+      taskId,
+      state,
+      ...(kind ? { kind } : {}),
+      ...(label ? { label } : {}),
+      startedAt: startedMs > 0 ? startedMs : null,
+      settledAt: settledMs > 0 ? settledMs : null
+    }
+  }
+
+  const fallbackBase = (itemId || (typeof obj.itemId === 'string' ? obj.itemId : '') || '').trim()
+  const out: BackgroundTaskFact[] = []
+  const body = obj.body && typeof obj.body === 'object' ? (obj.body as Record<string, unknown>) : null
+
+  if (body && Array.isArray(body.blocks)) {
+    for (let i = 0; i < body.blocks.length; i += 1) {
+      const blk = body.blocks[i]
+      if (!blk || typeof blk !== 'object') continue
+      const rec = blk as Record<string, unknown>
+      if (rec.type === 'background-task' || rec.kind === 'background-task') {
+        const fact = toFact(rec, fallbackBase ? `${fallbackBase}#${i}` : '')
+        if (fact) out.push(fact)
+      }
+    }
+  }
+
+  if (out.length === 0) {
+    if (body && (body.kind === 'background-task' || body.type === 'background-task')) {
+      const fact = toFact(body, fallbackBase)
+      if (fact) out.push(fact)
+    } else if (
+      obj.kind === 'background-task' ||
+      obj.type === 'background-task' ||
+      (fallbackBase.includes('background-task') && ('state' in obj || 'settledAt' in obj || 'settled_at' in obj))
+    ) {
+      const fact = toFact(obj, fallbackBase)
+      if (fact) out.push(fact)
+    }
+  }
+
+  return out
+}
+
+/**
+ * Summarizes active (unsettled, non-terminal) background tasks from `journal_items` rows ordered newest-first.
+ * Deduplicates by `taskId` so a newer settled revision clears an earlier running revision of the same task.
+ */
+export function summarizeActiveBackgroundTasks(
+  rows: ReadonlyArray<{ itemId?: string | null; kind?: string | null; payloadJson?: string | null }>
+): SessionBackgroundTasksSummary {
+  const seenTaskIds = new Set<string>()
+  const activeTasks: BackgroundTaskFact[] = []
+  const labels: string[] = []
+  const seenLabels = new Set<string>()
+
+  for (const row of rows) {
+    const facts = parseBackgroundTaskBlocksFromPayload(row.payloadJson, row.itemId)
+    for (const fact of facts) {
+      if (seenTaskIds.has(fact.taskId)) continue
+      seenTaskIds.add(fact.taskId)
+      if (!isActiveBackgroundTaskFact(fact)) continue
+      activeTasks.push(fact)
+      if (fact.label && !seenLabels.has(fact.label) && labels.length < 5) {
+        seenLabels.add(fact.label)
+        labels.push(fact.label)
+      }
+    }
+  }
+
+  return {
+    activeBgTaskCount: activeTasks.length,
+    activeBgTaskLabels: labels,
+    activeTasks
+  }
+}
+
+/**
+ * Strictly read-only batch lookup of unsettled active `background-task` items from `agent-session-domain.db`.
+ * Uses in-process `node:sqlite` (`readOnly: true`) with read-only `python3` (`?mode=ro`) fallback and schema degradation.
+ */
+export async function readBackgroundTasksForSessions(
+  sessionIds: readonly string[]
+): Promise<{ ok: boolean; entries: Map<string, SessionBackgroundTasksSummary> }> {
+  const entries = new Map<string, SessionBackgroundTasksSummary>()
+  if (sessionIds.length === 0) return { ok: true, entries }
+  const dbPath = resolveSessionDbPath()
+  if (!dbPath) return { ok: true, entries }
+  const bareIds = [...new Set(sessionIds.map((id) => bareSessionId(id)).filter(Boolean))]
+  if (bareIds.length === 0) return { ok: true, entries }
+
+  const rowsBySession = new Map<string, Array<{ itemId?: string | null; kind?: string | null; payloadJson?: string | null }>>()
+  const pushRow = (sid: string, itemId: string | null, kind: string | null, payloadJson: string | null): void => {
+    const bare = bareSessionId(sid)
+    if (!bare || !payloadJson) return
+    let list = rowsBySession.get(bare)
+    if (!list) {
+      list = []
+      rowsBySession.set(bare, list)
+    }
+    list.push({ itemId, kind, payloadJson })
+  }
+
+  // Tier 1: Zero-subprocess in-process read-only SQLite.
+  const DatabaseSync = await getNodeSqliteCtor()
+  if (DatabaseSync) {
+    let db: InstanceType<NodeSqliteCtor> | null = null
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1500 })
+      const tables = new Set(
+        db
+          .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+          .all()
+          .map((r) => String(r.name || ''))
+      )
+      if (!tables.has('journal_items')) return { ok: true, entries }
+      const jiCols = new Set(
+        db
+          .prepare('PRAGMA table_info(journal_items)')
+          .all()
+          .map((r) => String(r.name || ''))
+      )
+      if (!jiCols.has('session_id') || !jiCols.has('payload_json')) return { ok: true, entries }
+      const hasChatState = tables.has('journal_chat_state') && jiCols.has('epoch')
+      const hasHidden = jiCols.has('hidden')
+      const hasItemId = jiCols.has('item_id')
+      const hasKind = jiCols.has('kind')
+      const orderCols: string[] = []
+      if (jiCols.has('sequence')) orderCols.push('ji.sequence DESC')
+      if (jiCols.has('ordinal')) orderCols.push('ji.ordinal DESC')
+      orderCols.push('ji.rowid DESC')
+      const bgPreds = [`ji.payload_json LIKE '%"background-task"%'`]
+      if (hasKind) bgPreds.push(`ji.kind = 'background-task'`)
+      if (hasItemId) bgPreds.push(`ji.item_id LIKE '%background-task%'`)
+
+      const CHUNK = 400
+      for (let i = 0; i < bareIds.length; i += CHUNK) {
+        const chunk = bareIds.slice(i, i + CHUNK)
+        const ph = chunk.map(() => '?').join(',')
+        const fromClause = hasChatState
+          ? 'FROM journal_chat_state cs JOIN journal_items ji ON ji.session_id = cs.session_id AND ji.epoch = cs.epoch'
+          : 'FROM journal_items ji'
+        const whereSession = hasChatState ? `cs.session_id IN (${ph})` : `ji.session_id IN (${ph})`
+        const hiddenPred = hasHidden ? 'AND ji.hidden = 0' : ''
+        const sql = `SELECT ji.session_id AS session_id, ${hasItemId ? 'ji.item_id' : 'NULL'} AS item_id, ${hasKind ? 'ji.kind' : 'NULL'} AS kind, ji.payload_json AS payload_json ${fromClause} WHERE ${whereSession} ${hiddenPred} AND (${bgPreds.join(' OR ')}) ORDER BY ${orderCols.join(', ')}`
+        for (const r of db.prepare(sql).all(...chunk)) {
+          pushRow(
+            typeof r.session_id === 'string' ? r.session_id : '',
+            typeof r.item_id === 'string' ? r.item_id : null,
+            typeof r.kind === 'string' ? r.kind : null,
+            typeof r.payload_json === 'string' ? r.payload_json : null
+          )
+        }
+      }
+      for (const [sid, list] of rowsBySession.entries()) {
+        entries.set(sid, summarizeActiveBackgroundTasks(list))
+      }
+      return { ok: true, entries }
+    } catch {
+      rowsBySession.clear()
+      // Fall through to python3 read-only sqlite3 fallback.
+    } finally {
+      try {
+        db?.close()
+      } catch {
+        // ignore close error
+      }
+    }
+  }
+
+  // Tier 2: Read-only python3 sqlite3 fallback.
+  const uri = toReadOnlySqliteFileUri(dbPath)
+  const script = [
+    'import json, sqlite3, sys',
+    'con = sqlite3.connect(sys.argv[1], uri=True, timeout=1.5)',
+    'ids = json.loads(sys.argv[2])',
+    'tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type=\'table\'")}',
+    'if "journal_items" not in tables:',
+    '    print("{}")',
+    '    sys.exit(0)',
+    'ji_cols = {r[1] for r in con.execute("PRAGMA table_info(journal_items)")}',
+    'if "session_id" not in ji_cols or "payload_json" not in ji_cols:',
+    '    print("{}")',
+    '    sys.exit(0)',
+    'has_cs = "journal_chat_state" in tables and "epoch" in ji_cols',
+    'has_hidden = "hidden" in ji_cols',
+    'has_item_id = "item_id" in ji_cols',
+    'has_kind = "kind" in ji_cols',
+    'order_cols = []',
+    'if "sequence" in ji_cols: order_cols.append("ji.sequence DESC")',
+    'if "ordinal" in ji_cols: order_cols.append("ji.ordinal DESC")',
+    'order_cols.append("ji.rowid DESC")',
+    'preds = ["ji.payload_json LIKE \'%\\"background-task\\"%\'"]',
+    'if has_kind: preds.append("ji.kind = \'background-task\'")',
+    'if has_item_id: preds.append("ji.item_id LIKE \'%background-task%\'")',
+    'out = {}',
+    'CHUNK = 400',
+    'for i in range(0, len(ids), CHUNK):',
+    '    chunk = ids[i:i+CHUNK]',
+    '    ph = ",".join("?" for _ in chunk)',
+    '    frm = "FROM journal_chat_state cs JOIN journal_items ji ON ji.session_id = cs.session_id AND ji.epoch = cs.epoch" if has_cs else "FROM journal_items ji"',
+    '    ws = f"cs.session_id IN ({ph})" if has_cs else f"ji.session_id IN ({ph})"',
+    '    hp = "AND ji.hidden = 0" if has_hidden else ""',
+    '    sql = f"SELECT ji.session_id, {\'ji.item_id\' if has_item_id else \'NULL\'}, {\'ji.kind\' if has_kind else \'NULL\'}, ji.payload_json {frm} WHERE {ws} {hp} AND ({\' OR \'.join(preds)}) ORDER BY {\', \'.join(order_cols)}"',
+    '    for sid, item_id, kind, payload in con.execute(sql, chunk):',
+    '        if sid and payload:',
+    '            out.setdefault(sid, []).append([item_id, kind, payload])',
+    'print(json.dumps(out, ensure_ascii=False))'
+  ].join('\n')
+
+  return new Promise((resolve) => {
+    execFile(
+      'python3',
+      ['-c', script, uri, JSON.stringify(bareIds)],
+      { timeout: 2500, maxBuffer: 6 * 1024 * 1024 },
+      (err, stdout) => {
+        if (err || !stdout?.trim()) {
+          resolve({ ok: false, entries })
+          return
+        }
+        try {
+          const parsed = JSON.parse(stdout) as Record<string, Array<[string | null, string | null, string | null]>>
+          for (const [sid, list] of Object.entries(parsed ?? {})) {
+            if (!Array.isArray(list)) continue
+            const bare = bareSessionId(sid)
+            if (!bare) continue
+            entries.set(
+              bare,
+              summarizeActiveBackgroundTasks(
+                list.map(([itemId, kind, payloadJson]) => ({ itemId, kind, payloadJson }))
+              )
+            )
+          }
+          resolve({ ok: true, entries })
+        } catch {
+          resolve({ ok: false, entries })
+        }
+      }
+    )
+  })
 }
 
 function normalizeTaskStepStatus(raw: unknown): TaskStepStatus {
@@ -4438,6 +5016,7 @@ async function readTaskStepsForSessions(
     'prompts_out = {}',
     'status_err_out = {}',
     'auto_latest_out = []',
+    'bg_rows_out = {}',
     'CHUNK = 400',
     'for i in range(0, len(ids), CHUNK):',
     '    chunk = ids[i:i+CHUNK]',
@@ -4593,7 +5172,25 @@ async function readTaskStepsForSessions(
     '    for sid, st_seq, st_ord, st_rowid, st_text, fail_kind in con.execute(status_sql, chunk):',
     '        if st_text or fail_kind:',
     '            status_err_out[sid] = [st_seq, st_ord, st_rowid, st_text, fail_kind]',
-    'print(json.dumps({"steps": steps_out, "turns": turns_out, "prompts": prompts_out, "statusErrs": status_err_out, "autoLatest": auto_latest_out}, ensure_ascii=False))'
+    '    bg_sql = f"""',
+    '        SELECT ji.session_id, ji.item_id, ji.kind, ji.payload_json',
+    '        FROM journal_chat_state cs',
+    '        JOIN journal_items ji',
+    '          ON ji.session_id = cs.session_id',
+    '         AND ji.epoch = cs.epoch',
+    '         AND ji.hidden = 0',
+    '        WHERE cs.session_id IN ({ph})',
+    '          AND (',
+    '              ji.kind = \'background-task\'',
+    '              OR ji.item_id LIKE \'%background-task%\'',
+    '              OR ji.payload_json LIKE \'%"background-task"%\'',
+    '          )',
+    '        ORDER BY ji.sequence DESC, ji.ordinal DESC, ji.rowid DESC',
+    '    """',
+    '    for sid, item_id, kind, payload in con.execute(bg_sql, chunk):',
+    '        if sid and payload:',
+    '            bg_rows_out.setdefault(sid, []).append([item_id, kind, payload])',
+    'print(json.dumps({"steps": steps_out, "turns": turns_out, "prompts": prompts_out, "statusErrs": status_err_out, "autoLatest": auto_latest_out, "bgRows": bg_rows_out}, ensure_ascii=False))'
   ].join('\n')
 
   return new Promise((resolve) => {
@@ -4614,17 +5211,20 @@ async function readTaskStepsForSessions(
             prompts?: Record<string, [number | null, number | null, number | null]>
             statusErrs?: Record<string, [number | null, number | null, number | null, string | null, string | null]>
             autoLatest?: string[]
+            bgRows?: Record<string, Array<[string | null, string | null, string | null]>>
           }
           const stepsMap = parsed?.steps ?? {}
           const turnsMap = parsed?.turns ?? {}
           const promptsMap = parsed?.prompts ?? {}
           const statusErrsMap = parsed?.statusErrs ?? {}
           const autoLatestSet = new Set<string>(Array.isArray(parsed?.autoLatest) ? parsed.autoLatest : [])
+          const bgRowsMap = parsed?.bgRows ?? {}
           const allSids = new Set<string>([
             ...Object.keys(stepsMap),
             ...Object.keys(turnsMap),
             ...Object.keys(statusErrsMap),
-            ...autoLatestSet
+            ...autoLatestSet,
+            ...Object.keys(bgRowsMap)
           ])
           for (const sid of allSids) {
             const tuple = stepsMap[sid]
@@ -4684,7 +5284,23 @@ async function readTaskStepsForSessions(
                 ? rawSteps
                 : []
 
-            if (steps.length > 0 || turnOutcome || turnState || statusErrorText || latestPromptIsAutomation) {
+            const bgTupleList = bgRowsMap[sid]
+            const bgSummary = Array.isArray(bgTupleList)
+              ? summarizeActiveBackgroundTasks(
+                  bgTupleList.map(([itemId, kind, payloadJson]) => ({ itemId, kind, payloadJson }))
+                )
+              : null
+            const activeBgTaskCount = bgSummary?.activeBgTaskCount ?? 0
+            const activeBgTaskLabels = bgSummary?.activeBgTaskLabels ?? []
+
+            if (
+              steps.length > 0 ||
+              turnOutcome ||
+              turnState ||
+              statusErrorText ||
+              latestPromptIsAutomation ||
+              activeBgTaskCount > 0
+            ) {
               result.set(sid, {
                 steps,
                 turnItemId: stepTurnItemId,
@@ -4696,7 +5312,9 @@ async function readTaskStepsForSessions(
                 turnOutcome,
                 turnState,
                 ...(statusErrorText ? { statusErrorText } : {}),
-                ...(latestPromptIsAutomation ? { latestPromptIsAutomation: true } : {})
+                ...(latestPromptIsAutomation ? { latestPromptIsAutomation: true } : {}),
+                ...(activeBgTaskCount > 0 ? { activeBgTaskCount } : {}),
+                ...(activeBgTaskLabels.length > 0 ? { activeBgTaskLabels } : {})
               })
             }
           }
@@ -4838,6 +5456,780 @@ export function mergeBackfilledBotChats(
   }
 
   return backfilled.length > 0 ? [...liveSessions, ...backfilled] : [...liveSessions]
+}
+
+export type EnrichedLiveSession = LiveSession & {
+  /** Number of unsettled active `background-task` records from `agent-session-domain.db`. */
+  activeBgTaskCount?: number
+  /** Compact single-line labels of currently active background tasks. */
+  activeBgTaskLabels?: string[]
+  /** True when collected via Fast Track (no fresh `worktree ps` / orchestration refresh). */
+  partialSnapshot?: boolean
+}
+
+export type CollectedSessionOrigin = 'human' | 'bot_home' | 'bot_topic' | 'worker' | 'automation'
+
+export interface CollectedSessionFact {
+  id: string
+  rawId: string
+  kind: 'chat' | 'terminal'
+  agent: string
+  worktreeId: string
+  workspace: string
+  repo: string
+  paneKey: string
+  title: string
+  botName?: string
+  ownerBotName?: string
+  activityTitle?: string
+  activeToolName?: string
+  openDispatchId?: string
+  pendingQuestions?: NeedsYouQuestion[]
+  taskSteps?: TaskStepItem[]
+  activeBgTaskCount: number
+  activeBgTaskLabels: string[]
+  ownActiveChildCount: number
+  isTidyUp: boolean
+  isHomeChat: boolean
+  isBotChat: boolean
+  isBackfilledBotChat: boolean
+  isSupervisedWorker: boolean
+  isDispatchedWorkerPrompt: boolean
+  hadHumanInteraction: boolean
+  rawState: RawAgentState
+  stateStartedAt: number | null
+  updatedAt: number
+  prompt: string
+  reply: string
+  replyHash: string
+  normalizedReplyHash: string
+  turnFingerprint: string
+  turnCompleted: boolean
+  interruption: SessionInterruption | null
+  origin: CollectedSessionOrigin
+}
+
+export interface CollectedProcessEdge {
+  id: string
+  parentSessionId: string
+  childSessionId: string
+  source: 'parent_pane_key' | 'activity_child_of' | 'ps_children'
+  active: boolean
+  createdAt: number | null
+}
+
+export interface CollectedOrchestrationEdge {
+  id: string
+  parentSessionId: string
+  childSessionId: string
+  runId: string | null
+  dispatchId: string | null
+  active: boolean
+  createdAt: number | null
+}
+
+export interface CollectedCrossBotEdge {
+  id: string
+  sourceSessionId: string
+  targetSessionId: string
+  purpose: string | null
+  rootKey: string | null
+  depth: number | null
+  answersRequest: string | null
+  hasReply: boolean
+  repliedAt: number | null
+  endedAt: number | null
+  createdAt: number | null
+  lastAt: number
+}
+
+export interface CollectedWorldFacts {
+  capturedAt: number
+  partialSnapshot: boolean
+  rawSessions: CollectedSessionFact[]
+  processEdges: CollectedProcessEdge[]
+  orchestrationEdges: CollectedOrchestrationEdge[]
+  crossBotEdges: CollectedCrossBotEdge[]
+  needsYouItems: NeedsYouItem[]
+  waitingExternalSessionIds: string[]
+}
+
+export interface CollectedSessionsResult {
+  sessions: EnrichedLiveSession[]
+  partialSnapshot: boolean
+  capturedAt: number
+  facts: CollectedWorldFacts
+}
+
+export interface BuildCollectedWorldFactsInput {
+  capturedAt: number
+  partialSnapshot: boolean
+  sessions: readonly EnrichedLiveSession[]
+  worktrees?: readonly RawPsWorktree[]
+  workers?: readonly RawWorkerRow[]
+  runs?: readonly RawRunRow[]
+  inboxMessages?: readonly RawInboxMessage[]
+  stickyRunCoordByRunId?: ReadonlyMap<string, string>
+  botMetaByName?: ReadonlyMap<string, BotChatsMeta>
+  dockDelegations?: readonly RawDockDelegation[]
+  pendingBotAsks?: readonly RawPendingBotAsk[]
+  botItemChatStates?: readonly RawBotItemChatState[]
+  needsYouItems?: readonly NeedsYouItem[]
+  bgTasksBySessionId?: ReadonlyMap<string, SessionBackgroundTasksSummary>
+  taskStepsBySessionId?: ReadonlyMap<string, TaskStepsLookupEntry | null>
+  hadHumanInteractionBySessionId?: ReadonlyMap<string, boolean>
+}
+
+/**
+ * Pure, bucket-free world-facts builder aligned with the `RawWorldSnapshot` domain contract.
+ * Normalizes raw sessions, strong process/orchestration edges, raw cross-Bot causal edges,
+ * Needs-you items, and external-wait signals without performing bucketing or silent card suppression.
+ */
+export function buildCollectedWorldFacts(input: BuildCollectedWorldFactsInput): CollectedWorldFacts {
+  const capturedAt = Number.isFinite(input.capturedAt) ? input.capturedAt : Date.now()
+  const partialSnapshot = Boolean(input.partialSnapshot)
+  const worktrees = input.worktrees ?? []
+  const workers = input.workers ?? []
+  const runs = input.runs ?? []
+  const inboxMessages = input.inboxMessages ?? []
+  const stickyRunCoordByRunId = input.stickyRunCoordByRunId ?? new Map<string, string>()
+  const botMetaByName = input.botMetaByName ?? new Map<string, BotChatsMeta>()
+  const dockDelegations = input.dockDelegations ?? []
+  const pendingBotAsks = input.pendingBotAsks ?? []
+  const botItemChatStates = input.botItemChatStates ?? []
+  const needsYouItems = [...(input.needsYouItems ?? [])]
+  const bgTasksBySessionId = input.bgTasksBySessionId ?? new Map<string, SessionBackgroundTasksSummary>()
+  const taskStepsBySessionId = input.taskStepsBySessionId ?? new Map<string, TaskStepsLookupEntry | null>()
+  const hadHumanInteractionBySessionId = input.hadHumanInteractionBySessionId ?? new Map<string, boolean>()
+
+  const psByPane = new Map<string, RawPsAgent>()
+  const psBySessionId = new Map<string, RawPsAgent>()
+  const botChatByPane = new Map<string, string>()
+  const botChatBySessionId = new Map<string, string>()
+  const ownerBotByPane = new Map<string, string>()
+  const ownerBotBySessionId = new Map<string, string>()
+
+  for (const w of worktrees) {
+    const hasNonBotRepo = Boolean(w.repo && w.repo !== 'Bots')
+    const isBotHomeWt =
+      w.botHome === true || w.repo === 'Bots' || (w.botHome !== false && Boolean(w.bot) && !hasNonBotRepo)
+    const botLabel = (w.bot || '').trim() || (w.repo === 'Bots' ? (w.displayName || '').trim() : '')
+    for (const a of w.agents ?? []) {
+      const aid = bareSessionId(a.orcaSessionId)
+      if (a.paneKey) {
+        psByPane.set(a.paneKey, a)
+        if (botLabel) {
+          if (isBotHomeWt) botChatByPane.set(a.paneKey, botLabel)
+          else ownerBotByPane.set(a.paneKey, botLabel)
+        }
+      }
+      if (aid) {
+        psBySessionId.set(aid, a)
+        if (botLabel) {
+          if (isBotHomeWt) botChatBySessionId.set(aid, botLabel)
+          else ownerBotBySessionId.set(aid, botLabel)
+        }
+      }
+    }
+  }
+
+  const getBotMeta = (botName: string): BotChatsMeta | undefined => {
+    const exact = botMetaByName.get(botName)
+    if (exact) return exact
+    const lower = botName.trim().toLowerCase()
+    for (const [k, v] of botMetaByName.entries()) {
+      if (k.trim().toLowerCase() === lower) return v
+    }
+    return undefined
+  }
+
+  const sessionById = new Map<string, EnrichedLiveSession>()
+  const sessionByPane = new Map<string, EnrichedLiveSession>()
+  const sessionsByBotName = new Map<string, EnrichedLiveSession[]>()
+  for (const s of input.sessions) {
+    const sid = bareSessionId(s.id)
+    if (!sid) continue
+    sessionById.set(sid, s)
+    const ps = (s.paneKey ? psByPane.get(s.paneKey) : undefined) ?? psBySessionId.get(sid)
+    const paneKey = s.paneKey || ps?.paneKey || ''
+    if (paneKey) sessionByPane.set(paneKey, s)
+    const botName =
+      (s.isBotChat ? s.botName : undefined) ||
+      (paneKey ? botChatByPane.get(paneKey) : undefined) ||
+      botChatBySessionId.get(sid) ||
+      (s.repo === 'Bots' ? s.workspace : undefined)
+    if (botName) {
+      const key = botName.trim().toLowerCase()
+      let list = sessionsByBotName.get(key)
+      if (!list) {
+        list = []
+        sessionsByBotName.set(key, list)
+      }
+      list.push(s)
+    }
+  }
+
+  const resolveSessionIdFromPaneKey = (paneKey: string | null | undefined): string => {
+    if (!paneKey) return ''
+    const byPane = sessionByPane.get(paneKey)
+    if (byPane) return bareSessionId(byPane.id)
+    const byPs = psByPane.get(paneKey)
+    if (byPs?.orcaSessionId) return bareSessionId(byPs.orcaSessionId)
+    return extractSessionIdFromPaneKey(paneKey)
+  }
+
+  // 1. Strong process edges from `worktree ps` (`parentPaneKey`, `activity.childOf`, `ps.children`).
+  const processEdgeMap = new Map<string, CollectedProcessEdge>()
+  const upsertProcessEdge = (edge: CollectedProcessEdge): void => {
+    if (!edge.parentSessionId || !edge.childSessionId || edge.parentSessionId === edge.childSessionId) return
+    const key = `${edge.parentSessionId}->${edge.childSessionId}`
+    const prev = processEdgeMap.get(key)
+    const rank = (src: CollectedProcessEdge['source']): number =>
+      src === 'parent_pane_key' ? 3 : src === 'activity_child_of' ? 2 : 1
+    if (
+      !prev ||
+      rank(edge.source) > rank(prev.source) ||
+      (rank(edge.source) === rank(prev.source) && edge.active && !prev.active)
+    ) {
+      processEdgeMap.set(key, edge)
+    }
+  }
+
+  const processChildIds = new Set<string>()
+  for (const w of worktrees) {
+    for (const a of w.agents ?? []) {
+      const childSid = bareSessionId(a.orcaSessionId) || resolveSessionIdFromPaneKey(a.paneKey)
+      const createdAt =
+        typeof a.stateStartedAt === 'number' && Number.isFinite(a.stateStartedAt) && a.stateStartedAt > 0
+          ? a.stateStartedAt
+          : null
+      const childSess = childSid ? sessionById.get(childSid) : undefined
+      const childActive =
+        Boolean(childSess && (childSess.rawState === 'working' || childSess.rawState === 'waiting' || childSess.rawState === 'blocked')) ||
+        ACTIVE_RUNNING_STATES.has((a.state || '').trim().toLowerCase()) ||
+        ACTIVE_RUNNING_STATES.has((a.mainAgent?.state || '').trim().toLowerCase())
+
+      if (childSid) {
+        const directPane = (a.parentPaneKey || '').trim()
+        const childOfPane = (a.activity?.childOf || '').trim()
+        if (directPane) {
+          const parentSid = resolveSessionIdFromPaneKey(directPane)
+          if (parentSid && parentSid !== childSid) {
+            processChildIds.add(childSid)
+            upsertProcessEdge({
+              id: `proc:parent_pane_key:${parentSid}->${childSid}`,
+              parentSessionId: parentSid,
+              childSessionId: childSid,
+              source: 'parent_pane_key',
+              active: childActive,
+              createdAt
+            })
+          }
+        } else if (childOfPane) {
+          const parentSid = resolveSessionIdFromPaneKey(childOfPane)
+          if (parentSid && parentSid !== childSid) {
+            processChildIds.add(childSid)
+            upsertProcessEdge({
+              id: `proc:activity_child_of:${parentSid}->${childSid}`,
+              parentSessionId: parentSid,
+              childSessionId: childSid,
+              source: 'activity_child_of',
+              active: childActive,
+              createdAt
+            })
+          }
+        }
+      }
+
+      if (childSid && Array.isArray(a.children) && a.children.length > 0) {
+        for (const ch of a.children) {
+          const subSid =
+            bareSessionId(ch.orcaSessionId) ||
+            bareSessionId(ch.sessionId) ||
+            resolveSessionIdFromPaneKey(ch.paneKey)
+          if (!subSid || subSid === childSid) continue
+          processChildIds.add(subSid)
+          upsertProcessEdge({
+            id: `proc:ps_children:${childSid}->${subSid}`,
+            parentSessionId: childSid,
+            childSessionId: subSid,
+            source: 'ps_children',
+            active: isChildActive(ch),
+            createdAt
+          })
+        }
+      }
+    }
+  }
+
+  // 2. Strong orchestration edges from `worker-list`, `run-list`, `inbox`, `stickyRunCoordByRunId`, and worker preamble.
+  const handleToSid = new Map<string, string>()
+  const supervisedWorkerIds = new Set<string>()
+  const ptyWorkerSessionIds = new Set<string>()
+  const allWorkerRunIdsBySession = new Map<string, Set<string>>()
+  const workerRowsBySessionAndRun = new Map<string, RawWorkerRow>()
+  const openDispatchBySession = new Map<string, string>()
+
+  const resolveBotHomeSid = (botName: string): string => {
+    const key = botName.trim().toLowerCase()
+    const meta = getBotMeta(botName)
+    if (meta?.homeChatId) {
+      const hid = bareSessionId(meta.homeChatId)
+      if (hid && sessionById.has(hid)) return hid
+    }
+    const candidates = sessionsByBotName.get(key) ?? []
+    const flagged = candidates.find((c) => c.isHomeChat)
+    if (flagged) return bareSessionId(flagged.id)
+    if (candidates.length === 1) return bareSessionId(candidates[0].id)
+    return ''
+  }
+
+  const resolveBaseHandleSid = (handle: string | null | undefined): string => {
+    if (!handle) return ''
+    const clean = handle.trim()
+    const sidMatch = clean.match(/^(?:chat:)?orca_session_id:([a-f0-9-]+)$/i)
+    if (sidMatch) return sidMatch[1].toLowerCase()
+    const botMatch = clean.match(/^bot:(.+)$/i)
+    if (botMatch) return resolveBotHomeSid(botMatch[1])
+    return ''
+  }
+
+  const isWorkerOfRun = (sid: string, runId: string): boolean => {
+    const cleanRun = runId.replace(/^run:/i, '').trim().toLowerCase()
+    if (!cleanRun) return false
+    return Boolean(allWorkerRunIdsBySession.get(sid)?.has(cleanRun))
+  }
+
+  const registerHandleSid = (handle: string | null | undefined, sid: string): boolean => {
+    if (!handle || !sid) return false
+    const key = handle.trim().toLowerCase()
+    if (!key || !isDynamicOrchestrationHandle(key)) return false
+    if (key.startsWith('run:') && isWorkerOfRun(sid, key)) return false
+    if (handleToSid.has(key)) return false
+    handleToSid.set(key, sid)
+    return true
+  }
+
+  const resolveHandleSid = (handle: string | null | undefined): string => {
+    const base = resolveBaseHandleSid(handle)
+    if (base) return base
+    if (!handle) return ''
+    return handleToSid.get(handle.trim().toLowerCase()) ?? ''
+  }
+
+  const registerWorker = (w: RawWorkerRow, sid: string): boolean => {
+    let added = false
+    supervisedWorkerIds.add(sid)
+    const closed = isWorkerDispatchClosed(w)
+    if (!closed) {
+      const did = (w.dispatchId || w.resource?.ownerDispatchId || w.resource?.originDispatchId || '')
+        .replace(/^dispatch:/i, '')
+        .trim()
+      if (did && (!openDispatchBySession.has(sid) || Boolean(w.dispatchId))) {
+        openDispatchBySession.set(sid, did)
+      }
+    }
+    const runKey = (w.runId || '').trim().toLowerCase()
+    if (runKey) {
+      let set = allWorkerRunIdsBySession.get(sid)
+      if (!set) {
+        set = new Set<string>()
+        allWorkerRunIdsBySession.set(sid, set)
+      }
+      set.add(runKey)
+      const pairKey = `${sid}|${runKey}`
+      const prevRow = workerRowsBySessionAndRun.get(pairKey)
+      if (!prevRow || (!closed && isWorkerDispatchClosed(prevRow))) {
+        workerRowsBySessionAndRun.set(pairKey, w)
+      }
+      const runHandle = runKey.startsWith('run:') ? runKey : `run:${runKey}`
+      if (handleToSid.get(runHandle) === sid) handleToSid.delete(runHandle)
+    }
+    for (const th of [w.agentTerminalHandle, w.resource?.terminalHandle, w.terminal]) {
+      if (th && CLI_TERMINAL_HANDLE_RE.test(th.trim())) ptyWorkerSessionIds.add(sid)
+      if (registerHandleSid(th, sid)) added = true
+    }
+    const inc = (w.resource?.endpointIncarnation || '').trim()
+    if (inc && CLI_TERMINAL_INCARNATION_RE.test(inc)) ptyWorkerSessionIds.add(sid)
+    for (const did of [
+      w.dispatchId,
+      w.resource?.originDispatchId,
+      w.resource?.ownerDispatchId,
+      ...(w.resource?.priorOwnerDispatchIds ?? [])
+    ]) {
+      const dh = normalizeDispatchHandle(did)
+      if (dh && registerHandleSid(dh, sid)) added = true
+    }
+    return added
+  }
+
+  const preambleCoordBySid = new Map<string, string>()
+  for (const s of input.sessions) {
+    const sid = bareSessionId(s.id)
+    if (!sid) continue
+    const ps = (s.paneKey ? psByPane.get(s.paneKey) : undefined) ?? psBySessionId.get(sid)
+    if (ps?.activity?.foldedChild === true && (ps.parentPaneKey || ps.activity.childOf)) {
+      supervisedWorkerIds.add(sid)
+    }
+    const prompt = (ps?.prompt ?? s.prompt ?? '').trim()
+    const coord = prompt ? parseCoordinatorSessionIdFromPreamble(prompt) : null
+    if (coord && coord !== sid) preambleCoordBySid.set(sid, coord)
+  }
+
+  for (const w of workers) {
+    const incSid = extractIncarnationSessionId(w.resource?.endpointIncarnation)
+    if (incSid) registerWorker(w, incSid)
+  }
+  for (const m of inboxMessages) {
+    const senderSid = resolveSessionIdFromPaneKey(m.sender_pane_key)
+    if (senderSid && m.from_handle) registerHandleSid(m.from_handle, senderSid)
+  }
+  const msgById = new Map<string, RawInboxMessage>()
+  for (const m of inboxMessages) {
+    if (m.id) msgById.set(m.id, m)
+  }
+  for (let pass = 0; pass < 3; pass += 1) {
+    let changed = false
+    for (const w of workers) {
+      const known =
+        resolveHandleSid(w.agentTerminalHandle) ||
+        resolveHandleSid(w.resource?.terminalHandle) ||
+        resolveHandleSid(w.terminal) ||
+        resolveHandleSid(normalizeDispatchHandle(w.dispatchId))
+      if (known && registerWorker(w, known)) changed = true
+    }
+    for (const r of runs) {
+      const runId = (r.id || '').trim().toLowerCase()
+      if (!runId || !r.coordinator_handle) continue
+      const coordSid = resolveHandleSid(r.coordinator_handle)
+      const runHandle = runId.startsWith('run:') ? runId : `run:${runId}`
+      if (coordSid && registerHandleSid(runHandle, coordSid)) changed = true
+    }
+    for (const [workerSid, runIds] of allWorkerRunIdsBySession.entries()) {
+      const ps = psBySessionId.get(workerSid)
+      const parentPane = (ps?.parentPaneKey || ps?.activity?.childOf || '').trim()
+      const authCoord = (parentPane ? resolveSessionIdFromPaneKey(parentPane) : '') || preambleCoordBySid.get(workerSid) || ''
+      if (!authCoord || authCoord === workerSid) continue
+      for (const runId of runIds) {
+        const runHandle = runId.startsWith('run:') ? runId : `run:${runId}`
+        if (registerHandleSid(runHandle, authCoord)) changed = true
+      }
+    }
+    for (const m of inboxMessages) {
+      const fromSid = resolveBaseHandleSid(m.from_handle)
+      const toSid = resolveHandleSid(m.to_handle)
+      if (!fromSid || !toSid || fromSid === toSid) continue
+      const toRunIds = allWorkerRunIdsBySession.get(toSid)
+      if (!toRunIds || toRunIds.size === 0) continue
+      for (const runId of toRunIds) {
+        const runHandle = runId.startsWith('run:') ? runId : `run:${runId}`
+        if (registerHandleSid(runHandle, fromSid)) changed = true
+      }
+    }
+    for (const m of inboxMessages) {
+      if (!m.thread_id) continue
+      const orig = msgById.get(m.thread_id)
+      const isRootSelf = Boolean(m.id && m.thread_id === m.id) || orig === m
+      const sameSender = Boolean(
+        orig &&
+          m.from_handle &&
+          orig.from_handle &&
+          m.from_handle.trim().toLowerCase() === orig.from_handle.trim().toLowerCase()
+      )
+      if (!orig || isRootSelf || sameSender) continue
+      const responderSid = resolveHandleSid(m.from_handle) || resolveSessionIdFromPaneKey(m.sender_pane_key)
+      if (responderSid && orig.to_handle && registerHandleSid(orig.to_handle, responderSid)) changed = true
+      const origTargetSid = resolveHandleSid(orig.to_handle)
+      if (origTargetSid && m.from_handle && registerHandleSid(m.from_handle, origTargetSid)) changed = true
+    }
+    for (const [runKey, coordSid] of stickyRunCoordByRunId.entries()) {
+      const runHandle = runKey.startsWith('run:') ? runKey : `run:${runKey}`
+      const cleanCoord = bareSessionId(coordSid)
+      if (cleanCoord && registerHandleSid(runHandle, cleanCoord)) changed = true
+    }
+    if (!changed) break
+  }
+
+  const orchestrationEdgeMap = new Map<string, CollectedOrchestrationEdge>()
+  const upsertOrchEdge = (edge: CollectedOrchestrationEdge): void => {
+    if (!edge.parentSessionId || !edge.childSessionId || edge.parentSessionId === edge.childSessionId) return
+    const key = `${edge.parentSessionId}->${edge.childSessionId}:${edge.runId || edge.dispatchId || 'preamble'}`
+    const prev = orchestrationEdgeMap.get(key)
+    if (!prev || (edge.active && !prev.active)) {
+      orchestrationEdgeMap.set(key, edge)
+    }
+  }
+
+  for (const [workerSid, runIds] of allWorkerRunIdsBySession.entries()) {
+    for (const runId of runIds) {
+      const runHandle = runId.startsWith('run:') ? runId : `run:${runId}`
+      const coordSid = resolveHandleSid(runHandle)
+      if (!coordSid || coordSid === workerSid) continue
+      const row = workerRowsBySessionAndRun.get(`${workerSid}|${runId}`)
+      const active = row ? !isWorkerDispatchClosed(row) : false
+      const dispatchId =
+        (row?.dispatchId || row?.resource?.ownerDispatchId || row?.resource?.originDispatchId || '')
+          .replace(/^dispatch:/i, '')
+          .trim() || null
+      const childSess = sessionById.get(workerSid)
+      const createdAt =
+        childSess?.stateStartedAt && childSess.stateStartedAt > 0
+          ? childSess.stateStartedAt
+          : childSess?.updatedAt && childSess.updatedAt > 0
+            ? childSess.updatedAt
+            : null
+      upsertOrchEdge({
+        id: `orch:${runId}:${dispatchId || workerSid}`,
+        parentSessionId: coordSid,
+        childSessionId: workerSid,
+        runId,
+        dispatchId,
+        active,
+        createdAt
+      })
+    }
+  }
+  for (const [workerSid, coordSid] of preambleCoordBySid.entries()) {
+    const alreadyCovered = [...orchestrationEdgeMap.values()].some(
+      (e) => e.parentSessionId === coordSid && e.childSessionId === workerSid
+    )
+    if (alreadyCovered) continue
+    const childSess = sessionById.get(workerSid)
+    const active = Boolean(
+      childSess && (childSess.rawState === 'working' || childSess.rawState === 'waiting' || childSess.rawState === 'blocked')
+    )
+    upsertOrchEdge({
+      id: `orch:preamble:${coordSid}->${workerSid}`,
+      parentSessionId: coordSid,
+      childSessionId: workerSid,
+      runId: null,
+      dispatchId: openDispatchBySession.get(workerSid) ?? childSess?.openDispatchId ?? null,
+      active,
+      createdAt:
+        childSess?.stateStartedAt && childSess.stateStartedAt > 0
+          ? childSess.stateStartedAt
+          : childSess?.updatedAt && childSess.updatedAt > 0
+            ? childSess.updatedAt
+            : null
+    })
+  }
+
+  // 3. Raw cross-Bot soft edges from `orchestration.db` (unfiltered, preserving full causal topology).
+  const crossBotEdges: CollectedCrossBotEdge[] = []
+  const seenCrossBotIds = new Set<string>()
+  for (const raw of dockDelegations) {
+    const src = bareSessionId(raw.source)
+    const tgt = bareSessionId(raw.target)
+    if (!src || !tgt || src === tgt) continue
+    const lastAt = typeof raw.lastAt === 'number' && Number.isFinite(raw.lastAt) ? raw.lastAt : 0
+    const id = (raw.messageId || '').trim() || `dock:${src}->${tgt}:${lastAt}`
+    if (seenCrossBotIds.has(id)) continue
+    seenCrossBotIds.add(id)
+    const endedAt =
+      typeof raw.endedAt === 'number' && Number.isFinite(raw.endedAt) && raw.endedAt > 0 ? raw.endedAt : null
+    const repliedAt =
+      typeof raw.repliedAt === 'number' && Number.isFinite(raw.repliedAt) && raw.repliedAt > 0 ? raw.repliedAt : null
+    const createdAt =
+      typeof raw.createdAt === 'number' && Number.isFinite(raw.createdAt) && raw.createdAt > 0
+        ? raw.createdAt
+        : lastAt > 0
+          ? lastAt
+          : null
+    crossBotEdges.push({
+      id,
+      sourceSessionId: src,
+      targetSessionId: tgt,
+      purpose: (raw.purpose || raw.msgType || '').trim() || null,
+      rootKey: (raw.rootKey || '').trim() || null,
+      depth: parseOptionalInt(raw.depth),
+      answersRequest: (raw.answersRequest || '').trim() || null,
+      hasReply: Boolean(raw.hasReply),
+      repliedAt,
+      endedAt,
+      createdAt,
+      lastAt
+    })
+  }
+
+  // 4. External wait session IDs from `bot-items.sqlite` (`status='waiting'`) and unanswered `open_bot_requests`.
+  const waitingExternalSet = new Set<string>()
+  for (const row of botItemChatStates) {
+    const cid = bareSessionId(row.chatId)
+    if (!cid) continue
+    if ((row.status || '').trim().toLowerCase() === 'waiting') {
+      waitingExternalSet.add(cid)
+    }
+  }
+  for (const raw of pendingBotAsks) {
+    const rawFrom = (raw.fromHandle || '').trim()
+    if (!rawFrom || rawFrom.toLowerCase().startsWith('plugin:')) continue
+    const fromSid = bareSessionId(rawFrom)
+    if (!fromSid) continue
+    if ((raw.outcome || '').trim()) continue
+    if (raw.hasReplyMessage || raw.hasAnsweringRequest) continue
+    const purpose = (raw.purpose || '').trim().toLowerCase()
+    const msgType = (raw.msgType || '').trim().toLowerCase()
+    const effKind = purpose || msgType
+    if (effKind !== 'question' && effKind !== 'handoff') continue
+    if (msgType && msgType !== 'question' && msgType !== 'handoff') continue
+    if (effKind === 'handoff' && (raw.answersRequest || '').trim()) continue
+    const createdAtMs = parseSqliteTimestampMs(raw.createdAt)
+    if (createdAtMs > 0 && capturedAt - createdAtMs > PENDING_BOT_ASK_MAX_AGE_MS) continue
+    waitingExternalSet.add(fromSid)
+  }
+
+  // 5. Normalized raw session facts (no bucketing, no suppression).
+  const rawSessions: CollectedSessionFact[] = []
+  for (const s of input.sessions) {
+    const sid = bareSessionId(s.id)
+    if (!sid) continue
+    const ps = (s.paneKey ? psByPane.get(s.paneKey) : undefined) ?? psBySessionId.get(sid)
+    const paneKey = s.paneKey || ps?.paneKey || ''
+    const botName =
+      (s.isBotChat ? s.botName : undefined) ||
+      (paneKey ? botChatByPane.get(paneKey) : undefined) ||
+      botChatBySessionId.get(sid) ||
+      (s.repo === 'Bots' ? s.workspace : undefined)
+    const ownerBotName =
+      s.ownerBotName ||
+      (paneKey ? ownerBotByPane.get(paneKey) : undefined) ||
+      ownerBotBySessionId.get(sid) ||
+      undefined
+    const isBotChat = Boolean(botName)
+    const botMeta = botName ? getBotMeta(botName) : undefined
+    const activityTitle = (ps?.activity?.title || '').trim() || s.activityTitle || undefined
+    const isHomeChat =
+      isBotChat &&
+      Boolean(
+        (botMeta?.homeChatId && bareSessionId(botMeta.homeChatId) === sid) ||
+          isHomeActivityTitle(activityTitle) ||
+          s.isHomeChat
+      )
+    const prompt = (ps?.prompt ?? s.prompt ?? '').trim()
+    const reply = (s.lastAssistantMessage || '').trim()
+    const replyHash = isSilentReply(reply) ? '' : hashText(reply)
+    const normalizedReplyHash = normalizeReplyHash(reply)
+    const dbStepEntry = taskStepsBySessionId.get(sid) ?? null
+    const bgSummary = bgTasksBySessionId.get(sid)
+    const activeBgTaskCount =
+      bgSummary?.activeBgTaskCount ??
+      dbStepEntry?.activeBgTaskCount ??
+      (typeof s.activeBgTaskCount === 'number' && Number.isFinite(s.activeBgTaskCount) ? s.activeBgTaskCount : 0)
+    const activeBgTaskLabels =
+      bgSummary?.activeBgTaskLabels ??
+      dbStepEntry?.activeBgTaskLabels ??
+      (Array.isArray(s.activeBgTaskLabels) ? [...s.activeBgTaskLabels] : [])
+    const ownActiveChildCount = (ps?.children ?? []).filter(isChildActive).length
+    const isSupervisedWorker = Boolean(s.isSupervisedWorker || supervisedWorkerIds.has(sid))
+    const isDispatchedWorkerPrompt = Boolean(s.isDispatchedWorkerPrompt || (prompt && isOrcaWorkerPreamble(prompt)))
+    const isAutomationRun = Boolean(s.isAutomationRun || dbStepEntry?.latestPromptIsAutomation)
+    const isBackfilledBotChat = Boolean(s.isBackfilledBotChat)
+    const isTidyUp = isTidyUpBotChat({
+      title: s.title,
+      activityTitle,
+      prompt
+    })
+    const parsedMail = prompt ? parseInterAgentPrompt(prompt) : null
+    const computedTurnFp = computeHomeChatTurnFingerprint({
+      prompt,
+      lastAssistantMessage: reply,
+      isAutomationRun,
+      promptMailType: parsedMail?.mailType ?? s.promptMailType,
+      isDispatchedWorkerPrompt
+    })
+    const turnFingerprint = computedTurnFp || normalizedReplyHash || ''
+    const inferredHumanInteraction = Boolean(
+      prompt &&
+        !parsedMail &&
+        !isDispatchedWorkerPrompt &&
+        !isAutomationRun &&
+        !s.isAgentLaunchedDelegation &&
+        !isNonOwnerTurnPrompt(prompt)
+    )
+    const hadHumanInteraction = hadHumanInteractionBySessionId.has(sid)
+      ? Boolean(hadHumanInteractionBySessionId.get(sid))
+      : inferredHumanInteraction
+    const stateStartedAtRaw =
+      typeof ps?.stateStartedAt === 'number' && Number.isFinite(ps.stateStartedAt)
+        ? ps.stateStartedAt
+        : typeof s.stateStartedAt === 'number' && Number.isFinite(s.stateStartedAt)
+          ? s.stateStartedAt
+          : null
+    const psOutcome = (ps?.mainAgent?.outcome || '').trim().toLowerCase()
+    const dbOutcome = (dbStepEntry?.turnOutcome || '').trim().toLowerCase()
+    const turnCompleted =
+      Boolean(psOutcome || dbOutcome) ||
+      (s.rawState === 'done' && activeBgTaskCount === 0 && ownActiveChildCount === 0)
+    const origin: CollectedSessionOrigin = isAutomationRun
+      ? 'automation'
+      : isBotChat && isHomeChat
+        ? 'bot_home'
+        : isBotChat
+          ? 'bot_topic'
+          : isSupervisedWorker || isDispatchedWorkerPrompt || processChildIds.has(sid)
+            ? 'worker'
+            : 'human'
+    const resolvedKind = resolveAgentSessionKind({
+      rawKind: s.kind,
+      paneKey,
+      isBotChat,
+      structuredHostOwned: ps?.structuredHostOwned,
+      hasPtyWorkerHandle: ptyWorkerSessionIds.has(sid)
+    })
+
+    rawSessions.push({
+      id: sid,
+      rawId: s.id,
+      kind: resolvedKind,
+      agent: s.agent,
+      worktreeId: s.worktreeId,
+      workspace: s.workspace,
+      repo: s.repo,
+      paneKey,
+      title: s.title,
+      ...(botName ? { botName } : {}),
+      ...(ownerBotName ? { ownerBotName } : {}),
+      ...(activityTitle ? { activityTitle } : {}),
+      ...(s.activeToolName ? { activeToolName: s.activeToolName } : {}),
+      ...(openDispatchBySession.get(sid) || s.openDispatchId
+        ? { openDispatchId: openDispatchBySession.get(sid) || s.openDispatchId }
+        : {}),
+      ...(s.pendingQuestions && s.pendingQuestions.length > 0 ? { pendingQuestions: s.pendingQuestions } : {}),
+      ...(s.taskSteps && s.taskSteps.length > 0 ? { taskSteps: s.taskSteps } : {}),
+      activeBgTaskCount,
+      activeBgTaskLabels,
+      ownActiveChildCount,
+      isTidyUp,
+      isHomeChat,
+      isBotChat,
+      isBackfilledBotChat,
+      isSupervisedWorker,
+      isDispatchedWorkerPrompt,
+      hadHumanInteraction,
+      rawState: s.rawState,
+      stateStartedAt: stateStartedAtRaw,
+      updatedAt: typeof s.updatedAt === 'number' && Number.isFinite(s.updatedAt) ? s.updatedAt : 0,
+      prompt,
+      reply,
+      replyHash,
+      normalizedReplyHash,
+      turnFingerprint,
+      turnCompleted,
+      interruption: s.interruption ?? null,
+      origin
+    })
+  }
+
+  return {
+    capturedAt,
+    partialSnapshot,
+    rawSessions,
+    processEdges: [...processEdgeMap.values()],
+    orchestrationEdges: [...orchestrationEdgeMap.values()],
+    crossBotEdges,
+    needsYouItems,
+    waitingExternalSessionIds: [...waitingExternalSet].sort()
+  }
 }
 
 export interface InstalledPluginListRow {
@@ -5070,6 +6462,7 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
   let cachedDockDelegations: RawDockDelegation[] = []
   let cachedPendingBotAsks: RawPendingBotAsk[] = []
   let cachedBotItemChatStates: RawBotItemChatState[] = []
+  let lastCollectedFacts: CollectedWorldFacts | null = null
   let hasSlowBaseline = false
   let lastHadActiveOrchestration = false
   let cachedOrcaWindowId: number | null = null
@@ -5265,8 +6658,8 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
 
   async function attachSessionDbEnrichments(
     list: LiveSession[],
-    opts: { fullStepsScan: boolean; nowMs?: number }
-  ): Promise<LiveSession[]> {
+    opts: { fullStepsScan: boolean; nowMs?: number; partialSnapshot?: boolean }
+  ): Promise<EnrichedLiveSession[]> {
     const nowMs = opts.nowMs ?? Date.now()
     const liveBareIds = new Set<string>()
     const waitingIds: string[] = []
@@ -5297,6 +6690,7 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
         if (
           opts.fullStepsScan ||
           s.rawState === 'working' ||
+          Boolean(cached?.entry?.activeBgTaskCount) ||
           !cached ||
           cached.updatedAt !== (s.updatedAt || 0) ||
           cached.rawState !== s.rawState
@@ -5321,9 +6715,19 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
 
     const failedWorkerBySession = collectFailedWorkerSignalsBySession(cachedWorkers)
 
-    return list.map((s) => {
+    return list.map((s): EnrichedLiveSession => {
       const bare = bareSessionId(s.id)
       const cachedStep = s.kind === 'chat' ? taskStepsCache.get(bare)?.entry : null
+      const activeBgTaskCount = cachedStep?.activeBgTaskCount ?? 0
+      const activeBgTaskLabels = cachedStep?.activeBgTaskLabels ?? []
+      const partialField = opts.partialSnapshot !== undefined ? { partialSnapshot: opts.partialSnapshot } : {}
+      const bgFields =
+        activeBgTaskCount > 0
+          ? {
+              activeBgTaskCount,
+              ...(activeBgTaskLabels.length > 0 ? { activeBgTaskLabels } : {})
+            }
+          : {}
       const taskSteps =
         cachedStep &&
         cachedStep.steps.length > 0 &&
@@ -5342,7 +6746,12 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
           ? cachedStep.steps
           : undefined
       if (s.isBackfilledBotChat) {
-        return taskSteps ? { ...s, taskSteps } : s
+        return {
+          ...s,
+          ...(taskSteps ? { taskSteps } : {}),
+          ...bgFields,
+          ...partialField
+        }
       }
       const qs = pendingMap.get(bare)
       const ps = (s.paneKey ? psByPane.get(s.paneKey) : undefined) ?? psBySid.get(bare)
@@ -5370,19 +6779,35 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
       })
       const hasQs = Boolean(qs && qs.length > 0)
       const isAutomationRun = Boolean(cachedStep?.latestPromptIsAutomation)
+      const prevEnriched = s as EnrichedLiveSession
       const automationChanged = Boolean(s.isAutomationRun) !== isAutomationRun
       const interruptionChanged =
         (interruption?.kind ?? '') !== (s.interruption?.kind ?? '') ||
         (interruption?.label ?? '') !== (s.interruption?.label ?? '') ||
         (interruption?.detail ?? '') !== (s.interruption?.detail ?? '')
-      if (!hasQs && !taskSteps && !interruptionChanged && !automationChanged) return s
-      const { interruption: _prevInt, isAutomationRun: _prevAuto, ...base } = s
+      const bgChanged =
+        (prevEnriched.activeBgTaskCount ?? 0) !== activeBgTaskCount ||
+        (prevEnriched.activeBgTaskLabels?.join('\n') ?? '') !== activeBgTaskLabels.join('\n')
+      const partialChanged =
+        opts.partialSnapshot !== undefined && prevEnriched.partialSnapshot !== opts.partialSnapshot
+      if (!hasQs && !taskSteps && !interruptionChanged && !automationChanged && !bgChanged && !partialChanged) {
+        return prevEnriched
+      }
+      const {
+        interruption: _prevInt,
+        isAutomationRun: _prevAuto,
+        activeBgTaskCount: _prevBgCount,
+        activeBgTaskLabels: _prevBgLabels,
+        ...base
+      } = prevEnriched
       return {
         ...base,
         ...(hasQs ? { pendingQuestions: qs } : {}),
         ...(taskSteps ? { taskSteps } : {}),
         ...(isAutomationRun ? { isAutomationRun: true } : {}),
-        ...(interruption ? { interruption } : {})
+        ...(interruption ? { interruption } : {}),
+        ...bgFields,
+        ...partialField
       }
     })
   }
@@ -5418,82 +6843,149 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
     }
   }
 
-  return {
-    async listSessions(options?: ListSessionsOptions): Promise<LiveSession[]> {
-      const track = options?.track ?? (hasSlowBaseline ? 'slow' : 'slow')
-      const nowMs = Date.now()
+  function buildSnapshotFacts(
+    sessions: readonly EnrichedLiveSession[],
+    capturedAt: number,
+    partialSnapshot: boolean
+  ): CollectedWorldFacts {
+    const taskStepsBySessionId = new Map<string, TaskStepsLookupEntry | null>()
+    for (const [sid, cached] of taskStepsCache.entries()) {
+      taskStepsBySessionId.set(sid, cached.entry)
+    }
+    const facts = buildCollectedWorldFacts({
+      capturedAt,
+      partialSnapshot,
+      sessions,
+      worktrees: cachedWorktrees,
+      workers: cachedWorkers,
+      runs: cachedRuns,
+      inboxMessages: cachedInbox,
+      stickyRunCoordByRunId,
+      botMetaByName: botMetaCache,
+      dockDelegations: cachedDockDelegations,
+      pendingBotAsks: cachedPendingBotAsks,
+      botItemChatStates: cachedBotItemChatStates,
+      needsYouItems: cachedNeedsYouItems,
+      taskStepsBySessionId
+    })
+    lastCollectedFacts = facts
+    return facts
+  }
 
-      // Fast track: 1 single subprocess (`agent list --json`, ~43 KB) overlaid with cached slow hierarchy.
-      if (track === 'fast' && hasSlowBaseline) {
-        const listRes = await runJson(['agent', 'list', '--json'])
-        if (!listRes.ok) throw new Error(listRes.error || t('cli.listChatsFailed'))
-        const { sessions, liveIds } = parseAgentListRows(listRes.result)
-        for (const cachedId of launchPromptCache.keys()) {
-          if (!liveIds.has(cachedId)) launchPromptCache.delete(cachedId)
-        }
-        const cachedLaunchDelegations = new Map<string, ParsedDelegatedLaunchPrompt>()
-        for (const [sid, entry] of launchPromptCache.entries()) {
-          if (entry.parsed) cachedLaunchDelegations.set(sid, entry.parsed)
-        }
-        const fastEnriched = applyWorktreeHierarchy(
-          sessions,
-          cachedWorktrees,
-          cachedInbox,
-          nowMs,
-          cachedWorkers,
-          cachedRuns,
-          cachedLaunchDelegations,
-          botMetaCache,
-          new Map(),
-          stickyRunCoordByRunId,
-          cachedDockDelegations,
-          false,
-          cachedPendingBotAsks,
-          cachedBotItemChatStates
-        )
-        rememberStickyRunCoords(fastEnriched, cachedWorkers)
-        const fastWithBackfill = mergeBackfilledBotChats(
-          fastEnriched,
-          cachedWorktrees,
-          botMetaCache,
-          buildBotAgentMap(),
-          nowMs
-        )
-        return attachSessionDbEnrichments(fastWithBackfill, { fullStepsScan: false, nowMs })
-      }
+  async function collectSessionsWithFacts(options?: ListSessionsOptions): Promise<CollectedSessionsResult> {
+    const track = options?.track ?? (hasSlowBaseline ? 'slow' : 'slow')
+    const nowMs = Date.now()
 
-      // Slow track: run `agent list` + `worktree ps --limit 200` + conditional slim-paged `--full` orchestration
-      // in ONE parallel wave whenever orchestration was active or forced, cutting slow-track p50 from ~475ms to ~255ms!
-      const prefetchOrch = Boolean(options?.forceOrchestration) || !hasSlowBaseline || lastHadActiveOrchestration
-      const [listRes, psRes, preInboxRes, preWorkersRes, preRunsRes] = await Promise.all([
-        runJson(['agent', 'list', '--json']),
-        runJson(['worktree', 'ps', '--limit', '200', '--json']),
-        prefetchOrch ? runJson(['orchestration', 'inbox', '--limit', '30', '--full', '--json']) : Promise.resolve(null),
-        prefetchOrch
-          ? runJson(['orchestration', 'worker-list', '--limit', '60', '--full', '--json'])
-          : Promise.resolve(null),
-        prefetchOrch ? runJson(['orchestration', 'run-list', '--limit', '20', '--full', '--json']) : Promise.resolve(null)
-      ])
+    // Fast track: 1 single subprocess (`agent list --json`, ~43 KB) overlaid with cached slow hierarchy.
+    // Explicitly tagged `partialSnapshot: true` so downstream engines never downgrade `running_bg_tasks` before slow confirmation.
+    if (track === 'fast' && hasSlowBaseline) {
+      const listRes = await runJson(['agent', 'list', '--json'])
       if (!listRes.ok) throw new Error(listRes.error || t('cli.listChatsFailed'))
-      if (!psRes.ok) throw new Error(psRes.error || t('cli.listSubtasksFailed'))
-
       const { sessions, liveIds } = parseAgentListRows(listRes.result)
       for (const cachedId of launchPromptCache.keys()) {
         if (!liveIds.has(cachedId)) launchPromptCache.delete(cachedId)
       }
+      const cachedLaunchDelegations = new Map<string, ParsedDelegatedLaunchPrompt>()
+      for (const [sid, entry] of launchPromptCache.entries()) {
+        if (entry.parsed) cachedLaunchDelegations.set(sid, entry.parsed)
+      }
+      const fastEnriched = applyWorktreeHierarchy(
+        sessions,
+        cachedWorktrees,
+        cachedInbox,
+        nowMs,
+        cachedWorkers,
+        cachedRuns,
+        cachedLaunchDelegations,
+        botMetaCache,
+        new Map(),
+        stickyRunCoordByRunId,
+        cachedDockDelegations,
+        false,
+        cachedPendingBotAsks,
+        cachedBotItemChatStates
+      )
+      rememberStickyRunCoords(fastEnriched, cachedWorkers)
+      const fastWithBackfill = mergeBackfilledBotChats(
+        fastEnriched,
+        cachedWorktrees,
+        botMetaCache,
+        buildBotAgentMap(),
+        nowMs
+      )
+      const enriched = await attachSessionDbEnrichments(fastWithBackfill, {
+        fullStepsScan: false,
+        nowMs,
+        partialSnapshot: true
+      })
+      const facts = buildSnapshotFacts(enriched, nowMs, true)
+      return { sessions: enriched, partialSnapshot: true, capturedAt: nowMs, facts }
+    }
 
-      const worktrees = ((psRes.result as { worktrees?: RawPsWorktree[] } | null)?.worktrees ?? []) as RawPsWorktree[]
-      cachedWorktrees = worktrees
+    // Slow track: run `agent list` + `worktree ps --limit 200` + conditional slim-paged `--full` orchestration
+    // in ONE parallel wave whenever orchestration was active or forced, cutting slow-track p50 from ~475ms to ~255ms!
+    const prefetchOrch = Boolean(options?.forceOrchestration) || !hasSlowBaseline || lastHadActiveOrchestration
+    const [listRes, psRes, preInboxRes, preWorkersRes, preRunsRes] = await Promise.all([
+      runJson(['agent', 'list', '--json']),
+      runJson(['worktree', 'ps', '--limit', '200', '--json']),
+      prefetchOrch ? runJson(['orchestration', 'inbox', '--limit', '30', '--full', '--json']) : Promise.resolve(null),
+      prefetchOrch
+        ? runJson(['orchestration', 'worker-list', '--limit', '60', '--full', '--json'])
+        : Promise.resolve(null),
+      prefetchOrch ? runJson(['orchestration', 'run-list', '--limit', '20', '--full', '--json']) : Promise.resolve(null)
+    ])
+    if (!listRes.ok) throw new Error(listRes.error || t('cli.listChatsFailed'))
+    if (!psRes.ok) throw new Error(psRes.error || t('cli.listSubtasksFailed'))
 
-      const hasActiveOrchNow = needsOrchestrationFetch(worktrees, sessions)
-      lastHadActiveOrchestration = hasActiveOrchNow
-      const shouldFetchOrch = Boolean(options?.forceOrchestration) || hasActiveOrchNow
-      const botsToRefresh = botsNeedingMetaRefresh(worktrees, nowMs, Boolean(options?.forceOrchestration))
-      const crossBotSignalsPromise = readOrchestrationCrossBotSignals(sessions.map((s) => s.id))
-      const botItemChatStatesPromise = readBotItemChatStates()
+    const { sessions, liveIds } = parseAgentListRows(listRes.result)
+    for (const cachedId of launchPromptCache.keys()) {
+      if (!liveIds.has(cachedId)) launchPromptCache.delete(cachedId)
+    }
 
-      if (prefetchOrch) {
-        let inboxRes = preInboxRes!
+    const worktrees = ((psRes.result as { worktrees?: RawPsWorktree[] } | null)?.worktrees ?? []) as RawPsWorktree[]
+    cachedWorktrees = worktrees
+
+    const hasActiveOrchNow = needsOrchestrationFetch(worktrees, sessions)
+    lastHadActiveOrchestration = hasActiveOrchNow
+    const shouldFetchOrch = Boolean(options?.forceOrchestration) || hasActiveOrchNow
+    const botsToRefresh = botsNeedingMetaRefresh(worktrees, nowMs, Boolean(options?.forceOrchestration))
+    const crossBotSignalsPromise = readOrchestrationCrossBotSignals(sessions.map((s) => s.id))
+    const botItemChatStatesPromise = readBotItemChatStates()
+
+    if (prefetchOrch) {
+      let inboxRes = preInboxRes!
+      if (!inboxRes.ok && !(inboxRes.error || '').includes('Unknown command')) {
+        inboxRes = await runJson(['orchestration', 'inbox', '--limit', '15', '--full', '--json'])
+      }
+      if (inboxRes.ok) {
+        cachedInbox = ((inboxRes.result as { messages?: RawInboxMessage[] } | null)?.messages ??
+          []) as RawInboxMessage[]
+      }
+      if (preWorkersRes?.ok) {
+        cachedWorkers = ((preWorkersRes.result as { workers?: RawWorkerRow[] } | null)?.workers ??
+          []) as RawWorkerRow[]
+      }
+      if (preRunsRes?.ok) {
+        cachedRuns = ((preRunsRes.result as { runs?: RawRunRow[] } | null)?.runs ?? []) as RawRunRow[]
+      }
+      if (botsToRefresh.length > 0) {
+        await Promise.all(botsToRefresh.map((name) => fetchBotChatsMeta(name, nowMs)))
+      }
+    } else if (shouldFetchOrch || botsToRefresh.length > 0) {
+      const orchPromises = shouldFetchOrch
+        ? [
+            runJson(['orchestration', 'inbox', '--limit', '30', '--full', '--json']),
+            runJson(['orchestration', 'worker-list', '--limit', '60', '--full', '--json']),
+            runJson(['orchestration', 'run-list', '--limit', '20', '--full', '--json'])
+          ]
+        : []
+      const botPromises = botsToRefresh.map((name) => fetchBotChatsMeta(name, nowMs))
+      const [orchResults] = await Promise.all([Promise.all(orchPromises), Promise.all(botPromises)])
+
+      if (shouldFetchOrch) {
+        let inboxRes = orchResults[0]
+        const workersRes = orchResults[1]
+        const runsRes = orchResults[2]
         if (!inboxRes.ok && !(inboxRes.error || '').includes('Unknown command')) {
           inboxRes = await runJson(['orchestration', 'inbox', '--limit', '15', '--full', '--json'])
         }
@@ -5501,156 +6993,153 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
           cachedInbox = ((inboxRes.result as { messages?: RawInboxMessage[] } | null)?.messages ??
             []) as RawInboxMessage[]
         }
-        if (preWorkersRes?.ok) {
-          cachedWorkers = ((preWorkersRes.result as { workers?: RawWorkerRow[] } | null)?.workers ??
+        if (workersRes.ok) {
+          cachedWorkers = ((workersRes.result as { workers?: RawWorkerRow[] } | null)?.workers ??
             []) as RawWorkerRow[]
         }
-        if (preRunsRes?.ok) {
-          cachedRuns = ((preRunsRes.result as { runs?: RawRunRow[] } | null)?.runs ?? []) as RawRunRow[]
-        }
-        if (botsToRefresh.length > 0) {
-          await Promise.all(botsToRefresh.map((name) => fetchBotChatsMeta(name, nowMs)))
-        }
-      } else if (shouldFetchOrch || botsToRefresh.length > 0) {
-        const orchPromises = shouldFetchOrch
-          ? [
-              runJson(['orchestration', 'inbox', '--limit', '30', '--full', '--json']),
-              runJson(['orchestration', 'worker-list', '--limit', '60', '--full', '--json']),
-              runJson(['orchestration', 'run-list', '--limit', '20', '--full', '--json'])
-            ]
-          : []
-        const botPromises = botsToRefresh.map((name) => fetchBotChatsMeta(name, nowMs))
-        const [orchResults] = await Promise.all([Promise.all(orchPromises), Promise.all(botPromises)])
-
-        if (shouldFetchOrch) {
-          let inboxRes = orchResults[0]
-          const workersRes = orchResults[1]
-          const runsRes = orchResults[2]
-          if (!inboxRes.ok && !(inboxRes.error || '').includes('Unknown command')) {
-            inboxRes = await runJson(['orchestration', 'inbox', '--limit', '15', '--full', '--json'])
-          }
-          if (inboxRes.ok) {
-            cachedInbox = ((inboxRes.result as { messages?: RawInboxMessage[] } | null)?.messages ??
-              []) as RawInboxMessage[]
-          }
-          if (workersRes.ok) {
-            cachedWorkers = ((workersRes.result as { workers?: RawWorkerRow[] } | null)?.workers ??
-              []) as RawWorkerRow[]
-          }
-          if (runsRes.ok) {
-            cachedRuns = ((runsRes.result as { runs?: RawRunRow[] } | null)?.runs ?? []) as RawRunRow[]
-          }
+        if (runsRes.ok) {
+          cachedRuns = ((runsRes.result as { runs?: RawRunRow[] } | null)?.runs ?? []) as RawRunRow[]
         }
       }
+    }
 
-      const [crossBotSignalsRes, botItemChatStatesRes] = await Promise.all([
-        crossBotSignalsPromise,
-        botItemChatStatesPromise
-      ])
-      if (crossBotSignalsRes.ok) {
-        cachedDockDelegations = crossBotSignalsRes.dockDelegations
-        cachedPendingBotAsks = crossBotSignalsRes.pendingBotAsks
+    const [crossBotSignalsRes, botItemChatStatesRes] = await Promise.all([
+      crossBotSignalsPromise,
+      botItemChatStatesPromise
+    ])
+    if (crossBotSignalsRes.ok) {
+      cachedDockDelegations = crossBotSignalsRes.dockDelegations
+      cachedPendingBotAsks = crossBotSignalsRes.pendingBotAsks
+    }
+    if (botItemChatStatesRes.ok) {
+      cachedBotItemChatStates = botItemChatStatesRes.rows
+    }
+
+    hasSlowBaseline = true
+
+    const initialEnriched = applyWorktreeHierarchy(
+      sessions,
+      cachedWorktrees,
+      cachedInbox,
+      nowMs,
+      cachedWorkers,
+      cachedRuns,
+      new Map(),
+      botMetaCache,
+      new Map(),
+      stickyRunCoordByRunId,
+      cachedDockDelegations,
+      true,
+      cachedPendingBotAsks,
+      cachedBotItemChatStates
+    )
+    const launchDelegations = new Map<string, ParsedDelegatedLaunchPrompt>()
+    const probeQueue: { sid: string; sessionId: string; updatedAt: number; prompt: string; promptKey: string }[] = []
+
+    for (const s of initialEnriched) {
+      const sid = bareSessionId(s.id)
+      if (s.kind !== 'chat' || s.isBotChat || s.promptMailType || s.isDispatchedWorkerPrompt || s.isSupervisedWorker) {
+        continue
       }
-      if (botItemChatStatesRes.ok) {
-        cachedBotItemChatStates = botItemChatStatesRes.rows
+      const prompt = (s.prompt || '').trim()
+      if (!prompt || s.isAgentLaunchedDelegation) continue
+      const promptKey = normalizeWhitespace(prompt)
+      const cached = launchPromptCache.get(sid)
+      if (cached && (cached.updatedAt === s.updatedAt || cached.promptKey === promptKey)) {
+        if (cached.parsed) launchDelegations.set(sid, cached.parsed)
+        continue
       }
+      const isActiveOrRecent =
+        s.rawState === 'working' || (s.updatedAt > 0 && nowMs - s.updatedAt <= LAUNCH_PROBE_RECENT_WINDOW_MS)
+      if (isActiveOrRecent && probeQueue.length < MAX_LAUNCH_PROBES_PER_POLL) {
+        probeQueue.push({ sid, sessionId: s.id, updatedAt: s.updatedAt, prompt, promptKey })
+      }
+    }
 
-      hasSlowBaseline = true
-
-      const initialEnriched = applyWorktreeHierarchy(
-        sessions,
-        cachedWorktrees,
-        cachedInbox,
-        nowMs,
-        cachedWorkers,
-        cachedRuns,
-        new Map(),
-        botMetaCache,
-        new Map(),
-        stickyRunCoordByRunId,
-        cachedDockDelegations,
-        true,
-        cachedPendingBotAsks,
-        cachedBotItemChatStates
+    if (probeQueue.length > 0) {
+      const probed = await Promise.all(
+        probeQueue.map(async (item) => ({
+          ...item,
+          outcome: await probeLaunchDelegation(item.sessionId, item.prompt)
+        }))
       )
-      const launchDelegations = new Map<string, ParsedDelegatedLaunchPrompt>()
-      const probeQueue: { sid: string; sessionId: string; updatedAt: number; prompt: string; promptKey: string }[] = []
-
-      for (const s of initialEnriched) {
-        const sid = bareSessionId(s.id)
-        if (s.kind !== 'chat' || s.isBotChat || s.promptMailType || s.isDispatchedWorkerPrompt || s.isSupervisedWorker) {
-          continue
+      for (const res of probed) {
+        if (res.outcome.ok) {
+          launchPromptCache.set(res.sid, {
+            updatedAt: res.updatedAt,
+            promptKey: res.promptKey,
+            parsed: res.outcome.parsed
+          })
         }
-        const prompt = (s.prompt || '').trim()
-        if (!prompt || s.isAgentLaunchedDelegation) continue
-        const promptKey = normalizeWhitespace(prompt)
-        const cached = launchPromptCache.get(sid)
-        if (cached && (cached.updatedAt === s.updatedAt || cached.promptKey === promptKey)) {
-          if (cached.parsed) launchDelegations.set(sid, cached.parsed)
-          continue
-        }
-        const isActiveOrRecent =
-          s.rawState === 'working' || (s.updatedAt > 0 && nowMs - s.updatedAt <= LAUNCH_PROBE_RECENT_WINDOW_MS)
-        if (isActiveOrRecent && probeQueue.length < MAX_LAUNCH_PROBES_PER_POLL) {
-          probeQueue.push({ sid, sessionId: s.id, updatedAt: s.updatedAt, prompt, promptKey })
-        }
+        if (res.outcome.parsed) launchDelegations.set(res.sid, res.outcome.parsed)
       }
+    }
 
-      if (probeQueue.length > 0) {
-        const probed = await Promise.all(
-          probeQueue.map(async (item) => ({
-            ...item,
-            outcome: await probeLaunchDelegation(item.sessionId, item.prompt)
-          }))
-        )
-        for (const res of probed) {
-          if (res.outcome.ok) {
-            launchPromptCache.set(res.sid, {
-              updatedAt: res.updatedAt,
-              promptKey: res.promptKey,
-              parsed: res.outcome.parsed
-            })
-          }
-          if (res.outcome.parsed) launchDelegations.set(res.sid, res.outcome.parsed)
-        }
-      }
-
-      if (launchDelegations.size === 0) {
-        rememberStickyRunCoords(initialEnriched, cachedWorkers)
-        const withBackfill = mergeBackfilledBotChats(
-          initialEnriched,
-          cachedWorktrees,
-          botMetaCache,
-          buildBotAgentMap(),
-          nowMs
-        )
-        return attachSessionDbEnrichments(withBackfill, { fullStepsScan: true, nowMs })
-      }
-      const finalEnriched = applyWorktreeHierarchy(
-        sessions,
-        cachedWorktrees,
-        cachedInbox,
-        nowMs,
-        cachedWorkers,
-        cachedRuns,
-        launchDelegations,
-        botMetaCache,
-        new Map(),
-        stickyRunCoordByRunId,
-        cachedDockDelegations,
-        true,
-        cachedPendingBotAsks,
-        cachedBotItemChatStates
-      )
-      rememberStickyRunCoords(finalEnriched, cachedWorkers)
-      const finalWithBackfill = mergeBackfilledBotChats(
-        finalEnriched,
+    if (launchDelegations.size === 0) {
+      rememberStickyRunCoords(initialEnriched, cachedWorkers)
+      const withBackfill = mergeBackfilledBotChats(
+        initialEnriched,
         cachedWorktrees,
         botMetaCache,
         buildBotAgentMap(),
         nowMs
       )
-      return attachSessionDbEnrichments(finalWithBackfill, { fullStepsScan: true, nowMs })
+      const enriched = await attachSessionDbEnrichments(withBackfill, {
+        fullStepsScan: true,
+        nowMs,
+        partialSnapshot: false
+      })
+      const facts = buildSnapshotFacts(enriched, nowMs, false)
+      return { sessions: enriched, partialSnapshot: false, capturedAt: nowMs, facts }
+    }
+    const finalEnriched = applyWorktreeHierarchy(
+      sessions,
+      cachedWorktrees,
+      cachedInbox,
+      nowMs,
+      cachedWorkers,
+      cachedRuns,
+      launchDelegations,
+      botMetaCache,
+      new Map(),
+      stickyRunCoordByRunId,
+      cachedDockDelegations,
+      true,
+      cachedPendingBotAsks,
+      cachedBotItemChatStates
+    )
+    rememberStickyRunCoords(finalEnriched, cachedWorkers)
+    const finalWithBackfill = mergeBackfilledBotChats(
+      finalEnriched,
+      cachedWorktrees,
+      botMetaCache,
+      buildBotAgentMap(),
+      nowMs
+    )
+    const enriched = await attachSessionDbEnrichments(finalWithBackfill, {
+      fullStepsScan: true,
+      nowMs,
+      partialSnapshot: false
+    })
+    const facts = buildSnapshotFacts(enriched, nowMs, false)
+    return { sessions: enriched, partialSnapshot: false, capturedAt: nowMs, facts }
+  }
+
+  return {
+    async listSessions(options?: ListSessionsOptions): Promise<LiveSession[]> {
+      return (await collectSessionsWithFacts(options)).sessions
+    },
+
+    async listSessionsWithMeta(options?: ListSessionsOptions): Promise<CollectedSessionsResult> {
+      return collectSessionsWithFacts(options)
+    },
+
+    async collectWorldFacts(options?: ListSessionsOptions): Promise<CollectedWorldFacts> {
+      return (await collectSessionsWithFacts(options)).facts
+    },
+
+    getLastCollectedWorldFacts(): CollectedWorldFacts | null {
+      return lastCollectedFacts
     },
 
     async listNeedsYouItems(): Promise<NeedsYouItem[]> {

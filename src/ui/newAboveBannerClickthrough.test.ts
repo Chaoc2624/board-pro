@@ -295,7 +295,18 @@ function makeSnapshot(ids: readonly string[], revision: number): BoardSnapshot {
       notifyOnReviewReady: false,
       hiddenWorkspaces: []
     },
-    counts: { review: cards.length, needsDecision: 0, working: 0, snoozed: 0, done: 0 },
+    counts: {
+      review: cards.length,
+      needsDecision: 0,
+      working: 0,
+      workingRoots: 0,
+      workingSubtasks: 0,
+      workingTotal: 0,
+      snoozed: 0,
+      done: 0,
+      turnHistory: 0,
+      archived: 0
+    },
     revision,
     refreshedAt: baseTs + revision * 1000,
     error: null

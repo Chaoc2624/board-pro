@@ -241,7 +241,18 @@ function makeSnapshot(placement: Record<string, ReviewBucket>, revision: number,
       notifyOnReviewReady: false,
       hiddenWorkspaces: []
     },
-    counts: { review: count('review'), needsDecision: 0, working: count('working'), snoozed: count('snoozed'), done: count('done') },
+    counts: {
+      review: count('review'),
+      needsDecision: 0,
+      working: count('working'),
+      workingRoots: count('working'),
+      workingSubtasks: 0,
+      workingTotal: count('working'),
+      snoozed: count('snoozed'),
+      done: count('done'),
+      turnHistory: 0,
+      archived: 0
+    },
     revision,
     refreshedAt: 1_700_000_000_000 + revision,
     error

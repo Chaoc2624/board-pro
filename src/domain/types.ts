@@ -1,0 +1,529 @@
+// Canonical pure-domain types and shared contracts for Board Pro (Path B SSOT).
+
+export type SessionId = string
+export type DecisionId = string
+export type TurnSnapshotId = string
+
+export type RawSessionState = 'working' | 'blocked' | 'waiting' | 'done' | 'unknown'
+
+export type SessionOrigin = 'human' | 'bot_home' | 'bot_topic' | 'worker' | 'automation'
+
+export type HealthKind = 'quota' | 'network' | 'failed' | 'cancelled' | 'stalled'
+
+export interface RawSessionInterruption {
+  kind: HealthKind
+  sig: string
+  hard: boolean
+  detail?: string
+  label?: string
+}
+
+export interface RawSessionFact {
+  id: SessionId
+  bareId: string
+  title: string
+  workspace: string
+  workspacePath?: string
+  repo?: string
+  worktreeId?: string
+  paneKey?: string
+  agent: string
+  botName?: string
+  isBotChat: boolean
+  isHomeChat: boolean
+  isTerminal: boolean
+  isTidyUp: boolean
+  isBackfilledBotChat: boolean
+  isSupervisedWorker: boolean
+  isDispatchedWorkerPrompt: boolean
+  hadHumanInteraction: boolean
+  rawState: RawSessionState
+  stateStartedAt?: number
+  updatedAt: number
+  prompt?: string
+  reply?: string
+  replyHash?: string
+  normalizedReplyHash?: string
+  turnFingerprint?: string
+  turnCompleted?: boolean
+  activeBgTaskCount: number
+  ownActiveChildCount: number
+  interruption?: RawSessionInterruption | null
+  pendingReplyAt?: number | null
+  origin: SessionOrigin
+  /** Explicit collector flag when the current turn was triggered by a system/non-owner message. */
+  isNonOwnerTurn?: boolean
+  /** Fallback display label when this session's parent is no longer in the live snapshot. */
+  orphanParentLabel?: string
+  meta?: Record<string, unknown>
+}
+
+export interface RawProcessEdge {
+  parentId: SessionId
+  childId: SessionId
+  active: boolean
+  createdAt?: number
+}
+
+export interface RawOrchestrationEdge {
+  parentId: SessionId
+  childId: SessionId
+  runId?: string
+  dispatchId?: string
+  active: boolean
+  createdAt?: number
+}
+
+export interface RawCrossBotEdge {
+  id: string
+  sourceSessionId: SessionId
+  targetSessionId: SessionId
+  purpose: 'handoff' | 'question'
+  rootKey: string | null
+  depth: number | null
+  answersRequest: string | null
+  hasReply: boolean
+  repliedAt: number | null
+  endedAt: number | null
+  createdAt: number
+  lastAt: number
+}
+
+export interface RawNeedsYouOption {
+  label: string
+  detail?: string
+}
+
+export interface RawNeedsYouItemFact {
+  id: DecisionId
+  botName: string
+  title: string
+  version: number
+  chatId: string | null
+  updatedAt: number
+  summary?: string
+  options?: RawNeedsYouOption[]
+  raw?: unknown
+}
+
+export interface RawWorldSnapshot {
+  capturedAt: number
+  /** True on Fast Track polls that did not refresh slow child-process / worktree facts. */
+  partialSnapshot: boolean
+  rawSessions: RawSessionFact[]
+  processEdges: RawProcessEdge[]
+  orchestrationEdges: RawOrchestrationEdge[]
+  crossBotEdges: RawCrossBotEdge[]
+  needsYouItems: RawNeedsYouItemFact[]
+  waitingExternalSessionIds: SessionId[]
+}
+
+// --- Orthogonal First-Class Entities ---
+
+export type SessionLiveness =
+  | 'running_self'
+  | 'running_bg_tasks'
+  | 'waiting_external'
+  | 'blocked_on_human'
+  | 'idle'
+  | 'offline_backfill'
+
+export type SessionHealth =
+  | { kind: 'ok' }
+  | {
+      kind: HealthKind
+      sig: string
+      hard: boolean
+      detail?: string
+      label?: string
+    }
+
+export type SessionAttention = 'unread' | 'snoozed' | 'acked' | 'archived'
+
+export type DecisionAttention = 'unread' | 'snoozed' | 'done' | 'archived'
+
+export type DecisionRouteHealth = 'direct' | 'reroute_needed' | 'relay_needed'
+
+export type ExecutionEdgeKind = 'process_child' | 'orchestration_worker' | 'cross_bot_delegation'
+
+export interface ExecutionEdge {
+  parentId: SessionId
+  childId: SessionId
+  kind: ExecutionEdgeKind
+  strength: 'strong' | 'soft'
+  active: boolean
+  createdAt: number
+  rootKey?: string | null
+  depth?: number | null
+  requestId?: string
+}
+
+export interface SubtreeStats {
+  running: number
+  blocked: number
+  interrupted: number
+  total: number
+}
+
+export interface IntentAckCursor {
+  replyHash: string | null
+  rawReplyHash?: string | null
+  turnAt: number
+  promptHash?: string | null
+}
+
+export interface IntentSnooze {
+  mode: 'until_new_reply' | 'until_time'
+  snoozedAt: number
+  untilAt: number | null
+  baselineReplyHash?: string | null
+  baselineRawReplyHash?: string | null
+  baselineTurnAt?: number
+}
+
+export interface SessionEntity {
+  id: SessionId
+  bareId: string
+  kind: 'chat' | 'terminal'
+  origin: SessionOrigin
+  title: string
+  workspace: string
+  workspacePath?: string
+  repo?: string
+  worktreeId?: string
+  paneKey?: string
+  agent: string
+  botName?: string
+  isBotChat: boolean
+  isHomeChat: boolean
+  isBackfilledBotChat: boolean
+  isSupervisedWorker: boolean
+  isDispatchedWorkerPrompt: boolean
+  hadHumanInteraction: boolean
+  rawState: RawSessionState
+  stateStartedAt?: number
+  updatedAt: number
+  prompt?: string
+  reply?: string
+  replyHash: string
+  normalizedReplyHash: string
+  turnFingerprint?: string
+  turnCompleted?: boolean
+  activeBgTaskCount: number
+  ownActiveChildCount: number
+  pendingReplyAt?: number | null
+  orphanParentLabel?: string
+  meta?: Record<string, unknown>
+  // Three orthogonal axes
+  liveness: SessionLiveness
+  health: SessionHealth
+  attention: SessionAttention
+  // Derived flags & stable timestamps
+  hiddenInDone: boolean
+  hasUnackedHardHealth: boolean
+  hasGenuineNewReply: boolean
+  workingSinceAt: number | null
+  reviewSinceAt: number | null
+  completedAt: number | null
+  archivedAt: number | null
+  snooze: IntentSnooze | null
+  // Graph & decision references (never swallowed)
+  linkedDecisionIds: DecisionId[]
+  parentEdge: ExecutionEdge | null
+  childNodeIds: SessionId[]
+  subtreeStats: SubtreeStats
+  depth: number
+}
+
+export interface DecisionEntity {
+  id: DecisionId
+  botName: string
+  title: string
+  version: number
+  linkedSessionId: SessionId | null
+  updatedAt: number
+  summary?: string
+  options?: RawNeedsYouOption[]
+  attention: DecisionAttention
+  routeHealth: DecisionRouteHealth
+  snooze: IntentSnooze | null
+  completedAt: number | null
+  archivedAt: number | null
+  raw?: unknown
+}
+
+export interface HistoricalTurn {
+  id: TurnSnapshotId
+  sessionId: SessionId
+  turnFingerprint: string
+  title: string
+  prompt: string
+  reply: string
+  replyHash: string
+  completedAt: number
+  archivedAt: number | null
+  workspace: string
+  agent: string
+  botName?: string
+  repo?: string
+  worktreeId?: string
+  isBotChat?: boolean
+}
+
+// --- Storage v3: Pure User Intent Ledger & Separate Turn History ---
+
+export interface SessionIntentRecord {
+  id: SessionId
+  ackCursor: IntentAckCursor | null
+  ackedInterruptionSig?: string | null
+  snooze?: IntentSnooze | null
+  manualReopenAt?: number | null
+  archivedAt?: number | null
+  customTitle?: string
+  lastSeenAt?: number
+}
+
+export interface DecisionIntentRecord {
+  id: DecisionId
+  status: 'snoozed' | 'done' | 'archived'
+  ackedVersion: number
+  snooze?: IntentSnooze | null
+  completedAt?: number | null
+  archivedAt?: number | null
+  updatedAt: number
+}
+
+export interface UserIntentLedger {
+  version: 3
+  bootstrapped: boolean
+  sessionIntents: Record<SessionId, SessionIntentRecord>
+  decisionIntents: Record<DecisionId, DecisionIntentRecord>
+}
+
+export interface TurnHistoryStoreV3 {
+  version: 3
+  turns: HistoricalTurn[]
+}
+
+// --- In-Memory Engine Carry State (Never Persisted) ---
+
+export interface ConfirmedBgTaskCarry {
+  ownActiveChildCount: number
+  activeBgTaskCount: number
+  hadActiveDescendant: boolean
+  confirmedAt: number
+}
+
+export interface ActiveTurnTracker {
+  fingerprint: string
+  title: string
+  prompt: string
+  reply: string
+  replyHash: string
+  normalizedReplyHash: string
+  completedAt: number
+  completed: boolean
+  origin: SessionOrigin
+  isNonOwnerTurn: boolean
+}
+
+export interface EngineCarryState {
+  confirmedBgTasks: Record<SessionId, ConfirmedBgTaskCarry>
+  workingSinceById: Record<SessionId, number>
+  reviewSinceById: Record<SessionId, number>
+  activeTurns: Record<SessionId, ActiveTurnTracker>
+  turnHistory: HistoricalTurn[]
+}
+
+// --- Execution DAG & Derived Board Model ---
+
+export interface ExecutionDAG {
+  nodeIds: SessionId[]
+  roots: SessionId[]
+  edges: ExecutionEdge[]
+  parentEdgeById: Record<SessionId, ExecutionEdge | null>
+  childIdsById: Record<SessionId, SessionId[]>
+  depthById: Record<SessionId, number>
+  hasActiveDescendantById: Record<SessionId, boolean>
+  subtreeStatsById: Record<SessionId, SubtreeStats>
+}
+
+export interface BoardModel {
+  capturedAt: number
+  partialSnapshot: boolean
+  sessions: SessionEntity[]
+  sessionsById: Record<SessionId, SessionEntity>
+  decisions: DecisionEntity[]
+  decisionsById: Record<DecisionId, DecisionEntity>
+  dag: ExecutionDAG
+  turnHistory: HistoricalTurn[]
+}
+
+export interface DeriveOptions {
+  /** Existing persisted turn history to merge newly captured turns into. */
+  turnHistory?: readonly HistoricalTurn[]
+  /** Maximum number of historical turns retained (default 200). */
+  maxTurnHistory?: number
+  /** When true on an unbootstrapped ledger, seeds idle sessions as acked on first run. */
+  seedExistingOnBootstrap?: boolean
+}
+
+export interface DeriveResult {
+  model: BoardModel
+  ledger: UserIntentLedger
+  ledgerDirty: boolean
+  turnHistory: HistoricalTurn[]
+  turnHistoryDirty: boolean
+  newlyCapturedTurns: HistoricalTurn[]
+  carryState: EngineCarryState
+}
+
+// --- Polymorphic Cards & Deterministic UI Projection ---
+
+export interface LinkedSessionSummary {
+  sessionId: SessionId
+  title: string
+  liveness: SessionLiveness
+  health: SessionHealth
+  replyPreview?: string
+  updatedAt: number
+  hasUnackedHardHealth: boolean
+}
+
+export interface InterruptedChildRef {
+  sessionId: SessionId
+  title: string
+  agent: string
+  botName?: string
+  health: SessionHealth
+  updatedAt: number
+  depth: number
+}
+
+export interface SessionCard {
+  cardType: 'session'
+  id: SessionId
+  session: SessionEntity
+  /** True when the session card is shown in review as a human-decision blocker. */
+  needsDecision: boolean
+  /** True when the session has an unacknowledged hard interruption. */
+  hasUnackedHardHealth: boolean
+}
+
+export interface DecisionCard {
+  cardType: 'decision'
+  id: DecisionId
+  decision: DecisionEntity
+  /**
+   * Read-only collapsed summary of an unread linked session so the UI avoids visual
+   * duplication without deleting or suppressing the underlying `SessionEntity`.
+   */
+  linkedSessionSummary: LinkedSessionSummary | null
+}
+
+export interface TurnHistoryCard {
+  cardType: 'turn_history'
+  id: TurnSnapshotId
+  turn: HistoricalTurn
+  sourceSessionLiveness: SessionLiveness | null
+  sourceSessionRunning: boolean
+}
+
+export type BoardCard = SessionCard | DecisionCard | TurnHistoryCard
+
+export interface ExecutionTreeNode {
+  sessionId: SessionId
+  depth: number
+  parentId: SessionId | null
+  edgeKind: ExecutionEdgeKind | null
+  childIds: SessionId[]
+  subtreeStats: SubtreeStats
+  card: SessionCard
+  /** Read-only references to hard-interrupted descendants residing in `review`. */
+  interruptedChildRefs: InterruptedChildRef[]
+}
+
+export interface ExecutionTree {
+  roots: SessionId[]
+  orphanRoots: SessionId[]
+  nodesById: Record<SessionId, ExecutionTreeNode>
+  counts: {
+    workingRoots: number
+    workingSubtasks: number
+    workingTotal: number
+  }
+}
+
+export interface UnifiedCounts {
+  unread: number
+  needsDecision: number
+  workingTotal: number
+  workingRoots: number
+  workingSubtasks: number
+  snoozed: number
+  done: number
+  turnHistory: number
+  archived: number
+}
+
+export interface BoardProjection {
+  workingTree: ExecutionTree
+  workingCards: SessionCard[]
+  reviewCards: Array<DecisionCard | SessionCard>
+  snoozedCards: Array<DecisionCard | SessionCard>
+  doneCards: Array<DecisionCard | SessionCard>
+  archivedCards: Array<DecisionCard | SessionCard>
+  turnHistoryCards: TurnHistoryCard[]
+  counts: UnifiedCounts
+}
+
+/** Strips common Orca session handle prefixes so cross-source IDs always match canonically. */
+export function normalizeBareSessionId(rawId: string | null | undefined): string {
+  if (!rawId) return ''
+  let s = rawId.trim()
+  if (!s) return ''
+  const prefixes = ['orca_session_id:', 'session:', 'chat:', 'agent:']
+  for (const prefix of prefixes) {
+    if (s.toLowerCase().startsWith(prefix)) {
+      s = s.slice(prefix.length).trim()
+    }
+  }
+  return s
+}
+
+/** Deterministic lightweight FNV-1a hash used for reply/prompt/turn fingerprints. */
+export function hashDomainText(text: string): string {
+  const input = (text || '').trim()
+  let h = 2166136261
+  for (let i = 0; i < input.length; i += 1) {
+    h ^= input.charCodeAt(i)
+    h = Math.imul(h, 16777619)
+  }
+  return `${input.length}:${(h >>> 0).toString(36)}`
+}
+
+export function isSilentDomainReply(text: string | null | undefined): boolean {
+  const trimmed = (text || '').trim()
+  if (!trimmed) return true
+  return /^NO_REPLY$/i.test(trimmed)
+}
+
+/** Whitespace- and trailing-ellipsis-normalized hash resilient to preview truncation jitter. */
+export function normalizeDomainReplyHash(text: string | null | undefined): string {
+  if (isSilentDomainReply(text)) return ''
+  const normalized = (text || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/(?:\.\.\.|…)+$/g, '')
+    .trim()
+  if (!normalized || /^NO_REPLY$/i.test(normalized)) return ''
+  return hashDomainText(normalized)
+}
+
+export function isRunningLiveness(liveness: SessionLiveness): boolean {
+  return (
+    liveness === 'running_self' ||
+    liveness === 'running_bg_tasks' ||
+    liveness === 'waiting_external'
+  )
+}

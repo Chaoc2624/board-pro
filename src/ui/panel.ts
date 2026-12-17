@@ -223,6 +223,8 @@ import {
   collectActiveWorkingProgressIds,
   formatWaitingChildrenDurationTitle,
   formatWaitingExternalDurationTitle,
+  formatWorkingTabTooltip,
+  isCardHardInterrupted,
   isWorkingGroupExpanded,
   normalizeCollapsedWorkingParentIds,
   normalizeCollapsedWorkingProgressIds,
@@ -235,6 +237,7 @@ import {
   renderSubtaskTreeDrawer,
   renderTreeHealthChipInner,
   resolveActiveChildHighlight,
+  resolveCardInterruption,
   resolveWorkingCardTopState,
   RUNNING_VIEW_MODE_PREF_KEY,
   serializeCollapsedWorkingParentIds,
@@ -250,6 +253,17 @@ import {
   type RunningTreeHealth,
   type RunningViewMode
 } from './runningGrouping'
+import {
+  filterTurnHistoryCards,
+  normalizeDoneSubView,
+  renderDecisionLinkedSessionBlock,
+  renderDoneSubbar,
+  renderTurnHistoryCard,
+  renderTurnHistoryEmptyState,
+  resolvePanelTabCounts,
+  sanitizeCachedBoardSnapshot,
+  type DoneSubView
+} from './polymorphicViews'
 import {
   hydrateCollapsedWorkingTaskSteps,
   isTaskStepsDefaultOpen,
@@ -337,7 +351,7 @@ let activeTab: ReviewBucket = 'review'
 let densityOverride: DensityMode | null = null
 let workspaceFilter = '__all__'
 let searchQuery = ''
-let showingArchivedDone = false
+let doneSubView: DoneSubView = 'done'
 let optimisticFocus: OptimisticFocusState | null = null
 let optimisticFocusTimer: number | null = null
 let openCardRequestSeq = 0
@@ -372,7 +386,8 @@ function captureExitContext(): CardExitContext {
     tab: activeTab,
     searchQuery: searchQuery.trim(),
     workspaceFilter,
-    showingArchived: showingArchivedDone,
+    showingArchived: doneSubView === 'archived',
+    doneSubView,
     runningViewMode,
     hasBoard: Boolean(board)
   }
@@ -488,7 +503,7 @@ function pruneStaleCollapsedWorkingParents(snapshot: BoardSnapshot): void {
 
 function pruneStaleWorkingProgressStates(snapshot: BoardSnapshot): void {
   if (snapshot.error) return
-  const liveWorkingProgressIds = collectActiveWorkingProgressIds(snapshot.cards)
+  const liveWorkingProgressIds = collectActiveWorkingProgressIds(snapshot.workingTree, snapshot.cards)
   const prunedCollapsedIds: string[] = []
   if (pruneCollapsedWorkingProgressIds(collapsedWorkingProgressIds, liveWorkingProgressIds, prunedCollapsedIds)) {
     persistCollapsedWorkingProgressIds()
@@ -771,28 +786,46 @@ function getFilteredArchivedCards(): ReviewCard[] {
 
 function getRunningHierarchy(): RunningHierarchySummary {
   const allCards = board?.cards ?? []
-  const allWorking = allCards.filter((c) => c.bucket === 'working')
-  const failedSubtaskCards = allCards.filter((c) => c.bucket === 'review' && Boolean(c.interruption))
+  const workingTree = board?.workingTree
   const q = searchQuery.trim()
   const isFiltered = workspaceFilter !== '__all__' || q.length > 0
   if (!isFiltered) {
-    return buildRunningHierarchy(allWorking, { isFiltered: false, failedSubtaskCards })
+    return buildRunningHierarchy(workingTree, allCards, { isFiltered: false })
   }
   const matchingIds = new Set<string>()
-  const matchesOne = (c: ReviewCard): boolean => {
+  const cardById = new Map<string, ReviewCard>()
+  for (const c of allCards) {
+    if (c?.id) cardById.set(c.id, c)
+  }
+  const matchesCard = (c: ReviewCard): boolean => {
     if (workspaceFilter !== '__all__' && c.workspace !== workspaceFilter && c.botName !== workspaceFilter) {
       return false
     }
     if (!q) return true
     return activeSearchHitsById.has(c.id)
   }
-  for (const c of allWorking) {
-    if (matchesOne(c)) matchingIds.add(c.id)
+  for (const c of allCards) {
+    if (c.bucket === 'working' && matchesCard(c)) {
+      matchingIds.add(c.id)
+    }
   }
-  for (const c of failedSubtaskCards) {
-    if (matchesOne(c)) matchingIds.add(c.id)
+  if (workingTree?.nodesById) {
+    const qLower = q.toLowerCase()
+    for (const node of Object.values(workingTree.nodesById)) {
+      for (const ref of node.interruptedChildRefs ?? []) {
+        const refCard = cardById.get(ref.sessionId)
+        if (refCard) {
+          if (matchesCard(refCard)) matchingIds.add(ref.sessionId)
+        } else {
+          if (workspaceFilter !== '__all__' && ref.botName !== workspaceFilter) continue
+          if (!q || ref.title.toLowerCase().includes(qLower) || (ref.botName ?? '').toLowerCase().includes(qLower)) {
+            matchingIds.add(ref.sessionId)
+          }
+        }
+      }
+    }
   }
-  return buildRunningHierarchy(allWorking, { isFiltered: true, matchingIds, failedSubtaskCards })
+  return buildRunningHierarchy(workingTree, allCards, { isFiltered: true, matchingIds })
 }
 
 function syncWorkspaceSelect(): void {
@@ -819,20 +852,19 @@ function syncWorkspaceSelect(): void {
 }
 
 function updateTabOdometers(filtered: ReviewCard[]): void {
-  const counts: Record<ReviewBucket, number> = { review: 0, working: 0, snoozed: 0, done: 0 }
-  const reviewCards: ReviewCard[] = []
-  for (const c of filtered) {
-    if (c.bucket !== 'working') {
-      counts[c.bucket] += 1
-    }
-    if (c.bucket === 'review') {
-      reviewCards.push(c)
-    }
-  }
-  counts.working = getRunningHierarchy().mainCount
+  const isFiltered = workspaceFilter !== '__all__' || searchQuery.trim().length > 0
+  const filteredWorkingSummary = isFiltered ? getRunningHierarchy() : null
+  const counts = resolvePanelTabCounts(board, filtered, filteredWorkingSummary, isFiltered)
+  const reviewCards = filtered.filter((c) => c.bucket === 'review')
   for (const key of ['review', 'working', 'snoozed', 'done'] as ReviewBucket[]) {
     const odoEl = odoContainers[key].querySelector<HTMLElement>('.odometer')
     updateOdometerEl(odoEl, counts[key])
+  }
+  const workingTabBtn = document.querySelector<HTMLButtonElement>('.tab-btn[data-tab="working"]')
+  if (workingTabBtn) {
+    const workingTip = !isFiltered && board ? formatWorkingTabTooltip(board.counts) : ''
+    if (workingTip) workingTabBtn.setAttribute('title', workingTip)
+    else workingTabBtn.removeAttribute('title')
   }
   const hasActionRequired = resolveReviewStrobeLevel(reviewCards) === 'red-fast'
   odoContainers.review.classList.toggle('has-danger', hasActionRequired)
@@ -1312,7 +1344,11 @@ function syncReviewListDom(
 }
 
 function getCurrentReviewScrollKey(): string {
-  return activeTab === 'done' && showingArchivedDone ? 'done:archived' : activeTab
+  if (activeTab === 'done') {
+    if (doneSubView === 'archived') return 'done:archived'
+    if (doneSubView === 'turn_history') return 'done:turn_history'
+  }
+  return activeTab
 }
 
 function deactivateVirtualList(): void {
@@ -1368,7 +1404,11 @@ function buildCardListFingerprint(
     const isCurConv = isCardCurrentConversation(c, board, optimisticFocus) ? '1' : '0'
     const isNewRev = reviewArrivalTracker.isNewReview(c.id) ? '1' : '0'
     const hitSig = searchSig ? buildSearchHitFingerprint(searchSig, getActiveSearchHit(c.id)) : ''
-    const rowSig = `${c.id}\x1f${c.updatedAt}\x1f${c.completedAt || 0}\x1f${c.archivedAt || 0}\x1f${c.title}\x1f${c.replyHash || ''}\x1f${c.promptPreview?.length || 0}\x1f${c.replyPreview?.length || 0}\x1f${c.promptTruncated ? 1 : 0}\x1f${c.replyTruncated ? 1 : 0}\x1f${c.interruption?.kind || ''}\x1f${c.handoff?.toAgent || ''}\x1f${c.snooze?.untilAt || 0}\x1f${stepsLen}:${stepsOpen}\x1f${isExp}${isBusy}${isResuming}${isCurConv}${isNewRev}${quoteState}\x1f${hitSig}\x1e`
+    const linkedSig = c.linkedSessionSummary
+      ? `${c.linkedSessionSummary.sessionId}:${c.linkedSessionSummary.updatedAt}:${c.linkedSessionSummary.hasUnackedHardHealth ? 1 : 0}`
+      : ''
+    const healthSig = c.health && c.health.kind !== 'ok' ? `${c.health.kind}:${c.health.hard ? 1 : 0}` : ''
+    const rowSig = `${c.id}\x1f${c.updatedAt}\x1f${c.completedAt || 0}\x1f${c.archivedAt || 0}\x1f${c.title}\x1f${c.replyHash || ''}\x1f${c.promptPreview?.length || 0}\x1f${c.replyPreview?.length || 0}\x1f${c.promptTruncated ? 1 : 0}\x1f${c.replyTruncated ? 1 : 0}\x1f${c.interruption?.kind || ''}\x1f${healthSig}\x1f${linkedSig}\x1f${c.handoff?.toAgent || ''}\x1f${c.snooze?.untilAt || 0}\x1f${stepsLen}:${stepsOpen}\x1f${isExp}${isBusy}${isResuming}${isCurConv}${isNewRev}${quoteState}\x1f${hitSig}\x1e`
     h = hashFingerprintStep(h, rowSig)
   }
   return `${listKey}:${cards.length}:${(h >>> 0).toString(36)}`
@@ -2341,6 +2381,7 @@ function renderNeedsYouCard(card: ReviewCard, currentId: string | null): string 
       <div class="card-title wrap" aria-label="${esc(card.title)}">${renderHighlightedTitleText(card.title, searchQuery, getActiveSearchHit(card.id))}</div>
       ${renderTaskStepsBlock(card)}
       ${contextBlock}
+      ${renderDecisionLinkedSessionBlock(card.linkedSessionSummary, { busy })}
       ${routeSectionHtml}
       ${questionsHtml}
       ${
@@ -2739,8 +2780,8 @@ function isDangerInterruption(kind: ReviewCard['interruption'] extends infer T ?
 }
 
 function renderInterruptionBadge(card: ReviewCard): string {
-  const info = card.interruption
-  if (!info || (card.bucket === 'working' && card.rawState === 'working')) return ''
+  const info = resolveCardInterruption(card)
+  if (!info) return ''
   const toneClass = isDangerInterruption(info.kind) ? 'badge-danger' : 'badge-warning'
   const tipAttr = info.detail ? ` title="${esc(info.detail)}"` : ''
   const label = interruptionLabel(info.kind) || info.label
@@ -2748,8 +2789,8 @@ function renderInterruptionBadge(card: ReviewCard): string {
 }
 
 function renderInterruptionDetailBanner(card: ReviewCard, isExpanded = false): string {
-  const info = card.interruption
-  if (!info || (card.bucket === 'working' && card.rawState === 'working')) return ''
+  const info = resolveCardInterruption(card)
+  if (!info) return ''
   const detail = (info.detail || '').trim()
   if (!detail) return ''
   const replyNorm = (card.replyPreview || '').replace(/\s+/g, ' ').trim().toLowerCase()
@@ -2781,7 +2822,7 @@ function withResumeSwitcher(card: ReviewCard, rowHtml: string): string {
 }
 
 function renderReviewCard(card: ReviewCard, currentId: string | null): string {
-  if (card.kind === 'item') return renderNeedsYouCard(card, currentId)
+  if (card.cardType === 'decision' || card.kind === 'item') return renderNeedsYouCard(card, currentId)
 
   const isTurnSnap = Boolean(card.isTurnSnapshot)
   const isCurrent = !isTurnSnap && currentId === card.id
@@ -2791,7 +2832,8 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
   const showReply = openReplyCardId === card.id
   const promptText = cleanCardPrompt(card.promptPreview)
   const hasPendingQuestions = Boolean(card.needsDecision && card.pendingQuestions && card.pendingQuestions.length > 0)
-  const hasInterruption = Boolean(card.interruption && !card.needsDecision)
+  const resolvedInterruption = resolveCardInterruption(card)
+  const hasInterruption = Boolean(resolvedInterruption && !card.needsDecision)
 
   const classes = ['card', 'is-clickable']
   if (compact) classes.push('compact')
@@ -2799,7 +2841,7 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
   if (isCurrent) classes.push('is-current')
   else if (card.needsDecision) classes.push('is-danger')
   else if (hasInterruption) {
-    classes.push(isDangerInterruption(card.interruption!.kind) ? 'is-danger' : 'is-interrupted')
+    classes.push(isDangerInterruption(resolvedInterruption!.kind) ? 'is-danger' : 'is-interrupted')
   } else if (isNew) classes.push('is-new')
   if (busy) classes.push('is-busy')
 
@@ -2892,7 +2934,8 @@ function renderWorkingCard(
   const flatItem = opts.flatItem
   const isSubtask = Boolean(flatItem?.isSubtask)
   const isFailedFlatSubtask = Boolean(flatItem?.isFailedSubtask)
-  const isSelfInterruptedWorking = !isFailedFlatSubtask && card.rawState !== 'working' && Boolean(card.interruption)
+  const selfInterruption = resolveCardInterruption(card)
+  const isSelfInterruptedWorking = !isFailedFlatSubtask && isCardHardInterrupted(card)
   const isStandaloneSubtask = Boolean(opts.isOrphanSubtask)
   const children = opts.children ?? []
   const workingChildCount = isFailedFlatSubtask ? 0 : children.length
@@ -2900,7 +2943,7 @@ function renderWorkingCard(
   const failedChildCount =
     opts.failedChildCount ??
     treeHealth?.interruptedCount ??
-    children.filter((ch) => ch.rawState !== 'working' && Boolean(ch.interruption)).length
+    children.filter((ch) => isCardHardInterrupted(ch)).length
   const runningChildCount = opts.runningChildCount ?? Math.max(0, workingChildCount - failedChildCount)
   const hasTreeAlert = Boolean(treeHealth?.status === 'degraded' || failedChildCount > 0 || isSelfInterruptedWorking)
   const isExpanded = Boolean(opts.isExpanded && workingChildCount > 0)
@@ -2922,8 +2965,8 @@ function renderWorkingCard(
   if (!isFailedFlatSubtask && hasTreeAlert) classes.push('has-tree-alert')
   if (isCurrent) classes.push('is-current')
   else if (hasCurrentChild) classes.push('has-current-child')
-  else if (isFailedFlatSubtask) {
-    classes.push(card.interruption && isDangerInterruption(card.interruption.kind) ? 'is-danger' : 'is-interrupted')
+  else if (isFailedFlatSubtask || isSelfInterruptedWorking) {
+    classes.push(selfInterruption && isDangerInterruption(selfInterruption.kind) ? 'is-danger' : 'is-interrupted')
   } else if (isNew) classes.push('is-new')
   if (!isFailedFlatSubtask && !isSelfInterruptedWorking && topState.hasRunningBeam) {
     classes.push('is-running-beam')
@@ -3509,24 +3552,46 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
   }
 
   lastReviewSubbarHtml = ''
+  const pureDoneCards = bucketCards.filter((c) => !c.isTurnSnapshot)
+  const filteredTurnHistory = filterTurnHistoryCards(board.turnHistoryCards, searchQuery, workspaceFilter)
   const archivedCount = filteredArchived.length
-  const archiveIcon = `<svg class="subbar-toggle-ico" viewBox="0 0 14 14" aria-hidden="true"><path d="M2 3.2h10v2.2H2zM3 5.4v5.6a.8.8 0 0 0 .8.8h6.4a.8.8 0 0 0 .8-.8V5.4M5.6 7.8h2.8" /></svg>`
-  const archivedLbl = esc(t('panel.review.archivedToggle'))
-  const archivedToggleBtn = showingArchivedDone
-    ? `<button class="subbar-toggle is-active" type="button" data-action="toggle-archived" aria-pressed="true" title="${esc(t('panel.review.archivedToggleBackTitle'))}">${archiveIcon}<span>${archivedLbl} <span class="subbar-toggle-num">${archivedCount}</span></span></button>`
-    : `<button class="subbar-toggle${archivedCount === 0 ? ' is-muted' : ''}" type="button" data-action="toggle-archived" aria-pressed="false" title="${esc(t('panel.review.archivedToggleViewTitle'))}">${archiveIcon}<span>${archivedLbl} <span class="subbar-toggle-num">${archivedCount}</span></span></button>`
+  const turnHistoryCount = filteredTurnHistory.length
+  const doneSubbar = renderDoneSubbar({
+    subView: doneSubView,
+    doneCount: pureDoneCards.length,
+    turnHistoryCount,
+    archivedCount
+  })
 
-  if (showingArchivedDone) {
-    const subbar = `
-      <div class="subbar">
-        <span>${esc(t('panel.review.subbar.archived', { count: archivedCount }))}</span>
-        ${archivedToggleBtn}
-      </div>`
+  if (doneSubView === 'turn_history') {
+    deactivateVirtualList()
+    lastListSubbarHtml = ''
+    lastListTailHtml = ''
+    const compact = getDensity() === 'compact'
+    const turnBodyHtml =
+      filteredTurnHistory.length === 0
+        ? renderTurnHistoryEmptyState()
+        : `<div class="turn-history-list">${filteredTurnHistory
+            .map((tc) => renderTurnHistoryCard(tc, { compact, searchQuery }))
+            .join('')}</div>`
+    const nextHtml = doneSubbar + turnBodyHtml
+    if (lastStaticListHtml !== nextHtml) {
+      lastStaticListHtml = nextHtml
+      reviewListEl.innerHTML = nextHtml
+    }
+    if (pendingRestoreScrollTop !== null) {
+      reviewListEl.scrollTop = pendingRestoreScrollTop
+      pendingRestoreScrollTop = null
+    }
+    return
+  }
+
+  if (doneSubView === 'archived') {
     if (filteredArchived.length <= VIRTUAL_LIST_THRESHOLD) {
       deactivateVirtualList()
       lastListSubbarHtml = ''
       lastListTailHtml = ''
-      const archivedHtml = subbar + renderArchivedCardsList(filteredArchived, currentId)
+      const archivedHtml = doneSubbar + renderArchivedCardsList(filteredArchived, currentId)
       if (lastStaticListHtml !== archivedHtml) {
         lastStaticListHtml = archivedHtml
         reviewListEl.innerHTML = archivedHtml
@@ -3538,7 +3603,7 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
       return
     }
     syncCardListDom(
-      subbar,
+      doneSubbar,
       filteredArchived,
       (c) => renderArchivedCardItem(c, currentId),
       '',
@@ -3548,7 +3613,7 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
         estimatedItemHeight: 96,
         gap: 6,
         listKey: 'done:archived',
-        renderFingerprint: buildCardListFingerprint('done:archived', subbar, filteredArchived, currentId),
+        renderFingerprint: buildCardListFingerprint('done:archived', doneSubbar, filteredArchived, currentId),
         force: Boolean(opts?.forceCardId),
         allowExitAnimation
       }
@@ -3556,30 +3621,29 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
     return
   }
 
-  const subbar = `
-    <div class="subbar">
-      <span>${esc(t('panel.review.subbar.done', { count: bucketCards.length }))}</span>
-      ${archivedToggleBtn}
-    </div>`
-  if (bucketCards.length === 0) {
+  if (pureDoneCards.length === 0) {
     deactivateVirtualList()
     lastListSubbarHtml = ''
     lastListTailHtml = ''
     const desc =
-      archivedCount > 0
-        ? t('panel.review.empty.doneWithArchivedDesc', { count: archivedCount })
-        : t('panel.review.empty.done.desc')
+      turnHistoryCount > 0 && archivedCount > 0
+        ? t('panel.review.empty.doneWithExtraDesc', { turns: turnHistoryCount, archived: archivedCount })
+        : turnHistoryCount > 0
+          ? t('panel.review.empty.doneWithTurnHistoryDesc', { count: turnHistoryCount })
+          : archivedCount > 0
+            ? t('panel.review.empty.doneWithArchivedDesc', { count: archivedCount })
+            : t('panel.review.empty.done.desc')
     const emptyBodyHtml = `<div class="empty-state">
         <div class="empty-title">${esc(t('panel.review.empty.done.title'))}</div>
         <div class="empty-desc">${esc(desc)}</div>
       </div>`
-    transitionReviewListToEmpty(emptyBodyHtml, allowExitAnimation, subbar)
+    transitionReviewListToEmpty(emptyBodyHtml, allowExitAnimation, doneSubbar)
     return
   }
   const compact = getDensity() === 'compact'
   syncCardListDom(
-    subbar,
-    bucketCards,
+    doneSubbar,
+    pureDoneCards,
     (c) => renderDoneCard(c, currentId),
     '',
     undefined,
@@ -3587,7 +3651,7 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
       virtualize: true,
       estimatedItemHeight: compact ? 96 : 168,
       listKey: 'done',
-      renderFingerprint: buildCardListFingerprint('done', subbar, bucketCards, currentId),
+      renderFingerprint: buildCardListFingerprint('done', doneSubbar, pureDoneCards, currentId),
       force: Boolean(opts?.forceCardId),
       allowExitAnimation
     }
@@ -4773,7 +4837,7 @@ document.querySelectorAll<HTMLButtonElement>('.tab-btn').forEach((btn) => {
     tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
     userPickedTabManually = true
     activeTab = next
-    showingArchivedDone = false
+    doneSubView = 'done'
     newPendingAboveCount = 0
     syncNewAboveBannerDom()
     pendingRestoreScrollTop = tabScrollMemory.get(getCurrentReviewScrollKey())
@@ -5181,9 +5245,26 @@ reviewListEl.addEventListener('click', (ev) => {
     ev.stopPropagation()
     return
   }
+  if (action === 'set-done-view') {
+    const nextView = normalizeDoneSubView(btn.dataset.view)
+    if (nextView !== doneSubView) {
+      tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
+      doneSubView = nextView
+      pendingRestoreScrollTop = tabScrollMemory.get(getCurrentReviewScrollKey())
+      renderReviewView()
+    }
+    return
+  }
+  if (action === 'toggle-turn-history') {
+    tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
+    doneSubView = doneSubView === 'turn_history' ? 'done' : 'turn_history'
+    pendingRestoreScrollTop = tabScrollMemory.get(getCurrentReviewScrollKey())
+    renderReviewView()
+    return
+  }
   if (action === 'toggle-archived') {
     tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
-    showingArchivedDone = !showingArchivedDone
+    doneSubView = doneSubView === 'archived' ? 'done' : 'archived'
     pendingRestoreScrollTop = tabScrollMemory.get(getCurrentReviewScrollKey())
     renderReviewView()
     return
@@ -5834,13 +5915,14 @@ async function boot(): Promise<void> {
       collapsedWorkingProgressIds.add(collapsedId)
     }
     hydrateCollapsedWorkingTaskSteps(collapsedWorkingProgressIds, taskStepsOpenOverride)
-    if (cached && Array.isArray(cached.cards)) {
-      for (const activeId of collectActiveWorkingProgressIds(cached.cards)) {
+    const sanitizedCached = sanitizeCachedBoardSnapshot(cached)
+    if (sanitizedCached) {
+      for (const activeId of collectActiveWorkingProgressIds(sanitizedCached.workingTree, sanitizedCached.cards)) {
         knownWorkingProgressIds.add(activeId)
       }
-      setBaseBoard({ ...cached, focusedSessionId: null })
-      if (cached.settings.workspaceScope === 'focused' && cached.focusedWorkspace) {
-        workspaceFilter = cached.focusedWorkspace
+      setBaseBoard({ ...sanitizedCached, focusedSessionId: null })
+      if (sanitizedCached.settings.workspaceScope === 'focused' && sanitizedCached.focusedWorkspace) {
+        workspaceFilter = sanitizedCached.focusedWorkspace
       }
       renderActiveMode()
     } else {

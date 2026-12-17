@@ -788,7 +788,7 @@ test('board.batchRelayOptions and board.batchRelay validate up front, skip non-e
   assert.equal(cli.calls.launches.length, 0, 'invalid choice must abort before any launch')
 
   const countStoreWrites = () =>
-    (worker.host.callsOf('storage.set') as { key: string; value: unknown }[]).filter((c) => c.key === 'triage-store-v2')
+    (worker.host.callsOf('storage.set') as { key: string; value: unknown }[]).filter((c) => c.key === 'triage-ledger-v3')
       .length
   const writesBefore = countStoreWrites()
   const run1 = await worker.request('board.batchRelay', {
@@ -809,7 +809,7 @@ test('board.batchRelayOptions and board.batchRelay validate up front, skip non-e
   assert.equal(run1.results.find((r) => r.cardId === 'missing-card')?.status, 'skipped')
 
   const writesAfter = countStoreWrites()
-  assert.equal(writesAfter - writesBefore, 1, 'batch relay must persist triage-store-v2 exactly once after convergence')
+  assert.equal(writesAfter - writesBefore, 1, 'batch relay must persist triage-ledger-v3 exactly once after convergence')
 
   const afterRun1 = run1.snapshot!
   assert.equal(afterRun1.cards.find((c) => c.id === 'batch-worker-1')?.bucket, 'done')

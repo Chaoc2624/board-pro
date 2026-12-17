@@ -18,6 +18,7 @@ export interface CardExitContext {
   searchQuery: string
   workspaceFilter: string
   showingArchived: boolean
+  doneSubView?: string
   runningViewMode: string
   hasBoard: boolean
 }
@@ -37,6 +38,7 @@ export function shouldAnimateCardExit(
   if (prev.searchQuery !== next.searchQuery) return false
   if (prev.workspaceFilter !== next.workspaceFilter) return false
   if (prev.showingArchived !== next.showingArchived) return false
+  if ((prev.doneSubView ?? '') !== (next.doneSubView ?? '')) return false
   if (prev.runningViewMode !== next.runningViewMode) return false
   return true
 }

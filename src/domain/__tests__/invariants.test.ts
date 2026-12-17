@@ -1,0 +1,635 @@
+// Comprehensive tests for all 12 mandatory domain invariants + 04:54:38 ChaoBao 3-hop incident regression.
+
+import assert from 'node:assert/strict'
+import { describe, test } from 'node:test'
+import {
+  ackDecisionInLedger,
+  ackSessionInLedger,
+  buildExecutionDAG,
+  createEmptyCarryState,
+  createEmptyLedger,
+  deriveBoardModel,
+  projectBoardModel,
+  reopenSessionInLedger,
+  snoozeDecisionInLedger,
+  snoozeSessionInLedger
+} from '../index'
+import {
+  assertAllTwelveInvariants,
+  BASE_TS,
+  makeCrossBotEdge,
+  makeDecision,
+  makeSession,
+  makeWorld
+} from './invariantChecker'
+
+describe('Domain Engine — 12 Mandatory Invariants & 04:54:38 Incident Regression', () => {
+  test('INCIDENT REGRESSION (04:54:38 ChaoBao 3-hop cross-Bot callback + historical turn): ChaoBao MUST be top-level working root, Trace Bot & Growth Teacher MUST stay idle', () => {
+    const t0356 = BASE_TS
+    const t0358 = BASE_TS + 2 * 60_000
+    const t0424 = BASE_TS + 28 * 60_000
+    const t0426 = BASE_TS + 30 * 60_000
+    const t0427 = BASE_TS + 31 * 60_000
+    const t0430 = BASE_TS + 34 * 60_000
+    const t0447 = BASE_TS + 51 * 60_000
+    const t0452 = BASE_TS + 56 * 60_000
+    const t0454 = BASE_TS + 58 * 60_000
+
+    const CHAOBAO = '11111111-1111-4111-8111-111111111111'
+    const TRACE_BOT = '22222222-2222-4222-8222-222222222222'
+    const GROWTH_BOT = '33333333-3333-4333-8333-333333333333'
+    const ROOT_KEY = 'rk_incident_045438'
+
+    const crossBotEdges = [
+      // Depth 1: ChaoBao -> Trace Bot (handoff at 03:56)
+      makeCrossBotEdge({
+        id: 'msg_5c3c8eaac96c',
+        sourceSessionId: CHAOBAO,
+        targetSessionId: TRACE_BOT,
+        purpose: 'handoff',
+        rootKey: ROOT_KEY,
+        depth: 1,
+        answersRequest: null,
+        hasReply: false,
+        repliedAt: null,
+        endedAt: null,
+        createdAt: t0356,
+        lastAt: t0356
+      }),
+      // Depth 1: ChaoBao -> Growth Teacher (handoff at 03:56)
+      makeCrossBotEdge({
+        id: 'msg_eacf7b790369',
+        sourceSessionId: CHAOBAO,
+        targetSessionId: GROWTH_BOT,
+        purpose: 'handoff',
+        rootKey: ROOT_KEY,
+        depth: 1,
+        answersRequest: null,
+        hasReply: false,
+        repliedAt: null,
+        endedAt: null,
+        createdAt: t0356 + 3,
+        lastAt: t0356 + 3
+      }),
+      // Depth 2: Trace Bot -> Growth Teacher (question answering depth 1 at 03:58)
+      makeCrossBotEdge({
+        id: 'msg_b8cb1a54017d',
+        sourceSessionId: TRACE_BOT,
+        targetSessionId: GROWTH_BOT,
+        purpose: 'question',
+        rootKey: ROOT_KEY,
+        depth: 2,
+        answersRequest: 'msg_5c3c8eaac96c',
+        hasReply: false,
+        repliedAt: null,
+        endedAt: null,
+        createdAt: t0358,
+        lastAt: t0358
+      }),
+      // Depth 3: Growth Teacher -> ChaoBao (3-hop reverse callback answering depth 2 at 04:26, replied at 04:27, NO endedAt!)
+      makeCrossBotEdge({
+        id: 'msg_88be6a616d49',
+        sourceSessionId: GROWTH_BOT,
+        targetSessionId: CHAOBAO,
+        purpose: 'question',
+        rootKey: ROOT_KEY,
+        depth: 3,
+        answersRequest: 'msg_b8cb1a54017d',
+        hasReply: true,
+        repliedAt: t0427,
+        endedAt: null,
+        createdAt: t0426,
+        lastAt: t0426
+      })
+    ]
+
+    // Step A (04:47): All three finished; ChaoBao just completed the 04:47 "外网访问" turn.
+    const chaobao0447 = makeSession({
+      id: CHAOBAO,
+      title: 'Orca 远程桌面链接外网访问',
+      botName: 'AtlasBot',
+      isBotChat: true,
+      origin: 'bot_topic',
+      rawState: 'done',
+      updatedAt: t0447,
+      prompt: '这个能外网访问吗？这个远程桌面链接',
+      reply: '现在这条 10.0.0.10:6080 不能外网访问，需要配置反向代理或隧道。',
+      turnFingerprint: 'p:17:1s62rna',
+      turnCompleted: true
+    })
+    const trace0424 = makeSession({
+      id: TRACE_BOT,
+      title: 'Trace Bot',
+      botName: 'Trace Bot',
+      isBotChat: true,
+      origin: 'bot_topic',
+      rawState: 'done',
+      updatedAt: t0424,
+      reply: 'Trace 诊断已汇报完毕。'
+    })
+    const growth0430 = makeSession({
+      id: GROWTH_BOT,
+      title: 'seo-kit 跨平台迁移与部署准备',
+      botName: 'GrowthBot',
+      isBotChat: true,
+      origin: 'bot_topic',
+      rawState: 'done',
+      updatedAt: t0430,
+      reply: 'seo-kit 迁移方案已确认完毕。'
+    })
+
+    let ledger = createEmptyLedger(true)
+    ledger = ackSessionInLedger(ledger, chaobao0447, t0447 + 1_000)
+    ledger = ackSessionInLedger(ledger, trace0424, t0424 + 1_000)
+    ledger = ackSessionInLedger(ledger, growth0430, t0430 + 1_000)
+
+    const world0447 = makeWorld({
+      capturedAt: t0447 + 2_000,
+      rawSessions: [chaobao0447, trace0424, growth0430],
+      crossBotEdges
+    })
+    const step1 = deriveBoardModel(world0447, ledger, createEmptyCarryState(), t0447 + 2_000)
+    const proj1 = projectBoardModel(step1.model)
+    assertAllTwelveInvariants({
+      world: world0447,
+      prevLedger: ledger,
+      result: step1,
+      projection: proj1,
+      now: t0447 + 2_000,
+      label: '04:47 baseline'
+    })
+
+    // Step B (04:54:38): Owner sent new turn at 04:52:28; ChaoBao is actively working with 1 background command.
+    const chaobao0454 = makeSession({
+      id: CHAOBAO,
+      title: '远程桌面分辨率修复',
+      botName: 'AtlasBot',
+      isBotChat: true,
+      origin: 'bot_topic',
+      rawState: 'working',
+      stateStartedAt: t0452,
+      updatedAt: t0454,
+      prompt: '你看我这个远程桌面打开的，底部都看不到了，分辨率不对',
+      reply: '找到原因了：我正在后台把它缩回并设为自动跟随浏览器尺寸最大化。',
+      turnFingerprint: 'p:22:resfix',
+      turnCompleted: false,
+      activeBgTaskCount: 1
+    })
+
+    const world0454 = makeWorld({
+      capturedAt: t0454,
+      rawSessions: [chaobao0454, trace0424, growth0430],
+      crossBotEdges
+    })
+    const step2 = deriveBoardModel(world0454, step1.ledger, step1.carryState, t0454, {
+      turnHistory: step1.turnHistory
+    })
+    const proj2 = projectBoardModel(step2.model)
+    assertAllTwelveInvariants({
+      world: world0454,
+      prevLedger: step1.ledger,
+      prevCarry: step1.carryState,
+      result: step2,
+      projection: proj2,
+      now: t0454,
+      label: '04:54:38 incident'
+    })
+
+    // Core assertions for the real-world incident:
+    const chaobaoEntity = step2.model.sessionsById[CHAOBAO]
+    const traceEntity = step2.model.sessionsById[TRACE_BOT]
+    const growthEntity = step2.model.sessionsById[GROWTH_BOT]
+
+    assert.equal(chaobaoEntity.parentEdge, null, 'ChaoBao MUST be a top-level root (parentEdge === null)')
+    assert.equal(chaobaoEntity.depth, 0)
+    assert.equal(chaobaoEntity.liveness, 'running_self')
+
+    assert.equal(traceEntity.liveness, 'idle', 'Trace Bot MUST NOT be pulled back into working')
+    assert.equal(growthEntity.liveness, 'idle', 'Growth Teacher MUST NOT be pulled back into working')
+
+    assert.equal(proj2.counts.workingRoots, 1)
+    assert.equal(proj2.counts.workingSubtasks, 0)
+    assert.equal(proj2.counts.workingTotal, 1)
+    assert.deepEqual(proj2.workingTree.roots, [CHAOBAO])
+
+    // 04:47 historical turn is isolated in `turnHistoryCards`, NEVER mixed into `doneCards`,
+    // and dynamically flags `sourceSessionRunning === true`.
+    assert.equal(proj2.turnHistoryCards.length, 1)
+    assert.equal(proj2.turnHistoryCards[0].turn.turnFingerprint, 'p:17:1s62rna')
+    assert.equal(proj2.turnHistoryCards[0].sourceSessionRunning, true)
+    assert.equal(proj2.turnHistoryCards[0].sourceSessionLiveness, 'running_self')
+    assert.equal(
+      proj2.doneCards.some((c) => c.id.startsWith('turn:')),
+      false,
+      'Historical turns must NEVER appear inside doneCards'
+    )
+  })
+
+  test('I1 (Entity Conservation) & Tidy-up single-point filter: never silently swallows sessions or decisions', () => {
+    const sNormal = makeSession({ id: 's-1', rawState: 'done' })
+    const sTidy = makeSession({ id: 's-tidy', isTidyUp: true })
+    const d1 = makeDecision({ id: 'item:1', chatId: 's-1', version: 1 })
+    const world = makeWorld({
+      rawSessions: [sNormal, sTidy],
+      needsYouItems: [d1]
+    })
+    const res = deriveBoardModel(world, createEmptyLedger(true), undefined, BASE_TS)
+    const proj = projectBoardModel(res.model)
+    assertAllTwelveInvariants({ world, prevLedger: createEmptyLedger(true), result: res, projection: proj, now: BASE_TS })
+
+    assert.equal(res.model.sessionsById['s-tidy'], undefined)
+    assert.ok(res.model.sessionsById['s-1'], 'SessionEntity s-1 must be preserved even when collapsed onto DecisionCard')
+    // Visually collapsed onto DecisionCard while decision is unread:
+    assert.equal(proj.reviewCards.length, 1)
+    assert.equal(proj.reviewCards[0].cardType, 'decision')
+    if (proj.reviewCards[0].cardType === 'decision') {
+      assert.equal(proj.reviewCards[0].linkedSessionSummary?.sessionId, 's-1')
+    }
+
+    // Once Decision is snoozed or done, Session s-1 MUST immediately reappear in reviewCards!
+    const ledgerAfterSnooze = snoozeDecisionInLedger(res.ledger, d1, 'until_new_reply', null, BASE_TS + 1_000)
+    const res2 = deriveBoardModel(world, ledgerAfterSnooze, res.carryState, BASE_TS + 1_000)
+    const proj2 = projectBoardModel(res2.model)
+    assertAllTwelveInvariants({
+      world,
+      prevLedger: ledgerAfterSnooze,
+      prevCarry: res.carryState,
+      result: res2,
+      projection: proj2,
+      now: BASE_TS + 1_000
+    })
+    assert.equal(proj2.reviewCards.length, 1)
+    assert.equal(proj2.reviewCards[0].cardType, 'session')
+    assert.equal(proj2.reviewCards[0].id, 's-1')
+  })
+
+  test('I2 (Decision Dual-Track Orthogonality): unread decision stays unread even while linked session & subtasks run', () => {
+    const parent = makeSession({ id: 'bot-parent', rawState: 'done', isBotChat: true })
+    const worker = makeSession({ id: 'worker-1', rawState: 'working', origin: 'worker', isSupervisedWorker: true, hadHumanInteraction: false })
+    const decision = makeDecision({ id: 'item:99', chatId: 'bot-parent', version: 2 })
+    const world = makeWorld({
+      rawSessions: [parent, worker],
+      orchestrationEdges: [{ parentId: 'bot-parent', childId: 'worker-1', active: true }],
+      needsYouItems: [decision]
+    })
+
+    // Previous version 1 was acked -> version 2 MUST wake decision to unread!
+    const ledger = ackDecisionInLedger(createEmptyLedger(true), { ...decision, version: 1 }, BASE_TS - 1_000)
+    const res = deriveBoardModel(world, ledger, undefined, BASE_TS)
+    const proj = projectBoardModel(res.model)
+    assertAllTwelveInvariants({ world, prevLedger: ledger, result: res, projection: proj, now: BASE_TS })
+
+    assert.equal(res.model.sessionsById['bot-parent'].liveness, 'running_bg_tasks')
+    assert.equal(res.model.decisionsById['item:99'].attention, 'unread')
+    assert.equal(proj.counts.workingTotal, 2)
+    assert.equal(proj.counts.workingRoots, 1)
+    assert.equal(proj.counts.workingSubtasks, 1)
+    assert.ok(proj.reviewCards.some((c) => c.cardType === 'decision' && c.id === 'item:99'))
+  })
+
+  test('I3 (Fast/Slow Non-Degradation): partialSnapshot never downgrades confirmed running_bg_tasks to idle', () => {
+    const slowWorld = makeWorld({
+      capturedAt: BASE_TS,
+      partialSnapshot: false,
+      rawSessions: [makeSession({ id: 'bg-host', rawState: 'done', activeBgTaskCount: 1 })]
+    })
+    const ledger = ackSessionInLedger(createEmptyLedger(true), slowWorld.rawSessions[0], BASE_TS - 10_000)
+    const slowRes = deriveBoardModel(slowWorld, ledger, createEmptyCarryState(), BASE_TS)
+    assert.equal(slowRes.model.sessionsById['bg-host'].liveness, 'running_bg_tasks')
+
+    // Fast Track poll omits `activeBgTaskCount` (reports 0) with `partialSnapshot: true`:
+    const fastWorld = makeWorld({
+      capturedAt: BASE_TS + 2_000,
+      partialSnapshot: true,
+      rawSessions: [makeSession({ id: 'bg-host', rawState: 'done', activeBgTaskCount: 0 })]
+    })
+    const fastRes = deriveBoardModel(fastWorld, slowRes.ledger, slowRes.carryState, BASE_TS + 2_000)
+    const fastProj = projectBoardModel(fastRes.model)
+    assertAllTwelveInvariants({
+      world: fastWorld,
+      prevLedger: slowRes.ledger,
+      prevCarry: slowRes.carryState,
+      result: fastRes,
+      projection: fastProj,
+      now: BASE_TS + 2_000
+    })
+    assert.equal(fastRes.model.sessionsById['bg-host'].liveness, 'running_bg_tasks')
+
+    // Next Slow Track confirms bg task actually finished -> cleanly transitions to idle:
+    const slowDoneWorld = makeWorld({
+      capturedAt: BASE_TS + 5_000,
+      partialSnapshot: false,
+      rawSessions: [makeSession({ id: 'bg-host', rawState: 'done', activeBgTaskCount: 0 })]
+    })
+    const slowDoneRes = deriveBoardModel(slowDoneWorld, fastRes.ledger, fastRes.carryState, BASE_TS + 5_000)
+    assert.equal(slowDoneRes.model.sessionsById['bg-host'].liveness, 'idle')
+  })
+
+  test('I4 (Strict DAG) & I5 (Strong Edge Priority): breaks 2-cycles, 3-cycles, N-hop callbacks, and never lets soft edge override strong edge', () => {
+    const a = makeSession({ id: 'A', rawState: 'working' })
+    const b = makeSession({ id: 'B', rawState: 'working' })
+    const c = makeSession({ id: 'C', rawState: 'working' })
+    const d = makeSession({ id: 'D', rawState: 'working' })
+
+    // 1. Deliberate 3-cycle A->B->C->A on strong process edges MUST break into a strict acyclic DAG.
+    const cyclicWorld = makeWorld({
+      rawSessions: [a, b, c],
+      processEdges: [
+        { parentId: 'A', childId: 'B', active: true, createdAt: BASE_TS },
+        { parentId: 'B', childId: 'C', active: true, createdAt: BASE_TS + 1 },
+        { parentId: 'C', childId: 'A', active: true, createdAt: BASE_TS + 2 }
+      ]
+    })
+    const cyclicRes = deriveBoardModel(cyclicWorld, createEmptyLedger(true), undefined, BASE_TS)
+    const cyclicProj = projectBoardModel(cyclicRes.model)
+    assertAllTwelveInvariants({
+      world: cyclicWorld,
+      prevLedger: createEmptyLedger(true),
+      result: cyclicRes,
+      projection: cyclicProj,
+      now: BASE_TS,
+      label: '3-cycle strong edges'
+    })
+    assert.equal(cyclicRes.model.dag.edges.length, 2, '3-cycle must drop exactly 1 edge to form a 2-edge tree')
+    assert.equal(cyclicRes.model.dag.roots.length, 1)
+
+    // 2. Strong edge A->B MUST beat newer soft edge D->B, and 4-hop callback D->A MUST be rejected.
+    const dag = buildExecutionDAG({
+      sessions: [a, b, c, d],
+      processEdges: [{ parentId: 'A', childId: 'B', active: true, createdAt: BASE_TS }],
+      orchestrationEdges: [],
+      crossBotEdges: [
+        makeCrossBotEdge({
+          id: 'soft-hijack',
+          sourceSessionId: 'D',
+          targetSessionId: 'B',
+          lastAt: BASE_TS + 99_000
+        }),
+        makeCrossBotEdge({
+          id: 'hop1',
+          sourceSessionId: 'A',
+          targetSessionId: 'B',
+          rootKey: 'rk4',
+          depth: 1,
+          createdAt: BASE_TS
+        }),
+        makeCrossBotEdge({
+          id: 'hop2',
+          sourceSessionId: 'B',
+          targetSessionId: 'C',
+          rootKey: 'rk4',
+          depth: 2,
+          answersRequest: 'hop1',
+          createdAt: BASE_TS + 10
+        }),
+        makeCrossBotEdge({
+          id: 'hop3',
+          sourceSessionId: 'C',
+          targetSessionId: 'D',
+          rootKey: 'rk4',
+          depth: 3,
+          answersRequest: 'hop2',
+          createdAt: BASE_TS + 20
+        }),
+        makeCrossBotEdge({
+          id: 'hop4-callback',
+          sourceSessionId: 'D',
+          targetSessionId: 'A',
+          rootKey: 'rk4',
+          depth: 4,
+          answersRequest: 'hop3',
+          createdAt: BASE_TS + 30,
+          lastAt: BASE_TS + 30
+        })
+      ]
+    })
+
+    // B keeps strong parent A (never hijacked by D's soft edge).
+    assert.equal(dag.parentEdgeById['B']?.parentId, 'A')
+    assert.equal(dag.parentEdgeById['B']?.strength, 'strong')
+    // 4-hop callback D->A is filtered out so A stays root.
+    assert.equal(dag.parentEdgeById['A'], null)
+    assert.equal(dag.parentEdgeById['C']?.parentId, 'B')
+    assert.equal(dag.parentEdgeById['D']?.parentId, 'C')
+  })
+
+  test('I6 (Health Orthogonal to Liveness) & I7 (Quota Isolation): 403 parent with running child keeps hard health without contaminating sibling sessions', () => {
+    const parent403 = makeSession({
+      id: 'parent-403',
+      agent: 'antigravity',
+      rawState: 'done',
+      interruption: { kind: 'quota', sig: 'quota|100|h1', hard: true, detail: '403 quota exhausted' }
+    })
+    const childRunning = makeSession({
+      id: 'child-ok',
+      agent: 'antigravity',
+      rawState: 'working',
+      origin: 'worker',
+      isSupervisedWorker: true,
+      hadHumanInteraction: false
+    })
+    const healthyPeer = makeSession({
+      id: 'peer-healthy',
+      agent: 'antigravity',
+      rawState: 'done',
+      reply: 'Healthy sibling session'
+    })
+    const peerDecision = makeDecision({ id: 'item:peer', chatId: 'peer-healthy', version: 1 })
+    const parentDecision = makeDecision({ id: 'item:parent', chatId: 'parent-403', version: 1 })
+
+    const world = makeWorld({
+      rawSessions: [parent403, childRunning, healthyPeer],
+      orchestrationEdges: [{ parentId: 'parent-403', childId: 'child-ok', active: true }],
+      needsYouItems: [peerDecision, parentDecision]
+    })
+    const res = deriveBoardModel(world, createEmptyLedger(true), undefined, BASE_TS)
+    const proj = projectBoardModel(res.model)
+    assertAllTwelveInvariants({ world, prevLedger: createEmptyLedger(true), result: res, projection: proj, now: BASE_TS })
+
+    // Parent keeps BOTH running_bg_tasks AND hard quota health!
+    assert.equal(res.model.sessionsById['parent-403'].liveness, 'running_bg_tasks')
+    assert.equal(res.model.sessionsById['parent-403'].health.kind, 'quota')
+    assert.equal(res.model.sessionsById['parent-403'].hasUnackedHardHealth, true)
+    assert.equal(res.model.decisionsById['item:parent'].routeHealth, 'reroute_needed')
+
+    // Sibling on the SAME agent is completely isolated & direct!
+    assert.equal(res.model.sessionsById['peer-healthy'].health.kind, 'ok')
+    assert.equal(res.model.decisionsById['item:peer'].routeHealth, 'direct')
+  })
+
+  test('I8 (HistoricalTurn Isolation): worker/automation/non-owner turns never enter turnHistory; owner turns never enter doneCards', () => {
+    const ownerChat = makeSession({
+      id: 'owner-chat',
+      rawState: 'done',
+      prompt: '第一轮主人任务',
+      reply: '第一轮完成结果。',
+      turnFingerprint: 'p:turn1',
+      turnCompleted: true,
+      updatedAt: BASE_TS
+    })
+    const worker = makeSession({
+      id: 'w-1',
+      origin: 'worker',
+      isSupervisedWorker: true,
+      hadHumanInteraction: false,
+      rawState: 'done',
+      prompt: 'Your task ID is: task_abc',
+      reply: 'Worker turn 1.',
+      turnFingerprint: 'p:w1',
+      turnCompleted: true,
+      updatedAt: BASE_TS
+    })
+    const autoChat = makeSession({
+      id: 'auto-1',
+      origin: 'automation',
+      rawState: 'done',
+      prompt: '[Orca Automation] nightly sync',
+      reply: 'Synced.',
+      turnFingerprint: 'p:a1',
+      turnCompleted: true,
+      updatedAt: BASE_TS
+    })
+
+    const w1 = makeWorld({ capturedAt: BASE_TS, rawSessions: [ownerChat, worker, autoChat] })
+    const r1 = deriveBoardModel(w1, createEmptyLedger(true), createEmptyCarryState(), BASE_TS)
+
+    // Rollover to turn 2 on all three sessions:
+    const w2 = makeWorld({
+      capturedAt: BASE_TS + 10_000,
+      rawSessions: [
+        { ...ownerChat, rawState: 'working', prompt: '第二轮主人任务', turnFingerprint: 'p:turn2', turnCompleted: false, updatedAt: BASE_TS + 10_000 },
+        { ...worker, rawState: 'working', prompt: 'Your task ID is: task_def', turnFingerprint: 'p:w2', turnCompleted: false, updatedAt: BASE_TS + 10_000 },
+        { ...autoChat, rawState: 'working', prompt: '[Orca Automation] morning sync', turnFingerprint: 'p:a2', turnCompleted: false, updatedAt: BASE_TS + 10_000 }
+      ]
+    })
+    const r2 = deriveBoardModel(w2, r1.ledger, r1.carryState, BASE_TS + 10_000, { turnHistory: r1.turnHistory })
+    const p2 = projectBoardModel(r2.model)
+    assertAllTwelveInvariants({ world: w2, prevLedger: r1.ledger, prevCarry: r1.carryState, result: r2, projection: p2, now: BASE_TS + 10_000 })
+
+    assert.equal(r2.turnHistory.length, 1)
+    assert.equal(r2.turnHistory[0].sessionId, 'owner-chat')
+    assert.equal(p2.turnHistoryCards[0].sourceSessionRunning, true)
+    assert.equal(p2.doneCards.length, 0)
+  })
+
+  test('I9 (Monotonic AckCursor) & I10 (Idempotence): working flicker, ellipsis jitter, NO_REPLY, and reopen never clear ackCursor', () => {
+    const s1 = makeSession({
+      id: 's-mono',
+      rawState: 'done',
+      reply: '实现已完成并验证。',
+      updatedAt: BASE_TS
+    })
+    let ledger = ackSessionInLedger(createEmptyLedger(true), s1, BASE_TS + 1_000)
+    const origCursor = ledger.sessionIntents['s-mono'].ackCursor!
+
+    // Working flicker -> done with trailing ellipsis & timestamp +30s -> stays acked.
+    const wWork = makeWorld({ capturedAt: BASE_TS + 20_000, rawSessions: [{ ...s1, rawState: 'working', updatedAt: BASE_TS + 20_000 }] })
+    const rWork = deriveBoardModel(wWork, ledger, createEmptyCarryState(), BASE_TS + 20_000)
+    assert.deepEqual(rWork.ledger.sessionIntents['s-mono'].ackCursor, origCursor)
+
+    const wJitter = makeWorld({
+      capturedAt: BASE_TS + 30_000,
+      rawSessions: [{ ...s1, rawState: 'done', reply: '实现已完成并验证。…', updatedAt: BASE_TS + 30_000 }]
+    })
+    const rJitter = deriveBoardModel(wJitter, rWork.ledger, rWork.carryState, BASE_TS + 30_000)
+    assert.equal(rJitter.model.sessionsById['s-mono'].attention, 'acked')
+
+    // Silent NO_REPLY stays acked.
+    const wNoReply = makeWorld({
+      capturedAt: BASE_TS + 40_000,
+      rawSessions: [{ ...s1, rawState: 'done', reply: 'NO_REPLY', updatedAt: BASE_TS + 40_000 }]
+    })
+    const rNoReply = deriveBoardModel(wNoReply, rJitter.ledger, rJitter.carryState, BASE_TS + 40_000)
+    assert.equal(rNoReply.model.sessionsById['s-mono'].attention, 'acked')
+
+    // Manual reopen wakes unread WITHOUT clearing ackCursor!
+    ledger = reopenSessionInLedger(rNoReply.ledger, 's-mono', BASE_TS + 50_000)
+    assert.deepEqual(ledger.sessionIntents['s-mono'].ackCursor, origCursor)
+    const rReopen = deriveBoardModel(wJitter, ledger, rNoReply.carryState, BASE_TS + 50_000)
+    assert.equal(rReopen.model.sessionsById['s-mono'].attention, 'unread')
+
+    // Snooze survives working flicker and wakes on expiry.
+    ledger = snoozeSessionInLedger(ledger, s1, 'until_time', BASE_TS + 100_000, BASE_TS + 55_000)
+    const rSnoozed = deriveBoardModel(wJitter, ledger, rReopen.carryState, BASE_TS + 60_000)
+    assert.equal(rSnoozed.model.sessionsById['s-mono'].attention, 'snoozed')
+    const rExpired = deriveBoardModel(wJitter, ledger, rSnoozed.carryState, BASE_TS + 100_000)
+    assert.equal(rExpired.model.sessionsById['s-mono'].attention, 'unread')
+    assertAllTwelveInvariants({
+      world: wJitter,
+      prevLedger: ledger,
+      prevCarry: rSnoozed.carryState,
+      result: rExpired,
+      projection: projectBoardModel(rExpired.model),
+      now: BASE_TS + 100_000
+    })
+  })
+
+  test('I11 (Single-Tree Count Consistency) & interruptedChildRefs read-only drawer reference', () => {
+    const root = makeSession({ id: 'root', rawState: 'working' })
+    const activeChild = makeSession({ id: 'child-run', rawState: 'working', origin: 'worker', isSupervisedWorker: true, hadHumanInteraction: false })
+    const failedChild = makeSession({
+      id: 'child-fail',
+      rawState: 'done',
+      origin: 'worker',
+      isSupervisedWorker: true,
+      hadHumanInteraction: false,
+      interruption: { kind: 'failed', sig: 'failed|100|x', hard: true, detail: 'Crash' }
+    })
+
+    const world = makeWorld({
+      rawSessions: [root, activeChild, failedChild],
+      orchestrationEdges: [
+        { parentId: 'root', childId: 'child-run', active: true },
+        { parentId: 'root', childId: 'child-fail', active: true }
+      ]
+    })
+    const res = deriveBoardModel(world, createEmptyLedger(true), undefined, BASE_TS)
+    const proj = projectBoardModel(res.model)
+    assertAllTwelveInvariants({ world, prevLedger: createEmptyLedger(true), result: res, projection: proj, now: BASE_TS })
+
+    // Only root + child-run are in workingTree; child-fail stays in review AND is referenced read-only on root!
+    assert.equal(proj.counts.workingRoots, 1)
+    assert.equal(proj.counts.workingSubtasks, 1)
+    assert.equal(proj.counts.workingTotal, 2)
+    assert.equal(proj.workingTree.nodesById['root'].interruptedChildRefs.length, 1)
+    assert.equal(proj.workingTree.nodesById['root'].interruptedChildRefs[0].sessionId, 'child-fail')
+    assert.ok(proj.reviewCards.some((c) => c.cardType === 'session' && c.id === 'child-fail'))
+  })
+
+  test('I12 (Closed Soft Edge Auto-Severing): closed cross-Bot edge severs once target opens newer human turn', () => {
+    const botA = makeSession({ id: 'bot-a', isBotChat: true, origin: 'bot_topic', rawState: 'done', updatedAt: BASE_TS })
+    const botB = makeSession({
+      id: 'bot-b',
+      isBotChat: true,
+      origin: 'bot_topic',
+      rawState: 'working',
+      stateStartedAt: BASE_TS + 60_000,
+      updatedAt: BASE_TS + 65_000
+    })
+    const closedEdge = makeCrossBotEdge({
+      id: 'req-closed',
+      sourceSessionId: 'bot-a',
+      targetSessionId: 'bot-b',
+      hasReply: true,
+      repliedAt: BASE_TS + 10_000,
+      endedAt: BASE_TS + 10_000,
+      createdAt: BASE_TS,
+      lastAt: BASE_TS + 10_000
+    })
+
+    const world = makeWorld({
+      capturedAt: BASE_TS + 65_000,
+      rawSessions: [botA, botB],
+      crossBotEdges: [closedEdge]
+    })
+    const ledger = ackSessionInLedger(createEmptyLedger(true), botA, BASE_TS + 11_000)
+    const res = deriveBoardModel(world, ledger, undefined, BASE_TS + 65_000)
+    const proj = projectBoardModel(res.model)
+    assertAllTwelveInvariants({ world, prevLedger: ledger, result: res, projection: proj, now: BASE_TS + 65_000 })
+
+    assert.equal(res.model.sessionsById['bot-b'].parentEdge, null)
+    assert.equal(res.model.sessionsById['bot-a'].liveness, 'idle')
+    assert.equal(proj.counts.workingRoots, 1)
+    assert.equal(proj.counts.workingTotal, 1)
+  })
+})

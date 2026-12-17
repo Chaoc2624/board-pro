@@ -2,13 +2,13 @@ import { afterEach, assert, describe, mockHost, mountWorker, test } from 'orca/t
 import { clearActiveChatProbeCacheForTests, matchActiveSessionByTab } from './activeChatProbe'
 import type { OrcaCliAdapter } from './orcaCli'
 import type { LiveSession } from './protocol'
+import { createEmptyCarryState, emptyLedgerV3, liveSessionsToRawWorldSnapshot } from './domain/index'
 import {
-  buildCards,
   clearCardDerivedCacheForTests,
-  emptyStore,
+  completeSessionIntent,
+  deriveBoardState,
   getCardDerivedCacheStats,
-  markCardDone,
-  reconcileSessions
+  projectBoardSnapshotData
 } from './state'
 import * as workerModule from './worker'
 
@@ -42,19 +42,28 @@ function makeSession(i: number, overrides: Partial<LiveSession> = {}): LiveSessi
 }
 
 describe('perfOptimization — 后端派生字段缓存、指纹缓存与无变化轮询去重', () => {
-  test('state.buildCards 派生预览与哈希缓存命中且输出与冷算 100% 逐字一致', () => {
+  test('state.projectBoardSnapshotData 派生预览与哈希缓存命中且输出与冷算 100% 逐字一致', () => {
     clearCardDerivedCacheForTests()
+    const now = 1_760_000_000_000
     const sessions = Array.from({ length: 60 }, (_, i) => makeSession(i))
-    let store = reconcileSessions(emptyStore(), sessions, { now: 1_760_000_000_000, seedExistingDoneOnFirstRun: true }).store
-    for (const s of sessions) store = markCardDone(store, s, 1_760_000_000_000)
+    let ledger = emptyLedgerV3(true)
+    for (const s of sessions) {
+      ledger = completeSessionIntent(
+        ledger,
+        { id: s.id, reply: s.lastAssistantMessage, prompt: s.prompt, updatedAt: s.updatedAt },
+        now
+      )
+    }
+    const world = liveSessionsToRawWorldSnapshot(sessions, [], { capturedAt: now, partialSnapshot: false })
+    const derived = deriveBoardState(world, ledger, createEmptyCarryState(), { now })
 
-    const cold = buildCards(store, sessions, [], [])
+    const cold = projectBoardSnapshotData(derived.model, { hiddenWorkspaces: [] })
     const afterCold = getCardDerivedCacheStats()
     assert.equal(afterCold.hits, 0)
     assert.ok(afterCold.misses >= 120)
 
     // 二次构建：全部 60 个会话的 promptPreview / replyPreview / replyHash 100% 命中缓存
-    const warm = buildCards(store, sessions, [], [])
+    const warm = projectBoardSnapshotData(derived.model, { hiddenWorkspaces: [] })
     const afterWarm = getCardDerivedCacheStats()
     assert.ok(afterWarm.hits >= 120)
     assert.equal(afterWarm.misses, afterCold.misses)
@@ -64,7 +73,9 @@ describe('perfOptimization — 后端派生字段缓存、指纹缓存与无变�
     const mutated = sessions.map((s, idx) =>
       idx === 0 ? { ...s, lastAssistantMessage: '全新的二次回复内容，用于校验缓存不会陈旧。' } : s
     )
-    const afterMut = buildCards(store, mutated, [], [])
+    const mutWorld = liveSessionsToRawWorldSnapshot(mutated, [], { capturedAt: now + 1000, partialSnapshot: false })
+    const mutDerived = deriveBoardState(mutWorld, ledger, derived.carryState, { now: now + 1000 })
+    const afterMut = projectBoardSnapshotData(mutDerived.model, { hiddenWorkspaces: [] })
     assert.equal(afterMut.cards.find((c) => c.id === 'chat:perf-0')?.replyPreview, '全新的二次回复内容，用于校验缓存不会陈旧。')
   })
 

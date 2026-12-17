@@ -1,4 +1,16 @@
-// Pure Command Room snapshot builder (modern reskinned Regia: Overview Topology + Project Office Map).
+// Pure Command Room snapshot builder consuming the unified Path B `BoardModel` SSOT
+// (zero independent `rawState === 'working' || activeChildCount > 0` status re-derivation).
+import {
+  createEmptyLedger,
+  deriveBoardModel,
+  isRunningLiveness,
+  liveSessionsToRawWorldSnapshot,
+  type BoardModel,
+  type DecisionEntity,
+  type SessionEntity,
+  type SessionLiveness
+} from './domain/index'
+import { getLocale, t, type Locale } from './i18n/index'
 import type {
   CommandAgentStatus,
   CommandRoomBotNode,
@@ -9,7 +21,6 @@ import type {
   LiveSession,
   NeedsYouItem
 } from './protocol'
-import { getLocale, t, type Locale } from './i18n/index'
 import { compactReply } from './state'
 import { stripLegacyStampPrefix } from './titler'
 
@@ -23,30 +34,54 @@ export interface BotCatalogRow {
 
 function splitBotEmoji(rawName: string): { emoji?: string; displayName: string } {
   const trimmed = (rawName || '').trim()
-  const match = trimmed.match(/^((?:\p{Extended_Pictographic}|\p{Regional_Indicator}{2})(?:\uFE0F|\u200D\p{Extended_Pictographic})*)\s*(.*)$/u)
+  const match = trimmed.match(
+    /^((?:\p{Extended_Pictographic}|\p{Regional_Indicator}{2})(?:\uFE0F|\u200D\p{Extended_Pictographic})*)\s*(.*)$/u
+  )
   if (match && match[2]) {
     return { emoji: match[1], displayName: match[2].trim() }
   }
   return { displayName: trimmed || 'Bot' }
 }
 
-function toAgentStatus(rawState: LiveSession['rawState']): CommandAgentStatus {
-  if (rawState === 'blocked' || rawState === 'waiting') return 'waiting'
-  if (rawState === 'working') return 'working'
+function livenessToAgentStatus(liveness: SessionLiveness): CommandAgentStatus {
+  if (liveness === 'blocked_on_human') return 'waiting'
+  if (isRunningLiveness(liveness)) return 'working'
   return 'idle'
+}
+
+function ownerBotOf(s: SessionEntity): string | undefined {
+  const raw = s.meta?.ownerBotName
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined
 }
 
 export function buildCommandRoomSnapshot(input: {
   bots: readonly BotCatalogRow[]
-  sessions: readonly LiveSession[]
-  needsYouItems: readonly NeedsYouItem[]
+  /** Authoritative domain model from the single SSOT engine (preferred). */
+  model?: BoardModel | null
+  /** Fallback raw inputs when callers invoke `buildCommandRoomSnapshot` directly in tests. */
+  sessions?: readonly LiveSession[]
+  needsYouItems?: readonly NeedsYouItem[]
   hiddenWorkspaces?: readonly string[]
   now?: number
   locale?: Locale
 }): CommandRoomSnapshot {
   const locale = input.locale ?? getLocale()
   const now = input.now ?? Date.now()
-  const hiddenSet = new Set((input.hiddenWorkspaces ?? []).map((s) => s.trim().toLowerCase()).filter(Boolean))
+  const model: BoardModel =
+    input.model ??
+    deriveBoardModel(
+      liveSessionsToRawWorldSnapshot(input.sessions ?? [], input.needsYouItems ?? [], {
+        capturedAt: now,
+        partialSnapshot: false
+      }),
+      createEmptyLedger(true),
+      undefined,
+      now
+    ).model
+
+  const hiddenSet = new Set(
+    (input.hiddenWorkspaces ?? []).map((s) => s.trim().toLowerCase()).filter(Boolean)
+  )
   const isHidden = (name: string | undefined): boolean => {
     const k = (name || '').trim().toLowerCase()
     return Boolean(k && hiddenSet.has(k))
@@ -58,24 +93,26 @@ export function buildCommandRoomSnapshot(input: {
     botMap.set(b.name, b)
   }
 
-  // Also discover any live Bot chats not yet in catalog.
-  for (const s of input.sessions) {
-    const bName = s.isBotChat ? s.botName || s.workspace : s.ownerBotName
+  // Discover any live Bot chats or decisions not yet in catalog.
+  for (const s of model.sessions) {
+    const bName = s.isBotChat ? s.botName || s.workspace : ownerBotOf(s)
     if (bName && !botMap.has(bName) && !isHidden(bName)) {
       botMap.set(bName, { id: `bot:${bName}`, name: bName, agent: s.agent })
     }
   }
-  for (const item of input.needsYouItems) {
-    if (item.botName && !botMap.has(item.botName) && !isHidden(item.botName)) {
-      botMap.set(item.botName, { id: item.botId || `bot:${item.botName}`, name: item.botName })
+  for (const d of model.decisions) {
+    if (d.attention !== 'unread') continue
+    const rawItem = d.raw as NeedsYouItem | undefined
+    if (d.botName && !botMap.has(d.botName) && !isHidden(d.botName)) {
+      botMap.set(d.botName, { id: rawItem?.botId || `bot:${d.botName}`, name: d.botName })
     }
   }
 
-  const botChatsByName = new Map<string, LiveSession[]>()
+  const botChatsByName = new Map<string, SessionEntity[]>()
   const workersByBot = new Map<string, CommandRoomWorkerNode[]>()
   const standaloneWorkers: CommandRoomWorkerNode[] = []
 
-  for (const s of input.sessions) {
+  for (const s of model.sessions) {
     if (isHidden(s.workspace) || isHidden(s.botName)) continue
 
     if (s.isBotChat) {
@@ -86,7 +123,9 @@ export function buildCommandRoomSnapshot(input: {
       continue
     }
 
-    const status = toAgentStatus(s.rawState)
+    const status = livenessToAgentStatus(s.liveness)
+    const ownerBot = ownerBotOf(s)
+    const sinceAt = s.workingSinceAt ?? s.stateStartedAt ?? 0
     const workerNode: CommandRoomWorkerNode = {
       id: `w:${s.id}`,
       sessionId: s.id,
@@ -95,28 +134,29 @@ export function buildCommandRoomSnapshot(input: {
       status,
       workspace: s.workspace,
       project: (s.repo || s.workspace || t('common.workspaceFallback', undefined, locale)).trim(),
-      worktreeId: s.worktreeId,
-      ...(s.ownerBotName ? { ownerBotName: s.ownerBotName } : {}),
-      ...(status === 'waiting' && s.lastAssistantMessage ? { waitingReason: compactReply(s.lastAssistantMessage, 90) } : {}),
-      ...(s.stateStartedAt && s.stateStartedAt > 0 ? { sinceAt: s.stateStartedAt } : {}),
+      worktreeId: s.worktreeId ?? '',
+      ...(ownerBot ? { ownerBotName: ownerBot } : {}),
+      ...(status === 'waiting' && s.reply ? { waitingReason: compactReply(s.reply, 90) } : {}),
+      ...(sinceAt > 0 ? { sinceAt } : {}),
       updatedAt: s.updatedAt || 0
     }
 
-    if (s.ownerBotName && botMap.has(s.ownerBotName)) {
-      const list = workersByBot.get(s.ownerBotName) ?? []
+    if (ownerBot && botMap.has(ownerBot)) {
+      const list = workersByBot.get(ownerBot) ?? []
       list.push(workerNode)
-      workersByBot.set(s.ownerBotName, list)
+      workersByBot.set(ownerBot, list)
     } else {
       standaloneWorkers.push(workerNode)
     }
   }
 
-  const needsYouByBot = new Map<string, NeedsYouItem[]>()
-  for (const item of input.needsYouItems) {
-    if (!item.botName || isHidden(item.botName)) continue
-    const list = needsYouByBot.get(item.botName) ?? []
-    list.push(item)
-    needsYouByBot.set(item.botName, list)
+  const unreadDecisionsByBot = new Map<string, DecisionEntity[]>()
+  for (const d of model.decisions) {
+    if (d.attention !== 'unread') continue
+    if (!d.botName || isHidden(d.botName)) continue
+    const list = unreadDecisionsByBot.get(d.botName) ?? []
+    list.push(d)
+    unreadDecisionsByBot.set(d.botName, list)
   }
 
   const statusRank: Record<CommandAgentStatus, number> = {
@@ -133,9 +173,9 @@ export function buildCommandRoomSnapshot(input: {
     const workers = (workersByBot.get(bName) ?? []).sort(
       (a, b) => statusRank[a.status] - statusRank[b.status] || b.updatedAt - a.updatedAt
     )
-    const items = needsYouByBot.get(bName) ?? []
-    const waitingChats = chats.filter((c) => c.rawState === 'blocked' || c.rawState === 'waiting')
-    const workingChats = chats.filter((c) => c.rawState === 'working' || (c.activeChildCount ?? 0) > 0)
+    const items = unreadDecisionsByBot.get(bName) ?? []
+    const waitingChats = chats.filter((c) => livenessToAgentStatus(c.liveness) === 'waiting')
+    const workingChats = chats.filter((c) => livenessToAgentStatus(c.liveness) === 'working')
     const workingWorkers = workers.filter((w) => w.status === 'working')
     const waitingWorkers = workers.filter((w) => w.status === 'waiting')
 
@@ -152,8 +192,7 @@ export function buildCommandRoomSnapshot(input: {
     const { emoji, displayName } = splitBotEmoji(bName)
     const finalEmoji = meta.emoji || emoji
     const latestSummary =
-      items[0]?.title ||
-      (latestChat?.lastAssistantMessage ? compactReply(latestChat.lastAssistantMessage, 80) : undefined)
+      items[0]?.title || (latestChat?.reply ? compactReply(latestChat.reply, 80) : undefined)
 
     botNodes.push({
       id: meta.id || `bot:${bName}`,
@@ -167,7 +206,11 @@ export function buildCommandRoomSnapshot(input: {
       workingCount,
       chatCount: chats.length,
       ...(homeChat?.id ? { homeSessionId: homeChat.id } : {}),
-      latestActivityAt: Math.max(latestChat?.updatedAt || 0, ...workers.map((w) => w.updatedAt), ...items.map((i) => i.updatedAt)),
+      latestActivityAt: Math.max(
+        latestChat?.updatedAt || 0,
+        ...workers.map((w) => w.updatedAt),
+        ...items.map((i) => i.updatedAt)
+      ),
       ...(latestSummary ? { latestSummary } : {}),
       workers
     })
@@ -237,7 +280,9 @@ export function buildCommandRoomSnapshot(input: {
 
   const projectRooms = [...byProject.entries()]
     .map(([proj, list]) => {
-      const sorted = [...list].sort((a, b) => statusRank[a.status] - statusRank[b.status] || b.updatedAt - a.updatedAt)
+      const sorted = [...list].sort(
+        (a, b) => statusRank[a.status] - statusRank[b.status] || b.updatedAt - a.updatedAt
+      )
       const atDesk: CommandRoomDesk[] = []
       const inLounge: CommandRoomDesk[] = []
       for (const w of sorted) {
@@ -269,7 +314,7 @@ export function buildCommandRoomSnapshot(input: {
     })
     .sort((a, b) => b.waitingCount - a.waitingCount || b.workingCount - a.workingCount || b.totalCount - a.totalCount)
 
-  projectRooms.forEach((pr, idx) => {
+  projectRooms.forEach((pr) => {
     rooms.push({
       id: `room:proj:${pr.proj}`,
       indexLabel: String(rooms.length + 1).padStart(2, '0'),
@@ -283,10 +328,20 @@ export function buildCommandRoomSnapshot(input: {
     })
   })
 
-  const totalWorking = botNodes.filter((b) => b.status === 'working').length + allWorkers.filter((w) => w.status === 'working').length
-  const totalWaiting = botNodes.reduce((acc, b) => acc + b.waitingCount, 0) + standaloneWorkers.filter((w) => w.status === 'waiting').length
+  const totalWorking =
+    botNodes.filter((b) => b.status === 'working').length +
+    allWorkers.filter((w) => w.status === 'working').length
+  const totalWaiting =
+    botNodes.reduce((acc, b) => acc + b.waitingCount, 0) +
+    standaloneWorkers.filter((w) => w.status === 'waiting').length
   const totalAgents = botNodes.length + allWorkers.length
-  const totalIdle = Math.max(0, totalAgents - totalWorking - botNodes.filter((b) => b.status === 'waiting').length - allWorkers.filter((w) => w.status === 'waiting').length)
+  const totalIdle = Math.max(
+    0,
+    totalAgents -
+      totalWorking -
+      botNodes.filter((b) => b.status === 'waiting').length -
+      allWorkers.filter((w) => w.status === 'waiting').length
+  )
 
   return {
     generatedAt: now,

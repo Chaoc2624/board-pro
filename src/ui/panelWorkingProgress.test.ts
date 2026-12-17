@@ -10,7 +10,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, wr
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { assert, describe, test } from 'orca/testing'
-import type { BoardSnapshot, ReviewBucket, ReviewCard } from '../protocol'
+import type { BoardSnapshot, ExecutionTree, ExecutionTreeNode, ReviewBucket, ReviewCard } from '../protocol'
 import { ACTIVE_TAB_PREF_KEY } from './reviewTabAutoSwitch'
 import { RUNNING_VIEW_MODE_PREF_KEY, WORKING_COLLAPSED_PROGRESS_PREF_KEY } from './runningGrouping'
 
@@ -247,17 +247,110 @@ function makeCard(id: string, bucket: ReviewBucket, overrides: Partial<ReviewCar
   }
 }
 
+function buildTestWorkingTree(cards: ReviewCard[]): ExecutionTree {
+  const workingCards = cards.filter((c) => c.bucket === 'working')
+  const workingById = new Map(workingCards.map((c) => [c.id, c]))
+  const childrenByParent = new Map<string, string[]>()
+  const roots: string[] = []
+  for (const c of workingCards) {
+    childrenByParent.set(c.id, [])
+  }
+  for (const c of workingCards) {
+    if (c.parentSessionId && workingById.has(c.parentSessionId)) {
+      childrenByParent.get(c.parentSessionId)!.push(c.id)
+    } else {
+      roots.push(c.id)
+    }
+  }
+  const nodesById: Record<string, ExecutionTreeNode> = {}
+  const visit = (id: string, depth: number, parentId: string | null): void => {
+    const c = workingById.get(id)!
+    const childIds = childrenByParent.get(id) ?? []
+    nodesById[id] = {
+      sessionId: id,
+      depth,
+      parentId,
+      edgeKind: parentId ? 'orchestration_worker' : null,
+      childIds,
+      subtreeStats: { running: childIds.length, blocked: 0, interrupted: 0, total: childIds.length },
+      card: {
+        cardType: 'session',
+        id: c.id,
+        needsDecision: c.needsDecision,
+        hasUnackedHardHealth: false,
+        session: {
+          id: c.id,
+          bareId: c.id,
+          kind: 'chat',
+          origin: parentId ? 'worker' : 'human',
+          title: c.title,
+          workspace: c.workspace,
+          repo: c.repo,
+          worktreeId: c.worktreeId,
+          paneKey: c.paneKey,
+          agent: c.agent,
+          isBotChat: Boolean(c.isBotChat),
+          isHomeChat: false,
+          isBackfilledBotChat: false,
+          isSupervisedWorker: Boolean(parentId),
+          isDispatchedWorkerPrompt: false,
+          hadHumanInteraction: true,
+          rawState: c.rawState,
+          updatedAt: c.updatedAt,
+          ...(c.promptPreview ? { prompt: c.promptPreview } : {}),
+          replyHash: '',
+          normalizedReplyHash: '',
+          activeBgTaskCount: 0,
+          ownActiveChildCount: childIds.length,
+          liveness: childIds.length > 0 ? 'running_bg_tasks' : 'running_self',
+          health: { kind: 'ok' },
+          attention: 'acked',
+          hiddenInDone: false,
+          hasUnackedHardHealth: false,
+          hasGenuineNewReply: false,
+          workingSinceAt: c.workingSinceAt ?? c.updatedAt,
+          reviewSinceAt: null,
+          completedAt: null,
+          archivedAt: null,
+          snooze: null,
+          linkedDecisionIds: [],
+          parentEdge: null,
+          childNodeIds: childIds,
+          subtreeStats: { running: childIds.length, blocked: 0, interrupted: 0, total: childIds.length },
+          depth
+        }
+      },
+      interruptedChildRefs: []
+    }
+    for (const cid of childIds) visit(cid, depth + 1, id)
+  }
+  for (const rid of roots) visit(rid, 0, null)
+  return {
+    roots,
+    orphanRoots: [],
+    nodesById,
+    counts: {
+      workingRoots: roots.length,
+      workingSubtasks: workingCards.length - roots.length,
+      workingTotal: workingCards.length
+    }
+  }
+}
+
 function makeSnapshot(cards: ReviewCard[], revision: number): BoardSnapshot {
   const count = (b: ReviewBucket): number => cards.filter((c) => c.bucket === b).length
+  const workingTree = buildTestWorkingTree(cards)
   return {
     cards,
     archivedCards: [],
+    turnHistoryCards: [],
+    workingTree,
     workspaces: [
       {
         name: 'demo-workspace',
         repo: 'demo-repo',
         reviewCount: count('review'),
-        workingCount: count('working'),
+        workingCount: workingTree.counts.workingRoots,
         snoozedCount: count('snoozed')
       }
     ],
@@ -275,9 +368,14 @@ function makeSnapshot(cards: ReviewCard[], revision: number): BoardSnapshot {
     counts: {
       review: count('review'),
       needsDecision: cards.filter((c) => c.bucket === 'review' && c.needsDecision).length,
-      working: count('working'),
+      working: workingTree.counts.workingRoots,
+      workingRoots: workingTree.counts.workingRoots,
+      workingSubtasks: workingTree.counts.workingSubtasks,
+      workingTotal: workingTree.counts.workingTotal,
       snoozed: count('snoozed'),
-      done: count('done')
+      done: count('done'),
+      turnHistory: 0,
+      archived: 0
     },
     revision,
     refreshedAt: 1_700_000_000_000 + revision * 1000,

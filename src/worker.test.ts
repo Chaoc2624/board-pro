@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
+import { normalizeReplyHash } from './state'
 import type { LiveSession, NeedsYouItem, PersistedResumeCatalogCache, ResumeAgentOption } from './protocol'
 import {
   RESUME_CATALOG_STORE_KEY,
@@ -1665,21 +1666,22 @@ function oversizedReviewStore(liveIds: string[], now: number): Record<string, un
   for (let i = 0; i < 480; i += 1) {
     const id = i < liveIds.length ? liveIds[i] : `hist-${String(i).padStart(5, '0')}-6514-4263-98ab-8d63dc1f32f5`
     const at = now - (500 - i) * 3600_000
+    const replyHash = id === 'live-b' ? normalizeReplyHash('r') : `200:r${i}`
     records[id] = {
       id,
       bucket: 'done',
       lastRawState: 'done',
       lastUpdatedAt: at,
-      lastReplyHash: `200:r${i}`,
+      lastReplyHash: replyHash,
       workingSinceAt: null,
       reviewSinceAt: null,
       completedAt: at,
       archivedAt: i % 25 === 0 ? at + 1 : null,
-      ackCursor: { replyHash: `200:r${i}`, rawReplyHash: `200:r${i}`, turnAt: at, promptHash: `200:p${i}` },
+      ackCursor: { replyHash, rawReplyHash: replyHash, turnAt: at, promptHash: `200:p${i}` },
       ackedInterruptionSig: null,
       snooze: null,
       completedTurnAt: at,
-      completedReplyHash: `200:r${i}`,
+      completedReplyHash: replyHash,
       pendingReplyAt: null,
       pendingBaseUpdatedAt: null,
       pendingBaseReplyHash: null,
@@ -1781,10 +1783,20 @@ test('P0: an oversized persisted triage-store-v2 loads losslessly and is rewritt
   assert.equal(snap.counts.working, 1)
   assert.equal(snap.counts.review, 0, 'no historical done session may resurrect into review')
 
-  const persisted = host.data().storage['triage-store-v2'] as { records: Record<string, Record<string, unknown>> }
-  const persistedBytes = Buffer.byteLength(JSON.stringify(persisted), 'utf8')
-  assert.ok(persistedBytes <= 200 * 1024, `persisted ${persistedBytes} bytes`)
-  assert.equal(persisted.records['live-a'].bucket, 'working')
+  const persistedLedger = host.data().storage['triage-ledger-v3'] as {
+    version: number
+    sessionIntents: Record<string, Record<string, unknown>>
+  }
+  assert.equal(persistedLedger.version, 3)
+  const persistedBytes = Buffer.byteLength(JSON.stringify(persistedLedger), 'utf8')
+  assert.ok(persistedBytes <= 200 * 1024, `persisted v3 ledger ${persistedBytes} bytes`)
+  assert.ok(persistedLedger.sessionIntents['live-b']?.ackCursor, 'live-b done intent preserved in v3 ledger')
+  // Legacy triage-store-v2 MUST remain untouched as read-only backup!
+  assert.equal(
+    Buffer.byteLength(JSON.stringify(host.data().storage['triage-store-v2']), 'utf8'),
+    seededBytes,
+    'triage-store-v2 must never be mutated or deleted during v2->v3 migration'
+  )
   for (const call of host.callsOf('storage.set') as { key: string; value: unknown }[]) {
     assert.ok(Buffer.byteLength(JSON.stringify(call.value), 'utf8') <= 200 * 1024, `write to ${call.key} over budget`)
   }
@@ -1866,11 +1878,13 @@ test('B1 + A2: worker opens backfilled Bot chats and historical turn snapshots v
       sessionsRef.list[1]
     ]
     const snap2 = await worker.request('board.get', { refresh: true })
-    const turnCard = snap2.cards.find((c) => c.isTurnSnapshot)
-    assert.ok(turnCard, 'historical completed turn snapshot card should appear in Done')
-    assert.equal(turnCard.bucket, 'done')
-    assert.equal(turnCard.sourceSessionId, 'bot-chat-multi')
-    assert.equal(turnCard.title, '排查索引服务 CPU 占用异常')
+    // Path B invariant: historical turns live strictly in `turnHistoryCards`, NEVER mixed into `cards` (`done`).
+    assert.equal(snap2.cards.some((c) => c.isTurnSnapshot), false)
+    const turnCard = snap2.turnHistoryCards?.find((tc) => tc.turn.sessionId === 'bot-chat-multi')
+    assert.ok(turnCard, 'historical completed turn should appear in independent turnHistoryCards')
+    assert.equal(turnCard.cardType, 'turn_history')
+    assert.equal(turnCard.sourceSessionRunning, true)
+    assert.equal(turnCard.turn.title, '排查索引服务 CPU 占用异常')
 
     // Snapshot card detail returns the historical turn's own reply (never overwritten by new turn).
     const detail = await worker.request('card.detail', { id: turnCard.id })
@@ -1882,19 +1896,18 @@ test('B1 + A2: worker opens backfilled Bot chats and historical turn snapshots v
     assert.equal(openSnap.ok, true)
     assert.deepEqual(botFocusCalls[1], { bot: 'Echo', id: 'bot-chat-multi' })
 
-    // Clicking Done (`card.complete`) archives the snapshot card; `card.unarchive` restores it, and `card.archive` also archives it cleanly.
+    // Clicking Done (`card.complete`) archives the historical turn; `card.unarchive` restores it, and `card.archive` archives it again.
     const doneRes = await worker.request('card.complete', { id: turnCard.id })
     assert.equal(doneRes.ok, true)
-    assert.equal(doneRes.snapshot?.cards.some((c) => c.id === turnCard.id), false)
-    assert.equal(doneRes.snapshot?.archivedCards?.some((c) => c.id === turnCard.id), true)
+    assert.ok(doneRes.snapshot?.turnHistoryCards?.find((tc) => tc.id === turnCard.id)?.turn.archivedAt != null)
 
     const unarchRes = await worker.request('card.unarchive', { id: turnCard.id })
     assert.equal(unarchRes.ok, true)
-    assert.equal(unarchRes.snapshot?.cards.some((c) => c.id === turnCard.id), true)
+    assert.equal(unarchRes.snapshot?.turnHistoryCards?.find((tc) => tc.id === turnCard.id)?.turn.archivedAt, null)
 
     const archRes = await worker.request('card.archive', { id: turnCard.id })
     assert.equal(archRes.ok, true)
-    assert.equal(archRes.snapshot?.archivedCards?.some((c) => c.id === turnCard.id), true)
+    assert.ok(archRes.snapshot?.turnHistoryCards?.find((tc) => tc.id === turnCard.id)?.turn.archivedAt != null)
   } finally {
     await worker.deactivate()
   }
@@ -2008,7 +2021,7 @@ test('first-run read-only migration from local.triage-inbox v2 imports triage, w
     await worker.request('board.get', { refresh: true })
 
     const stored = host.data().storage
-    assert.ok((stored['triage-store-v2'] as { records: Record<string, unknown> }).records['sess-mig-done'])
+    assert.ok((stored['triage-ledger-v3'] as { sessionIntents: Record<string, unknown> }).sessionIntents['sess-mig-done'])
     assert.ok((stored['worklog-store-v1'] as { entries: Record<string, unknown> }).entries['wl-mig-1'])
     assert.ok((stored['todo-store-v1'] as { items: Record<string, unknown> }).items['todo-1'])
     assert.equal(
@@ -2175,7 +2188,7 @@ test('startup boot runs legacy v2 migration before syncHistoryIntoWorklog and me
     const countA = Object.keys(storedA.entries).length
     assert.equal(countA, 400, `expected 382 legacy + 18 new history = 400 entries, got ${countA}`)
     assert.ok(Buffer.byteLength(JSON.stringify(storedA), 'utf8') <= 200 * 1024)
-    assert.equal((hostA.data().storage['triage-store-v2'] as { migratedFromLegacyV1?: boolean }).migratedFromLegacyV1, true)
+    assert.equal(hostA.data().storage['legacy-migration-v3-done'], true)
     await workerA.deactivate()
 
     // Case B: out-of-order defense — 197 history entries already written into worklog-store-v1 BEFORE migration runs.
@@ -2292,22 +2305,20 @@ test('legacy v2 migration keeps migratedFromLegacyV1=false when worklog persist 
     const worker = await mountWorker(workerModule, { host })
     await worker.request('board.get', { refresh: true })
 
-    // Mid-way worklog write failed -> migratedFromLegacyV1 MUST NOT be set to true!
+    // Mid-way worklog write failed -> legacy-migration-v3-done MUST NOT be set to true!
     const readWritten = (k: string): unknown => writtenStore[k]
-    const afterFailTriage = readWritten('triage-store-v2') as { migratedFromLegacyV1?: boolean } | undefined
-    assert.notEqual(afterFailTriage?.migratedFromLegacyV1, true)
+    assert.notEqual(readWritten('legacy-migration-v3-done'), true)
     assert.equal(readWritten('worklog-store-v1'), undefined)
 
-    // Restore storage.set and retry refresh -> migration MUST complete and then set migratedFromLegacyV1=true.
+    // Restore storage.set and retry refresh -> migration MUST complete and then set legacy-migration-v3-done=true.
     failWorklogWrites = false
     await worker.request('board.get', { refresh: true })
-    const afterRetryTriage = readWritten('triage-store-v2') as {
-      migratedFromLegacyV1?: boolean
-      records?: Record<string, unknown>
+    const afterRetryLedger = readWritten('triage-ledger-v3') as {
+      sessionIntents?: Record<string, unknown>
     }
     const afterRetryWorklog = readWritten('worklog-store-v1') as { entries?: Record<string, unknown> }
-    assert.equal(afterRetryTriage?.migratedFromLegacyV1, true)
-    assert.ok(afterRetryTriage?.records?.['sess-retry-1'])
+    assert.equal(readWritten('legacy-migration-v3-done'), true)
+    assert.ok(afterRetryLedger?.sessionIntents?.['sess-retry-1'])
     assert.ok(afterRetryWorklog?.entries?.['wl-retry-1'])
     await worker.deactivate()
   } finally {
@@ -2744,13 +2755,16 @@ test('startup one-time cleanup purges existing non-owner turn snapshots, logs re
     const worker = await mountWorker(workerModule, { host })
     await new Promise((r) => setTimeout(r, 80))
 
-    const rawPersisted = host.data().storage['triage-store-v2']
-    const persisted = rawPersisted as {
-      nonOwnerTurnSnapshotsCleanedV1?: boolean
-      turnSnapshots?: Record<string, unknown>
+    const rawLedgerV3 = host.data().storage['triage-ledger-v3']
+    const rawTurnsV3 = host.data().storage['turn-history-v3'] as {
+      version: number
+      turns: Array<{ id: string }>
     }
-    assert.equal(persisted.nonOwnerTurnSnapshotsCleanedV1, true)
-    assert.deepEqual(Object.keys(persisted.turnSnapshots ?? {}), [ownerSnapId])
+    assert.equal(host.data().storage['turn-history-v3-non-owner-cleaned'], true)
+    assert.deepEqual(
+      rawTurnsV3.turns.map((tr) => tr.id),
+      [ownerSnapId]
+    )
     assert.equal(hintsCalls, 1)
     assert.ok(
       worker.logs.some((line) => line.includes('[turn-snapshot-cleanup] startup cleanup removed 2 non-owner turn snapshot(s)')),
@@ -2758,8 +2772,14 @@ test('startup one-time cleanup purges existing non-owner turn snapshots, logs re
     )
     await worker.deactivate()
 
-    // Second startup with already-cleaned store must be a no-op (does not re-run DB hints query or re-log).
-    const host2 = mockHost({ storage: { 'triage-store-v2': JSON.parse(JSON.stringify(rawPersisted)) } })
+    // Second startup with already-cleaned Storage v3 must be a no-op (does not re-run DB hints query or re-log).
+    const host2 = mockHost({
+      storage: {
+        'triage-ledger-v3': JSON.parse(JSON.stringify(rawLedgerV3)),
+        'turn-history-v3': JSON.parse(JSON.stringify(rawTurnsV3)),
+        'turn-history-v3-non-owner-cleaned': true
+      }
+    })
     const worker2 = await mountWorker(workerModule, { host: host2 })
     await new Promise((r) => setTimeout(r, 60))
     assert.equal(hintsCalls, 1)
@@ -3463,10 +3483,14 @@ test('startup purges persisted legacy Tidy-up zombie records from storage on fir
   assert.equal(snap.counts.working, 0)
   assert.equal(snap.counts.review, 1)
 
-  const persisted = host.data().storage['triage-store-v2'] as {
-    records?: Record<string, { title?: string }>
+  const persistedV3 = host.data().storage['triage-ledger-v3'] as {
+    sessionIntents?: Record<string, { customTitle?: string }>
   }
-  assert.deepEqual(Object.keys(persisted.records ?? {}), ['valid-session-1'])
+  assert.equal(
+    Object.keys(persistedV3.sessionIntents ?? {}).some((k) => k.startsWith('tidy-zombie-')),
+    false,
+    'Storage v3 ledger must never contain Tidy-up zombie records'
+  )
   await worker.deactivate()
 })
 
@@ -4451,10 +4475,11 @@ test('regular multi-turn chat switches card title in 0ms on new turn, polishes v
     // 0ms instant switch: card title immediately shows turn 2 activeTurn.title!
     const liveCardInstant = snapTurn2Instant.cards.find((c) => c.id === sid)
     assert.equal(liveCardInstant?.title, '现在键盘亮了，显示器还是不亮，帮我排查硬件原因')
-    // Historical turn 1 snapshot preserves turn 1's title independently!
-    const turn1Snap = snapTurn2Instant.cards.find((c) => c.isTurnSnapshot && c.sourceSessionId === sid)
-    assert.ok(turn1Snap, 'turn 1 must be archived as past turn snapshot')
-    assert.equal(turn1Snap?.title, 'newsiteradar数据来源与复刻')
+    // Historical turn 1 snapshot preserves turn 1's title independently in `turnHistoryCards`!
+    const turn1Snap = snapTurn2Instant.turnHistoryCards?.find((tc) => tc.turn.sessionId === sid)
+    assert.ok(turn1Snap, 'turn 1 must be archived in independent turnHistoryCards')
+    assert.equal(turn1Snap?.turn.title, 'newsiteradar数据来源与复刻')
+    assert.equal(snapTurn2Instant.cards.some((c) => c.isTurnSnapshot), false)
     // LiveSession native title stays intact before AI rename completes so card.open tab matching works!
     assert.equal(sessionsRef[0].title, 'newsiteradar数据来源与复刻')
 
@@ -4471,7 +4496,7 @@ test('regular multi-turn chat switches card title in 0ms on new turn, polishes v
     assert.equal(snapTurn2Polished.cards.find((c) => c.id === sid)?.title, '键盘亮但显示器无信号排查')
     // Past turn 1 snapshot MUST remain untouched after turn 2's AI rename!
     assert.equal(
-      snapTurn2Polished.cards.find((c) => c.id === turn1Snap!.id)?.title,
+      snapTurn2Polished.turnHistoryCards?.find((tc) => tc.id === turn1Snap!.id)?.turn.title,
       'newsiteradar数据来源与复刻'
     )
     assert.deepEqual(renameCalls[1], { id: sid, title: '键盘亮但显示器无信号排查' })
@@ -4615,8 +4640,8 @@ test('title.rename supports regular chats (syncs sidebar + locks current turn + 
     )
     const snapT2 = await worker.request('board.get', { refresh: true, track: 'fast' })
     await new Promise((r) => setTimeout(r, 40))
-    const pastSnap = snapT2.cards.find((c) => c.isTurnSnapshot && c.sourceSessionId === regId)
-    assert.ok(pastSnap, 'expected turn 1 snapshot card for regular chat')
+    const pastSnap = snapT2.turnHistoryCards?.find((tc) => tc.turn.sessionId === regId)
+    assert.ok(pastSnap, 'expected turn 1 snapshot card in independent turnHistoryCards')
 
     const aiCountBeforeManual = aiCallCount
     const renameCountBeforeManual = renameCalls.length
@@ -4644,7 +4669,7 @@ test('title.rename supports regular chats (syncs sidebar + locks current turn + 
     // 3. Rename historical turn snapshot card -> updates ONLY snapshot, never calls renameSessionTitle or mutates live card.
     const snapRes = await worker.request('title.rename', { cardId: pastSnap!.id, title: '历史基准报告归档' })
     assert.equal(snapRes.ok, true)
-    assert.equal(snapRes.snapshot?.cards.find((c) => c.id === pastSnap!.id)?.title, '历史基准报告归档')
+    assert.equal(snapRes.snapshot?.turnHistoryCards?.find((tc) => tc.id === pastSnap!.id)?.turn.title, '历史基准报告归档')
     assert.equal(snapRes.snapshot?.cards.find((c) => c.id === regId)?.title, '手动：Redis连接池排查')
     assert.equal(renameCalls.length, renameCountBeforeHome, 'snapshot rename must NEVER call renameSessionTitle')
 
@@ -4681,9 +4706,9 @@ test('title.rename supports regular chats (syncs sidebar + locks current turn + 
     assert.ok(aiCallCount > aiCountBeforeManual, 'new concrete turn 3 must unlock background AI retitling')
     const snapT3AfterAi = await worker.request('board.get', { refresh: false })
     assert.ok(snapT3AfterAi.cards.find((c) => c.id === regId)?.title.startsWith('AI自动标题-'))
-    // And Turn 2's manually named snapshot was preserved in Done!
-    const turn2Snap = snapT3AfterAi.cards.find((c) => c.isTurnSnapshot && c.title === '手动：Redis连接池排查')
-    assert.ok(turn2Snap, 'turn 2 manual title must be preserved when archived into past turn snapshots')
+    // And Turn 2's manually named snapshot was preserved in independent turnHistoryCards!
+    const turn2Snap = snapT3AfterAi.turnHistoryCards?.find((tc) => tc.turn.title === '手动：Redis连接池排查')
+    assert.ok(turn2Snap, 'turn 2 manual title must be preserved when archived into turnHistoryCards')
   } finally {
     workerModule.__setAutoTitleInTestsForTests(false)
     workerModule.__setTitleGeneratorForTests(null)

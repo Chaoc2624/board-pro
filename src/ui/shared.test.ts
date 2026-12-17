@@ -1263,7 +1263,118 @@ describe('ui/shared helpers', () => {
     assert.equal(topState.hasRunningBeam, true)
     assert.ok(topState.statusTagHtml.includes('data-live-since='))
 
-    const hierarchy = buildRunningHierarchy([activeItemCard, childWorkerCard], { locale: 'zh' })
+    const workingTree = {
+      roots: [activeItemCard.id],
+      orphanRoots: [],
+      nodesById: {
+        [activeItemCard.id]: {
+          sessionId: activeItemCard.id,
+          depth: 0,
+          parentId: null,
+          edgeKind: null,
+          childIds: [childWorkerCard.id],
+          subtreeStats: { running: 1, blocked: 0, interrupted: 0, total: 1 },
+          card: {
+            cardType: 'session' as const,
+            id: activeItemCard.id,
+            needsDecision: false,
+            hasUnackedHardHealth: false,
+            session: {
+              id: activeItemCard.id,
+              bareId: activeItemCard.id,
+              kind: 'chat' as const,
+              origin: 'human' as const,
+              title: activeItemCard.title,
+              workspace: activeItemCard.workspace,
+              agent: activeItemCard.agent,
+              isBotChat: true,
+              isHomeChat: false,
+              isBackfilledBotChat: false,
+              isSupervisedWorker: false,
+              isDispatchedWorkerPrompt: false,
+              hadHumanInteraction: true,
+              rawState: 'working' as const,
+              updatedAt: activeItemCard.updatedAt,
+              replyHash: '',
+              normalizedReplyHash: '',
+              activeBgTaskCount: 0,
+              ownActiveChildCount: 1,
+              liveness: 'running_self' as const,
+              health: { kind: 'ok' as const },
+              attention: 'acked' as const,
+              hiddenInDone: false,
+              hasUnackedHardHealth: false,
+              hasGenuineNewReply: false,
+              workingSinceAt: activeItemCard.workingSinceAt ?? activeItemCard.updatedAt,
+              reviewSinceAt: null,
+              completedAt: null,
+              archivedAt: null,
+              snooze: null,
+              linkedDecisionIds: [],
+              parentEdge: null,
+              childNodeIds: [childWorkerCard.id],
+              subtreeStats: { running: 1, blocked: 0, interrupted: 0, total: 1 },
+              depth: 0
+            }
+          },
+          interruptedChildRefs: []
+        },
+        [childWorkerCard.id]: {
+          sessionId: childWorkerCard.id,
+          depth: 1,
+          parentId: activeItemCard.id,
+          edgeKind: 'orchestration_worker' as const,
+          childIds: [],
+          subtreeStats: { running: 0, blocked: 0, interrupted: 0, total: 0 },
+          card: {
+            cardType: 'session' as const,
+            id: childWorkerCard.id,
+            needsDecision: false,
+            hasUnackedHardHealth: false,
+            session: {
+              id: childWorkerCard.id,
+              bareId: childWorkerCard.id,
+              kind: 'chat' as const,
+              origin: 'worker' as const,
+              title: childWorkerCard.title,
+              workspace: childWorkerCard.workspace,
+              agent: childWorkerCard.agent,
+              isBotChat: false,
+              isHomeChat: false,
+              isBackfilledBotChat: false,
+              isSupervisedWorker: true,
+              isDispatchedWorkerPrompt: false,
+              hadHumanInteraction: false,
+              rawState: 'working' as const,
+              updatedAt: childWorkerCard.updatedAt,
+              replyHash: '',
+              normalizedReplyHash: '',
+              activeBgTaskCount: 0,
+              ownActiveChildCount: 0,
+              liveness: 'running_self' as const,
+              health: { kind: 'ok' as const },
+              attention: 'acked' as const,
+              hiddenInDone: false,
+              hasUnackedHardHealth: false,
+              hasGenuineNewReply: false,
+              workingSinceAt: childWorkerCard.workingSinceAt ?? childWorkerCard.updatedAt,
+              reviewSinceAt: null,
+              completedAt: null,
+              archivedAt: null,
+              snooze: null,
+              linkedDecisionIds: [],
+              parentEdge: null,
+              childNodeIds: [],
+              subtreeStats: { running: 0, blocked: 0, interrupted: 0, total: 0 },
+              depth: 1
+            }
+          },
+          interruptedChildRefs: []
+        }
+      },
+      counts: { workingRoots: 1, workingSubtasks: 1, workingTotal: 2 }
+    }
+    const hierarchy = buildRunningHierarchy(workingTree, [activeItemCard, childWorkerCard], { locale: 'zh' })
     assert.equal(hierarchy.mainCount, 1)
     assert.equal(hierarchy.subtaskCount, 1)
     assert.equal(hierarchy.groups[0]?.card.id, 'item:301')

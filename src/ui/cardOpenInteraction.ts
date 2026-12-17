@@ -56,6 +56,8 @@ export const CARD_OPEN_INTERACTIVE_SELECTOR = [
   '.needs-you-footer-row',
   '.needs-you-composer-triage',
   '.needs-you-triage-btn',
+  '.decision-linked-session',
+  '.decision-linked-open-btn',
   '.split-btn',
   '.rs-panel',
   '.reply-box',

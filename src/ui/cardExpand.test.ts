@@ -5,7 +5,8 @@ import { afterEach, assert, describe, mockHost, mountWorker, test } from 'orca/t
 import { DEFAULT_LOCALE, setLocale } from '../i18n/index'
 import type { OrcaCliAdapter } from '../orcaCli'
 import type { LiveSession } from '../protocol'
-import { buildCards, cleanFullPromptText, emptyStore, reconcileSessions } from '../state'
+import { createEmptyCarryState, emptyLedgerV3, liveSessionsToRawWorldSnapshot } from '../domain/index'
+import { cleanFullPromptText, deriveBoardState, projectBoardSnapshotData } from '../state'
 import * as workerModule from '../worker'
 import {
   PROMPT_COLLAPSED_MAX_LINES,
@@ -300,11 +301,12 @@ describe('ui/cardExpand — 问最多 3 行 + 行尾内联 ... 展开全部统�
       updatedAt: now
     }
 
-    const reconciled = reconcileSessions(emptyStore(), [shortSession, longSession], {
-      now,
-      seedExistingDoneOnFirstRun: false
+    const world = liveSessionsToRawWorldSnapshot([shortSession, longSession], [], {
+      capturedAt: now,
+      partialSnapshot: false
     })
-    const { cards } = buildCards(reconciled.store, [shortSession, longSession], [], [])
+    const derived = deriveBoardState(world, emptyLedgerV3(true), createEmptyCarryState(), { now })
+    const { cards } = projectBoardSnapshotData(derived.model, { hiddenWorkspaces: [] })
     const shortCard = cards.find((c) => c.id === 'chat:short')!
     const longCard = cards.find((c) => c.id === 'chat:long')!
 

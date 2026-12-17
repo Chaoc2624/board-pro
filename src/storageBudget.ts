@@ -15,6 +15,8 @@ import type { BoardSnapshot, ReviewCard } from './protocol'
 export const STORAGE_HARD_LIMIT_BYTES = 262_144
 /** Safe red line every persisted value is fitted under (leaves a 56 KiB buffer). */
 export const STORAGE_SAFE_BUDGET_BYTES = 200 * 1024
+/** Safe red line for panel IPC messages (`orca.panels.post` / RPC responses, hard host limit 256 KiB). */
+export const PANEL_MESSAGE_SAFE_BUDGET_BYTES = 220 * 1024
 /** Budget used for the single retry after `storage.set` failed. */
 export const STORAGE_AGGRESSIVE_BUDGET_BYTES = 128 * 1024
 
@@ -260,9 +262,77 @@ export class JsonRecordMapSizer<V> {
   }
 }
 
+function slimText(text: string | undefined, maxChars: number): string | undefined {
+  if (!text || text.length <= maxChars) return text
+  return text.slice(0, maxChars)
+}
+
 /**
- * Fits the board view cache (first-frame hydration only; the live snapshot replaces it right away)
- * under `budgetBytes`: drops `archivedCards`, then `done` cards from the end, then any card from the end.
+ * Lossless wire/cache slimming: removes UI-unused heavy payloads from `workingTree` nodes
+ * (`session.meta`, long raw `prompt`/`reply`), trims `turnHistoryCards` previews to display
+ * lengths, and drops `taskSteps` from already-completed `done` cards.
+ */
+function slimBoardSnapshotForWire(snapshot: BoardSnapshot): BoardSnapshot {
+  let workingTree = snapshot.workingTree
+  if (workingTree && workingTree.nodesById) {
+    const slimNodes: typeof workingTree.nodesById = {}
+    for (const [id, node] of Object.entries(workingTree.nodesById)) {
+      const s = node.card?.session
+      if (!s) {
+        slimNodes[id] = node
+        continue
+      }
+      const { meta: _unusedMeta, prompt, reply, ...restSession } = s
+      void _unusedMeta
+      slimNodes[id] = {
+        ...node,
+        card: {
+          ...node.card,
+          session: {
+            ...restSession,
+            ...(prompt ? { prompt: slimText(prompt, 240) } : {}),
+            ...(reply ? { reply: slimText(reply, 240) } : {})
+          }
+        }
+      }
+    }
+    workingTree = { ...workingTree, nodesById: slimNodes }
+  }
+
+  const turnHistoryCards = Array.isArray(snapshot.turnHistoryCards)
+    ? snapshot.turnHistoryCards.map((tc) => ({
+        ...tc,
+        turn: {
+          ...tc.turn,
+          prompt: slimText(tc.turn.prompt, 180) ?? '',
+          reply: slimText(tc.turn.reply, 240) ?? ''
+        }
+      }))
+    : snapshot.turnHistoryCards
+
+  const cards = snapshot.cards.map((c) => {
+    if (c.bucket !== 'done' || !c.taskSteps || c.taskSteps.length === 0) return c
+    const { taskSteps: _unusedSteps, ...restCard } = c
+    void _unusedSteps
+    return restCard as ReviewCard
+  })
+
+  return {
+    ...snapshot,
+    cards,
+    ...(turnHistoryCards !== undefined ? { turnHistoryCards } : {}),
+    ...(workingTree !== undefined ? { workingTree } : {})
+  }
+}
+
+/**
+ * Fits a `BoardSnapshot` under `budgetBytes` (used for both `board-view-cache-v1` storage and
+ * `board.changed` / `board.get` panel IPC messages so host 256 KiB limits are never exceeded):
+ * 1. Lossless wire slimming (`workingTree.nodesById.card.session.meta`, preview caps, done `taskSteps`).
+ * 2. Drops `archivedCards`.
+ * 3. Fairly trims tail `done` cards and tail `turnHistoryCards` so neither list starves to zero
+ *    while preserving all active `review` / `working` / `snoozed` cards and authoritative `counts`.
+ * 4. Last resort: trims remaining cards from the end.
  */
 export function fitBoardViewCacheForStorage(
   snapshot: BoardSnapshot,
@@ -270,21 +340,83 @@ export function fitBoardViewCacheForStorage(
 ): BoardSnapshot {
   let total = measureJsonBytes(snapshot)
   if (total <= budgetBytes) return snapshot
-  const next: BoardSnapshot = { ...snapshot, archivedCards: [] }
+
+  const slimmed = slimBoardSnapshotForWire(snapshot)
+  total = measureJsonBytes(slimmed)
+  if (total <= budgetBytes) return slimmed
+
+  const next: BoardSnapshot = { ...slimmed, archivedCards: [] }
   total = measureJsonBytes(next)
-  const cards: (ReviewCard | null)[] = [...snapshot.cards]
-  let remaining = cards.length
-  const drop = (index: number): void => {
+  if (total <= budgetBytes) return next
+
+  const cards: (ReviewCard | null)[] = [...next.cards]
+  let remainingCards = cards.length
+  const doneIndices: number[] = []
+  for (let i = 0; i < cards.length; i += 1) {
+    if (cards[i]?.bucket === 'done') doneIndices.push(i)
+  }
+  const trimmedTurns = Array.isArray(next.turnHistoryCards) ? [...next.turnHistoryCards] : []
+
+  const dropCardAt = (index: number): void => {
     const card = cards[index]
     if (!card) return
-    total -= measureJsonBytes(card) + (remaining > 1 ? 1 : 0)
+    total -= measureJsonBytes(card) + (remainingCards > 1 ? 1 : 0)
     cards[index] = null
-    remaining -= 1
+    remainingCards -= 1
   }
-  for (let i = cards.length - 1; i >= 0 && total > budgetBytes; i -= 1) {
-    if (cards[i]?.bucket === 'done') drop(i)
+
+  const popTurn = (): boolean => {
+    if (trimmedTurns.length === 0) return false
+    const popped = trimmedTurns.pop()!
+    total -= measureJsonBytes(popped) + (trimmedTurns.length > 0 ? 1 : 0)
+    return true
   }
-  for (let i = cards.length - 1; i >= 0 && total > budgetBytes; i -= 1) drop(i)
+
+  const popDone = (): boolean => {
+    if (doneIndices.length === 0) return false
+    const idx = doneIndices.pop()!
+    dropCardAt(idx)
+    return true
+  }
+
+  // Fairly trim tail `done` and `turnHistoryCards` so recent entries of BOTH survive under budget.
+  const MIN_DONE_FLOOR = 40
+  const MIN_TURNS_FLOOR = 30
+  let step = 0
+  while (total > budgetBytes && (doneIndices.length > 0 || trimmedTurns.length > 0)) {
+    if (doneIndices.length > MIN_DONE_FLOOR && trimmedTurns.length <= MIN_TURNS_FLOOR) {
+      popDone()
+    } else if (trimmedTurns.length > MIN_TURNS_FLOOR && doneIndices.length <= MIN_DONE_FLOOR) {
+      popTurn()
+    } else if (doneIndices.length > 0 && trimmedTurns.length > 0) {
+      if (step % 3 === 0) popTurn()
+      else popDone()
+    } else if (doneIndices.length > 0) {
+      popDone()
+    } else {
+      popTurn()
+    }
+    step += 1
+  }
+
+  if (Array.isArray(next.turnHistoryCards)) {
+    next.turnHistoryCards = trimmedTurns
+  }
   next.cards = cards.filter((c): c is ReviewCard => c !== null)
+  total = measureJsonBytes(next)
+
+  if (total > budgetBytes) {
+    const fallbackCards: (ReviewCard | null)[] = [...next.cards]
+    let rem = fallbackCards.length
+    for (let i = fallbackCards.length - 1; i >= 0 && total > budgetBytes; i -= 1) {
+      const card = fallbackCards[i]
+      if (!card) continue
+      total -= measureJsonBytes(card) + (rem > 1 ? 1 : 0)
+      fallbackCards[i] = null
+      rem -= 1
+    }
+    next.cards = fallbackCards.filter((c): c is ReviewCard => c !== null)
+  }
+
   return next
 }

@@ -30,10 +30,14 @@ export interface OptimisticBoardOverlay {
   project(base: BoardSnapshot | null): BoardSnapshot | null
 }
 
-function recomputeCounts(cards: readonly ReviewCard[]): BoardSnapshot['counts'] {
+function recomputeCounts(
+  cards: readonly ReviewCard[],
+  archivedCount: number,
+  baseCounts?: BoardSnapshot['counts']
+): BoardSnapshot['counts'] {
   let review = 0
   let needsDecision = 0
-  let working = 0
+  let workingTotal = 0
   let snoozed = 0
   let done = 0
   for (const c of cards) {
@@ -41,19 +45,66 @@ function recomputeCounts(cards: readonly ReviewCard[]): BoardSnapshot['counts'] 
       review += 1
       if (c.needsDecision) needsDecision += 1
     } else if (c.bucket === 'working') {
-      working += 1
+      workingTotal += 1
     } else if (c.bucket === 'snoozed') {
       snoozed += 1
     } else if (c.bucket === 'done') {
       done += 1
     }
   }
+  const sameWorking = baseCounts && baseCounts.workingTotal === workingTotal
+  const workingRoots = sameWorking ? baseCounts.workingRoots : workingTotal
+  const workingSubtasks = sameWorking ? baseCounts.workingSubtasks : 0
   return {
     review,
     needsDecision,
-    working,
+    working: workingRoots,
+    workingRoots,
+    workingSubtasks,
+    workingTotal,
     snoozed,
-    done
+    done,
+    turnHistory: baseCounts?.turnHistory ?? 0,
+    archived: archivedCount
+  }
+}
+
+function materializeLinkedSessionCard(decisionCard: ReviewCard): ReviewCard | null {
+  const summary = decisionCard.linkedSessionSummary
+  if (!summary || !summary.sessionId) return null
+  const health = summary.health
+  const interruption =
+    health && health.kind !== 'ok' && health.hard
+      ? {
+          kind: health.kind,
+          label: health.label || health.kind,
+          ...(health.detail ? { detail: health.detail } : {})
+        }
+      : undefined
+  return {
+    id: summary.sessionId,
+    cardType: 'session',
+    kind: 'chat',
+    agent: decisionCard.agent,
+    rawState: summary.liveness === 'blocked_on_human' ? 'blocked' : 'done',
+    bucket: 'review',
+    liveness: summary.liveness,
+    health,
+    needsDecision: summary.liveness === 'blocked_on_human',
+    activeChildCount: 0,
+    waitingForChildren: false,
+    ...(interruption ? { interruption } : {}),
+    worktreeId: decisionCard.worktreeId,
+    workspace: decisionCard.workspace,
+    repo: decisionCard.repo,
+    paneKey: decisionCard.paneKey,
+    ...(decisionCard.isBotChat ? { isBotChat: true } : {}),
+    ...(decisionCard.botName ? { botName: decisionCard.botName } : {}),
+    title: summary.title,
+    replyPreview: summary.replyPreview ?? '',
+    updatedAt: summary.updatedAt,
+    reviewSinceAt: summary.updatedAt,
+    completedAt: null
   }
 }
 
@@ -64,14 +115,19 @@ export function applyOptimisticBoardMutation(
   let cards = snapshot.cards
   let archivedCards = snapshot.archivedCards ?? []
   let changed = false
+  let restoredLinkedSession: ReviewCard | null = null
 
   if (mutation.type === 'complete') {
     cards = cards.map((c) => {
       if (c.id !== mutation.cardId) return c
       changed = true
+      if ((c.cardType === 'decision' || c.kind === 'item') && c.linkedSessionSummary) {
+        restoredLinkedSession = materializeLinkedSessionCard(c)
+      }
       return {
         ...c,
         bucket: 'done',
+        linkedSessionSummary: null,
         completedAt: mutation.at,
         snooze: undefined
       }
@@ -92,9 +148,13 @@ export function applyOptimisticBoardMutation(
     cards = cards.map((c) => {
       if (c.id !== mutation.cardId) return c
       changed = true
+      if ((c.cardType === 'decision' || c.kind === 'item') && c.linkedSessionSummary) {
+        restoredLinkedSession = materializeLinkedSessionCard(c)
+      }
       return {
         ...c,
         bucket: 'snoozed',
+        linkedSessionSummary: null,
         snooze: {
           mode: 'until_new_reply',
           untilAt: null,
@@ -117,10 +177,14 @@ export function applyOptimisticBoardMutation(
     const target = cards.find((c) => c.id === mutation.cardId)
     if (target) {
       changed = true
+      if ((target.cardType === 'decision' || target.kind === 'item') && target.linkedSessionSummary) {
+        restoredLinkedSession = materializeLinkedSessionCard(target)
+      }
       cards = cards.filter((c) => c.id !== mutation.cardId)
       const archivedItem: ReviewCard = {
         ...target,
         bucket: 'done',
+        linkedSessionSummary: null,
         archivedAt: mutation.at
       }
       archivedCards = [archivedItem, ...archivedCards.filter((c) => c.id !== mutation.cardId)]
@@ -155,6 +219,12 @@ export function applyOptimisticBoardMutation(
 
   if (!changed) return snapshot
 
+  // When a decision card carrying a collapsed unread linked session is completed/snoozed/archived,
+  // optimistically unhide the linked session in `review` (unless already present) so it is never swallowed.
+  if (restoredLinkedSession && !cards.some((c) => c.id === restoredLinkedSession!.id)) {
+    cards = [restoredLinkedSession, ...cards]
+  }
+
   if (mutation.type === 'reopen' || mutation.type === 'unsnooze') {
     const review = cards
       .filter((c) => c.bucket === 'review')
@@ -175,7 +245,7 @@ export function applyOptimisticBoardMutation(
     ...snapshot,
     cards,
     archivedCards,
-    counts: recomputeCounts(cards)
+    counts: recomputeCounts(cards, archivedCards.length, snapshot.counts)
   }
 }
 

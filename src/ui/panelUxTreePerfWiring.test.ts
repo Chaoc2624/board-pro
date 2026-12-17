@@ -99,8 +99,12 @@ describe('Panel standalone modal, 0ms SWR, 3-level degraded tree, and 5 interrup
     assert.ok(PANEL_TS.includes("classes.push('has-tree-alert')"), 'degraded working parent card must attach has-tree-alert')
     assert.ok(PANEL_TS.includes('renderTreeHealthChipInner('), 'working parent card must render tree health summary chip')
     assert.ok(
-      PANEL_TS.includes("card.bucket === 'working' && card.rawState === 'working'"),
-      'working cards with rawState !== working must not have interruption badges/banners stripped'
+      PANEL_TS.includes('resolveCardInterruption(card)'),
+      'working cards with hard health interruption must surface badges/banners via resolveCardInterruption'
+    )
+    assert.ok(
+      PANEL_TS.includes('isCardHardInterrupted(card)'),
+      'working cards with hard health interruption must expose self-rescue controls via isCardHardInterrupted'
     )
 
     assert.ok(APP_CSS.includes('.rs-overlay'), 'app.css must style .rs-overlay')
@@ -211,7 +215,76 @@ describe('Panel standalone modal, 0ms SWR, 3-level degraded tree, and 5 interrup
       workingSinceAt: now - 300_000
     })
 
-    const summary = buildRunningHierarchy([rootBot, midBot, leafWorker])
+    const mkNode = (
+      card: ReviewCard,
+      depth: number,
+      parentId: string | null,
+      childIds: string[]
+    ) => ({
+      sessionId: card.id,
+      depth,
+      parentId,
+      edgeKind: parentId ? ('orchestration_worker' as const) : null,
+      childIds,
+      subtreeStats: { running: childIds.length, blocked: 0, interrupted: 0, total: childIds.length },
+      card: {
+        cardType: 'session' as const,
+        id: card.id,
+        needsDecision: false,
+        hasUnackedHardHealth: Boolean(card.interruption),
+        session: {
+          id: card.id,
+          bareId: card.id,
+          kind: 'chat' as const,
+          origin: 'human' as const,
+          title: card.title,
+          workspace: card.workspace,
+          agent: card.agent,
+          isBotChat: Boolean(card.isBotChat),
+          isHomeChat: false,
+          isBackfilledBotChat: false,
+          isSupervisedWorker: false,
+          isDispatchedWorkerPrompt: false,
+          hadHumanInteraction: true,
+          rawState: card.rawState,
+          updatedAt: card.updatedAt,
+          replyHash: '',
+          normalizedReplyHash: '',
+          activeBgTaskCount: 0,
+          ownActiveChildCount: childIds.length,
+          liveness: card.waitingForChildren ? ('running_bg_tasks' as const) : ('running_self' as const),
+          health: card.interruption
+            ? { kind: card.interruption.kind, sig: 's1', hard: true, detail: card.interruption.detail }
+            : { kind: 'ok' as const },
+          attention: 'acked' as const,
+          hiddenInDone: false,
+          hasUnackedHardHealth: Boolean(card.interruption),
+          hasGenuineNewReply: false,
+          workingSinceAt: card.workingSinceAt ?? card.updatedAt,
+          reviewSinceAt: null,
+          completedAt: null,
+          archivedAt: null,
+          snooze: null,
+          linkedDecisionIds: [],
+          parentEdge: null,
+          childNodeIds: childIds,
+          subtreeStats: { running: childIds.length, blocked: 0, interrupted: 0, total: childIds.length },
+          depth
+        }
+      },
+      interruptedChildRefs: []
+    })
+    const tree = {
+      roots: [rootBot.id],
+      orphanRoots: [],
+      nodesById: {
+        [rootBot.id]: mkNode(rootBot, 0, null, [midBot.id]),
+        [midBot.id]: mkNode(midBot, 1, rootBot.id, [leafWorker.id]),
+        [leafWorker.id]: mkNode(leafWorker, 2, midBot.id, [])
+      },
+      counts: { workingRoots: 1, workingSubtasks: 2, workingTotal: 3 }
+    }
+    const summary = buildRunningHierarchy(tree, [rootBot, midBot, leafWorker])
     assert.equal(summary.groups.length, 1)
     const group = summary.groups[0]
     assert.equal(group.treeHealth.status, 'degraded')

@@ -1,0 +1,987 @@
+// Single pure-function state engine (`deriveBoardModel`) + monotonic intent ledger mutators.
+//
+// Core properties:
+// 1. Single-point Tidy-up filtering (no 5-place scattered checks).
+// 2. Fast/Slow non-degradation: `partialSnapshot === true` never downgrades confirmed `running_bg_tasks`.
+// 3. Orthogonal 3-axis session state: `liveness × health × attention`.
+// 4. Independent `DecisionEntity` lifecycle (never suppressed by session/subtask liveness).
+// 5. Monotonic `ackCursor`: never cleared; unchanged reply never resurrects across flickers/restarts.
+// 6. Strict idempotence: repeated calls on identical inputs produce deep-equal output and `ledgerDirty === false`.
+
+import { buildExecutionDAG, computeSubtreeStats, type GraphNodeActivity } from './graph'
+import {
+  hashDomainText,
+  isRunningLiveness,
+  isSilentDomainReply,
+  normalizeBareSessionId,
+  normalizeDomainReplyHash,
+  type ActiveTurnTracker,
+  type BoardModel,
+  type ConfirmedBgTaskCarry,
+  type DecisionAttention,
+  type DecisionEntity,
+  type DecisionIntentRecord,
+  type DecisionRouteHealth,
+  type DeriveOptions,
+  type DeriveResult,
+  type EngineCarryState,
+  type HistoricalTurn,
+  type IntentAckCursor,
+  type IntentSnooze,
+  type RawNeedsYouItemFact,
+  type RawSessionFact,
+  type RawWorldSnapshot,
+  type SessionAttention,
+  type SessionEntity,
+  type SessionHealth,
+  type SessionId,
+  type SessionIntentRecord,
+  type SessionLiveness,
+  type UserIntentLedger
+} from './types'
+
+export const DEFAULT_MAX_TURN_HISTORY = 200
+export const QUICK_REPLY_GRACE_MS = 20_000
+const TIMESTAMP_JITTER_MS = 5_000
+
+const NON_OWNER_PROMPT_RE =
+  /^\s*(?:────\s*From:|Your task ID is:\s*task_|You are working inside Orca,\s*a multi-agent IDE\.\s*You are a dispatched worker\.|\[Orca Automation\]|\[System Notice\])/i
+
+export function createEmptyLedger(bootstrapped = true): UserIntentLedger {
+  return {
+    version: 3,
+    bootstrapped,
+    sessionIntents: {},
+    decisionIntents: {}
+  }
+}
+
+export function createEmptyCarryState(): EngineCarryState {
+  return {
+    confirmedBgTasks: {},
+    workingSinceById: {},
+    reviewSinceById: {},
+    activeTurns: {},
+    turnHistory: []
+  }
+}
+
+/**
+ * Matches acknowledged interruption signature, treating legacy `failed|<ts>|<hash>` as
+ * equivalent to upgraded `quota|<ts>|<hash>` so read 403 cards never resurrect.
+ */
+export function isSameAckedInterruptionSig(
+  ackedSig: string | null | undefined,
+  currentSig: string | null | undefined
+): boolean {
+  if (!ackedSig || !currentSig) return false
+  if (ackedSig === currentSig) return true
+  return (
+    ackedSig.startsWith('failed|') &&
+    currentSig.startsWith('quota|') &&
+    ackedSig.slice('failed|'.length) === currentSig.slice('quota|'.length)
+  )
+}
+
+export function mergeIntentAckCursor(
+  prev: IntentAckCursor | null | undefined,
+  next: IntentAckCursor | null | undefined
+): IntentAckCursor | null {
+  if (!next) return prev ? { ...prev } : null
+  if (!prev) return { ...next }
+  const turnAt = Math.max(prev.turnAt || 0, next.turnAt || 0)
+  if ((next.turnAt || 0) >= (prev.turnAt || 0)) {
+    return {
+      replyHash: next.replyHash || prev.replyHash || null,
+      rawReplyHash: next.rawReplyHash || prev.rawReplyHash || null,
+      turnAt,
+      promptHash: next.promptHash ?? prev.promptHash ?? null
+    }
+  }
+  return {
+    replyHash: prev.replyHash || next.replyHash || null,
+    rawReplyHash: prev.rawReplyHash || next.rawReplyHash || null,
+    turnAt,
+    promptHash: prev.promptHash ?? next.promptHash ?? null
+  }
+}
+
+function resolveReplyHashes(raw: RawSessionFact): {
+  normalizedReplyHash: string
+  replyHash: string
+} {
+  const normalizedReplyHash =
+    raw.normalizedReplyHash !== undefined
+      ? raw.normalizedReplyHash.trim()
+      : normalizeDomainReplyHash(raw.reply)
+  const replyHash =
+    raw.replyHash !== undefined
+      ? raw.replyHash.trim()
+      : isSilentDomainReply(raw.reply)
+        ? ''
+        : hashDomainText(raw.reply ?? '')
+  return { normalizedReplyHash, replyHash }
+}
+
+function hasNewReplySince(
+  normalizedReplyHash: string,
+  replyHash: string,
+  updatedAt: number,
+  baselineReplyHash: string | null | undefined,
+  baselineRawReplyHash: string | null | undefined,
+  baselineTurnAt: number
+): boolean {
+  if (!normalizedReplyHash) return false
+  if (baselineReplyHash && normalizedReplyHash === baselineReplyHash) return false
+  if (baselineRawReplyHash && replyHash && replyHash === baselineRawReplyHash) return false
+  if (updatedAt + TIMESTAMP_JITTER_MS < baselineTurnAt) return false
+  if (!baselineReplyHash && !baselineRawReplyHash) {
+    return updatedAt > baselineTurnAt
+  }
+  return updatedAt >= baselineTurnAt || baselineTurnAt <= 0
+}
+
+function isNonOwnerPromptText(prompt: string | undefined): boolean {
+  if (!prompt) return false
+  return NON_OWNER_PROMPT_RE.test(prompt)
+}
+
+function computeTurnFingerprint(raw: RawSessionFact): string {
+  if (raw.turnFingerprint && raw.turnFingerprint.trim()) {
+    return raw.turnFingerprint.trim()
+  }
+  const prompt = (raw.prompt ?? '').trim()
+  if (prompt) {
+    return `p:${hashDomainText(prompt)}`
+  }
+  return ''
+}
+
+function isManagedSubordinateSession(
+  raw: RawSessionFact,
+  hasStrongParent: boolean
+): boolean {
+  if (raw.isBotChat || raw.hadHumanInteraction) return false
+  return (
+    raw.origin === 'worker' ||
+    raw.isSupervisedWorker ||
+    raw.isDispatchedWorkerPrompt ||
+    hasStrongParent
+  )
+}
+
+function evaluateSessionHealth(
+  raw: RawSessionFact,
+  isManagedSubordinate: boolean
+): SessionHealth {
+  const intr = raw.interruption
+  if (!intr) return { kind: 'ok' }
+  // Managed subordinate workers should not break silent auto-ack on heuristic `stalled`.
+  const hard = Boolean(intr.hard) && !(isManagedSubordinate && intr.kind === 'stalled')
+  return {
+    kind: intr.kind,
+    sig: intr.sig,
+    hard,
+    ...(intr.detail !== undefined ? { detail: intr.detail } : {}),
+    ...(intr.label !== undefined ? { label: intr.label } : {})
+  }
+}
+
+function evaluateDecisionAttention(
+  item: RawNeedsYouItemFact,
+  intent: DecisionIntentRecord | undefined,
+  now: number
+): DecisionAttention {
+  if (!intent) return 'unread'
+  if (item.version > intent.ackedVersion) return 'unread'
+  if (intent.status === 'snoozed') {
+    if (
+      intent.snooze?.mode === 'until_time' &&
+      intent.snooze.untilAt != null &&
+      now >= intent.snooze.untilAt
+    ) {
+      return 'unread'
+    }
+    return 'snoozed'
+  }
+  if (intent.status === 'archived') return 'archived'
+  return 'done'
+}
+
+function isEligibleForHistoricalTurn(raw: RawSessionFact, isManagedSubordinate: boolean): boolean {
+  if (raw.isTidyUp) return false
+  if (raw.isBackfilledBotChat) return false
+  if (raw.isTerminal) return false
+  if (raw.origin === 'worker' || raw.origin === 'automation') return false
+  if (isManagedSubordinate) return false
+  if (raw.isNonOwnerTurn) return false
+  if (isNonOwnerPromptText(raw.prompt)) return false
+  return true
+}
+
+function cloneHistoricalTurn(t: HistoricalTurn): HistoricalTurn {
+  return { ...t }
+}
+
+function mergeTurnHistoryList(
+  existing: readonly HistoricalTurn[],
+  additions: readonly HistoricalTurn[],
+  maxTurns: number
+): { turns: HistoricalTurn[]; changed: boolean } {
+  if (additions.length === 0) {
+    const sorted = existing.map(cloneHistoricalTurn)
+    return { turns: sorted, changed: false }
+  }
+  const byId = new Map<string, HistoricalTurn>()
+  for (const t of existing) {
+    byId.set(t.id, cloneHistoricalTurn(t))
+  }
+  let changed = false
+  for (const t of additions) {
+    if (!byId.has(t.id)) {
+      byId.set(t.id, cloneHistoricalTurn(t))
+      changed = true
+    }
+  }
+  if (!changed) {
+    return { turns: existing.map(cloneHistoricalTurn), changed: false }
+  }
+  const merged = Array.from(byId.values()).sort((a, b) => {
+    if (a.completedAt !== b.completedAt) return b.completedAt - a.completedAt
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+  })
+  return {
+    turns: merged.slice(0, Math.max(1, maxTurns)),
+    changed: true
+  }
+}
+
+export function deriveBoardModel(
+  world: RawWorldSnapshot,
+  ledger: UserIntentLedger,
+  prevState?: EngineCarryState,
+  now: number = world.capturedAt,
+  options: DeriveOptions = {}
+): DeriveResult {
+  const maxTurnHistory = options.maxTurnHistory ?? DEFAULT_MAX_TURN_HISTORY
+
+  // Single-point Tidy-up filtering + canonical ID index.
+  const filteredSessions: RawSessionFact[] = []
+  const rawById = new Map<SessionId, RawSessionFact>()
+  const canonicalByKey = new Map<string, SessionId>()
+
+  for (const raw of world.rawSessions) {
+    if (raw.isTidyUp) continue
+    if (rawById.has(raw.id)) continue
+    filteredSessions.push(raw)
+    rawById.set(raw.id, raw)
+    canonicalByKey.set(raw.id, raw.id)
+    const bare = normalizeBareSessionId(raw.bareId || raw.id)
+    if (bare) canonicalByKey.set(bare, raw.id)
+    const bareFromId = normalizeBareSessionId(raw.id)
+    if (bareFromId) canonicalByKey.set(bareFromId, raw.id)
+  }
+
+  const resolveSessionId = (rawId: string | null | undefined): SessionId | null => {
+    if (!rawId) return null
+    const direct = canonicalByKey.get(rawId)
+    if (direct) return direct
+    const bare = normalizeBareSessionId(rawId)
+    return bare ? canonicalByKey.get(bare) ?? null : null
+  }
+
+  // Optional one-time bootstrap seeding (only mutates ledger when explicitly unbootstrapped).
+  let nextLedger = ledger
+  let ledgerDirty = false
+  if (!ledger.bootstrapped && options.seedExistingOnBootstrap) {
+    const seededIntents: Record<SessionId, SessionIntentRecord> = { ...ledger.sessionIntents }
+    for (const raw of filteredSessions) {
+      if (seededIntents[raw.id]) continue
+      if (raw.rawState === 'done' || raw.rawState === 'unknown' || raw.isBackfilledBotChat) {
+        const { normalizedReplyHash, replyHash } = resolveReplyHashes(raw)
+        seededIntents[raw.id] = {
+          id: raw.id,
+          ackCursor: {
+            replyHash: normalizedReplyHash || null,
+            rawReplyHash: replyHash || null,
+            turnAt: raw.updatedAt || now
+          },
+          ...(raw.interruption?.hard ? { ackedInterruptionSig: raw.interruption.sig } : {}),
+          lastSeenAt: now
+        }
+      }
+    }
+    nextLedger = {
+      version: 3,
+      bootstrapped: true,
+      sessionIntents: seededIntents,
+      decisionIntents: { ...ledger.decisionIntents }
+    }
+    ledgerDirty = true
+  }
+
+  // Preliminary per-session health (strictly isolated per session; zero cross-session quota contagion)
+  // and Fast-Track non-degradation carry calculation.
+  const effectiveBgById: Record<SessionId, { ownChild: number; bgTask: number; carryDescendant: boolean }> = {}
+  const preliminaryActivityById: Record<SessionId, GraphNodeActivity> = {}
+
+  for (const raw of filteredSessions) {
+    const prevCarry = prevState?.confirmedBgTasks[raw.id]
+    const preserveFastBg =
+      world.partialSnapshot &&
+      !raw.isBackfilledBotChat &&
+      raw.rawState !== 'blocked' &&
+      raw.rawState !== 'waiting' &&
+      prevCarry != null
+
+    const ownChild = preserveFastBg
+      ? Math.max(raw.ownActiveChildCount, prevCarry.ownActiveChildCount)
+      : raw.ownActiveChildCount
+    const bgTask = preserveFastBg
+      ? Math.max(raw.activeBgTaskCount, prevCarry.activeBgTaskCount)
+      : raw.activeBgTaskCount
+    const carryDescendant = preserveFastBg ? prevCarry.hadActiveDescendant : false
+
+    effectiveBgById[raw.id] = { ownChild, bgTask, carryDescendant }
+
+    const { normalizedReplyHash } = resolveReplyHashes(raw)
+    const hasPendingReply =
+      raw.pendingReplyAt != null &&
+      now - raw.pendingReplyAt < QUICK_REPLY_GRACE_MS &&
+      raw.updatedAt <= raw.pendingReplyAt &&
+      !(raw.interruption && raw.interruption.hard) &&
+      !normalizedReplyHash
+
+    preliminaryActivityById[raw.id] = {
+      isSelfRunning:
+        raw.rawState === 'working' ||
+        hasPendingReply ||
+        ownChild > 0 ||
+        bgTask > 0 ||
+        carryDescendant,
+      isSelfBlocked: raw.rawState === 'blocked' || raw.rawState === 'waiting',
+      isSelfHardInterrupted: Boolean(raw.interruption && raw.interruption.hard)
+    }
+  }
+
+  // Build the single canonical execution DAG.
+  const initialDag = buildExecutionDAG({
+    sessions: filteredSessions,
+    processEdges: world.processEdges,
+    orchestrationEdges: world.orchestrationEdges,
+    crossBotEdges: world.crossBotEdges,
+    nodeActivityById: preliminaryActivityById
+  })
+
+  // Evaluate authoritative health per session (now that strong parent edges are known).
+  const healthById: Record<SessionId, SessionHealth> = {}
+  const managedSubordinateById: Record<SessionId, boolean> = {}
+  for (const raw of filteredSessions) {
+    const parentEdge = initialDag.parentEdgeById[raw.id] ?? null
+    const isSub = isManagedSubordinateSession(raw, parentEdge?.strength === 'strong')
+    managedSubordinateById[raw.id] = isSub
+    healthById[raw.id] = evaluateSessionHealth(raw, isSub)
+  }
+
+  // Independently evaluate all DecisionEntities (Needs-you items).
+  // Completely decoupled from session/subtask liveness.
+  const decisions: DecisionEntity[] = []
+  const decisionsById: Record<string, DecisionEntity> = {}
+  const unreadDecisionSessionIds = new Set<SessionId>()
+  const linkedDecisionIdsBySession = new Map<SessionId, string[]>()
+
+  for (const item of world.needsYouItems) {
+    if (decisionsById[item.id]) continue
+    const linkedSessionId = item.chatId ? resolveSessionId(item.chatId) : null
+    const intent = nextLedger.decisionIntents[item.id]
+    const attention = evaluateDecisionAttention(item, intent, now)
+
+    let routeHealth: DecisionRouteHealth = 'relay_needed'
+    if (linkedSessionId) {
+      const linkedRaw = rawById.get(linkedSessionId)
+      const linkedHealth = healthById[linkedSessionId]
+      if (!linkedRaw || linkedRaw.isBackfilledBotChat) {
+        routeHealth = 'relay_needed'
+      } else if (
+        linkedHealth &&
+        linkedHealth.kind !== 'ok' &&
+        linkedHealth.hard &&
+        (linkedHealth.kind === 'quota' || linkedHealth.kind === 'failed')
+      ) {
+        // Strictly per-session health check — zero cross-session quota contagion.
+        routeHealth = 'reroute_needed'
+      } else {
+        routeHealth = 'direct'
+      }
+    }
+
+    const decision: DecisionEntity = {
+      id: item.id,
+      botName: item.botName,
+      title: item.title,
+      version: item.version,
+      linkedSessionId,
+      updatedAt: item.updatedAt,
+      ...(item.summary !== undefined ? { summary: item.summary } : {}),
+      ...(item.options !== undefined ? { options: item.options } : {}),
+      attention,
+      routeHealth,
+      snooze: attention === 'snoozed' ? (intent?.snooze ?? null) : null,
+      completedAt: attention === 'done' || attention === 'archived' ? (intent?.completedAt ?? null) : null,
+      archivedAt: attention === 'archived' ? (intent?.archivedAt ?? null) : null,
+      ...(item.raw !== undefined ? { raw: item.raw } : {})
+    }
+
+    decisions.push(decision)
+    decisionsById[decision.id] = decision
+
+    if (linkedSessionId) {
+      let ids = linkedDecisionIdsBySession.get(linkedSessionId)
+      if (!ids) {
+        ids = []
+        linkedDecisionIdsBySession.set(linkedSessionId, ids)
+      }
+      ids.push(decision.id)
+      if (attention === 'unread') {
+        unreadDecisionSessionIds.add(linkedSessionId)
+      }
+    }
+  }
+
+  // Resolve waiting-external session IDs canonically.
+  const waitingExternalSet = new Set<SessionId>()
+  for (const rawWaitId of world.waitingExternalSessionIds) {
+    const resolved = resolveSessionId(rawWaitId)
+    if (resolved) waitingExternalSet.add(resolved)
+  }
+
+  // Evaluate orthogonal 3-axis SessionEntity + capture HistoricalTurns.
+  const nextConfirmedBgTasks: Record<SessionId, ConfirmedBgTaskCarry> = {}
+  const nextWorkingSinceById: Record<SessionId, number> = {}
+  const nextReviewSinceById: Record<SessionId, number> = {}
+  const nextActiveTurns: Record<SessionId, ActiveTurnTracker> = {}
+  const newlyCapturedTurns: HistoricalTurn[] = []
+
+  const sessions: SessionEntity[] = []
+  const sessionsById: Record<SessionId, SessionEntity> = {}
+
+  for (const raw of filteredSessions) {
+    const id = raw.id
+    const intent = nextLedger.sessionIntents[id]
+    const parentEdge = initialDag.parentEdgeById[id] ?? null
+    const childNodeIds = initialDag.childIdsById[id] ?? []
+    const depth = initialDag.depthById[id] ?? 0
+    const health = healthById[id]
+    const isSubordinate = managedSubordinateById[id]
+    const { normalizedReplyHash, replyHash } = resolveReplyHashes(raw)
+    const effBg = effectiveBgById[id]
+    const hasActiveDescendant = Boolean(initialDag.hasActiveDescendantById[id])
+
+    const hardHealthSig = health.kind !== 'ok' && health.hard ? health.sig : null
+    const hasUnackedHardHealth =
+      hardHealthSig !== null && !isSameAckedInterruptionSig(intent?.ackedInterruptionSig, hardHealthSig)
+
+    const hasPendingReply =
+      raw.pendingReplyAt != null &&
+      now - raw.pendingReplyAt < QUICK_REPLY_GRACE_MS &&
+      raw.updatedAt <= raw.pendingReplyAt &&
+      !hasUnackedHardHealth
+
+    // Axis 1: Liveness (strictly derived from live facts + DAG, never persisted).
+    let liveness: SessionLiveness
+    if (raw.rawState === 'working' || hasPendingReply) {
+      liveness = 'running_self'
+    } else if (raw.rawState === 'blocked' || raw.rawState === 'waiting') {
+      liveness = 'blocked_on_human'
+    } else if (
+      effBg.ownChild > 0 ||
+      effBg.bgTask > 0 ||
+      hasActiveDescendant ||
+      effBg.carryDescendant
+    ) {
+      liveness = 'running_bg_tasks'
+    } else if (waitingExternalSet.has(id) && !unreadDecisionSessionIds.has(id)) {
+      liveness = 'waiting_external'
+    } else if (raw.isBackfilledBotChat) {
+      liveness = 'offline_backfill'
+    } else {
+      liveness = 'idle'
+    }
+
+    // Update Fast/Slow non-degradation carry memory.
+    if (!world.partialSnapshot) {
+      if (liveness === 'running_bg_tasks') {
+        nextConfirmedBgTasks[id] = {
+          ownActiveChildCount: raw.ownActiveChildCount,
+          activeBgTaskCount: raw.activeBgTaskCount,
+          hadActiveDescendant: hasActiveDescendant,
+          confirmedAt: now
+        }
+      }
+    } else if (prevState?.confirmedBgTasks[id]) {
+      // Preserve Slow Track confirmation across Fast Track polls until next Slow Track confirms.
+      if (liveness === 'running_bg_tasks' || liveness === 'running_self') {
+        nextConfirmedBgTasks[id] = { ...prevState.confirmedBgTasks[id] }
+      }
+    }
+
+    // Axis 3: Attention (deterministic pure function of UserIntentLedger + turnKey).
+    const ackCursor = intent?.ackCursor ?? null
+    const hasGenuineNewReply = ackCursor
+      ? hasNewReplySince(
+          normalizedReplyHash,
+          replyHash,
+          raw.updatedAt,
+          ackCursor.replyHash,
+          ackCursor.rawReplyHash ?? null,
+          ackCursor.turnAt
+        )
+      : Boolean(normalizedReplyHash)
+
+    const manualReopenActive =
+      intent?.manualReopenAt != null && intent.manualReopenAt > (ackCursor?.turnAt ?? 0)
+
+    const snooze = intent?.snooze ?? null
+    const snoozeStillValid =
+      snooze != null &&
+      liveness !== 'blocked_on_human' &&
+      !hasUnackedHardHealth &&
+      !(snooze.mode === 'until_time' && snooze.untilAt != null && now >= snooze.untilAt) &&
+      !hasNewReplySince(
+        normalizedReplyHash,
+        replyHash,
+        raw.updatedAt,
+        snooze.baselineReplyHash ?? null,
+        snooze.baselineRawReplyHash ?? null,
+        snooze.baselineTurnAt ?? snooze.snoozedAt
+      ) &&
+      !(manualReopenActive && (intent?.manualReopenAt ?? 0) > snooze.snoozedAt)
+
+    const ackCoversCurrentTurn =
+      ackCursor != null &&
+      liveness !== 'blocked_on_human' &&
+      !hasUnackedHardHealth &&
+      !hasGenuineNewReply &&
+      !manualReopenActive
+
+    let attention: SessionAttention
+    let hiddenInDone = false
+
+    if (liveness === 'blocked_on_human' || hasUnackedHardHealth) {
+      attention = 'unread'
+    } else if (snoozeStillValid) {
+      attention = 'snoozed'
+    } else if (manualReopenActive) {
+      attention = 'unread'
+    } else if (ackCoversCurrentTurn) {
+      attention = intent?.archivedAt != null ? 'archived' : 'acked'
+    } else if (liveness === 'offline_backfill') {
+      attention = intent?.archivedAt != null ? 'archived' : 'acked'
+    } else if (isSubordinate) {
+      attention = 'acked'
+      hiddenInDone = true
+    } else if (!normalizedReplyHash) {
+      attention = 'acked'
+    } else {
+      attention = 'unread'
+    }
+
+    // Stable in-memory display timestamps.
+    let workingSinceAt: number | null = null
+    if (isRunningLiveness(liveness)) {
+      workingSinceAt =
+        prevState?.workingSinceById[id] ?? raw.stateStartedAt ?? raw.updatedAt ?? now
+      nextWorkingSinceById[id] = workingSinceAt
+    }
+
+    let reviewSinceAt: number | null = null
+    const inReviewLike =
+      liveness === 'blocked_on_human' ||
+      hasUnackedHardHealth ||
+      (liveness === 'idle' && attention === 'unread')
+    if (inReviewLike) {
+      reviewSinceAt = prevState?.reviewSinceById[id] ?? raw.updatedAt ?? now
+      nextReviewSinceById[id] = reviewSinceAt
+    }
+
+    const completedAt =
+      attention === 'acked' || attention === 'archived'
+        ? ackCursor?.turnAt ?? raw.updatedAt ?? null
+        : null
+
+    const title = intent?.customTitle?.trim() || raw.title
+
+    const entity: SessionEntity = {
+      id,
+      bareId: normalizeBareSessionId(raw.bareId || id) || id,
+      kind: raw.isTerminal ? 'terminal' : 'chat',
+      origin: raw.origin,
+      title,
+      workspace: raw.workspace,
+      ...(raw.workspacePath !== undefined ? { workspacePath: raw.workspacePath } : {}),
+      ...(raw.repo !== undefined ? { repo: raw.repo } : {}),
+      ...(raw.worktreeId !== undefined ? { worktreeId: raw.worktreeId } : {}),
+      ...(raw.paneKey !== undefined ? { paneKey: raw.paneKey } : {}),
+      agent: raw.agent,
+      ...(raw.botName !== undefined ? { botName: raw.botName } : {}),
+      isBotChat: raw.isBotChat,
+      isHomeChat: raw.isHomeChat,
+      isBackfilledBotChat: raw.isBackfilledBotChat,
+      isSupervisedWorker: raw.isSupervisedWorker,
+      isDispatchedWorkerPrompt: raw.isDispatchedWorkerPrompt,
+      hadHumanInteraction: raw.hadHumanInteraction,
+      rawState: raw.rawState,
+      ...(raw.stateStartedAt !== undefined ? { stateStartedAt: raw.stateStartedAt } : {}),
+      updatedAt: raw.updatedAt,
+      ...(raw.prompt !== undefined ? { prompt: raw.prompt } : {}),
+      ...(raw.reply !== undefined ? { reply: raw.reply } : {}),
+      replyHash,
+      normalizedReplyHash,
+      ...(raw.turnFingerprint !== undefined ? { turnFingerprint: raw.turnFingerprint } : {}),
+      ...(raw.turnCompleted !== undefined ? { turnCompleted: raw.turnCompleted } : {}),
+      activeBgTaskCount: effBg.bgTask,
+      ownActiveChildCount: effBg.ownChild,
+      ...(raw.pendingReplyAt !== undefined ? { pendingReplyAt: raw.pendingReplyAt } : {}),
+      ...(raw.orphanParentLabel !== undefined ? { orphanParentLabel: raw.orphanParentLabel } : {}),
+      ...(raw.meta !== undefined ? { meta: raw.meta } : {}),
+      liveness,
+      health,
+      attention,
+      hiddenInDone,
+      hasUnackedHardHealth,
+      hasGenuineNewReply,
+      workingSinceAt,
+      reviewSinceAt,
+      completedAt,
+      archivedAt: attention === 'archived' ? (intent?.archivedAt ?? null) : null,
+      snooze: attention === 'snoozed' ? snooze : null,
+      linkedDecisionIds: linkedDecisionIdsBySession.get(id) ?? [],
+      parentEdge,
+      childNodeIds,
+      subtreeStats: { running: 0, blocked: 0, interrupted: 0, total: 0 },
+      depth
+    }
+
+    sessions.push(entity)
+    sessionsById[id] = entity
+
+    // Independent HistoricalTurn capture on human multi-turn rollover.
+    const eligible = isEligibleForHistoricalTurn(raw, isSubordinate)
+    const currFp = computeTurnFingerprint(raw)
+    const prevTurn = prevState?.activeTurns[id]
+
+    if (eligible && currFp) {
+      if (
+        prevTurn &&
+        prevTurn.fingerprint !== currFp &&
+        prevTurn.completed &&
+        !prevTurn.isNonOwnerTurn &&
+        prevTurn.normalizedReplyHash !== ''
+      ) {
+        newlyCapturedTurns.push({
+          id: `turn:${id}:${prevTurn.fingerprint}`,
+          sessionId: id,
+          turnFingerprint: prevTurn.fingerprint,
+          title: prevTurn.title || title,
+          prompt: prevTurn.prompt,
+          reply: prevTurn.reply,
+          replyHash: prevTurn.normalizedReplyHash,
+          completedAt: prevTurn.completedAt,
+          archivedAt: null,
+          workspace: raw.workspace,
+          agent: raw.agent,
+          ...(raw.botName !== undefined ? { botName: raw.botName } : {}),
+          ...(raw.repo !== undefined ? { repo: raw.repo } : {}),
+          ...(raw.worktreeId !== undefined ? { worktreeId: raw.worktreeId } : {}),
+          ...(raw.isBotChat ? { isBotChat: true } : {})
+        })
+      }
+
+      const isCompletedNow =
+        raw.turnCompleted === true ||
+        (raw.rawState === 'done' && !isRunningLiveness(liveness) && normalizedReplyHash !== '')
+
+      nextActiveTurns[id] = {
+        fingerprint: currFp,
+        title,
+        prompt: (raw.prompt ?? '').trim(),
+        reply: (raw.reply ?? '').trim(),
+        replyHash,
+        normalizedReplyHash,
+        completedAt: isCompletedNow ? raw.updatedAt || now : prevTurn?.fingerprint === currFp ? prevTurn.completedAt : 0,
+        completed: isCompletedNow || (prevTurn?.fingerprint === currFp && prevTurn.completed && normalizedReplyHash !== ''),
+        origin: raw.origin,
+        isNonOwnerTurn: false
+      }
+    } else if (prevTurn) {
+      // Preserve last valid owner turn tracker across transient non-owner/system turns without emitting dirty snapshots.
+      nextActiveTurns[id] = { ...prevTurn }
+    }
+  }
+
+  // Final O(V) post-order subtree stats pass over final evaluated axes.
+  const finalActivityById: Record<SessionId, GraphNodeActivity> = {}
+  for (const s of sessions) {
+    finalActivityById[s.id] = {
+      isSelfRunning: isRunningLiveness(s.liveness),
+      isSelfBlocked: s.liveness === 'blocked_on_human',
+      isSelfHardInterrupted: s.health.kind !== 'ok' && s.health.hard
+    }
+  }
+  const finalSubtree = computeSubtreeStats(initialDag, finalActivityById)
+  const finalDag = {
+    ...initialDag,
+    hasActiveDescendantById: finalSubtree.hasActiveDescendantById,
+    subtreeStatsById: finalSubtree.subtreeStatsById
+  }
+  for (const s of sessions) {
+    s.subtreeStats = finalSubtree.subtreeStatsById[s.id] ?? {
+      running: 0,
+      blocked: 0,
+      interrupted: 0,
+      total: 0
+    }
+  }
+
+  // Merge turn history immutably.
+  const baseTurns = options.turnHistory ?? prevState?.turnHistory ?? []
+  const mergedTurns = mergeTurnHistoryList(baseTurns, newlyCapturedTurns, maxTurnHistory)
+
+  const carryState: EngineCarryState = {
+    confirmedBgTasks: nextConfirmedBgTasks,
+    workingSinceById: nextWorkingSinceById,
+    reviewSinceById: nextReviewSinceById,
+    activeTurns: nextActiveTurns,
+    turnHistory: mergedTurns.turns
+  }
+
+  const model: BoardModel = {
+    capturedAt: world.capturedAt,
+    partialSnapshot: world.partialSnapshot,
+    sessions,
+    sessionsById,
+    decisions,
+    decisionsById,
+    dag: finalDag,
+    turnHistory: mergedTurns.turns
+  }
+
+  return {
+    model,
+    ledger: nextLedger,
+    ledgerDirty,
+    turnHistory: mergedTurns.turns,
+    turnHistoryDirty: mergedTurns.changed,
+    newlyCapturedTurns,
+    carryState
+  }
+}
+
+// --- Pure User-Intent Ledger Mutators (Never clear monotonic `ackCursor`) ---
+
+export function ackSessionInLedger(
+  ledger: UserIntentLedger,
+  session: Pick<
+    RawSessionFact,
+    'id' | 'reply' | 'replyHash' | 'normalizedReplyHash' | 'prompt' | 'updatedAt' | 'interruption'
+  >,
+  now: number
+): UserIntentLedger {
+  const prev = ledger.sessionIntents[session.id]
+  const { normalizedReplyHash, replyHash } = resolveReplyHashes(session as RawSessionFact)
+  const promptHash = session.prompt?.trim() ? hashDomainText(session.prompt) : null
+  const nextCursor = mergeIntentAckCursor(prev?.ackCursor, {
+    replyHash: normalizedReplyHash || null,
+    rawReplyHash: replyHash || null,
+    turnAt: session.updatedAt > 0 ? session.updatedAt : now,
+    promptHash
+  })!
+  const nextRecord: SessionIntentRecord = {
+    ...(prev ?? { id: session.id, ackCursor: null }),
+    id: session.id,
+    ackCursor: nextCursor,
+    ...(session.interruption?.hard
+      ? { ackedInterruptionSig: session.interruption.sig }
+      : prev?.ackedInterruptionSig
+        ? { ackedInterruptionSig: prev.ackedInterruptionSig }
+        : {}),
+    snooze: null,
+    manualReopenAt: null,
+    lastSeenAt: now
+  }
+  return {
+    ...ledger,
+    bootstrapped: true,
+    sessionIntents: {
+      ...ledger.sessionIntents,
+      [session.id]: nextRecord
+    }
+  }
+}
+
+export function snoozeSessionInLedger(
+  ledger: UserIntentLedger,
+  session: Pick<
+    RawSessionFact,
+    'id' | 'reply' | 'replyHash' | 'normalizedReplyHash' | 'updatedAt' | 'interruption'
+  >,
+  mode: 'until_new_reply' | 'until_time',
+  untilAt: number | null,
+  now: number
+): UserIntentLedger {
+  const prev = ledger.sessionIntents[session.id]
+  const { normalizedReplyHash, replyHash } = resolveReplyHashes(session as RawSessionFact)
+  const snooze: IntentSnooze = {
+    mode,
+    snoozedAt: now,
+    untilAt: mode === 'until_time' ? untilAt : null,
+    baselineReplyHash: normalizedReplyHash || null,
+    baselineRawReplyHash: replyHash || null,
+    baselineTurnAt: session.updatedAt > 0 ? session.updatedAt : now
+  }
+  const nextRecord: SessionIntentRecord = {
+    ...(prev ?? { id: session.id, ackCursor: null }),
+    id: session.id,
+    ackCursor: prev?.ackCursor ?? null,
+    ...(session.interruption?.hard
+      ? { ackedInterruptionSig: session.interruption.sig }
+      : prev?.ackedInterruptionSig
+        ? { ackedInterruptionSig: prev.ackedInterruptionSig }
+        : {}),
+    snooze,
+    archivedAt: null,
+    lastSeenAt: now
+  }
+  return {
+    ...ledger,
+    bootstrapped: true,
+    sessionIntents: {
+      ...ledger.sessionIntents,
+      [session.id]: nextRecord
+    }
+  }
+}
+
+export function reopenSessionInLedger(
+  ledger: UserIntentLedger,
+  sessionId: SessionId,
+  now: number
+): UserIntentLedger {
+  const prev = ledger.sessionIntents[sessionId]
+  const minReopenAt = Math.max(now, (prev?.ackCursor?.turnAt ?? 0) + 1)
+  const nextRecord: SessionIntentRecord = {
+    ...(prev ?? { id: sessionId, ackCursor: null }),
+    id: sessionId,
+    // Monotonic invariant: NEVER clear `ackCursor` on manual reopen!
+    ackCursor: prev?.ackCursor ?? null,
+    snooze: null,
+    archivedAt: null,
+    manualReopenAt: minReopenAt,
+    lastSeenAt: now
+  }
+  return {
+    ...ledger,
+    bootstrapped: true,
+    sessionIntents: {
+      ...ledger.sessionIntents,
+      [sessionId]: nextRecord
+    }
+  }
+}
+
+export function archiveSessionInLedger(
+  ledger: UserIntentLedger,
+  session: Pick<
+    RawSessionFact,
+    'id' | 'reply' | 'replyHash' | 'normalizedReplyHash' | 'prompt' | 'updatedAt' | 'interruption'
+  >,
+  now: number
+): UserIntentLedger {
+  const acked = ackSessionInLedger(ledger, session, now)
+  const prev = acked.sessionIntents[session.id]
+  return {
+    ...acked,
+    sessionIntents: {
+      ...acked.sessionIntents,
+      [session.id]: {
+        ...prev,
+        archivedAt: now
+      }
+    }
+  }
+}
+
+export function ackDecisionInLedger(
+  ledger: UserIntentLedger,
+  item: Pick<RawNeedsYouItemFact, 'id' | 'version' | 'updatedAt'>,
+  now: number
+): UserIntentLedger {
+  return {
+    ...ledger,
+    bootstrapped: true,
+    decisionIntents: {
+      ...ledger.decisionIntents,
+      [item.id]: {
+        id: item.id,
+        status: 'done',
+        ackedVersion: item.version,
+        snooze: null,
+        completedAt: now,
+        archivedAt: null,
+        updatedAt: item.updatedAt || now
+      }
+    }
+  }
+}
+
+export function snoozeDecisionInLedger(
+  ledger: UserIntentLedger,
+  item: Pick<RawNeedsYouItemFact, 'id' | 'version' | 'updatedAt'>,
+  mode: 'until_new_reply' | 'until_time',
+  untilAt: number | null,
+  now: number
+): UserIntentLedger {
+  return {
+    ...ledger,
+    bootstrapped: true,
+    decisionIntents: {
+      ...ledger.decisionIntents,
+      [item.id]: {
+        id: item.id,
+        status: 'snoozed',
+        ackedVersion: item.version,
+        snooze: {
+          mode,
+          snoozedAt: now,
+          untilAt: mode === 'until_time' ? untilAt : null
+        },
+        completedAt: null,
+        archivedAt: null,
+        updatedAt: item.updatedAt || now
+      }
+    }
+  }
+}
+
+export function archiveDecisionInLedger(
+  ledger: UserIntentLedger,
+  item: Pick<RawNeedsYouItemFact, 'id' | 'version' | 'updatedAt'>,
+  now: number
+): UserIntentLedger {
+  return {
+    ...ledger,
+    bootstrapped: true,
+    decisionIntents: {
+      ...ledger.decisionIntents,
+      [item.id]: {
+        id: item.id,
+        status: 'archived',
+        ackedVersion: item.version,
+        snooze: null,
+        completedAt: now,
+        archivedAt: now,
+        updatedAt: item.updatedAt || now
+      }
+    }
+  }
+}

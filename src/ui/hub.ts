@@ -27,6 +27,7 @@ import {
   toggleLocale,
   type Locale
 } from '../i18n/index'
+import { formatWorkingTabTooltip } from './runningGrouping'
 import {
   agentLabel,
   compactSnippet,
@@ -241,6 +242,12 @@ function updateHeaderStats(): void {
   if (!board) return
   updateOdometerEl(hubOdoReviewHost.querySelector('.odometer'), board.counts.review)
   updateOdometerEl(hubOdoWorkingHost.querySelector('.odometer'), board.counts.working)
+  const workingTip = formatWorkingTabTooltip(board.counts)
+  const workingHostParent = hubOdoWorkingHost.parentElement
+  if (workingHostParent) {
+    if (workingTip) workingHostParent.setAttribute('title', workingTip)
+    else workingHostParent.removeAttribute('title')
+  }
 }
 
 function syncViewTabs(): void {

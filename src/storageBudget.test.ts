@@ -1,13 +1,15 @@
 import { assert, describe, test } from 'orca/testing'
-import type { BoardSnapshot, ReviewCard, WorklogEntry } from './protocol'
 import {
-  fitReviewStoreForStorage,
-  fitReviewStoreForStorageWithReport,
-  normalizeStore,
-  toSparseStoredRecord,
-  type PersistedReviewStore,
-  type StoredSessionRecord
-} from './state'
+  fitLedgerV3ToBudget,
+  fitTurnHistoryV3ToBudget,
+  STORAGE_V3_LEDGER_KEY,
+  type HistoricalTurn,
+  type SessionIntentRecord,
+  type TurnHistoryStoreV3,
+  type UserIntentLedger
+} from './domain/index'
+import type { BoardSnapshot, ReviewCard, TurnHistoryCard, WorklogEntry } from './protocol'
+import { normalizeLedgerV3 } from './state'
 import {
   fitBoardViewCacheForStorage,
   JsonRecordMapSizer,
@@ -25,78 +27,65 @@ import { fitWorklogStoreForStorage, type PersistedWorklogStore } from './worklog
 const T0 = 1_797_000_000_000
 const KIB = 1024
 
-/** Full-fidelity record shaped exactly like the real 0.6.13 `triage-store-v2` records. */
-function realRecord(i: number, bucket: StoredSessionRecord['bucket'], extra: Partial<StoredSessionRecord> = {}): StoredSessionRecord {
+function makeLedgerIntent(i: number, extra: Partial<SessionIntentRecord> = {}): SessionIntentRecord {
   const updatedAt = T0 + i * 60_000
   return {
     id: `b084f1b1-6514-4263-98ab-${String(i).padStart(12, '0')}`,
-    bucket,
-    lastRawState: bucket === 'working' ? 'working' : 'done',
-    lastUpdatedAt: updatedAt,
-    lastReplyHash: `200:r${i.toString(36)}`,
-    workingSinceAt: bucket === 'working' ? updatedAt : null,
-    reviewSinceAt: bucket === 'review' ? updatedAt : null,
-    completedAt: bucket === 'done' ? updatedAt : null,
-    archivedAt: null,
     ackCursor: {
       replyHash: `200:r${i.toString(36)}`,
       rawReplyHash: `200:r${i.toString(36)}`,
       turnAt: updatedAt,
       promptHash: `200:p${i.toString(36)}`
     },
-    ackedInterruptionSig: null,
-    snooze:
-      bucket === 'snoozed'
-        ? {
-            mode: 'until_new_reply',
-            snoozedAt: updatedAt,
-            untilAt: null,
-            baselineReplyHash: `200:r${i.toString(36)}`,
-            baselineRawReplyHash: null,
-            baselineTurnAt: updatedAt
-          }
-        : null,
-    completedTurnAt: updatedAt,
-    completedReplyHash: `200:r${i.toString(36)}`,
-    pendingReplyAt: null,
-    pendingBaseUpdatedAt: null,
-    pendingBaseReplyHash: null,
-    waitingForChildren: false,
-    waitingChildrenBaseUpdatedAt: null,
-    waitingChildrenBaseReplyHash: null,
-    childrenClearedAt: null,
-    lastPromptHash: `200:p${i.toString(36)}`,
-    lastHumanPromptAt: null,
-    pendingHumanTurn: false,
-    agentDelegatedPromptHash: null,
-    manualReopenAt: null,
-    title: `你是一个只读架构调研 Worker（第 ${i} 号），为高级工程师撰写代码库摸底报告，用于后续把「爆款」能力迁移到新项目...`,
+    customTitle: `只读架构调研任务 #${i} — ${'长标题内容'.repeat(20)}`,
     lastSeenAt: updatedAt + 1000,
     ...extra
   }
 }
 
-/** > 300 KiB store: 420 done (every 10th archived) + review/working/snoozed active records. */
-function bigStore(): PersistedReviewStore {
-  const records: Record<string, StoredSessionRecord> = {}
+/** > 300 KiB Storage v3 ledger: 650 acked intents (every 10th archived) + snoozed & reopened intents. */
+function bigLedgerV3(): UserIntentLedger {
+  const sessionIntents: Record<string, SessionIntentRecord> = {}
   let i = 0
-  for (; i < 420; i += 1) {
-    const rec = realRecord(i, 'done', i % 10 === 0 ? { archivedAt: T0 + i * 60_000 + 5 } : {})
-    records[rec.id] = rec
+  for (; i < 650; i += 1) {
+    const rec = makeLedgerIntent(i, i % 10 === 0 ? { archivedAt: T0 + i * 60_000 + 5 } : {})
+    sessionIntents[rec.id] = rec
   }
-  for (const bucket of ['review', 'review', 'review', 'working', 'working', 'snoozed'] as const) {
-    const rec = realRecord(i, bucket, bucket === 'review' ? { pendingHumanTurn: true, lastHumanPromptAt: T0 } : {})
-    records[rec.id] = rec
-    i += 1
+  const snoozed = makeLedgerIntent(i++, {
+    snooze: {
+      mode: 'until_new_reply',
+      snoozedAt: T0 + 999_000,
+      untilAt: null,
+      baselineReplyHash: '200:rsnooze',
+      baselineTurnAt: T0 + 999_000
+    }
+  })
+  sessionIntents[snoozed.id] = snoozed
+  const reopened = makeLedgerIntent(i++, {
+    manualReopenAt: T0 + 999_500
+  })
+  sessionIntents[reopened.id] = reopened
+  return {
+    version: 3,
+    bootstrapped: true,
+    sessionIntents,
+    decisionIntents: {
+      'item:77': {
+        id: 'item:77',
+        status: 'snoozed',
+        ackedVersion: 2,
+        snooze: { mode: 'until_new_reply', snoozedAt: T0 + 10_000, untilAt: null },
+        updatedAt: T0 + 10_000
+      }
+    }
   }
-  return { version: 2, bootstrapped: true, records }
 }
 
-describe('storage byte budget guard (v0.6.14 fix for `value exceeds 262144 bytes`)', () => {
+describe('storage byte budget guard (Storage v3 + safeStorageSet)', () => {
   test('measures exact UTF-8 bytes of the JSON encoding, including multi-byte CJK and emoji', () => {
-    assert.equal(measureJsonBytes('中文'), 8) // `"中文"`: 2 quotes + 2 × 3 bytes
-    assert.equal(measureJsonBytes('😀'), 6) // 2 quotes + one 4-byte code point
-    assert.equal(measureJsonBytes({ a: 'é' }), 10) // `{"a":"é"}`
+    assert.equal(measureJsonBytes('中文'), 8)
+    assert.equal(measureJsonBytes('😀'), 6)
+    assert.equal(measureJsonBytes({ a: 'é' }), 10)
     assert.equal(measureJsonBytes(undefined), 4)
     const sample = { title: '待审闪光灯分级 ✅ Board Pro', n: 1, list: ['审查', 'done'] }
     const json = JSON.stringify(sample)
@@ -112,82 +101,51 @@ describe('storage byte budget guard (v0.6.14 fix for `value exceeds 262144 bytes
     assert.equal(truncateText('abc', 0), '')
   })
 
-  test('sparse encoding is lossless under normalizeStore and roughly halves real records', () => {
-    const store = bigStore()
-    const sparse: PersistedReviewStore = {
-      ...store,
-      records: Object.fromEntries(Object.entries(store.records).map(([id, r]) => [id, toSparseStoredRecord(r)]))
-    }
-    assert.deepEqual(normalizeStore(sparse), normalizeStore(store))
-    assert.ok(measureJsonBytes(sparse) < measureJsonBytes(store) * 0.6)
-  })
-
-  test('fits a > 300 KiB real-shaped store under 200 KiB, protecting every active record and archive mark', () => {
-    const store = bigStore()
-    const frozen = JSON.stringify(store)
-    const original = measureJsonBytes(store)
+  test('fitLedgerV3ToBudget fits > 300 KiB ledger under 180 KiB while protecting snoozed, reopened, archived, and decision intents', () => {
+    const ledger = bigLedgerV3()
+    const frozen = JSON.stringify(ledger)
+    const original = measureJsonBytes(ledger)
     assert.ok(original > 300 * KIB, `fixture must exceed 300 KiB, got ${original}`)
 
-    const { store: fitted, report } = fitReviewStoreForStorageWithReport(store, STORAGE_SAFE_BUDGET_BYTES)
-    assert.equal(JSON.stringify(store), frozen, 'input must not be mutated')
-    assert.equal(report.originalBytes, original)
-    assert.equal(report.finalBytes, measureJsonBytes(fitted))
-    assert.ok(report.finalBytes <= STORAGE_SAFE_BUDGET_BYTES, `final ${report.finalBytes}`)
-    assert.ok(report.withinBudget)
+    const fitted = fitLedgerV3ToBudget(ledger, 180 * KIB)
+    assert.equal(JSON.stringify(ledger), frozen, 'input must not be mutated')
+    assert.ok(measureJsonBytes(fitted) <= 180 * KIB)
 
-    const before = normalizeStore(store)
-    const after = normalizeStore(fitted)
-    for (const [id, rec] of Object.entries(before.records)) {
-      if (rec.bucket !== 'done') assert.deepEqual(after.records[id], rec, `active record ${id} must be kept byte-for-byte`)
+    const normalized = normalizeLedgerV3(fitted)
+    assert.equal(normalized.bootstrapped, true)
+    assert.ok(normalized.decisionIntents['item:77'], 'decision intents must be preserved')
+    for (const [id, rec] of Object.entries(ledger.sessionIntents)) {
+      if (rec.snooze || rec.manualReopenAt != null) {
+        assert.ok(normalized.sessionIntents[id], `active intent ${id} must never be dropped`)
+        assert.deepEqual(normalized.sessionIntents[id].snooze ?? null, rec.snooze ?? null)
+        assert.equal(normalized.sessionIntents[id].manualReopenAt ?? null, rec.manualReopenAt ?? null)
+      }
     }
-    // Retained done records keep their ack anchor (no resurrection) and their archive mark.
-    for (const [id, rec] of Object.entries(after.records)) {
-      if (rec.bucket !== 'done') continue
-      assert.ok(rec.ackCursor?.replyHash, `done ${id} keeps ackCursor`)
-      assert.equal(rec.archivedAt ?? null, before.records[id].archivedAt ?? null)
-    }
-    assert.equal(after.bootstrapped, true)
     // Deterministic: same input -> identical output.
-    assert.equal(JSON.stringify(fitReviewStoreForStorage(store)), JSON.stringify(fitted))
+    assert.equal(JSON.stringify(fitLedgerV3ToBudget(ledger, 180 * KIB)), JSON.stringify(fitted))
   })
 
-  test('drops only the OLDEST non-archived done records, after compaction, and only as much as needed', () => {
-    const store = bigStore()
-    const { store: fitted, report } = fitReviewStoreForStorageWithReport(store, 60 * KIB)
-    assert.ok(report.finalBytes <= 60 * KIB)
-    assert.ok(report.compactedDone > 0)
-    assert.ok(report.droppedDone > 0)
-    assert.equal(report.droppedArchivedDone, 0, 'archived done records outlive plain done records')
-    const keptDone = Object.values(store.records).filter((r) => r.bucket === 'done' && fitted.records[r.id])
-    const droppedDone = Object.values(store.records).filter((r) => r.bucket === 'done' && !fitted.records[r.id])
-    assert.ok(droppedDone.every((r) => !r.archivedAt))
-    const newestDropped = Math.max(...droppedDone.map((r) => r.lastUpdatedAt))
-    const oldestKeptPlain = Math.min(...keptDone.filter((r) => !r.archivedAt).map((r) => r.lastUpdatedAt))
-    assert.ok(newestDropped < oldestKeptPlain, 'eviction must be oldest-first')
-    // One more record kept would have fit under the budget? No: the loop stops as soon as it fits.
-    assert.ok(report.finalBytes > 60 * KIB - 2 * KIB, 'trimming must stop right after reaching the budget')
-  })
-
-  test('a store that fits after lossless encoding takes no lossy tier', () => {
-    const store = bigStore()
-    const { report } = fitReviewStoreForStorageWithReport(store, 250 * KIB)
-    assert.ok(report.sparseBytes <= 250 * KIB)
-    assert.equal(report.compactedDone + report.droppedDone + report.droppedArchivedDone + report.trimmedActiveTitles, 0)
-  })
-
-  test('active-only oversize store never drops review/working/snoozed records (titles are shortened instead)', () => {
-    const records: Record<string, StoredSessionRecord> = {}
-    for (let i = 0; i < 30; i += 1) {
-      const rec = realRecord(i, i % 3 === 0 ? 'review' : i % 3 === 1 ? 'working' : 'snoozed', {
-        title: '超长标题'.repeat(400)
-      })
-      records[rec.id] = rec
-    }
-    const store: PersistedReviewStore = { version: 2, bootstrapped: true, records }
-    const { store: fitted, report } = fitReviewStoreForStorageWithReport(store, 20 * KIB)
-    assert.equal(Object.keys(fitted.records).length, 30)
-    assert.ok(report.trimmedActiveTitles > 0)
-    assert.ok(report.finalBytes <= 20 * KIB)
+  test('fitTurnHistoryV3ToBudget trims long bodies then drops oldest turns FIFO without touching ledger', () => {
+    const turns: HistoricalTurn[] = Array.from({ length: 180 }, (_, i) => ({
+      id: `turn:s-${i}:fp-${i}`,
+      sessionId: `s-${i}`,
+      turnFingerprint: `fp-${i}`,
+      title: `历史回合 #${i}`,
+      prompt: '历史提问内容'.repeat(80),
+      reply: '历史回复正文'.repeat(100),
+      replyHash: `h-${i}`,
+      completedAt: T0 + i * 1000,
+      archivedAt: null,
+      workspace: 'board-pro',
+      agent: 'antigravity'
+    }))
+    const store: TurnHistoryStoreV3 = { version: 3, turns }
+    assert.ok(measureJsonBytes(store) > 250 * KIB)
+    const fitted = fitTurnHistoryV3ToBudget(store, 60 * KIB, 200)
+    assert.ok(measureJsonBytes(fitted) <= 60 * KIB)
+    assert.ok(fitted.turns.length > 0)
+    // Newest turn must be retained first.
+    assert.equal(fitted.turns[0].id, 'turn:s-179:fp-179')
   })
 
   test('JsonRecordMapSizer tracks exact bytes through replace/remove', () => {
@@ -227,7 +185,6 @@ describe('storage byte budget guard (v0.6.14 fix for `value exceeds 262144 bytes
     assert.ok(measureJsonBytes(fitted) <= STORAGE_SAFE_BUDGET_BYTES)
     const newest = Object.values(entries).sort((a, b) => b.at - a.at)[0]
     assert.deepEqual(fitted.entries[newest.id], newest)
-    // Small stores are returned untouched (same reference => zero cost).
     const small: PersistedWorklogStore = { version: 1, entries: { [newest.id]: newest } }
     assert.equal(fitWorklogStoreForStorage(small), small)
   })
@@ -244,16 +201,97 @@ describe('storage byte budget guard (v0.6.14 fix for `value exceeds 262144 bytes
     assert.equal(fitted.records['s-0'], undefined)
   })
 
-  test('view cache fit drops archivedCards, then done cards from the end, keeping review cards', () => {
+  test('view cache fit drops archivedCards, then turnHistoryCards, then done cards, keeping review cards', () => {
     const card = (i: number, bucket: ReviewCard['bucket']): ReviewCard =>
       ({ id: `c${i}`, bucket, title: '卡片', replyPreview: '回复预览'.repeat(300) }) as unknown as ReviewCard
+    const turnCard = (i: number): TurnHistoryCard => ({
+      cardType: 'turn_history',
+      id: `turn:c${i}:fp`,
+      turn: {
+        id: `turn:c${i}:fp`,
+        sessionId: `c${i}`,
+        turnFingerprint: 'fp',
+        title: '旧回合',
+        prompt: '问'.repeat(200),
+        reply: '答'.repeat(300),
+        replyHash: 'h',
+        completedAt: T0 + i,
+        archivedAt: null,
+        workspace: 'ws',
+        agent: 'claude'
+      },
+      sourceSessionLiveness: 'idle',
+      sourceSessionRunning: false
+    })
     const cards = [card(0, 'review'), card(1, 'review'), ...Array.from({ length: 60 }, (_, i) => card(i + 2, 'done'))]
-    const snap = { cards, archivedCards: cards.slice(2, 20), counts: {} } as unknown as BoardSnapshot
+    const turnHistoryCards = Array.from({ length: 30 }, (_, i) => turnCard(i))
+    const snap = { cards, archivedCards: cards.slice(2, 20), turnHistoryCards, counts: {} } as unknown as BoardSnapshot
     const fitted = fitBoardViewCacheForStorage(snap, 60 * KIB)
     assert.ok(measureJsonBytes(fitted) <= 60 * KIB)
     assert.deepEqual(fitted.archivedCards, [])
     assert.equal(fitted.cards[0].id, 'c0')
     assert.equal(fitted.cards[1].id, 'c1')
+  })
+
+  test('view cache & panel wire fit keeps recent turnHistoryCards alongside done cards under 220 KiB', () => {
+    const card = (i: number, bucket: ReviewCard['bucket']): ReviewCard =>
+      ({
+        id: `c${i}`,
+        bucket,
+        title: `卡片 ${i}`,
+        replyPreview: '回复预览内容'.repeat(40),
+        promptPreview: '提问内容'.repeat(20),
+        ...(bucket === 'done' ? { taskSteps: [{ title: '步骤1', status: 'done' as const }] } : {})
+      }) as unknown as ReviewCard
+    const turnCard = (i: number): TurnHistoryCard => ({
+      cardType: 'turn_history',
+      id: `turn:c${i}:fp`,
+      turn: {
+        id: `turn:c${i}:fp`,
+        sessionId: `c${i}`,
+        turnFingerprint: 'fp',
+        title: `旧回合 ${i}`,
+        prompt: '问'.repeat(260),
+        reply: '答'.repeat(400),
+        replyHash: 'h',
+        completedAt: T0 + i,
+        archivedAt: null,
+        workspace: 'ws',
+        agent: 'claude'
+      },
+      sourceSessionLiveness: 'idle',
+      sourceSessionRunning: false
+    })
+    const cards = [
+      ...Array.from({ length: 20 }, (_, i) => card(i, 'review')),
+      ...Array.from({ length: 180 }, (_, i) => card(100 + i, 'done'))
+    ]
+    const turnHistoryCards = Array.from({ length: 90 }, (_, i) => turnCard(i))
+    const snap = {
+      cards,
+      archivedCards: cards.slice(20, 40),
+      turnHistoryCards,
+      counts: {
+        review: 20,
+        needsDecision: 0,
+        working: 0,
+        workingRoots: 0,
+        workingSubtasks: 0,
+        workingTotal: 0,
+        snoozed: 0,
+        done: 180,
+        turnHistory: 90,
+        archived: 20
+      }
+    } as unknown as BoardSnapshot
+    assert.ok(measureJsonBytes(snap) > 256 * KIB)
+    const fitted = fitBoardViewCacheForStorage(snap, 200 * KIB)
+    assert.ok(measureJsonBytes(fitted) <= 200 * KIB)
+    assert.equal(fitted.cards.filter((c) => c.bucket === 'review').length, 20)
+    assert.ok(fitted.cards.filter((c) => c.bucket === 'done').length >= 40)
+    assert.ok((fitted.turnHistoryCards?.length ?? 0) >= 30, 'turnHistoryCards must not be starved to 0')
+    assert.equal(fitted.counts.done, 180)
+    assert.equal(fitted.counts.turnHistory, 90)
   })
 })
 
@@ -276,11 +314,11 @@ describe('safeStorageSet never throws', () => {
     }
   }
 
-  test('fits an oversized review store before writing, so the host limit is never hit', async () => {
+  test('fits an oversized Storage v3 ledger before writing, so the host limit is never hit', async () => {
     const storage = makeStorage((bytes) => (bytes > STORAGE_HARD_LIMIT_BYTES ? 'value exceeds 262144 bytes' : null))
     const warns: string[] = []
-    const res = await safeStorageSet(storage, 'triage-store-v2', bigStore(), {
-      fit: fitReviewStoreForStorage,
+    const res = await safeStorageSet(storage, STORAGE_V3_LEDGER_KEY, bigLedgerV3(), {
+      fit: fitLedgerV3ToBudget,
       warn: (m) => warns.push(m)
     })
     assert.equal(res.ok, true)
@@ -288,21 +326,19 @@ describe('safeStorageSet never throws', () => {
     assert.ok(res.originalBytes > 300 * KIB)
     assert.ok(res.writtenBytes <= STORAGE_SAFE_BUDGET_BYTES)
     assert.equal(storage.writes.length, 1)
-    // Routine fits repeat on every write (the in-memory store stays complete): log once per key only.
-    const again = await safeStorageSet(storage, 'triage-store-v2', bigStore(), {
-      fit: fitReviewStoreForStorage,
+    const again = await safeStorageSet(storage, STORAGE_V3_LEDGER_KEY, bigLedgerV3(), {
+      fit: fitLedgerV3ToBudget,
       warn: (m) => warns.push(m)
     })
     assert.equal(again.ok, true)
-    assert.equal(warns.filter((w) => w.includes('triage-store-v2: fitted')).length, 1)
+    assert.equal(warns.filter((w) => w.includes(`${STORAGE_V3_LEDGER_KEY}: fitted`)).length, 1)
   })
 
   test('a `value exceeds 262144 bytes` rejection triggers one aggressive retry that succeeds', async () => {
-    // Simulate a host that measures more strictly than we do: anything above 150 KiB is refused.
     const storage = makeStorage((bytes) => (bytes > 150 * KIB ? 'value exceeds 262144 bytes' : null))
     const warns: string[] = []
-    const res = await safeStorageSet(storage, 'triage-store-v2', bigStore(), {
-      fit: fitReviewStoreForStorage,
+    const res = await safeStorageSet(storage, STORAGE_V3_LEDGER_KEY, bigLedgerV3(), {
+      fit: fitLedgerV3ToBudget,
       warn: (m) => warns.push(m)
     })
     assert.equal(res.ok, true)

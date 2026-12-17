@@ -1,5 +1,15 @@
-// Pure hierarchy grouping, counting, view derivation, and compact subtask tree rendering for the "Working" tab.
-import type { InterruptionKind, ReviewCard } from '../protocol'
+// Pure ExecutionTree view adapter, split counts, and compact subtask tree rendering for the "Working" tab.
+// Zero secondary tree construction, zero cycle breaking, zero `parentSessionId`/`childSessionIds` graph derivation:
+// directly consumes `snapshot.workingTree` (`ExecutionTree`) produced by the Path B domain engine.
+import type {
+  BoardSnapshotCounts,
+  ExecutionTree,
+  ExecutionTreeNode,
+  InterruptedChildRef,
+  InterruptionKind,
+  ReviewCard,
+  SessionInterruption
+} from '../protocol'
 import { getLocale, interruptionLabel, localizeSentinelText, t, type Locale } from '../i18n/index'
 import type { CardQuoteButtonState } from './cardOpenInteraction'
 import {
@@ -117,22 +127,58 @@ export interface BuildRunningHierarchyOptions {
   matchingIds?: ReadonlySet<string> | null
   /** True when a search query or non-default workspace filter is active. */
   isFiltered?: boolean
-  /** Optional unacknowledged failed/interrupted non-working cards (e.g. `bucket === 'review' && interruption`) eligible to attach under active parents. */
-  failedSubtaskCards?: readonly ReviewCard[]
   locale?: Locale
 }
 
 /**
+ * Resolves the authoritative interruption payload for display, respecting Path B's orthogonal
+ * `health` axis (`health.kind !== 'ok' && health.hard`) as well as legacy `interruption` payloads.
+ */
+export function resolveCardInterruption(
+  card: Pick<ReviewCard, 'rawState' | 'interruption' | 'health'>,
+  locale: Locale = getLocale()
+): SessionInterruption | null {
+  if (card.health && card.health.kind !== 'ok') {
+    if (!card.health.hard) return null
+    if (card.interruption) return card.interruption
+    return {
+      kind: card.health.kind,
+      label: card.health.label || interruptionLabel(card.health.kind, locale) || card.health.kind,
+      ...(card.health.detail ? { detail: card.health.detail } : {})
+    }
+  }
+  if (card.rawState !== 'working' && card.interruption) {
+    return card.interruption
+  }
+  return null
+}
+
+/**
+ * True when a card carries an unacknowledged hard interruption (via orthogonal `health.hard === true`
+ * or non-working `interruption`), regardless of whether it currently sits in `working` or `review`.
+ */
+export function isCardHardInterrupted(
+  card: Pick<ReviewCard, 'rawState' | 'interruption' | 'health'>
+): boolean {
+  if (card.health && card.health.kind !== 'ok') {
+    return Boolean(card.health.hard)
+  }
+  return card.rawState !== 'working' && Boolean(card.interruption)
+}
+
+/**
  * Resolves a node's own health state regardless of whether it currently sits in `review` or `working`
- * (an intermediate Bot held in `working` by active grandchildren can still be interrupted itself).
+ * (an intermediate Bot or root held in `working` by active descendants can still be hard-interrupted itself).
  */
 export function resolveRunningNodeHealth(
-  card: Pick<ReviewCard, 'rawState' | 'interruption' | 'workingPhase' | 'waitingForExternal' | 'waitingForChildren'>
+  card: Pick<ReviewCard, 'rawState' | 'interruption' | 'health' | 'liveness' | 'workingPhase' | 'waitingForExternal' | 'waitingForChildren'>
 ): RunningNodeHealth {
-  if (card.rawState !== 'working' && Boolean(card.interruption)) {
+  if (isCardHardInterrupted(card)) {
     return 'interrupted'
   }
   if (
+    card.liveness === 'running_bg_tasks' ||
+    card.liveness === 'waiting_external' ||
     card.workingPhase === 'waiting_children' ||
     card.waitingForExternal ||
     (card.waitingForChildren && card.rawState !== 'working')
@@ -155,16 +201,19 @@ export function resolveRunningNodeRole(
 }
 
 export function isFailedSubtaskCard(
-  card: Pick<ReviewCard, 'bucket' | 'interruption'> & Partial<Pick<ReviewCard, 'rawState'>>
+  card: Pick<ReviewCard, 'bucket' | 'interruption' | 'health'> & Partial<Pick<ReviewCard, 'rawState'>>
 ): boolean {
-  if (!card.interruption) return false
   // Done / snoozed cards were already acknowledged by the user and must stay out of the live Working tree.
   if (card.bucket !== 'review' && card.bucket !== 'working') return false
-  return card.rawState !== 'working'
+  return isCardHardInterrupted({
+    rawState: card.rawState ?? 'done',
+    interruption: card.interruption,
+    health: card.health
+  })
 }
 
 export function computeRunningTreeHealth(
-  rootCard: Pick<ReviewCard, 'rawState' | 'interruption' | 'workingPhase' | 'waitingForExternal' | 'waitingForChildren'>,
+  rootCard: Pick<ReviewCard, 'rawState' | 'interruption' | 'health' | 'liveness' | 'workingPhase' | 'waitingForExternal' | 'waitingForChildren'>,
   childNodes: readonly Pick<RunningSubtaskNode, 'health' | 'depth'>[]
 ): RunningTreeHealth {
   const rootInterrupted = resolveRunningNodeHealth(rootCard) === 'interrupted'
@@ -392,44 +441,28 @@ export function serializeCollapsedWorkingProgressIds(collapsedIds: ReadonlySet<s
 }
 
 /**
- * Collects all session IDs currently surfaced in the "Working" tab:
- * - every card in `bucket === 'working'` (main tasks, orphan subtasks, active subtasks)
- * - every unacknowledged failed/interrupted child subtask attached under an active `working` parent
+ * Collects all session IDs currently surfaced in the "Working" tab directly from `ExecutionTree`
+ * (working nodes + read-only `interruptedChildRefs`). Zero secondary graph traversal on cards.
  */
-export function collectActiveWorkingProgressIds(cards: readonly ReviewCard[]): Set<string> {
+export function collectActiveWorkingProgressIds(
+  workingTree: ExecutionTree | null | undefined,
+  fallbackCards?: readonly ReviewCard[]
+): Set<string> {
   const activeIds = new Set<string>()
-  const activeNormIds = new Set<string>()
-  const activeReferencedChildIds = new Set<string>()
-  const activeReferencedChildNormIds = new Set<string>()
-
-  for (const card of cards) {
-    if (!card?.id || card.bucket !== 'working') continue
-    activeIds.add(card.id)
-    const norm = normalizeId(card.id)
-    if (norm) activeNormIds.add(norm)
-    for (const rawCid of card.childSessionIds ?? []) {
-      if (!rawCid) continue
-      activeReferencedChildIds.add(rawCid)
-      const cNorm = normalizeId(rawCid)
-      if (cNorm) activeReferencedChildNormIds.add(cNorm)
+  if (workingTree && workingTree.nodesById) {
+    for (const [id, node] of Object.entries(workingTree.nodesById)) {
+      if (id) activeIds.add(id)
+      for (const ref of node.interruptedChildRefs ?? []) {
+        if (ref?.sessionId) activeIds.add(ref.sessionId)
+      }
     }
+    return activeIds
   }
-
-  for (const card of cards) {
-    if (!card?.id || activeIds.has(card.id) || !isFailedSubtaskCard(card)) continue
-    const parentId = card.parentSessionId
-    const parentNorm = normalizeId(parentId)
-    const cardNorm = normalizeId(card.id)
-    const attachedByParent = Boolean(
-      (parentId && activeIds.has(parentId)) || (parentNorm && activeNormIds.has(parentNorm))
-    )
-    const attachedByChildList =
-      activeReferencedChildIds.has(card.id) || Boolean(cardNorm && activeReferencedChildNormIds.has(cardNorm))
-    if (attachedByParent || attachedByChildList) {
+  for (const card of fallbackCards ?? []) {
+    if (card?.id && card.bucket === 'working') {
       activeIds.add(card.id)
     }
   }
-
   return activeIds
 }
 
@@ -715,164 +748,177 @@ export function resolveParentShortTitle(
   }
 }
 
+function makeFallbackWorkingCardFromNode(node: ExecutionTreeNode, locale: Locale): ReviewCard {
+  const s = node.card.session
+  const health = s.health
+  const interruption: SessionInterruption | undefined =
+    health.kind !== 'ok' && health.hard
+      ? {
+          kind: health.kind,
+          label: health.label || interruptionLabel(health.kind, locale) || health.kind,
+          ...(health.detail ? { detail: health.detail } : {})
+        }
+      : undefined
+  return {
+    id: s.id,
+    cardType: 'session',
+    kind: s.kind,
+    agent: s.agent,
+    rawState: s.rawState === 'unknown' ? 'done' : s.rawState,
+    bucket: 'working',
+    liveness: s.liveness,
+    health: s.health,
+    ...(node.interruptedChildRefs.length > 0 ? { interruptedChildRefs: node.interruptedChildRefs } : {}),
+    needsDecision: node.card.needsDecision,
+    activeChildCount: Math.max(s.ownActiveChildCount, s.activeBgTaskCount, s.subtreeStats.running),
+    waitingForChildren: s.liveness === 'running_bg_tasks' || s.liveness === 'waiting_external',
+    ...(s.liveness === 'waiting_external' ? { waitingForExternal: true } : {}),
+    ...(node.parentId ? { parentSessionId: node.parentId } : {}),
+    ...(s.orphanParentLabel ? { parentSessionTitle: s.orphanParentLabel } : {}),
+    ...(node.childIds.length > 0 ? { childSessionIds: [...node.childIds] } : {}),
+    ...(interruption ? { interruption } : {}),
+    worktreeId: s.worktreeId ?? '',
+    workspace: s.workspace,
+    repo: s.repo ?? '',
+    paneKey: s.paneKey ?? '',
+    ...(s.isBotChat ? { isBotChat: true } : {}),
+    ...(s.isHomeChat ? { isHomeChat: true } : {}),
+    ...(s.botName ? { botName: s.botName } : {}),
+    title: s.title,
+    replyPreview: s.reply ?? '',
+    ...(s.prompt ? { promptPreview: s.prompt } : {}),
+    updatedAt: s.updatedAt,
+    workingSinceAt: s.workingSinceAt,
+    reviewSinceAt: s.reviewSinceAt,
+    completedAt: s.completedAt
+  }
+}
+
+function makeReadOnlyCardFromInterruptedRef(
+  ref: InterruptedChildRef,
+  parentId: string,
+  parentCard: ReviewCard | undefined,
+  locale: Locale
+): ReviewCard {
+  const health = ref.health
+  const interruption: SessionInterruption | undefined =
+    health.kind !== 'ok'
+      ? {
+          kind: health.kind,
+          label: health.label || interruptionLabel(health.kind, locale) || health.kind,
+          ...(health.detail ? { detail: health.detail } : {})
+        }
+      : undefined
+  return {
+    id: ref.sessionId,
+    cardType: 'session',
+    kind: 'chat',
+    agent: ref.agent,
+    rawState: 'done',
+    // Strictly preserves the child's real bucket (`review`) — never mutates ownership.
+    bucket: 'review',
+    liveness: 'idle',
+    health,
+    needsDecision: false,
+    activeChildCount: 0,
+    waitingForChildren: false,
+    parentSessionId: parentId,
+    ...(parentCard ? { parentSessionTitle: parentCard.botName || parentCard.title || parentCard.workspace } : {}),
+    ...(interruption ? { interruption } : {}),
+    worktreeId: parentCard?.worktreeId ?? '',
+    workspace: ref.botName || parentCard?.workspace || '',
+    repo: parentCard?.repo ?? '',
+    paneKey: '',
+    ...(ref.botName ? { isBotChat: true, botName: ref.botName } : {}),
+    title: ref.title,
+    replyPreview: health.kind !== 'ok' ? (health.detail ?? '') : '',
+    updatedAt: ref.updatedAt,
+    reviewSinceAt: ref.updatedAt,
+    completedAt: null
+  }
+}
+
 /**
- * Builds the canonical parent/child grouping, split counts, and grouped/flat views for `working` cards.
+ * Pure UI view adapter over the Path B domain engine's single-source-of-truth `ExecutionTree`.
  * Guarantees:
- * - Deduplicates duplicate card IDs and duplicate child links.
- * - Guards against self-links, mutual cycles, and multi-hop cycles (never drops cards).
- * - Collapses multi-level chains (`root -> mid -> leaf`) under the top-level root task with zero duplicate flat cards.
- * - Preserves orphan running subtasks as standalone top-level items so Tab counts always match visible top-level cards.
+ * - Zero secondary tree construction, zero cycle breaking, zero `parentSessionId`/`childSessionIds` graph derivation.
+ * - Directly traverses `workingTree.roots`, `workingTree.nodesById`, `workingTree.orphanRoots`, and `interruptedChildRefs`.
+ * - Preserves authoritative counts: `mainCount + subtaskCount === totalCount` (`workingRoots + workingSubtasks === workingTotal`).
+ * - Surfaces `interruptedChildRefs` (read-only references to `review`-bucket hard-interrupted children) inside parent drawers
+ *   without altering their real bucket or inflating active `subtaskCount`.
  * - Under search/workspace filtering, retains parent groups whose children match and marks them `autoExpandForFilter`.
  */
 export function buildRunningHierarchy(
-  allWorkingCards: readonly ReviewCard[],
+  workingTree: ExecutionTree | null | undefined,
+  allCards: readonly ReviewCard[],
   opts: BuildRunningHierarchyOptions = {}
 ): RunningHierarchySummary {
   const locale = opts.locale ?? getLocale()
-  const uniqueCards: ReviewCard[] = []
-  const seenCardIds = new Set<string>()
-  const byId = new Map<string, ReviewCard>()
-  const byNormId = new Map<string, ReviewCard>()
-
-  for (const card of allWorkingCards) {
-    if (!card?.id || seenCardIds.has(card.id)) continue
-    seenCardIds.add(card.id)
-    uniqueCards.push(card)
-    byId.set(card.id, card)
-    const norm = normalizeId(card.id)
-    if (norm && !byNormId.has(norm)) {
-      byNormId.set(norm, card)
+  const cardById = new Map<string, ReviewCard>()
+  for (const card of allCards) {
+    if (card?.id && !cardById.has(card.id)) {
+      cardById.set(card.id, card)
     }
   }
 
-  // 1. Resolve direct parent pointer inside `working` using `parentSessionId`, backfilled by `childSessionIds`.
-  const directParentById = new Map<string, string>()
-  for (const card of uniqueCards) {
-    if (!card.parentSessionId) continue
-    const hit = byId.get(card.parentSessionId) ?? byNormId.get(normalizeId(card.parentSessionId))
-    if (hit && hit.id !== card.id) {
-      directParentById.set(card.id, hit.id)
+  const isFiltered = Boolean(opts.isFiltered && opts.matchingIds)
+  const matchingIds = opts.matchingIds ?? null
+
+  // Graceful fallback when hydrating a legacy view cache lacking `workingTree`:
+  // render flat roots directly without running any secondary tree construction.
+  if (!workingTree || !workingTree.nodesById) {
+    const workingCards: ReviewCard[] = []
+    const seen = new Set<string>()
+    for (const card of allCards) {
+      if (!card?.id || card.bucket !== 'working' || seen.has(card.id)) continue
+      seen.add(card.id)
+      if (isFiltered && matchingIds && !matchingIds.has(card.id)) continue
+      workingCards.push(card)
     }
-  }
-  for (const parent of uniqueCards) {
-    if (!parent.childSessionIds || parent.childSessionIds.length === 0) continue
-    for (const rawChildId of parent.childSessionIds) {
-      if (!rawChildId) continue
-      const child = byId.get(rawChildId) ?? byNormId.get(normalizeId(rawChildId))
-      if (child && child.id !== parent.id && !directParentById.has(child.id)) {
-        directParentById.set(child.id, parent.id)
+    const groups: RunningGroup[] = workingCards.map((card) => {
+      const treeHealth = computeRunningTreeHealth(card, [])
+      return {
+        card,
+        children: [],
+        childNodes: [],
+        treeHealth,
+        runningChildCount: 0,
+        failedChildCount: 0,
+        isOrphanSubtask: false,
+        autoExpandForFilter: false
       }
+    })
+    const flatItems: RunningFlatItem[] = workingCards.map((card) => ({
+      card,
+      hasActiveParent: false,
+      isSubtask: false,
+      isOrphanSubtask: false,
+      parentShortTitle: null,
+      parentFullTitle: null
+    }))
+    return {
+      mainCount: groups.length,
+      subtaskCount: 0,
+      failedSubtaskCount: 0,
+      totalCount: groups.length,
+      groups,
+      flatItems
     }
   }
 
-  // 2. Walk ancestors with cycle detection to map every grouped child to its top-level root task.
-  const rootById = new Map<string, string | null>()
-  const resolveRootId = (startId: string): string | null => {
-    if (rootById.has(startId)) return rootById.get(startId) ?? null
-    const visited = new Set<string>([startId])
-    let cur = startId
-    while (true) {
-      const parentId = directParentById.get(cur)
-      if (!parentId) {
-        const result = cur === startId ? null : cur
-        rootById.set(startId, result)
-        return result
-      }
-      if (visited.has(parentId)) {
-        // Cycle detected (e.g. A -> B -> A): break cycle defensively so no card is ever dropped.
-        rootById.set(startId, null)
-        return null
-      }
-      visited.add(parentId)
-      cur = parentId
-    }
-  }
-
-  for (const card of uniqueCards) {
-    resolveRootId(card.id)
-  }
-
-  // 3. Partition into main roots, orphan subtask roots, and DFS-ordered nested children per root.
-  const directChildrenByParentId = new Map<string, ReviewCard[]>()
-  const mainRoots: ReviewCard[] = []
-  const orphanRoots: ReviewCard[] = []
-
-  for (const card of uniqueCards) {
-    const rootId = rootById.get(card.id) ?? null
-    if (rootId) {
-      const directParentId = directParentById.get(card.id) ?? rootId
-      const list = directChildrenByParentId.get(directParentId) ?? []
-      list.push(card)
-      directChildrenByParentId.set(directParentId, list)
-      continue
-    }
-
-    const hasExternalParentMeta = Boolean(
-      (card.parentSessionId && card.parentSessionId.trim()) ||
-        (card.parentSessionTitle && card.parentSessionTitle.trim())
-    )
-    // If a card had a cycle broken above, treat it as non-orphan unless it has external parent metadata without an active parent.
-    const isOrphan = hasExternalParentMeta && !directParentById.has(card.id)
-    if (isOrphan) {
-      orphanRoots.push(card)
-    } else {
-      mainRoots.push(card)
-    }
-  }
-
-  // 3b. Attach unacknowledged failed/interrupted child subtasks under their active parent (direct or nested).
-  // Failed subtasks surface prominently at the front of their parent's drawer and NEVER inflate running `subtaskCount`.
-  const failedParentById = new Map<string, string>()
-  if (opts.failedSubtaskCards && opts.failedSubtaskCards.length > 0) {
-    const failedSeen = new Set<string>()
-    const failedById = new Map<string, ReviewCard>()
-    const failedByNorm = new Map<string, ReviewCard>()
-    const failedCandidates: ReviewCard[] = []
-    for (const fc of opts.failedSubtaskCards) {
-      if (!fc?.id || !isFailedSubtaskCard(fc) || seenCardIds.has(fc.id) || failedSeen.has(fc.id)) continue
-      failedSeen.add(fc.id)
-      failedCandidates.push(fc)
-      failedById.set(fc.id, fc)
-      const fn = normalizeId(fc.id)
-      if (fn && !failedByNorm.has(fn)) failedByNorm.set(fn, fc)
-    }
-
-    for (const fc of failedCandidates) {
-      if (fc.parentSessionId) {
-        const hit = byId.get(fc.parentSessionId) ?? byNormId.get(normalizeId(fc.parentSessionId))
-        if (hit && hit.id !== fc.id) {
-          failedParentById.set(fc.id, hit.id)
-          directParentById.set(fc.id, hit.id)
-        }
-      }
-    }
-    for (const activeCard of uniqueCards) {
-      for (const rawCid of activeCard.childSessionIds ?? []) {
-        if (!rawCid) continue
-        const fc = failedById.get(rawCid) ?? failedByNorm.get(normalizeId(rawCid))
-        if (fc && fc.id !== activeCard.id && !failedParentById.has(fc.id)) {
-          failedParentById.set(fc.id, activeCard.id)
-          directParentById.set(fc.id, activeCard.id)
-        }
-      }
-    }
-
-    const failedChildrenByParentId = new Map<string, ReviewCard[]>()
-    for (const fc of failedCandidates) {
-      const dp = failedParentById.get(fc.id)
-      if (!dp) continue
-      const bucket = failedChildrenByParentId.get(dp) ?? []
-      bucket.push(fc)
-      failedChildrenByParentId.set(dp, bucket)
-    }
-    for (const [parentId, failedList] of failedChildrenByParentId.entries()) {
-      const existing = directChildrenByParentId.get(parentId) ?? []
-      directChildrenByParentId.set(parentId, [...failedList, ...existing])
-    }
+  const orphanRootSet = new Set<string>(workingTree.orphanRoots ?? [])
+  const resolvedCardById = new Map<string, ReviewCard>()
+  const getWorkingCard = (node: ExecutionTreeNode): ReviewCard => {
+    const cached = resolvedCardById.get(node.sessionId)
+    if (cached) return cached
+    const live = cardById.get(node.sessionId) ?? makeFallbackWorkingCardFromNode(node, locale)
+    resolvedCardById.set(node.sessionId, live)
+    return live
   }
 
   const resolveNodeParentName = (parentId: string, childCard: ReviewCard): string | undefined => {
-    const parentCard = byId.get(parentId)
+    const parentNode = workingTree.nodesById[parentId]
+    const parentCard = parentNode ? getWorkingCard(parentNode) : cardById.get(parentId)
     if (parentCard) {
       if (parentCard.isBotChat && parentCard.botName?.trim()) {
         return compactSnippet(parentCard.botName.trim(), 28)
@@ -906,82 +952,123 @@ export function buildRunningHierarchy(
     }
   }
 
-  const collectDfsChildren = (rootId: string): { children: ReviewCard[]; childNodes: RunningSubtaskNode[] } => {
+  // Track direct parent in the rendered tree for each surfaced child (working children + read-only interruptedChildRefs).
+  const parentIdInTreeById = new Map<string, string>()
+
+  const collectTreeChildren = (rootId: string): { children: ReviewCard[]; childNodes: RunningSubtaskNode[] } => {
     const children: ReviewCard[] = []
     const childNodes: RunningSubtaskNode[] = []
-    const visited = new Set<string>([rootId])
-    const visit = (parentId: string, depth: number): void => {
-      const direct = directChildrenByParentId.get(parentId) ?? []
-      for (const ch of direct) {
-        if (visited.has(ch.id)) continue
-        visited.add(ch.id)
-        const nested = (directChildrenByParentId.get(ch.id) ?? []).filter((gc) => !visited.has(gc.id))
-        const health = resolveRunningNodeHealth(ch)
-        const isFailed = health === 'interrupted' || isFailedSubtaskCard(ch)
-        const role = resolveRunningNodeRole(ch)
-        const parentDisplayName = resolveNodeParentName(parentId, ch)
-        children.push(ch)
+    const seenInGroup = new Set<string>([rootId])
+
+    const visit = (nodeId: string): void => {
+      const node = workingTree.nodesById[nodeId]
+      if (!node) return
+      const parentCard = getWorkingCard(node)
+
+      // 1. Read-only references to hard-interrupted descendants residing in `review` surface first in the drawer.
+      for (const ref of node.interruptedChildRefs ?? []) {
+        if (!ref?.sessionId || seenInGroup.has(ref.sessionId)) continue
+        seenInGroup.add(ref.sessionId)
+        const refCard = cardById.get(ref.sessionId) ?? makeReadOnlyCardFromInterruptedRef(ref, nodeId, parentCard, locale)
+        const refDepth = Math.max(1, node.depth + Math.max(1, ref.depth))
+        const role = resolveRunningNodeRole(refCard)
+        const parentDisplayName = resolveNodeParentName(nodeId, refCard)
+        parentIdInTreeById.set(refCard.id, nodeId)
+        children.push(refCard)
         childNodes.push({
-          card: ch,
-          depth,
-          parentId,
-          hasNestedChildren: nested.length > 0,
+          card: refCard,
+          depth: refDepth,
+          parentId: nodeId,
+          hasNestedChildren: false,
+          health: 'interrupted',
+          role,
+          isFailed: true,
+          ...(parentDisplayName ? { parentDisplayName } : {})
+        })
+      }
+
+      // 2. Active child nodes strictly following `workingTree.nodesById[nodeId].childIds`.
+      for (const childId of node.childIds ?? []) {
+        if (!childId || seenInGroup.has(childId)) continue
+        const childNode = workingTree.nodesById[childId]
+        if (!childNode) continue
+        seenInGroup.add(childId)
+        const childCard = getWorkingCard(childNode)
+        const childParentId = childNode.parentId ?? nodeId
+        const health = resolveRunningNodeHealth(childCard)
+        const isFailed = health === 'interrupted'
+        const role = resolveRunningNodeRole(childCard)
+        const hasNestedChildren =
+          (childNode.childIds?.length ?? 0) > 0 || (childNode.interruptedChildRefs?.length ?? 0) > 0
+        const parentDisplayName = resolveNodeParentName(childParentId, childCard)
+        parentIdInTreeById.set(childCard.id, childParentId)
+        children.push(childCard)
+        childNodes.push({
+          card: childCard,
+          depth: Math.max(1, childNode.depth),
+          parentId: childParentId,
+          hasNestedChildren,
           health,
           role,
           ...(parentDisplayName ? { parentDisplayName } : {}),
           ...(isFailed ? { isFailed: true } : {})
         })
-        if (nested.length > 0) {
-          visit(ch.id, depth + 1)
+        if ((childNode.childIds?.length ?? 0) > 0 || (childNode.interruptedChildRefs?.length ?? 0) > 0) {
+          visit(childId)
         }
       }
     }
-    visit(rootId, 1)
+
+    visit(rootId)
     annotateInterruptedDescendants(childNodes)
     return { children, childNodes }
   }
 
   const deriveVisibleChildNodes = (
     rootId: string,
-    visibleCards: readonly ReviewCard[]
+    fullChildNodes: readonly RunningSubtaskNode[],
+    visibleIds: ReadonlySet<string>
   ): RunningSubtaskNode[] => {
-    if (visibleCards.length === 0) return []
-    const visibleIds = new Set(visibleCards.map((c) => c.id))
+    const filtered = fullChildNodes.filter((n) => visibleIds.has(n.card.id))
+    if (filtered.length === 0) return []
     const depthById = new Map<string, number>()
-    const parentByVisibleId = new Map<string, string>()
+    const parentById = new Map<string, string>()
     const hasNestedSet = new Set<string>()
-
-    for (const ch of visibleCards) {
-      const dp = directParentById.get(ch.id)
-      if (dp && visibleIds.has(dp) && depthById.has(dp)) {
-        depthById.set(ch.id, (depthById.get(dp) ?? 1) + 1)
-        parentByVisibleId.set(ch.id, dp)
-        hasNestedSet.add(dp)
+    for (const node of filtered) {
+      if (node.parentId !== rootId && visibleIds.has(node.parentId) && depthById.has(node.parentId)) {
+        depthById.set(node.card.id, (depthById.get(node.parentId) ?? 1) + 1)
+        parentById.set(node.card.id, node.parentId)
+        hasNestedSet.add(node.parentId)
       } else {
-        depthById.set(ch.id, 1)
-        parentByVisibleId.set(ch.id, rootId)
+        depthById.set(node.card.id, 1)
+        parentById.set(node.card.id, rootId)
       }
     }
-
-    const nodes: RunningSubtaskNode[] = visibleCards.map((card) => {
-      const parentId = parentByVisibleId.get(card.id) ?? rootId
-      const health = resolveRunningNodeHealth(card)
-      const isFailed = health === 'interrupted' || isFailedSubtaskCard(card)
-      const role = resolveRunningNodeRole(card)
-      const parentDisplayName = resolveNodeParentName(parentId, card)
+    const next: RunningSubtaskNode[] = filtered.map((node) => {
+      const parentId = parentById.get(node.card.id) ?? rootId
+      const parentDisplayName = resolveNodeParentName(parentId, node.card)
       return {
-        card,
-        depth: depthById.get(card.id) ?? 1,
+        ...node,
+        depth: depthById.get(node.card.id) ?? 1,
         parentId,
-        hasNestedChildren: hasNestedSet.has(card.id),
-        health,
-        role,
-        ...(parentDisplayName ? { parentDisplayName } : {}),
-        ...(isFailed ? { isFailed: true } : {})
+        hasNestedChildren: hasNestedSet.has(node.card.id),
+        hasInterruptedDescendant: undefined,
+        ...(parentDisplayName ? { parentDisplayName } : {})
       }
     })
-    annotateInterruptedDescendants(nodes)
-    return nodes
+    annotateInterruptedDescendants(next)
+    return next
+  }
+
+  // Keep non-orphan main roots ahead of orphan subtask roots while strictly preserving engine order within each group.
+  const mainRootIds: string[] = []
+  const orphanRootIds: string[] = []
+  const seenRoots = new Set<string>()
+  for (const rootId of workingTree.roots ?? []) {
+    if (!rootId || seenRoots.has(rootId) || !workingTree.nodesById[rootId]) continue
+    seenRoots.add(rootId)
+    if (orphanRootSet.has(rootId)) orphanRootIds.push(rootId)
+    else mainRootIds.push(rootId)
   }
 
   const baseGroups: Array<{
@@ -990,40 +1077,41 @@ export function buildRunningHierarchy(
     childNodes: RunningSubtaskNode[]
     isOrphanSubtask: boolean
   }> = [
-    ...mainRoots.map((card) => {
-      const { children, childNodes } = collectDfsChildren(card.id)
+    ...mainRootIds.map((rootId) => {
+      const card = getWorkingCard(workingTree.nodesById[rootId])
+      const { children, childNodes } = collectTreeChildren(rootId)
       return { card, children, childNodes, isOrphanSubtask: false }
     }),
-    ...orphanRoots.map((card) => {
-      const { children, childNodes } = collectDfsChildren(card.id)
+    ...orphanRootIds.map((rootId) => {
+      const card = getWorkingCard(workingTree.nodesById[rootId])
+      const { children, childNodes } = collectTreeChildren(rootId)
       return { card, children, childNodes, isOrphanSubtask: true }
     })
   ]
 
-  // 4. Build full flat metadata lookup (direct parent attribution for every card).
   const toFlatItem = (card: ReviewCard, isOrphanSubtask: boolean): RunningFlatItem => {
-    const isFailedSubtask = isFailedSubtaskCard(card)
-    const rootId = rootById.get(card.id) ?? (failedParentById.has(card.id) ? failedParentById.get(card.id)! : null)
-    const hasActiveParent = Boolean(rootId)
-    const directParentId = hasActiveParent ? directParentById.get(card.id) ?? rootId : null
-    const parentCard = directParentId ? byId.get(directParentId) ?? null : null
+    const treeNode = workingTree.nodesById[card.id]
+    const isFailedRefSubtask = !treeNode && isFailedSubtaskCard(card)
+    const directParentId = treeNode?.parentId ?? parentIdInTreeById.get(card.id) ?? null
+    const hasActiveParent = Boolean(directParentId)
+    const parentNode = directParentId ? workingTree.nodesById[directParentId] : undefined
+    const parentCard = parentNode ? getWorkingCard(parentNode) : directParentId ? cardById.get(directParentId) ?? null : null
+    const fallbackParentTitle =
+      card.parentSessionTitle || treeNode?.card.session.orphanParentLabel || undefined
     const { shortTitle, fullTitle } =
       hasActiveParent || isOrphanSubtask
-        ? resolveParentShortTitle(parentCard, card.parentSessionTitle, locale)
+        ? resolveParentShortTitle(parentCard, fallbackParentTitle, locale)
         : { shortTitle: null, fullTitle: null }
     return {
       card,
       hasActiveParent,
       isSubtask: hasActiveParent || isOrphanSubtask,
       isOrphanSubtask,
-      ...(isFailedSubtask ? { isFailedSubtask: true } : {}),
+      ...(isFailedRefSubtask ? { isFailedSubtask: true } : {}),
       parentShortTitle: shortTitle,
       parentFullTitle: fullTitle
     }
   }
-
-  const isFiltered = Boolean(opts.isFiltered && opts.matchingIds)
-  const matchingIds = opts.matchingIds ?? null
 
   const groups: RunningGroup[] = []
   const flatItems: RunningFlatItem[] = []
@@ -1037,7 +1125,8 @@ export function buildRunningHierarchy(
   ): RunningGroup => {
     const treeHealth = computeRunningTreeHealth(card, childNodes)
     const failedChildCount = treeHealth.interruptedCount
-    const runningChildCount = children.length - failedChildCount
+    // Active subtask count strictly counts working-tree nodes (excludes read-only `review`-bucket interrupted refs).
+    const runningChildCount = children.filter((ch) => Boolean(workingTree.nodesById[ch.id])).length
     return {
       card,
       children,
@@ -1075,22 +1164,23 @@ export function buildRunningHierarchy(
       }
 
       if (!parentMatched && matchedChildren.length > 0) {
-        // Preserve parent card when a subtask (including nested grandson workers or failed children) matches filter, and auto-expand.
+        const visSet = new Set(matchedChildren.map((ch) => ch.id))
         groups.push(
           buildGroupRecord(
             g.card,
             matchedChildren,
-            deriveVisibleChildNodes(g.card.id, matchedChildren),
+            deriveVisibleChildNodes(g.card.id, g.childNodes, visSet),
             g.isOrphanSubtask,
             true
           )
         )
       } else if (matchedChildren.length > 0 && matchedChildren.length < g.children.length) {
+        const visSet = new Set(matchedChildren.map((ch) => ch.id))
         groups.push(
           buildGroupRecord(
             g.card,
             matchedChildren,
-            deriveVisibleChildNodes(g.card.id, matchedChildren),
+            deriveVisibleChildNodes(g.card.id, g.childNodes, visSet),
             g.isOrphanSubtask,
             true
           )
@@ -1101,9 +1191,24 @@ export function buildRunningHierarchy(
     }
   }
 
+  const failedSubtaskCount = groups.reduce((acc, g) => acc + (g.failedChildCount ?? 0), 0)
+  if (!isFiltered) {
+    // Strictly consume engine-authoritative counts so `workingRoots + workingSubtasks === workingTotal` never drifts.
+    const mainCount = workingTree.counts.workingRoots
+    const subtaskCount = workingTree.counts.workingSubtasks
+    const totalCount = workingTree.counts.workingTotal
+    return {
+      mainCount,
+      subtaskCount,
+      failedSubtaskCount,
+      totalCount,
+      groups,
+      flatItems
+    }
+  }
+
   const mainCount = groups.length
   const subtaskCount = groups.reduce((acc, g) => acc + (g.runningChildCount ?? 0), 0)
-  const failedSubtaskCount = groups.reduce((acc, g) => acc + (g.failedChildCount ?? 0), 0)
 
   return {
     mainCount,
@@ -1113,6 +1218,16 @@ export function buildRunningHierarchy(
     groups,
     flatItems
   }
+}
+
+export function formatWorkingTabTooltip(
+  counts: Pick<BoardSnapshotCounts, 'working' | 'workingRoots' | 'workingSubtasks'>,
+  locale: Locale = getLocale()
+): string {
+  const main = counts.workingRoots ?? counts.working
+  const subtasks = counts.workingSubtasks ?? 0
+  if (subtasks <= 0) return ''
+  return t('panel.tab.workingTooltipWithSubtasks', { main, subtasks }, locale)
 }
 
 export function formatRunningSubbarStats(
@@ -1248,7 +1363,7 @@ export interface SubtaskTreeDrawerOptions {
   locale?: Locale
   /** Manually collapsed subtask progress/detail IDs (default-open: subtasks with steps/detail expand unless present here). */
   collapsedDetailIds?: ReadonlySet<string>
-  /** Optional pre-computed tree depth metadata from `buildRunningHierarchy`. Auto-derived when omitted. */
+  /** Pre-computed tree depth metadata adapted directly from `ExecutionTree`. */
   childNodes?: readonly RunningSubtaskNode[]
   /** Optional parent Bot name used to strip redundant `<parentBotName>: ` prefix on cross-Bot subtask subtitles. */
   parentBotName?: string
@@ -1417,102 +1532,6 @@ export function resolveWorkingCardTopState(
   }
 }
 
-function deriveFallbackDrawerNodes(
-  parentId: string,
-  children: readonly ReviewCard[],
-  locale: Locale
-): RunningSubtaskNode[] {
-  const byId = new Map<string, ReviewCard>()
-  const byNorm = new Map<string, ReviewCard>()
-  for (const ch of children) {
-    byId.set(ch.id, ch)
-    const norm = normalizeId(ch.id)
-    if (norm && !byNorm.has(norm)) byNorm.set(norm, ch)
-  }
-
-  const directParentById = new Map<string, string>()
-  for (const ch of children) {
-    if (!ch.parentSessionId) continue
-    const hit = byId.get(ch.parentSessionId) ?? byNorm.get(normalizeId(ch.parentSessionId))
-    if (hit && hit.id !== ch.id) {
-      directParentById.set(ch.id, hit.id)
-    }
-  }
-  for (const ch of children) {
-    for (const rawCid of ch.childSessionIds ?? []) {
-      const hit = byId.get(rawCid) ?? byNorm.get(normalizeId(rawCid))
-      if (hit && hit.id !== ch.id && !directParentById.has(hit.id)) {
-        directParentById.set(hit.id, ch.id)
-      }
-    }
-  }
-
-  const nestedByParent = new Map<string, ReviewCard[]>()
-  const topLevel: ReviewCard[] = []
-  for (const ch of children) {
-    const dp = directParentById.get(ch.id)
-    if (dp && dp !== ch.id) {
-      const list = nestedByParent.get(dp) ?? []
-      list.push(ch)
-      nestedByParent.set(dp, list)
-    } else {
-      topLevel.push(ch)
-    }
-  }
-
-  const out: RunningSubtaskNode[] = []
-  const visited = new Set<string>()
-  const visit = (card: ReviewCard, depth: number, pId: string): void => {
-    if (visited.has(card.id)) return
-    visited.add(card.id)
-    const kids = (nestedByParent.get(card.id) ?? []).filter((k) => !visited.has(k.id))
-    const health = resolveRunningNodeHealth(card)
-    const isFailed = health === 'interrupted' || isFailedSubtaskCard(card)
-    const role = resolveRunningNodeRole(card)
-    const parentCard = byId.get(pId)
-    const parentDisplayName = parentCard
-      ? parentCard.isBotChat && parentCard.botName?.trim()
-        ? compactSnippet(parentCard.botName.trim(), 28)
-        : resolveParentShortTitle(parentCard, card.parentSessionTitle, locale).shortTitle ??
-          resolveSubtaskDisplayName(parentCard, locale)
-      : resolveParentShortTitle(null, card.parentSessionTitle, locale).shortTitle ?? undefined
-    out.push({
-      card,
-      depth,
-      parentId: pId,
-      hasNestedChildren: kids.length > 0,
-      health,
-      role,
-      ...(parentDisplayName ? { parentDisplayName } : {}),
-      ...(isFailed ? { isFailed: true } : {})
-    })
-    for (const k of kids) {
-      visit(k, depth + 1, card.id)
-    }
-  }
-  for (const top of topLevel) visit(top, 1, parentId)
-  for (const ch of children) {
-    if (!visited.has(ch.id)) visit(ch, 1, parentId)
-  }
-
-  const nodeById = new Map<string, RunningSubtaskNode>()
-  for (const node of out) nodeById.set(node.card.id, node)
-  for (const node of out) {
-    if (node.health !== 'interrupted') continue
-    const seen = new Set<string>([node.card.id])
-    let cur = node.parentId
-    while (cur && !seen.has(cur)) {
-      seen.add(cur)
-      const anc = nodeById.get(cur)
-      if (!anc) break
-      anc.hasInterruptedDescendant = true
-      cur = anc.parentId
-    }
-  }
-
-  return out
-}
-
 function renderSubtaskRoleBadge(role: RunningNodeRole, locale: Locale): string {
   if (role === 'bot') {
     return `<span class="subtask-role-badge is-bot">${esc(t('card.subtaskRole.bot', undefined, locale))}</span>`
@@ -1532,10 +1551,24 @@ export function renderSubtaskTreeDrawer(
   const locale = opts.locale ?? getLocale()
   const now = opts.now ?? Date.now()
   const drawerAria = esc(t('card.subtaskDrawerAria', undefined, locale))
+  // Pure renderer: consume pre-adapted `childNodes` directly from `ExecutionTree`;
+  // never perform secondary parent/child graph derivation on `children`.
   const nodes: readonly RunningSubtaskNode[] =
     opts.childNodes && opts.childNodes.length === children.length
       ? opts.childNodes
-      : deriveFallbackDrawerNodes(parentId, children, locale)
+      : children.map((card) => {
+          const health = resolveRunningNodeHealth(card)
+          const isFailed = health === 'interrupted' || isFailedSubtaskCard(card)
+          return {
+            card,
+            depth: 1,
+            parentId,
+            hasNestedChildren: false,
+            health,
+            role: resolveRunningNodeRole(card),
+            ...(isFailed ? { isFailed: true } : {})
+          }
+        })
   // Cap visual indentation at 3 levels (L2/L3/L4) so 360px narrow sidebars never overflow horizontally.
   const visualDepths = nodes.map((n) => Math.min(3, Math.max(1, n.depth)))
   let runningSheenIndex = 0
@@ -1610,16 +1643,17 @@ export function renderSubtaskTreeDrawer(
         : t('card.subtaskOpenTitle', { name: displayName }, locale)
       const stepsSummary = summarizeTaskSteps(child.taskSteps)
       const rawDetailPrompt = cleanCardPrompt(child.promptPreview)
-      const interruptionDetail = (child.interruption?.detail || '').trim()
+      const resolvedInt = resolveCardInterruption(child, locale)
+      const interruptionDetail = (resolvedInt?.detail || '').trim()
       // Suppress noisy escalation envelope headers when a real error detail is already surfaced.
       const detailPrompt =
         isFailed && interruptionDetail && NOISY_WORKER_ERROR_PROMPT_RE.test(rawDetailPrompt) ? '' : rawDetailPrompt
-      const interruptionKind: InterruptionKind = child.interruption?.kind ?? 'failed'
-      const interruptionFullLabel = child.interruption
-        ? interruptionLabel(child.interruption.kind, locale) || child.interruption.label
+      const interruptionKind: InterruptionKind = resolvedInt?.kind ?? 'failed'
+      const interruptionFullLabel = resolvedInt
+        ? interruptionLabel(resolvedInt.kind, locale) || resolvedInt.label
         : ''
-      const failedShortLabel = child.interruption
-        ? shortSubtaskInterruptionLabel(child.interruption.kind, locale)
+      const failedShortLabel = resolvedInt
+        ? shortSubtaskInterruptionLabel(resolvedInt.kind, locale)
         : t('card.subtaskBadge.failed', undefined, locale)
       const failedBadgeText = interruptionFullLabel || failedShortLabel
       const failedTooltip = interruptionDetail || failedBadgeText
@@ -1745,9 +1779,10 @@ export function renderSubtaskTreeDrawer(
         (hasOuterTrunk ? '<span class="subtask-outer-trunk" aria-hidden="true"></span>' : '') +
         (hasOuterTrunk2 ? '<span class="subtask-outer-trunk is-depth-2" aria-hidden="true"></span>' : '')
 
+      const isInterruptedRef = isFailed && child.bucket === 'review'
       const hasStepsHit = Boolean(stepsHtml)
       return `
-        <div class="${rowClasses.join(' ')}" data-subtask-row="1" data-subtask-depth="${visualDepth}" data-subtask-real-depth="${node.depth}" data-subtask-health="${health}" data-subtask-role="${role}"${isFailed ? ' data-subtask-failed="1"' : ''} data-duration-tier="${durationTier}"${sheenAttrs}>
+        <div class="${rowClasses.join(' ')}" data-subtask-row="1" data-subtask-depth="${visualDepth}" data-subtask-real-depth="${node.depth}" data-subtask-health="${health}" data-subtask-role="${role}"${isFailed ? ' data-subtask-failed="1"' : ''}${isInterruptedRef ? ' data-subtask-interrupted-ref="1"' : ''} data-duration-tier="${durationTier}"${sheenAttrs}>
           ${outerTrunkHtml}
           <div class="subtask-tree-top">
             <div class="subtask-tree-main${hasStepsHit ? ' has-steps-hit' : ''}" role="button" tabindex="0" data-action="open" data-id="${esc(child.id)}" data-subtask-open="${esc(child.id)}" title="${esc(openTitle)}" aria-label="${esc(openTitle)}">

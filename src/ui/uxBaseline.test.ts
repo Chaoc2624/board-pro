@@ -83,8 +83,13 @@ function makeBoard(cards: ReviewCard[], archivedCards: ReviewCard[] = []): Board
       review: count('review'),
       needsDecision: cards.filter((c) => c.bucket === 'review' && c.needsDecision).length,
       working: count('working'),
+      workingRoots: count('working'),
+      workingSubtasks: 0,
+      workingTotal: count('working'),
       snoozed: count('snoozed'),
-      done: count('done')
+      done: count('done'),
+      turnHistory: 0,
+      archived: 0
     },
     revision: 1,
     refreshedAt: 1_700_000_000_000,

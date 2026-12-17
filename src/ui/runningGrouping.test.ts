@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, describe, test } from 'orca/testing'
-import type { ReviewCard } from '../protocol'
+import type { ExecutionTree, ExecutionTreeNode, InterruptedChildRef, ReviewCard } from '../protocol'
 import { en } from '../i18n/en'
 import { zh } from '../i18n/zh'
 import {
@@ -59,6 +59,7 @@ const RAW_KEY_PATTERN =
 function makeWorkingCard(overrides: Partial<ReviewCard> = {}): ReviewCard {
   return {
     id: 'chat:w-1',
+    cardType: 'session',
     kind: 'chat',
     agent: 'antigravity',
     rawState: 'working',
@@ -77,6 +78,172 @@ function makeWorkingCard(overrides: Partial<ReviewCard> = {}): ReviewCard {
     reviewSinceAt: null,
     completedAt: null,
     ...overrides
+  }
+}
+
+interface TreeSpecNode {
+  card: ReviewCard
+  children?: TreeSpecNode[]
+  interruptedRefs?: ReviewCard[]
+  isOrphan?: boolean
+}
+
+function toInterruptedChildRef(card: ReviewCard, relDepth = 1): InterruptedChildRef {
+  return {
+    sessionId: card.id,
+    title: card.title,
+    agent: card.agent,
+    ...(card.botName ? { botName: card.botName } : {}),
+    health:
+      card.health && card.health.kind !== 'ok'
+        ? card.health
+        : card.interruption
+          ? {
+              kind: card.interruption.kind,
+              sig: `sig:${card.id}`,
+              hard: true,
+              label: card.interruption.label,
+              ...(card.interruption.detail ? { detail: card.interruption.detail } : {})
+            }
+          : { kind: 'failed', sig: `sig:${card.id}`, hard: true },
+    updatedAt: card.updatedAt,
+    depth: relDepth
+  }
+}
+
+function makeTestExecutionTree(rootSpecs: TreeSpecNode[]): { tree: ExecutionTree; allCards: ReviewCard[] } {
+  const roots: string[] = []
+  const orphanRoots: string[] = []
+  const nodesById: Record<string, ExecutionTreeNode> = {}
+  const allCards: ReviewCard[] = []
+  const seenCardIds = new Set<string>()
+
+  const pushCard = (c: ReviewCard): void => {
+    if (!seenCardIds.has(c.id)) {
+      seenCardIds.add(c.id)
+      allCards.push(c)
+    }
+  }
+
+  const visit = (spec: TreeSpecNode, depth: number, parentId: string | null): void => {
+    const c = spec.card
+    pushCard(c)
+    const childSpecs = spec.children ?? []
+    const interruptedCards = spec.interruptedRefs ?? []
+    for (const ic of interruptedCards) pushCard(ic)
+    const childIds = childSpecs.map((ch) => ch.card.id)
+    const health =
+      c.health ??
+      (c.rawState !== 'working' && c.interruption
+        ? {
+            kind: c.interruption.kind,
+            sig: `sig:${c.id}`,
+            hard: true,
+            label: c.interruption.label,
+            ...(c.interruption.detail ? { detail: c.interruption.detail } : {})
+          }
+        : { kind: 'ok' as const })
+    const liveness =
+      c.liveness ??
+      (c.waitingForExternal
+        ? 'waiting_external'
+        : c.waitingForChildren && c.rawState !== 'working'
+          ? 'running_bg_tasks'
+          : 'running_self')
+
+    nodesById[c.id] = {
+      sessionId: c.id,
+      depth,
+      parentId,
+      edgeKind: parentId ? 'orchestration_worker' : null,
+      childIds,
+      subtreeStats: {
+        running: childIds.length,
+        blocked: 0,
+        interrupted: interruptedCards.length,
+        total: childIds.length + interruptedCards.length
+      },
+      card: {
+        cardType: 'session',
+        id: c.id,
+        needsDecision: c.needsDecision,
+        hasUnackedHardHealth: health.kind !== 'ok' && health.hard,
+        session: {
+          id: c.id,
+          bareId: c.id,
+          kind: c.kind === 'terminal' ? 'terminal' : 'chat',
+          origin: c.isBotChat ? (c.isHomeChat ? 'bot_home' : 'bot_topic') : parentId ? 'worker' : 'human',
+          title: c.title,
+          workspace: c.workspace,
+          repo: c.repo,
+          worktreeId: c.worktreeId,
+          paneKey: c.paneKey,
+          agent: c.agent,
+          ...(c.botName ? { botName: c.botName } : {}),
+          isBotChat: Boolean(c.isBotChat),
+          isHomeChat: Boolean(c.isHomeChat),
+          isBackfilledBotChat: false,
+          isSupervisedWorker: Boolean(parentId && !c.isBotChat),
+          isDispatchedWorkerPrompt: false,
+          hadHumanInteraction: true,
+          rawState: c.rawState,
+          updatedAt: c.updatedAt,
+          ...(c.promptPreview ? { prompt: c.promptPreview } : {}),
+          ...(c.replyPreview ? { reply: c.replyPreview } : {}),
+          replyHash: '',
+          normalizedReplyHash: '',
+          activeBgTaskCount: 0,
+          ownActiveChildCount: childIds.length,
+          ...(spec.isOrphan && c.parentSessionTitle ? { orphanParentLabel: c.parentSessionTitle } : {}),
+          liveness,
+          health,
+          attention: 'acked',
+          hiddenInDone: false,
+          hasUnackedHardHealth: health.kind !== 'ok' && health.hard,
+          hasGenuineNewReply: false,
+          workingSinceAt: c.workingSinceAt ?? c.updatedAt,
+          reviewSinceAt: c.reviewSinceAt,
+          completedAt: c.completedAt,
+          archivedAt: null,
+          snooze: null,
+          linkedDecisionIds: [],
+          parentEdge: null,
+          childNodeIds: childIds,
+          subtreeStats: {
+            running: childIds.length,
+            blocked: 0,
+            interrupted: interruptedCards.length,
+            total: childIds.length + interruptedCards.length
+          },
+          depth
+        }
+      },
+      interruptedChildRefs: interruptedCards.map((ic) => toInterruptedChildRef(ic, 1))
+    }
+
+    for (const ch of childSpecs) {
+      visit(ch, depth + 1, c.id)
+    }
+  }
+
+  for (const r of rootSpecs) {
+    roots.push(r.card.id)
+    if (r.isOrphan) orphanRoots.push(r.card.id)
+    visit(r, 0, null)
+  }
+
+  const workingTotal = Object.keys(nodesById).length
+  const workingRoots = roots.length
+  const workingSubtasks = workingTotal - workingRoots
+
+  return {
+    tree: {
+      roots,
+      orphanRoots,
+      nodesById,
+      counts: { workingRoots, workingSubtasks, workingTotal }
+    },
+    allCards
   }
 }
 
@@ -195,8 +362,14 @@ describe('ui/runningGrouping — 父子归组、去重、环防御与孤立兜�
       title: '清理临时构建产物'
     })
 
-    // Include a duplicate card entry to verify deduplication.
-    const summary = buildRunningHierarchy([p1, c1a, c1b, c1a, p2, c2a, p3, orphan], { locale: 'zh' })
+    const { tree, allCards } = makeTestExecutionTree([
+      { card: p1, children: [{ card: c1a }, { card: c1b }] },
+      { card: p2, children: [{ card: c2a }] },
+      { card: p3 },
+      { card: orphan, isOrphan: true }
+    ])
+    // Include a duplicate card entry in `allCards` to verify pure rendering deduplication and strict count conservation.
+    const summary = buildRunningHierarchy(tree, [...allCards, c1a], { locale: 'zh' })
 
     // Top-level main count = 3 main tasks + 1 orphan subtask = 4 (excludes 3 grouped subtasks).
     assert.equal(summary.mainCount, 4)
@@ -244,7 +417,15 @@ describe('ui/runningGrouping — 父子归组、去重、环防御与孤立兜�
     const cycA = makeWorkingCard({ id: 'chat:cyc-a', parentSessionId: 'chat:cyc-b', title: '互环 A' })
     const cycB = makeWorkingCard({ id: 'chat:cyc-b', parentSessionId: 'chat:cyc-a', title: '互环 B' })
 
-    const summary = buildRunningHierarchy([root, mid, leaf, selfLoop, cycA, cycB], { locale: 'zh' })
+    // Even if card metadata contains dirty/cyclic `parentSessionId` links, pure UI adapter strictly trusts `ExecutionTree`
+    // without running any secondary tree construction or cycle breaking.
+    const { tree, allCards } = makeTestExecutionTree([
+      { card: root, children: [{ card: mid, children: [{ card: leaf }] }] },
+      { card: selfLoop },
+      { card: cycA },
+      { card: cycB }
+    ])
+    const summary = buildRunningHierarchy(tree, allCards, { locale: 'zh' })
 
     // Root holds both mid & leaf (deduplicated); selfLoop, cycA, cycB survive as top-level nodes without infinite recursion or loss.
     const rootGroup = summary.groups.find((g) => g.card.id === 'chat:root')
@@ -320,8 +501,13 @@ describe('ui/runningGrouping — Tab 计数、顶栏统计、归组/平铺切换
       title: '文档站点构建'
     })
 
+    const { tree, allCards } = makeTestExecutionTree([
+      { card: parent, children: [{ card: childWeb }, { card: childIos }] },
+      { card: otherMain }
+    ])
+
     // Case 1: User searches "halo-web" -> only childWeb matches directly!
-    const subOnlySummary = buildRunningHierarchy([parent, childWeb, childIos, otherMain], {
+    const subOnlySummary = buildRunningHierarchy(tree, allCards, {
       isFiltered: true,
       matchingIds: new Set(['chat:web']),
       locale: 'zh'
@@ -340,7 +526,7 @@ describe('ui/runningGrouping — Tab 计数、顶栏统计、归组/平铺切换
     assert.equal(subOnlySummary.flatItems[0].parentShortTitle, '多端协同发布')
 
     // Case 2: User selects parent's workspace -> parent matches directly, children don't match workspace name.
-    const parentOnlySummary = buildRunningHierarchy([parent, childWeb, childIos, otherMain], {
+    const parentOnlySummary = buildRunningHierarchy(tree, allCards, {
       isFiltered: true,
       matchingIds: new Set(['chat:coord']),
       locale: 'zh'
@@ -355,7 +541,7 @@ describe('ui/runningGrouping — Tab 计数、顶栏统计、归组/平铺切换
     )
 
     // Case 3: No match -> cleanly empty.
-    const emptySummary = buildRunningHierarchy([parent, childWeb, childIos, otherMain], {
+    const emptySummary = buildRunningHierarchy(tree, allCards, {
       isFiltered: true,
       matchingIds: new Set(),
       locale: 'zh'
@@ -638,8 +824,19 @@ describe('ui/runningGrouping — cardOpenInteraction 防冒泡白名单与 panel
     assert.ok(panelSrc.includes(`orca.storage.get(RUNNING_VIEW_MODE_PREF_KEY)`))
     assert.equal(RUNNING_VIEW_MODE_PREF_KEY, 'running-view-mode-v1')
 
-    // 2. Tab odometer uses `getRunningHierarchy().mainCount`.
-    assert.ok(panelSrc.includes('counts.working = getRunningHierarchy().mainCount'))
+    // 2. Tab odometer consumes authoritative `snapshot.counts` via `resolvePanelTabCounts` (never overrides `counts.working`).
+    assert.equal(
+      panelSrc.includes('counts.working = getRunningHierarchy().mainCount'),
+      false,
+      'panel.ts MUST NOT privately override counts.working'
+    )
+    assert.ok(panelSrc.includes('resolvePanelTabCounts('))
+
+    // 2a. runningGrouping.ts is a pure ExecutionTree view adapter: zero secondary tree building or deriveFallbackDrawerNodes.
+    const groupingSrc = readFileSync(path.join(uiDir, 'runningGrouping.ts'), 'utf8')
+    assert.equal(groupingSrc.includes('deriveFallbackDrawerNodes'), false, 'deriveFallbackDrawerNodes must be deleted')
+    assert.equal(groupingSrc.includes('directParentById'), false, 'must not rebuild parent map from cards')
+    assert.equal(groupingSrc.includes('resolveRootId'), false, 'must not run secondary ancestor cycle walker')
 
     // 2b. `.card` must declare `flex-shrink: 0;` so flat `.is-subtask.is-running-beam` cards (`overflow: hidden`) never collapse inside `.scroll-pane`.
     const cssSrc = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
@@ -1143,8 +1340,19 @@ describe('ui/runningGrouping — 跨 Bot Handoff 两层嵌套归组、抽屉二�
       workingSinceAt: now - 300_000
     })
 
-    // Deliberately pass out-of-order inputs (grandchild workers before Bot B) to verify DFS ordering!
+    const { tree: handoffTree } = makeTestExecutionTree([
+      {
+        card: botA,
+        children: [
+          { card: botB, children: [{ card: worker1 }, { card: worker2 }] },
+          { card: directSubOfA }
+        ]
+      },
+      { card: independentBot }
+    ])
+    // Deliberately pass out-of-order `allCards` (grandchild workers before Bot B) to prove UI follows ExecutionTree order!
     const summary = buildRunningHierarchy(
+      handoffTree,
       [botA, worker1, botB, directSubOfA, worker2, independentBot],
       { locale: 'zh' }
     )
@@ -1205,6 +1413,7 @@ describe('ui/runningGrouping — 跨 Bot Handoff 两层嵌套归组、抽屉二�
       compact: true,
       now,
       locale: 'zh',
+      childNodes: groupA.childNodes?.slice(0, 2),
       parentBotName: botA.botName,
       isBusy: () => false,
       resolveQuoteState: () => 'idle',
@@ -1212,7 +1421,20 @@ describe('ui/runningGrouping — 跨 Bot Handoff 两层嵌套归组、抽屉二�
     })
     assert.ok(compactDrawerHtml.includes('ShipBot · 批量迁移 6 个核心老站至无头内核'))
     assert.equal(compactDrawerHtml.includes('subtask-outer-trunk'), false, 'no outer trunk when no depth-1 sibling follows')
-    assert.ok(compactDrawerHtml.includes('data-subtask-depth="2"'), 'auto-derives depth=2 even when childNodes is omitted')
+    assert.ok(compactDrawerHtml.includes('data-subtask-depth="2"'), 'renders depth=2 strictly from adapted childNodes')
+
+    // Without pre-adapted childNodes, renderSubtaskTreeDrawer NEVER runs secondary tree building on parentSessionId.
+    const flatFallbackDrawerHtml = renderSubtaskTreeDrawer(botA.id, [botB, worker1], {
+      currentId: null,
+      compact: true,
+      now,
+      locale: 'zh',
+      parentBotName: botA.botName,
+      isBusy: () => false,
+      resolveQuoteState: () => 'idle',
+      isCurrentConversation: () => false
+    })
+    assert.equal(flatFallbackDrawerHtml.includes('data-subtask-depth="2"'), false, 'must NOT re-derive nested depth when childNodes is omitted')
 
     // 3. Flat mode preserves exact direct parent eyebrows (Bot B -> Bot A, workers -> Bot B).
     const flatBotB = summary.flatItems.find((i) => i.card.id === 'chat:bot-b')
@@ -1224,6 +1446,7 @@ describe('ui/runningGrouping — 跨 Bot Handoff 两层嵌套归组、抽屉二�
 
     // 4. Search matching ONLY grandson worker2 preserves Bot A root and auto-expands!
     const grandsonSearch = buildRunningHierarchy(
+      handoffTree,
       [botA, botB, worker1, worker2, directSubOfA, independentBot],
       {
         isFiltered: true,
@@ -1242,7 +1465,11 @@ describe('ui/runningGrouping — 跨 Bot Handoff 两层嵌套归组、抽屉二�
     assert.equal(grandsonSearch.groups[0].childNodes?.[0].depth, 1)
 
     // 5. When parent Bot A leaves `working` (e.g. entered review/done), Bot B survives as top-level orphan with its workers grouped underneath!
-    const parentOfflineSummary = buildRunningHierarchy([botB, worker1, worker2, independentBot], { locale: 'zh' })
+    const { tree: orphanTree, allCards: orphanCards } = makeTestExecutionTree([
+      { card: botB, isOrphan: true, children: [{ card: worker1 }, { card: worker2 }] },
+      { card: independentBot }
+    ])
+    const parentOfflineSummary = buildRunningHierarchy(orphanTree, orphanCards, { locale: 'zh' })
     assert.equal(parentOfflineSummary.mainCount, 2)
     assert.equal(parentOfflineSummary.subtaskCount, 2)
     assert.equal(parentOfflineSummary.totalCount, 4)
@@ -1320,11 +1547,16 @@ describe('ui/runningGrouping — 跨 Bot Handoff 两层嵌套归组、抽屉二�
       updatedAt: now - 20 * 60_000
     })
 
-    // 1. Hierarchy grouping: failedChild attaches first under mainCard, does NOT inflate running subtaskCount
-    const summary = buildRunningHierarchy([mainCard, runningChild], {
-      failedSubtaskCards: [failedChild, dismissedFailedChild],
-      locale: 'zh'
-    })
+    // 1. ExecutionTree interruptedChildRefs: failedChild attaches first under mainCard, keeps its real `review` bucket,
+    //    and NEVER inflates working `subtaskCount` (`workingRoots + workingSubtasks === workingTotal`).
+    const { tree: failedRefTree } = makeTestExecutionTree([
+      { card: mainCard, children: [{ card: runningChild }], interruptedRefs: [failedChild] }
+    ])
+    const summary = buildRunningHierarchy(
+      failedRefTree,
+      [mainCard, runningChild, failedChild, dismissedFailedChild],
+      { locale: 'zh' }
+    )
     assert.equal(summary.mainCount, 1)
     assert.equal(summary.subtaskCount, 1, 'failed subtask MUST NOT inflate running subtaskCount')
     assert.equal(summary.failedSubtaskCount, 1)
@@ -1337,6 +1569,7 @@ describe('ui/runningGrouping — 跨 Bot Handoff 两层嵌套归组、抽屉二�
       ['chat:worker-failed', 'chat:worker-running'],
       'failed subtask surfaces first inside drawer; done-bucket failed child stays excluded'
     )
+    assert.equal(summary.groups[0].children[0].bucket, 'review', 'interruptedChildRef MUST NOT mutate real bucket')
     assert.equal(summary.groups[0].childNodes?.[0].isFailed, true)
     assert.equal(summary.groups[0].childNodes?.[1].isFailed, undefined)
 
@@ -1360,8 +1593,7 @@ describe('ui/runningGrouping — 跨 Bot Handoff 两层嵌套归组、抽屉二�
     assert.equal(rawKeyRe.test(zhSubbarHtml), false)
 
     // 4. Filter matching ONLY the failed subtask retains parent group and auto-expands
-    const filtered = buildRunningHierarchy([mainCard, runningChild], {
-      failedSubtaskCards: [failedChild],
+    const filtered = buildRunningHierarchy(failedRefTree, [mainCard, runningChild, failedChild], {
       isFiltered: true,
       matchingIds: new Set(['chat:worker-failed']),
       locale: 'zh'
@@ -1487,10 +1719,13 @@ describe('ui/runningGrouping — 跨 Bot Handoff 两层嵌套归组、抽屉二�
       resumeCoordinator: 'BetaBot',
       updatedAt: now - 3 * 60_000
     })
-    const nestedSummary = buildRunningHierarchy([botA, botB, grandsonRunning], {
-      failedSubtaskCards: [grandsonFailed],
-      locale: 'zh'
-    })
+    const { tree: nestedFailedTree, allCards: nestedFailedCards } = makeTestExecutionTree([
+      {
+        card: botA,
+        children: [{ card: botB, children: [{ card: grandsonRunning }], interruptedRefs: [grandsonFailed] }]
+      }
+    ])
+    const nestedSummary = buildRunningHierarchy(nestedFailedTree, nestedFailedCards, { locale: 'zh' })
     assert.equal(nestedSummary.mainCount, 1)
     assert.equal(nestedSummary.subtaskCount, 2, 'only Bot B + running grandson count as running subtasks')
     assert.equal(nestedSummary.failedSubtaskCount, 1)
@@ -1551,7 +1786,10 @@ describe('ui/runningGrouping — 打开子任务时父级浅高亮、提示徽�
       title: '升级 demo-app 至核心 SDK',
       parentSessionId: 'chat:mid-beta'
     })
-    const summary = buildRunningHierarchy([parent, directChild, grandsonChild], { locale: 'zh' })
+    const { tree: focusTree, allCards: focusCards } = makeTestExecutionTree([
+      { card: parent, children: [{ card: directChild, children: [{ card: grandsonChild }] }] }
+    ])
+    const summary = buildRunningHierarchy(focusTree, focusCards, { locale: 'zh' })
     assert.equal(summary.mainCount, 1)
     assert.equal(summary.subtaskCount, 2)
     const group = summary.groups[0]
@@ -1682,7 +1920,10 @@ describe('ui/runningGrouping — 打开子任务时父级浅高亮、提示徽�
     const doneCard = makeWorkingCard({ id: 'chat:done-1', bucket: 'done', rawState: 'done' })
     const snoozedCard = makeWorkingCard({ id: 'chat:snoozed-1', bucket: 'snoozed', rawState: 'done' })
 
-    const activeIds = collectActiveWorkingProgressIds([
+    const { tree: progressTree } = makeTestExecutionTree([
+      { card: parentWorking, children: [{ card: subWorking }], interruptedRefs: [subFailedAttached] }
+    ])
+    const activeIds = collectActiveWorkingProgressIds(progressTree, [
       parentWorking,
       subWorking,
       subFailedAttached,
@@ -1976,11 +2217,15 @@ describe('ui/runningGrouping — 多层任务树健康态模型、3 层异常中
       updatedAt: now - 30_000
     })
 
-    const summary = buildRunningHierarchy([l1Growth, l2Soybean, l3Worker], { locale: 'zh' })
+    const { tree: threeLayerTree, allCards: threeLayerCards } = makeTestExecutionTree([
+      { card: l1Growth, children: [{ card: l2Soybean, children: [{ card: l3Worker }] }] }
+    ])
+    const summary = buildRunningHierarchy(threeLayerTree, threeLayerCards, { locale: 'zh' })
 
-    // 1. Tree health & top-level counters
+    // 1. Tree health & top-level counters strictly conserve `workingRoots + workingSubtasks === workingTotal`
     assert.equal(summary.mainCount, 1)
-    assert.equal(summary.subtaskCount, 1, 'interrupted intermediate Bot must NOT be counted as running')
+    assert.equal(summary.subtaskCount, 2, 'strictly consumes workingTree.counts.workingSubtasks (L2 + L3)')
+    assert.equal(summary.totalCount, 3, 'mainCount + subtaskCount === workingTree.counts.workingTotal')
     assert.equal(summary.failedSubtaskCount, 1, 'working-bucket interrupted Bot MUST surface in top failedSubtaskCount')
     assert.equal(summary.groups.length, 1)
 
@@ -2130,10 +2375,22 @@ describe('ui/runningGrouping — 多层任务树健康态模型、3 层异常中
       activeChildCount: 0
     })
 
-    const summary = buildRunningHierarchy([l1, l2a, l3a, l3Sibling, l2Sibling], {
-      failedSubtaskCards: [l4Failed],
-      locale: 'zh'
-    })
+    const { tree: fourLayerTree, allCards: fourLayerCards } = makeTestExecutionTree([
+      {
+        card: l1,
+        children: [
+          {
+            card: l2a,
+            children: [
+              { card: l3a, interruptedRefs: [l4Failed] },
+              { card: l3Sibling }
+            ]
+          },
+          { card: l2Sibling }
+        ]
+      }
+    ])
+    const summary = buildRunningHierarchy(fourLayerTree, fourLayerCards, { locale: 'zh' })
 
     const g = summary.groups[0]
     assert.equal(g.treeHealth.status, 'degraded')

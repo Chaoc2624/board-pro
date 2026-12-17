@@ -1,4 +1,39 @@
 // Panel <-> Worker typed RPC and push-event contract for Board Pro.
+import type {
+  DecisionAttention,
+  DecisionRouteHealth,
+  ExecutionEdgeKind,
+  ExecutionTree,
+  ExecutionTreeNode,
+  HistoricalTurn,
+  InterruptedChildRef,
+  LinkedSessionSummary,
+  SessionAttention,
+  SessionHealth,
+  SessionLiveness,
+  SubtreeStats,
+  TurnHistoryCard,
+  UnifiedCounts
+} from './domain/types'
+
+export type {
+  DecisionAttention,
+  DecisionRouteHealth,
+  ExecutionEdgeKind,
+  ExecutionTree,
+  ExecutionTreeNode,
+  HistoricalTurn,
+  InterruptedChildRef,
+  LinkedSessionSummary,
+  SessionAttention,
+  SessionHealth,
+  SessionLiveness,
+  SubtreeStats,
+  TurnHistoryCard,
+  UnifiedCounts
+}
+
+export type BoardCardType = 'session' | 'decision'
 export type RawAgentState = 'working' | 'blocked' | 'waiting' | 'done'
 export type WorkingPhase = 'thinking' | 'executing' | 'waiting_children'
 export type ReviewBucket = 'review' | 'working' | 'snoozed' | 'done'
@@ -226,10 +261,20 @@ export interface LiveSession {
 
 export interface ReviewCard {
   id: string
+  /** Explicit polymorphic discriminator for Path B (`'session' | 'decision'`; NEVER `'turn_history'`). */
+  cardType?: BoardCardType
   kind: 'chat' | 'terminal' | 'item'
   agent: string
   rawState: RawAgentState
   bucket: ReviewBucket
+  /** Orthogonal domain liveness axis (populated by Path B domain engine). */
+  liveness?: SessionLiveness
+  /** Orthogonal domain health axis (populated by Path B domain engine). */
+  health?: SessionHealth
+  /** Read-only collapsed summary of an unread linked session attached to an unread `decision` card (never suppresses the underlying SessionEntity). */
+  linkedSessionSummary?: LinkedSessionSummary | null
+  /** Read-only references to hard-interrupted child sessions residing in `review` while this parent runs in `working`. */
+  interruptedChildRefs?: InterruptedChildRef[]
   needsDecision: boolean
   activeChildCount: number
   waitingForChildren: boolean
@@ -324,9 +369,34 @@ export interface RecentArrivalsView {
   expiresAt: number
 }
 
+export interface BoardSnapshotCounts {
+  review: number
+  needsDecision: number
+  /** Authoritative working count shared by status bar and grouped panel tab (`=== workingRoots`). */
+  working: number
+  /** Top-level visible working roots (`workingRoots + workingSubtasks === workingTotal`). */
+  workingRoots: number
+  /** Active subtasks nested under a live working parent (`workingRoots + workingSubtasks === workingTotal`). */
+  workingSubtasks: number
+  /** Total live running sessions (`workingRoots + workingSubtasks`). */
+  workingTotal: number
+  snoozed: number
+  /** Pure completed sessions and decisions (NEVER includes historical turns). */
+  done: number
+  /** Number of independent historical turns in `turnHistoryCards`. */
+  turnHistory: number
+  /** Number of archived sessions and decisions in `archivedCards`. */
+  archived: number
+}
+
 export interface BoardSnapshot {
+  /** Polymorphic session & decision cards (`cardType: 'session' | 'decision'`). Strictly NEVER contains `turn_history`. */
   cards: ReviewCard[]
   archivedCards?: ReviewCard[]
+  /** Independent historical completed-turn array sorted by `completedAt` desc, enriched with live source liveness. */
+  turnHistoryCards?: TurnHistoryCard[]
+  /** Single-source-of-truth execution tree for the `working` tab (pure UI rendering; zero secondary tree building). */
+  workingTree?: ExecutionTree
   workspaces: WorkspaceOption[]
   focusedWorkspace: string | null
   focusedWorkspaceId?: string | null
@@ -335,13 +405,7 @@ export interface BoardSnapshot {
   /** Live session IDs currently generating semantic AI titles in the background (shows title skeleton). */
   titlingSessionIds?: string[]
   settings: BoardSettingsView
-  counts: {
-    review: number
-    needsDecision: number
-    working: number
-    snoozed: number
-    done: number
-  }
+  counts: BoardSnapshotCounts
   revision: number
   refreshedAt: number
   error: string | null

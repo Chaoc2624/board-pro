@@ -149,7 +149,26 @@ describe('i18n dictionary integrity & strict key parity gate', () => {
       ['resume.batch.excludeAlreadyHandedOff', undefined],
       ['resume.batch.resultSummary', { succeeded: 2, skipped: 1, failed: 1 }],
       ['resume.batch.retryFailed', { count: 1 }],
-      ['worker.batchRelay.summary', { succeeded: 2, skipped: 1, failed: 0 }]
+      ['worker.batchRelay.summary', { succeeded: 2, skipped: 1, failed: 0 }],
+      ['panel.tab.workingTooltipWithSubtasks', { main: 2, subtasks: 3 }],
+      ['panel.review.doneView.aria', undefined],
+      ['panel.review.doneView.done', undefined],
+      ['panel.review.doneView.turnHistory', undefined],
+      ['panel.review.doneView.archived', undefined],
+      ['panel.review.subbar.turnHistory', { count: 4 }],
+      ['panel.review.turnHistoryToggleViewTitle', undefined],
+      ['panel.review.turnHistoryEmptyTitle', undefined],
+      ['panel.review.turnHistoryEmptyDesc', undefined],
+      ['panel.review.empty.doneWithTurnHistoryDesc', { count: 4 }],
+      ['panel.review.empty.doneWithExtraDesc', { turns: 4, archived: 2 }],
+      ['card.badge.sourceSessionRunning', undefined],
+      ['card.badge.sourceSessionRunningTitle', undefined],
+      ['card.linkedSession.label', undefined],
+      ['card.linkedSession.open', undefined],
+      ['card.linkedSession.openTitle', { title: 'Release Bot' }],
+      ['card.turnHistory.openTitle', { title: 'Earlier Turn' }],
+      ['card.turnHistory.botBadge', undefined],
+      ['worker.status.tooltipSubtaskSuffix', { subtasks: 3 }]
     ]
 
     for (const [key, params] of samples) {

@@ -53,8 +53,13 @@ function makeBoard(cards: ReviewCard[], recentArrivals: BoardSnapshot['recentArr
       review: cards.filter((c) => c.bucket === 'review').length,
       needsDecision: 0,
       working: cards.filter((c) => c.bucket === 'working').length,
+      workingRoots: cards.filter((c) => c.bucket === 'working').length,
+      workingSubtasks: 0,
+      workingTotal: cards.filter((c) => c.bucket === 'working').length,
       snoozed: cards.filter((c) => c.bucket === 'snoozed').length,
-      done: cards.filter((c) => c.bucket === 'done').length
+      done: cards.filter((c) => c.bucket === 'done').length,
+      turnHistory: 0,
+      archived: 0
     },
     revision: 1,
     refreshedAt: 1000,

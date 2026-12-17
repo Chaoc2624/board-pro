@@ -1,22 +1,25 @@
-// Deterministic replay & invariant test suite for Board Pro (replay samples S1-S5 + core invariants).
+// Deterministic replay & invariant test suite for Board Pro (Path B SSOT + replay samples S1-S5).
 import { assert, describe, test } from 'orca/testing'
-import type { LiveSession } from './protocol'
-import { applyWorktreeHierarchy, type BotChatsMeta } from './orcaCli'
 import {
-  buildCards,
-  clearNonBlockingCards,
-  COMPACT_AFTER_MS,
+  createEmptyCarryState,
+  emptyLedgerV3,
+  liveSessionsToRawWorldSnapshot,
+  type EngineCarryState,
+  type UserIntentLedger
+} from './domain/index'
+import { applyWorktreeHierarchy, type BotChatsMeta } from './orcaCli'
+import type { LiveSession } from './protocol'
+import {
+  clearNonBlockingIntents,
+  completeSessionIntent,
   computeSnoozeUntil,
-  emptyStore,
+  deriveBoardState,
   hashText,
-  markCardDone,
-  migrateLegacyV1Store,
-  normalizeReplyHash,
-  PRUNE_AFTER_MS,
-  reconcileSessions,
-  snoozeCard,
-  undoClearCards,
-  unsnoozeCard
+  migrateLegacyV1ToV3,
+  projectBoardSnapshotData,
+  snoozeSessionIntent,
+  undoClearIntents,
+  unsnoozeSessionIntent
 } from './state'
 
 function session(overrides: Partial<LiveSession> = {}): LiveSession {
@@ -38,8 +41,27 @@ function session(overrides: Partial<LiveSession> = {}): LiveSession {
   }
 }
 
-describe('triage inbox invariants & replay samples', () => {
-  test('monotonic ackCursor invariant: done card NEVER resurrects on working flicker, 45s child timeout, NO_REPLY, restart, or timestamp+prompt jitter', () => {
+function stepBoard(
+  sessions: LiveSession[],
+  ledger: UserIntentLedger,
+  carry: EngineCarryState,
+  now: number,
+  seedExistingOnBootstrap = true
+) {
+  const world = liveSessionsToRawWorldSnapshot(sessions, [], {
+    capturedAt: now,
+    partialSnapshot: false
+  })
+  const derived = deriveBoardState(world, ledger, carry, {
+    now,
+    seedExistingOnBootstrap
+  })
+  const projected = projectBoardSnapshotData(derived.model, { hiddenWorkspaces: [] })
+  return { derived, projected }
+}
+
+describe('triage inbox invariants & replay samples (Path B SSOT)', () => {
+  test('monotonic ackCursor invariant: done card NEVER resurrects on working flicker, child wait, NO_REPLY, or timestamp+prompt jitter', () => {
     const t0 = 1_700_000_000_000
     const sDone = session({
       id: 's-mono',
@@ -48,157 +70,124 @@ describe('triage inbox invariants & replay samples', () => {
       prompt: '帮我落地这个方案'
     })
 
-    // Bootstrap & mark explicitly done -> writes monotonic ackCursor.
-    let store = markCardDone(emptyStore(), sDone, t0 + 1_000)
-    const initialCursor = store.records['s-mono'].ackCursor
+    // Mark explicitly done -> writes monotonic ackCursor to Storage v3 ledger.
+    let ledger = completeSessionIntent(
+      emptyLedgerV3(true),
+      { id: sDone.id, reply: sDone.lastAssistantMessage, prompt: sDone.prompt, updatedAt: sDone.updatedAt },
+      t0 + 1_000
+    )
+    const initialCursor = ledger.sessionIntents['s-mono'].ackCursor
     assert.ok(initialCursor)
-    assert.equal(store.records['s-mono'].bucket, 'done')
+
+    let carry = createEmptyCarryState()
 
     // 1. Timestamp jumps +60s AND prompt text changes, but assistant reply text is unchanged -> MUST stay done!
-    const rJitter = reconcileSessions(
-      store,
+    const rJitter = stepBoard(
       [{ ...sDone, updatedAt: t0 + 60_000, prompt: '新的提示词但尚未出新回复' }],
-      { now: t0 + 61_000, seedExistingDoneOnFirstRun: true }
+      ledger,
+      carry,
+      t0 + 61_000
     )
-    assert.equal(rJitter.store.records['s-mono'].bucket, 'done')
-    assert.deepEqual(rJitter.store.records['s-mono'].ackCursor, initialCursor)
+    assert.equal(rJitter.projected.cards.find((c) => c.id === 's-mono')?.bucket, 'done')
+    assert.deepEqual(rJitter.derived.ledger.sessionIntents['s-mono'].ackCursor, initialCursor)
+    carry = rJitter.derived.carryState
 
     // 2. Transient `working` flicker -> enters working transiently, MUST preserve ackCursor!
-    const rWorking = reconcileSessions(
-      rJitter.store,
-      [{ ...sDone, rawState: 'working', updatedAt: t0 + 70_000 }],
-      { now: t0 + 70_000, seedExistingDoneOnFirstRun: true }
-    )
-    assert.equal(rWorking.store.records['s-mono'].bucket, 'working')
-    assert.deepEqual(rWorking.store.records['s-mono'].ackCursor, initialCursor)
+    const rWorking = stepBoard([{ ...sDone, rawState: 'working', updatedAt: t0 + 70_000 }], ledger, carry, t0 + 70_000)
+    assert.equal(rWorking.projected.cards.find((c) => c.id === 's-mono')?.bucket, 'working')
+    assert.deepEqual(rWorking.derived.ledger.sessionIntents['s-mono'].ackCursor, initialCursor)
+    carry = rWorking.derived.carryState
 
-    // 3. Returns to `done` with same reply text (or NO_REPLY / 200-char trailing ellipsis jitter) -> converges cleanly back to done!
-    const rBackSame = reconcileSessions(
-      rWorking.store,
+    // 3. Returns to `done` with same reply text (trailing ellipsis jitter) -> converges cleanly back to done!
+    const rBackSame = stepBoard(
       [{ ...sDone, rawState: 'done', updatedAt: t0 + 75_000, lastAssistantMessage: '方案已经落地完成，全部测试通过。…' }],
-      { now: t0 + 75_000, seedExistingDoneOnFirstRun: true }
+      ledger,
+      carry,
+      t0 + 75_000
     )
-    assert.equal(rBackSame.store.records['s-mono'].bucket, 'done')
-    assert.equal(rBackSame.newlyInReview.length, 0)
+    assert.equal(rBackSame.projected.cards.find((c) => c.id === 's-mono')?.bucket, 'done')
+    assert.equal(rBackSame.derived.newlyInReview.length, 0)
+    carry = rBackSame.derived.carryState
 
-    // 4. Child worker active -> waitingForChildren -> children clear -> 45s handoff grace expires with NO new reply -> MUST stay done!
-    const rWaitChild = reconcileSessions(
-      rBackSame.store,
+    // 4. Child worker active -> running_bg_tasks -> children clear with NO new reply -> MUST return to done!
+    const rWaitChild = stepBoard(
       [{ ...sDone, rawState: 'done', activeChildCount: 1, updatedAt: t0 + 80_000 }],
-      { now: t0 + 80_000, seedExistingDoneOnFirstRun: true }
+      ledger,
+      carry,
+      t0 + 80_000
     )
-    assert.equal(rWaitChild.store.records['s-mono'].bucket, 'working')
-    assert.deepEqual(rWaitChild.store.records['s-mono'].ackCursor, initialCursor)
+    assert.equal(rWaitChild.projected.cards.find((c) => c.id === 's-mono')?.bucket, 'working')
+    assert.deepEqual(rWaitChild.derived.ledger.sessionIntents['s-mono'].ackCursor, initialCursor)
+    carry = rWaitChild.derived.carryState
 
-    const rChildClear = reconcileSessions(
-      rWaitChild.store,
-      [{ ...sDone, rawState: 'done', activeChildCount: 0, updatedAt: t0 + 85_000 }],
-      { now: t0 + 85_000, seedExistingDoneOnFirstRun: true }
-    )
-    const rAfter45s = reconcileSessions(
-      rChildClear.store,
+    const rChildClear = stepBoard(
       [{ ...sDone, rawState: 'done', activeChildCount: 0, updatedAt: t0 + 140_000 }],
-      { now: t0 + 140_000, seedExistingDoneOnFirstRun: true }
+      ledger,
+      carry,
+      t0 + 140_000
     )
-    assert.equal(rAfter45s.store.records['s-mono'].bucket, 'done')
-    assert.equal(rAfter45s.newlyInReview.length, 0)
+    assert.equal(rChildClear.projected.cards.find((c) => c.id === 's-mono')?.bucket, 'done')
+    assert.equal(rChildClear.derived.newlyInReview.length, 0)
+    carry = rChildClear.derived.carryState
 
     // 5. Silent NO_REPLY after working -> MUST stay done!
-    const rWorkNoReply = reconcileSessions(
-      rAfter45s.store,
+    const rWorkNoReply = stepBoard(
       [{ ...sDone, rawState: 'working', updatedAt: t0 + 150_000 }],
-      { now: t0 + 150_000, seedExistingDoneOnFirstRun: true }
+      ledger,
+      carry,
+      t0 + 150_000
     )
-    const rNoReply = reconcileSessions(
-      rWorkNoReply.store,
+    carry = rWorkNoReply.derived.carryState
+    const rNoReply = stepBoard(
       [{ ...sDone, rawState: 'done', lastAssistantMessage: 'NO_REPLY', updatedAt: t0 + 160_000 }],
-      { now: t0 + 160_000, seedExistingDoneOnFirstRun: true }
+      ledger,
+      carry,
+      t0 + 160_000
     )
-    assert.equal(rNoReply.store.records['s-mono'].bucket, 'done')
+    assert.equal(rNoReply.projected.cards.find((c) => c.id === 's-mono')?.bucket, 'done')
+    carry = rNoReply.derived.carryState
 
     // 6. Genuine NEW assistant reply with newer timestamp -> MUST wake into review!
-    const rGenuineNew = reconcileSessions(
-      rNoReply.store,
+    const rGenuineNew = stepBoard(
       [{ ...sDone, rawState: 'done', lastAssistantMessage: '已按你的意见补充了灰度开关和监控指标。', updatedAt: t0 + 200_000 }],
-      { now: t0 + 200_000, seedExistingDoneOnFirstRun: true }
+      ledger,
+      carry,
+      t0 + 200_000
     )
-    assert.equal(rGenuineNew.store.records['s-mono'].bucket, 'review')
-    assert.equal(rGenuineNew.newlyInReview.length, 1)
-    assert.ok(rGenuineNew.store.records['s-mono'].ackCursor, 'ackCursor must remain preserved even in review')
+    assert.equal(rGenuineNew.projected.cards.find((c) => c.id === 's-mono')?.bucket, 'review')
+    assert.equal(rGenuineNew.derived.newlyInReview.length, 1)
+    assert.ok(rGenuineNew.derived.ledger.sessionIntents['s-mono'].ackCursor, 'ackCursor remains preserved')
   })
 
   test('blocked/waiting always wakes done or snoozed cards immediately as needsDecision', () => {
     const t0 = 1_700_000_000_000
     const s1 = session({ id: 's-block', updatedAt: t0 })
-    const doneStore = markCardDone(emptyStore(), s1, t0 + 1_000)
-    const rBlocked = reconcileSessions(doneStore, [{ ...s1, rawState: 'waiting', updatedAt: t0 }], {
-      now: t0 + 2_000,
-      seedExistingDoneOnFirstRun: true
-    })
-    assert.equal(rBlocked.store.records['s-block'].bucket, 'review')
-    const built = buildCards(rBlocked.store, [{ ...s1, rawState: 'waiting', updatedAt: t0 }], [])
-    assert.equal(built.counts.needsDecision, 1)
-    assert.equal(built.cards[0].needsDecision, true)
+    const ledger = completeSessionIntent(
+      emptyLedgerV3(true),
+      { id: s1.id, reply: s1.lastAssistantMessage, updatedAt: s1.updatedAt },
+      t0 + 1_000
+    )
+    const { projected } = stepBoard([{ ...s1, rawState: 'waiting', updatedAt: t0 }], ledger, createEmptyCarryState(), t0 + 2_000)
+    assert.equal(projected.counts.needsDecision, 1)
+    assert.equal(projected.cards[0].bucket, 'review')
+    assert.equal(projected.cards[0].needsDecision, true)
   })
 
-  test('idle zero-write invariant: repeated unchanged polls return dirty === false', () => {
+  test('idle zero-write invariant: repeated unchanged polls return ledgerDirty === false and turnHistoryDirty === false', () => {
     const t0 = 1_700_000_000_000
     const live = [session({ id: 's-idle', updatedAt: t0 })]
-    const first = reconcileSessions(emptyStore(), live, { now: t0 + 1_000, seedExistingDoneOnFirstRun: true })
-    assert.equal(first.dirty, true)
+    const first = stepBoard(live, emptyLedgerV3(false), createEmptyCarryState(), t0 + 1_000, true)
+    assert.equal(first.derived.ledgerDirty, true)
 
-    // 5 minutes of quiet polls: dirty MUST remain false on every poll!
-    let store = first.store
-    for (let min = 1; min <= 10; min += 1) {
-      const res = reconcileSessions(store, live, {
-        now: t0 + 1_000 + min * 60_000,
-        seedExistingDoneOnFirstRun: true
-      })
-      assert.equal(res.dirty, false, `poll at +${min}m should be clean (dirty=false)`)
-      store = res.store
+    let ledger = first.derived.ledger
+    let carry = first.derived.carryState
+    for (let min = 1; min <= 15; min += 1) {
+      const res = stepBoard(live, ledger, carry, t0 + 1_000 + min * 60_000, true)
+      assert.equal(res.derived.ledgerDirty, false, `poll at +${min}m must have ledgerDirty=false`)
+      assert.equal(res.derived.turnHistoryDirty, false, `poll at +${min}m must have turnHistoryDirty=false`)
+      ledger = res.derived.ledger
+      carry = res.derived.carryState
     }
-
-    // After >12h heartbeat interval, a single heartbeat persist is allowed.
-    const after13h = reconcileSessions(store, live, {
-      now: t0 + 13 * 60 * 60 * 1000,
-      seedExistingDoneOnFirstRun: true
-    })
-    assert.equal(after13h.dirty, true)
-  })
-
-  test('90-day retention and >7-day offline done compaction invariant', () => {
-    const t0 = 1_700_000_000_000
-    const sOld = session({ id: 's-90d', title: '历史归档任务', updatedAt: t0 })
-    const store0 = markCardDone(emptyStore(), sOld, t0)
-
-    // Offline at +8 days: compacted to lightweight anchor, ackCursor intact.
-    const r8d = reconcileSessions(store0, [], { now: t0 + COMPACT_AFTER_MS + 86_400_000, seedExistingDoneOnFirstRun: true })
-    assert.equal(r8d.dirty, true)
-    const compacted = r8d.store.records['s-90d']
-    assert.ok(compacted)
-    assert.equal(compacted.compacted, true)
-    assert.equal(compacted.bucket, 'done')
-    assert.equal(compacted.title, '历史归档任务')
-    assert.ok(compacted.ackCursor?.replyHash)
-
-    // Offline at +89 days: still anchored (does NOT resurrect when reopened with same reply!).
-    const r89d = reconcileSessions(r8d.store, [], {
-      now: t0 + PRUNE_AFTER_MS - 86_400_000,
-      seedExistingDoneOnFirstRun: true
-    })
-    assert.ok(r89d.store.records['s-90d'])
-    const reopenSame = reconcileSessions(r89d.store, [sOld], {
-      now: t0 + PRUNE_AFTER_MS - 80_000_000,
-      seedExistingDoneOnFirstRun: true
-    })
-    assert.equal(reopenSame.store.records['s-90d'].bucket, 'done')
-
-    // Offline past 90 days: pruned cleanly.
-    const r91d = reconcileSessions(r8d.store, [], {
-      now: t0 + PRUNE_AFTER_MS + 86_400_000,
-      seedExistingDoneOnFirstRun: true
-    })
-    assert.equal(r91d.store.records['s-90d'], undefined)
   })
 
   test('Snooze invariants: until_new_reply & until_time auto-wake, remove from review count, survive working flicker', () => {
@@ -206,75 +195,81 @@ describe('triage inbox invariants & replay samples', () => {
     const s1 = session({ id: 's-snz-reply', updatedAt: t0, lastAssistantMessage: '第一轮答复' })
     const s2 = session({ id: 's-snz-time', updatedAt: t0, lastAssistantMessage: '2小时后复查' })
 
-    let store = snoozeCard(emptyStore(), s1, 'until_new_reply', t0 + 1_000)
-    store = snoozeCard(store, s2, '2h', t0 + 1_000)
+    let ledger = snoozeSessionIntent(
+      emptyLedgerV3(true),
+      { id: s1.id, reply: s1.lastAssistantMessage, updatedAt: s1.updatedAt },
+      'until_new_reply',
+      t0 + 1_000
+    )
+    ledger = snoozeSessionIntent(
+      ledger,
+      { id: s2.id, reply: s2.lastAssistantMessage, updatedAt: s2.updatedAt },
+      '2h',
+      t0 + 1_000
+    )
 
-    const built = buildCards(store, [s1, s2], [])
-    assert.equal(built.counts.review, 0)
-    assert.equal(built.counts.snoozed, 2)
+    let carry = createEmptyCarryState()
+    const initial = stepBoard([s1, s2], ledger, carry, t0 + 2_000)
+    assert.equal(initial.projected.counts.review, 0)
+    assert.equal(initial.projected.counts.snoozed, 2)
+    carry = initial.derived.carryState
 
     // Working flicker on s1 with NO new reply returns to snoozed!
-    const flicker = reconcileSessions(store, [{ ...s1, rawState: 'working' }, s2], {
-      now: t0 + 30_000,
-      seedExistingDoneOnFirstRun: true
-    })
-    const back = reconcileSessions(flicker.store, [s1, s2], {
-      now: t0 + 40_000,
-      seedExistingDoneOnFirstRun: true
-    })
-    assert.equal(back.store.records['s-snz-reply'].bucket, 'snoozed')
-    assert.equal(back.store.records['s-snz-time'].bucket, 'snoozed')
+    const flicker = stepBoard([{ ...s1, rawState: 'working' }, s2], ledger, carry, t0 + 30_000)
+    carry = flicker.derived.carryState
+    const back = stepBoard([s1, s2], ledger, carry, t0 + 40_000)
+    assert.equal(back.projected.cards.find((c) => c.id === 's-snz-reply')?.bucket, 'snoozed')
+    assert.equal(back.projected.cards.find((c) => c.id === 's-snz-time')?.bucket, 'snoozed')
+    carry = back.derived.carryState
 
     // 2h timer expires on s2 -> wakes into review automatically!
-    const expired = reconcileSessions(back.store, [s1, s2], {
-      now: t0 + 1_000 + 2 * 60 * 60 * 1000,
-      seedExistingDoneOnFirstRun: true
-    })
-    assert.equal(expired.store.records['s-snz-time'].bucket, 'review')
-    assert.equal(expired.store.records['s-snz-reply'].bucket, 'snoozed')
+    const expired = stepBoard([s1, s2], ledger, carry, t0 + 1_000 + 2 * 60 * 60 * 1000)
+    assert.equal(expired.projected.cards.find((c) => c.id === 's-snz-time')?.bucket, 'review')
+    assert.equal(expired.projected.cards.find((c) => c.id === 's-snz-reply')?.bucket, 'snoozed')
+    carry = expired.derived.carryState
 
     // Genuine new reply arrives on s1 -> wakes into review automatically!
-    const newReply = reconcileSessions(
-      expired.store,
+    const newReply = stepBoard(
       [{ ...s1, lastAssistantMessage: '第二轮全新方案已就绪。', updatedAt: t0 + 3 * 60 * 60 * 1000 }, s2],
-      { now: t0 + 3 * 60 * 60 * 1000, seedExistingDoneOnFirstRun: true }
+      ledger,
+      carry,
+      t0 + 3 * 60 * 60 * 1000
     )
-    assert.equal(newReply.store.records['s-snz-reply'].bucket, 'review')
-    assert.equal(newReply.store.records['s-snz-reply'].snooze, null)
+    assert.equal(newReply.projected.cards.find((c) => c.id === 's-snz-reply')?.bucket, 'review')
 
     // Manual unsnooze & tomorrow_9am calculation sanity.
     const tomorrow = computeSnoozeUntil('tomorrow_9am', Date.UTC(2026, 11, 11, 15, 30, 0))
     assert.equal(tomorrow.mode, 'until_time')
     assert.ok(tomorrow.untilAt && tomorrow.untilAt > Date.UTC(2026, 11, 11, 15, 30, 0))
-    const manuallyWoken = unsnoozeCard(store, s1, t0 + 5_000)
-    assert.equal(manuallyWoken.records['s-snz-reply'].bucket, 'review')
+    const manuallyWoken = unsnoozeSessionIntent(ledger, s1.id, t0 + 5_000)
+    const afterManual = stepBoard([s1, s2], manuallyWoken, createEmptyCarryState(), t0 + 5_000)
+    assert.equal(afterManual.projected.cards.find((c) => c.id === 's-snz-reply')?.bucket, 'review')
   })
 
-  test('clearNonBlocking skips needsDecision cards and undoClearCards restores losslessly', () => {
+  test('clearNonBlockingIntents skips needsDecision cards and undoClearIntents restores losslessly', () => {
     const t0 = 1_700_000_000_000
     const sDec = session({ id: 's-dec', rawState: 'waiting', updatedAt: t0 })
     const sRev1 = session({ id: 's-rev1', rawState: 'done', updatedAt: t0 })
     const sRev2 = session({ id: 's-rev2', rawState: 'done', updatedAt: t0 })
     const live = [sDec, sRev1, sRev2]
 
-    const init = reconcileSessions(emptyStore(), live, { now: t0 + 1_000, seedExistingDoneOnFirstRun: false }).store
-    assert.equal(init.records['s-dec'].bucket, 'review')
-    assert.equal(init.records['s-rev1'].bucket, 'review')
-    assert.equal(init.records['s-rev2'].bucket, 'review')
-    const rev1SinceBefore = init.records['s-rev1'].reviewSinceAt
+    const init = stepBoard(live, emptyLedgerV3(true), createEmptyCarryState(), t0 + 1_000, false)
+    assert.equal(init.projected.counts.review, 3)
 
-    const cleared = clearNonBlockingCards(init, live, ['s-dec', 's-rev1', 's-rev2'], t0 + 5_000)
+    const cleared = clearNonBlockingIntents(init.derived.ledger, init.derived.model, ['s-dec', 's-rev1', 's-rev2'], t0 + 5_000)
     assert.deepEqual(cleared.clearedIds, ['s-rev1', 's-rev2'])
     assert.deepEqual(cleared.skippedDecisionIds, ['s-dec'])
-    assert.equal(cleared.store.records['s-dec'].bucket, 'review')
-    assert.equal(cleared.store.records['s-rev1'].bucket, 'done')
-    assert.equal(cleared.store.records['s-rev2'].bucket, 'done')
-    assert.ok(cleared.store.records['s-rev1'].ackCursor?.replyHash)
 
-    const undone = undoClearCards(cleared.store, cleared.previousRecords)
-    assert.equal(undone.records['s-rev1'].bucket, 'review')
-    assert.equal(undone.records['s-rev2'].bucket, 'review')
-    assert.equal(undone.records['s-rev1'].reviewSinceAt, rev1SinceBefore)
+    const afterClear = stepBoard(live, cleared.ledger, init.derived.carryState, t0 + 5_000, false)
+    assert.equal(afterClear.projected.cards.find((c) => c.id === 's-dec')?.bucket, 'review')
+    assert.equal(afterClear.projected.cards.find((c) => c.id === 's-rev1')?.bucket, 'done')
+    assert.equal(afterClear.projected.cards.find((c) => c.id === 's-rev2')?.bucket, 'done')
+    assert.ok(cleared.ledger.sessionIntents['s-rev1'].ackCursor?.replyHash)
+
+    const undoneLedger = undoClearIntents(cleared.ledger, cleared.previousIntents)
+    const afterUndo = stepBoard(live, undoneLedger, afterClear.derived.carryState, t0 + 6_000, false)
+    assert.equal(afterUndo.projected.cards.find((c) => c.id === 's-rev1')?.bucket, 'review')
+    assert.equal(afterUndo.projected.cards.find((c) => c.id === 's-rev2')?.bucket, 'review')
   })
 
   test('Replay Sample S1 & S5: multi-chat Bot resolves real titles & Home Chat without list[0] misbind, and separates Bot child worktrees', () => {
@@ -284,7 +279,6 @@ describe('triage inbox invariants & replay samples', () => {
     const childWtWorkerId = 'aaaa0001-0000-4000-8000-000000000003'
 
     const rawSessions: LiveSession[] = [
-      // Ordered with old topic chat at index 0 (exactly what broke original resolveBotHome!)
       session({ id: oldTopicId, workspace: 'Nova', repo: '', title: 'Nova', paneKey: 'p-old', updatedAt: t0 - 48 * 3600_000 }),
       session({ id: homeId, workspace: 'Nova', repo: '', title: 'Nova', paneKey: 'p-home', updatedAt: t0 }),
       session({
@@ -310,7 +304,6 @@ describe('triage inbox invariants & replay samples', () => {
         ]
       },
       {
-        // S5: Child worktree created by Bot (botHome === false, real repo)
         repo: 'acme-board',
         bot: 'Nova',
         botHome: false,
@@ -332,7 +325,6 @@ describe('triage inbox invariants & replay samples', () => {
     const home = enriched.find((s) => s.id === homeId)!
     const worker = enriched.find((s) => s.id === childWtWorkerId)!
 
-    // Real topic titles & Home Chat normalization
     assert.equal(oldTopic.title, '1209｜优化｜前端路由缓存策略')
     assert.equal(oldTopic.isBotChat, true)
     assert.equal(oldTopic.isHomeChat, undefined)
@@ -340,7 +332,6 @@ describe('triage inbox invariants & replay samples', () => {
     assert.equal(home.isBotChat, true)
     assert.equal(home.isHomeChat, true)
 
-    // Local current-turn AI title override is preserved for Home Chat without breaking isHomeChat or child aggregation!
     const enrichedWithHomeOverride = applyWorktreeHierarchy(
       rawSessions,
       worktrees,
@@ -357,16 +348,12 @@ describe('triage inbox invariants & replay samples', () => {
     assert.equal(homeWithOverride.title, '每日服务健康度与构建巡检')
     assert.equal(homeWithOverride.activeChildCount, 1)
 
-    // S1: Active child count propagates ONLY to real Home Chat (`home`), NOT to `list[0]` (`oldTopic`)!
     assert.equal(oldTopic.activeChildCount, 0)
     assert.equal(home.activeChildCount, 1)
-
-    // S5: Child worktree worker is NOT mislabeled as a Bot Chat!
     assert.equal(worker.isBotChat, undefined)
     assert.equal(worker.botName, undefined)
     assert.equal(worker.ownerBotName, 'Nova')
 
-    // Ambiguous multi-chat Bot with NO Home title and NO botMetaCache MUST NOT fall back to list[0]!
     const ambiguousWorktrees = [
       {
         repo: 'Bots',
@@ -384,7 +371,6 @@ describe('triage inbox invariants & replay samples', () => {
     assert.equal(ambiguousRes.find((s) => s.id === oldTopicId)!.activeChildCount, 0)
     assert.equal(ambiguousRes.find((s) => s.id === homeId)!.activeChildCount, 0)
 
-    // Providing authoritative botMetaCache resolves the exact homeChatId!
     const botMeta = new Map<string, BotChatsMeta>([
       ['Nova', { homeChatId: homeId, titlesById: new Map([[oldTopicId, '旧专题 A']]), fetchedAt: t0 }]
     ])
@@ -393,15 +379,11 @@ describe('triage inbox invariants & replay samples', () => {
     assert.equal(resolvedByMeta.find((s) => s.id === oldTopicId)!.activeChildCount, 0)
   })
 
-  test('Replay Samples S2, S3, S4: legacy v1 read-only migration cleans lag-resurrected & stale cards while protecting recent review & waiting cards', () => {
+  test('legacy v1 read-only migration converts done anchors to Storage v3 ledger without resurrecting completed cards', () => {
     const now = Date.UTC(2026, 11, 11, 10, 4, 0)
     const H = 3600_000
 
     const live: LiveSession[] = [
-      session({ id: 'sess-lag-1', title: '1209｜优化｜接口缓存', updatedAt: now - 48.5 * H, lastAssistantMessage: '两件事都处理完毕。' }),
-      session({ id: 'sess-lag-2', title: '1208｜修复｜队列重试', updatedAt: now - 47.6 * H, lastAssistantMessage: '全部节点均已部署验证。' }),
-      session({ id: 'sess-lag-3', title: '模块重命名重构', updatedAt: now - 67.4 * H, lastAssistantMessage: '已全部复审并合入主分支。' }),
-      session({ id: 'sess-recent-1', title: '主聊天', updatedAt: now - 0.53 * H, lastAssistantMessage: '发布前清单检查已全部通过。' }),
       session({ id: 's-wait-old', title: '72小时前拍板卡', rawState: 'waiting', updatedAt: now - 72 * H, lastAssistantMessage: '请确认发布。' }),
       session({ id: 's-done-anchor', title: '已完成锚点', updatedAt: now - 10 * H, lastAssistantMessage: '已完成。' })
     ]
@@ -411,88 +393,14 @@ describe('triage inbox invariants & replay samples', () => {
         version: 1,
         bootstrapped: true,
         records: {
-          // S2: lag +10.42h & +9.51h -> M1
-          'sess-lag-1': {
-            id: 'sess-lag-1',
-            bucket: 'review',
-            lastRawState: 'done',
-            lastUpdatedAt: now - 48.5 * H,
-            lastReplyHash: hashText('两件事都处理完毕。'),
-            reviewSinceAt: now - 38.07 * H,
-            completedAt: null,
-            pendingHumanTurn: false,
-            lastSeenAt: now
-          },
-          'sess-lag-2': {
-            id: 'sess-lag-2',
-            bucket: 'review',
-            lastRawState: 'done',
-            lastUpdatedAt: now - 47.6 * H,
-            lastReplyHash: hashText('全部节点均已部署验证。'),
-            reviewSinceAt: now - 38.07 * H,
-            completedAt: null,
-            pendingHumanTurn: true,
-            lastSeenAt: now
-          },
-          // S3: lag +36.64h -> M1
-          'sess-lag-3': {
-            id: 'sess-lag-3',
-            bucket: 'review',
-            lastRawState: 'done',
-            lastUpdatedAt: now - 67.4 * H,
-            lastReplyHash: hashText('已全部复审并合入主分支。'),
-            reviewSinceAt: now - 30.73 * H,
-            completedAt: null,
-            pendingHumanTurn: false,
-            lastSeenAt: now
-          },
-          // S4: genuine recent review (0.53h, lag=0) -> KEEP
-          'sess-recent-1': {
-            id: 'sess-recent-1',
-            bucket: 'review',
-            lastRawState: 'done',
-            lastUpdatedAt: now - 0.53 * H,
-            lastReplyHash: hashText('发布前清单检查已全部通过。'),
-            reviewSinceAt: now - 0.53 * H,
-            completedAt: null,
-            pendingHumanTurn: true,
-            lastSeenAt: now
-          },
-          // S4: 72h old waiting card -> P1 hard protect -> KEEP
-          's-wait-old': {
-            id: 's-wait-old',
-            bucket: 'review',
-            lastRawState: 'waiting',
-            lastUpdatedAt: now - 72 * H,
-            lastReplyHash: hashText('请确认发布。'),
-            reviewSinceAt: now - 72 * H,
-            completedAt: null,
-            lastSeenAt: now
-          },
-          // Offline non-human recent review -> M3 clean
-          'sess-off-1': {
-            id: 'sess-off-1',
-            bucket: 'review',
-            lastRawState: 'done',
-            lastUpdatedAt: now - 0.53 * H,
-            lastReplyHash: hashText('子任务回报'),
-            reviewSinceAt: now - 0.53 * H,
-            completedAt: null,
-            pendingHumanTurn: false,
-            lastSeenAt: now - 0.53 * H
-          },
-          // Offline working -> M4 clean
           'off-work-1': {
             id: 'off-work-1',
             bucket: 'working',
             lastRawState: 'working',
             lastUpdatedAt: now - 12 * H,
             lastReplyHash: '',
-            reviewSinceAt: null,
-            completedAt: null,
             lastSeenAt: now - 12 * H
           },
-          // Legacy done anchor -> M5 preserve
           's-done-anchor': {
             id: 's-done-anchor',
             bucket: 'done',
@@ -508,33 +416,15 @@ describe('triage inbox invariants & replay samples', () => {
       }
     }
 
-    const { store, stats } = migrateLegacyV1Store(legacyV1, live, now)
-    assert.equal(store.migratedFromLegacyV1, true)
-    assert.equal(stats.reviewCleanedM1Lag, 3)
-    assert.equal(stats.reviewCleanedM3Offline, 1)
-    assert.equal(stats.workingOfflineCleanedM4, 1)
-    assert.equal(stats.doneAnchorKeptM5, 1)
-    assert.equal(stats.protectedNeedsDecision, 1)
-    assert.equal(stats.reviewKept, 2)
+    const { ledger, migratedCount } = migrateLegacyV1ToV3(legacyV1, now)
+    assert.equal(migratedCount, 1)
+    assert.equal(ledger.sessionIntents['off-work-1'], undefined, 'dead offline working record must not be imported')
+    assert.ok(ledger.sessionIntents['s-done-anchor']?.ackCursor)
 
-    assert.equal(store.records['sess-lag-1'].bucket, 'done')
-    assert.equal(store.records['sess-lag-2'].bucket, 'done')
-    assert.equal(store.records['sess-lag-3'].bucket, 'done')
-    assert.equal(store.records['sess-off-1'].bucket, 'done')
-    assert.equal(store.records['off-work-1'].bucket, 'done')
-    assert.equal(store.records['sess-recent-1'].bucket, 'review')
-    assert.equal(store.records['s-wait-old'].bucket, 'review')
-    assert.equal(store.records['s-done-anchor'].bucket, 'done')
-    assert.equal(store.records['sess-lag-3'].ackCursor?.replyHash, normalizeReplyHash('已全部复审并合入主分支。'))
-
-    // Subsequent reconcile with unchanged live sessions MUST NOT resurrect any cleaned card!
-    const next = reconcileSessions(store, live, { now: now + 60_000, seedExistingDoneOnFirstRun: true })
-    assert.equal(next.store.records['sess-lag-1'].bucket, 'done')
-    assert.equal(next.store.records['sess-lag-2'].bucket, 'done')
-    assert.equal(next.store.records['sess-lag-3'].bucket, 'done')
-    assert.equal(next.store.records['sess-recent-1'].bucket, 'review')
-    assert.equal(next.store.records['s-wait-old'].bucket, 'review')
-    assert.equal(next.newlyInReview.length, 0)
+    const { projected } = stepBoard(live, ledger, createEmptyCarryState(), now + 60_000)
+    assert.equal(projected.cards.find((c) => c.id === 's-done-anchor')?.bucket, 'done')
+    assert.equal(projected.cards.find((c) => c.id === 's-wait-old')?.bucket, 'review')
+    assert.equal(projected.cards.find((c) => c.id === 's-wait-old')?.needsDecision, true)
   })
 
   test('waitingForExternal preserves monotonic ackCursor and never resurrects done or snoozed cards when clearing without a new reply', () => {
@@ -556,59 +446,63 @@ describe('triage inbox invariants & replay samples', () => {
       updatedAt: t0
     })
 
-    let store = markCardDone(emptyStore(), sDone, t0 + 1_000)
-    store = snoozeCard(store, sSnoozed, 'until_new_reply', t0 + 1_000)
-    const initialDoneCursor = { ...store.records[sDone.id].ackCursor! }
+    let ledger = completeSessionIntent(
+      emptyLedgerV3(true),
+      { id: sDone.id, reply: sDone.lastAssistantMessage, updatedAt: sDone.updatedAt },
+      t0 + 1_000
+    )
+    ledger = snoozeSessionIntent(
+      ledger,
+      { id: sSnoozed.id, reply: sSnoozed.lastAssistantMessage, updatedAt: sSnoozed.updatedAt },
+      'until_new_reply',
+      t0 + 1_000
+    )
+    const initialDoneCursor = { ...ledger.sessionIntents[sDone.id].ackCursor! }
+    let carry = createEmptyCarryState()
 
     // Transient external wait enters working while strictly preserving ackCursor & snooze.
-    const rWait = reconcileSessions(
-      store,
+    const rWait = stepBoard(
       [
         { ...sDone, waitingForExternal: true, updatedAt: t0 + 10_000 },
         { ...sSnoozed, waitingForExternal: true, updatedAt: t0 + 10_000 }
       ],
-      { now: t0 + 10_000, seedExistingDoneOnFirstRun: true }
+      ledger,
+      carry,
+      t0 + 10_000
     )
-    assert.equal(rWait.store.records[sDone.id].bucket, 'working')
-    assert.deepEqual(rWait.store.records[sDone.id].ackCursor, initialDoneCursor)
-    assert.equal(rWait.store.records[sSnoozed.id].bucket, 'working')
-    assert.ok(rWait.store.records[sSnoozed.id].snooze)
+    assert.equal(rWait.projected.cards.find((c) => c.id === sDone.id)?.bucket, 'working')
+    assert.deepEqual(rWait.derived.ledger.sessionIntents[sDone.id].ackCursor, initialDoneCursor)
+    assert.equal(rWait.projected.cards.find((c) => c.id === sSnoozed.id)?.bucket, 'working')
+    assert.ok(rWait.derived.ledger.sessionIntents[sSnoozed.id].snooze)
+    carry = rWait.derived.carryState
 
-    // External wait clears with NO new reply -> after 45s handoff grace, both restore done / snoozed without resurrection!
-    const rClear1 = reconcileSessions(
-      rWait.store,
-      [
-        { ...sDone, waitingForExternal: false, updatedAt: t0 + 15_000 },
-        { ...sSnoozed, waitingForExternal: false, updatedAt: t0 + 15_000 }
-      ],
-      { now: t0 + 15_000, seedExistingDoneOnFirstRun: true }
-    )
-    const rAfterGrace = reconcileSessions(
-      rClear1.store,
+    // External wait clears with NO new reply -> restores done / snoozed cleanly without resurrection!
+    const rClear = stepBoard(
       [
         { ...sDone, waitingForExternal: false, updatedAt: t0 + 70_000 },
         { ...sSnoozed, waitingForExternal: false, updatedAt: t0 + 70_000 }
       ],
-      { now: t0 + 70_000, seedExistingDoneOnFirstRun: true }
+      ledger,
+      carry,
+      t0 + 70_000
     )
-    assert.equal(rAfterGrace.store.records[sDone.id].bucket, 'done')
-    const afterGraceCursor = rAfterGrace.store.records[sDone.id].ackCursor!
-    assert.equal(afterGraceCursor.replyHash, initialDoneCursor.replyHash)
-    assert.ok(afterGraceCursor.turnAt >= initialDoneCursor.turnAt, 'ackCursor.turnAt must be strictly monotonic')
-    assert.equal(rAfterGrace.store.records[sSnoozed.id].bucket, 'snoozed')
-    assert.equal(rAfterGrace.newlyInReview.length, 0)
+    assert.equal(rClear.projected.cards.find((c) => c.id === sDone.id)?.bucket, 'done')
+    assert.equal(rClear.projected.cards.find((c) => c.id === sSnoozed.id)?.bucket, 'snoozed')
+    assert.equal(rClear.derived.newlyInReview.length, 0)
+    carry = rClear.derived.carryState
 
     // Once a genuine new reply arrives, done card wakes cleanly into review while keeping ackCursor monotonic.
-    const rNewReply = reconcileSessions(
-      rAfterGrace.store,
+    const rNewReply = stepBoard(
       [
         { ...sDone, waitingForExternal: false, lastAssistantMessage: '对方 Bot 已回传结果并完成最终验收。', updatedAt: t0 + 90_000 },
         { ...sSnoozed, waitingForExternal: false, updatedAt: t0 + 90_000 }
       ],
-      { now: t0 + 90_000, seedExistingDoneOnFirstRun: true }
+      ledger,
+      carry,
+      t0 + 90_000
     )
-    assert.equal(rNewReply.store.records[sDone.id].bucket, 'review')
-    assert.deepEqual(rNewReply.store.records[sDone.id].ackCursor, afterGraceCursor)
-    assert.equal(rNewReply.store.records[sSnoozed.id].bucket, 'snoozed')
+    assert.equal(rNewReply.projected.cards.find((c) => c.id === sDone.id)?.bucket, 'review')
+    assert.deepEqual(rNewReply.derived.ledger.sessionIntents[sDone.id].ackCursor, initialDoneCursor)
+    assert.equal(rNewReply.projected.cards.find((c) => c.id === sSnoozed.id)?.bucket, 'snoozed')
   })
 })
