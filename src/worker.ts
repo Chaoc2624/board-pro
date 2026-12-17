@@ -2905,6 +2905,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     return false
   }
 
+  let activeLocateAbort: AbortController | null = null
+  const cancelPendingTurnLocate = (): void => {
+    if (activeLocateAbort) {
+      activeLocateAbort.abort()
+      activeLocateAbort = null
+    }
+  }
+
   const cancelPendingSidebarRestore = (): void => {
     if (sidebarRestoreTimer) {
       clearTimeout(sidebarRestoreTimer)
@@ -2967,6 +2975,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const reqSeq = ++openFocusSeq
     activeOpenFocusSeq = reqSeq
     cancelPendingSidebarRestore()
+    cancelPendingTurnLocate()
     try {
       if (refreshedAt === 0 && liveSessions.length === 0 && liveNeedsYouItems.length === 0) {
         await refreshInternal({ track: 'slow', push: false })
@@ -3071,6 +3080,13 @@ export default function activate(orca: OrcaWorkerApi): void {
               ...(turnSnap.isBotChat ? { isBotChat: true } : {}),
               ...(turnSnap.botName ? { botName: turnSnap.botName } : {})
             }
+        } else if (id.startsWith('turn:')) {
+          // Graceful recovery when a panel still shows a cached `turn:<sid>:<fp>` card whose snapshot
+          // was trimmed across a worker restart: still switch to the source live conversation.
+          session = liveSessions.find((s) => {
+            const bare = bareSessionId(s.id)
+            return Boolean(bare) && (id.startsWith(`turn:${s.id}:`) || id.startsWith(`turn:${bare}:`))
+          })
         }
       }
       if (!session) return { ok: false, message: t('worker.err.chatMissing') }
@@ -3084,6 +3100,38 @@ export default function activate(orca: OrcaWorkerApi): void {
         expiresAt: Date.now() + PENDING_OPEN_FOCUS_WINDOW_MS
       }
 
+      // Start transcript prefetch in parallel with session focus so anchor resolution adds ~0ms to critical path.
+      let prefetchedTranscriptPromise: Promise<TranscriptMessage[] | undefined> | null = null
+      let resolvedTranscriptCache: { loaded: boolean; messages: TranscriptMessage[] | undefined } = {
+        loaded: false,
+        messages: undefined
+      }
+      const startTranscriptPrefetch = (): Promise<TranscriptMessage[] | undefined> | null => {
+        if (!turnSnap || !cli.readSessionTranscript) return null
+        if (resolvedTranscriptCache.loaded) return Promise.resolve(resolvedTranscriptCache.messages)
+        if (!prefetchedTranscriptPromise) {
+          const snapSessionId = turnSnap.sessionId
+          prefetchedTranscriptPromise = Promise.race<TranscriptMessage[] | undefined>([
+            cli.readSessionTranscript(snapSessionId),
+            new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 2500))
+          ])
+            .then((msgs) => {
+              resolvedTranscriptCache = { loaded: true, messages: msgs }
+              return msgs
+            })
+            .catch((err) => {
+              orca.log(`readSessionTranscript for turn locate failed: ${(err as Error).message}`)
+              resolvedTranscriptCache = { loaded: true, messages: undefined }
+              return undefined
+            })
+        }
+        return prefetchedTranscriptPromise
+      }
+
+      if (turnSnap) {
+        startTranscriptPrefetch()
+      }
+
       const buildTurnLocateOutcome = async (
         openedSession: LiveSession,
         chatTabFocused: boolean
@@ -3094,17 +3142,10 @@ export default function activate(orca: OrcaWorkerApi): void {
           return { ok: true, snapshot }
         }
 
-        let transcript: TranscriptMessage[] | undefined
-        if (cli.readSessionTranscript) {
-          try {
-            transcript = await Promise.race<TranscriptMessage[] | undefined>([
-              cli.readSessionTranscript(turnSnap.sessionId),
-              new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 3500))
-            ])
-          } catch (err) {
-            orca.log(`readSessionTranscript for turn locate failed: ${(err as Error).message}`)
-          }
-        }
+        const transcript = resolvedTranscriptCache.loaded
+          ? resolvedTranscriptCache.messages
+          : await (startTranscriptPrefetch() ?? Promise.resolve(undefined))
+        if (disposed || reqSeq !== openFocusSeq) return { ok: true }
 
         const snippet = pickTurnSearchSnippet({
           promptPreview: turnSnap.promptPreview,
@@ -3131,11 +3172,17 @@ export default function activate(orca: OrcaWorkerApi): void {
           return { ok: true, snapshot, locateFallback: makeFallback('locator_unavailable') }
         }
 
+        const locateAbort = new AbortController()
+        activeLocateAbort = locateAbort
         try {
           const loc = await cli.locateTurnInActiveChat({
             query,
-            chatHint: turnSnap.title
+            chatHint: turnSnap.title,
+            signal: locateAbort.signal
           })
+          if (disposed || reqSeq !== openFocusSeq || loc.reason === 'aborted') {
+            return { ok: true }
+          }
           if (loc.ok && loc.matched) {
             return { ok: true, snapshot }
           }
@@ -3144,10 +3191,21 @@ export default function activate(orca: OrcaWorkerApi): void {
           )
           return { ok: true, snapshot, locateFallback: makeFallback(loc.reason || 'no_results') }
         } catch (err) {
+          if (disposed || reqSeq !== openFocusSeq) {
+            return { ok: true }
+          }
           orca.log(`locateTurnInActiveChat threw (${turnSnap.id}): ${(err as Error).message}`)
           return { ok: true, snapshot, locateFallback: makeFallback('locator_error') }
+        } finally {
+          if (activeLocateAbort === locateAbort) {
+            activeLocateAbort = null
+          }
         }
       }
+
+      // Always perform authoritative session focus (`focusBotChat` / `workspace.open` + `focusNativeChatTab`)
+      // on every explicit `card.open` click: Orca does not emit tab-switch events for manual Bot/tab switches,
+      // so heuristic same-session focus caches can lag and must never skip switching conversations.
 
       // Only real Bot Home chats go through `focusBotChat` (NEVER non-BotHome child worktrees!).
       const isRealBotChat = isRealBotSession(session)
@@ -3227,7 +3285,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           if (reqSeq !== openFocusSeq) return { ok: true }
           const candidate = candidateTitles[i]
           let focusOpts: FocusNativeChatOptions | undefined =
-            openedWorkspace && i === 0 ? { initialDelayMs: 180 } : undefined
+            openedWorkspace && i === 0 ? { initialDelayMs: 160 } : undefined
           if (needsDisambiguation) {
             const sameTitleSiblings = sameWorkspaceChats.filter(
               (s) => (s.activityTitle || '').trim() === candidate || (s.title || '').trim() === candidate
@@ -3903,6 +3961,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('worklog.openSession', async ({ entryId }, context): Promise<ActionResult> => {
     const reqSeq = ++openFocusSeq
     cancelPendingSidebarRestore()
+    cancelPendingTurnLocate()
     await ensureWorklogLoaded()
     const entry = cachedWorklog.entries[entryId]
     if (!entry) return { ok: false, message: t('worker.worklog.missing') }
@@ -4143,6 +4202,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('room.openTarget', async (input, context): Promise<ActionResult> => {
     const reqSeq = ++openFocusSeq
     cancelPendingSidebarRestore()
+    cancelPendingTurnLocate()
     if (input?.sessionId) {
       const hit = liveSessions.find((s) => bareSessionId(s.id) === bareSessionId(input.sessionId))
       if (hit) {
@@ -4363,6 +4423,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (postAnswerRefreshTimer) clearTimeout(postAnswerRefreshTimer)
     if (needsYouFollowupTimer) clearTimeout(needsYouFollowupTimer)
     cancelPendingSidebarRestore()
+    cancelPendingTurnLocate()
     clearArrivalTimer()
     subAgent.dispose()
     subWs.dispose()

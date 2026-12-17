@@ -3556,11 +3556,13 @@ async function openCardFromPanel(
   }>
 ): Promise<void> {
   const seq = ++openCardRequestSeq
+  // Dispatch worker RPC immediately so session switch & transcript prefetch run in parallel with optimistic DOM paint.
+  const requestPromise = requestFn()
   ackReviewCardInteraction(openId)
   setOptimisticFocus(openId)
   renderReviewView()
   try {
-    const res = await requestFn()
+    const res = await requestPromise
     if (seq !== openCardRequestSeq) return
     if (res.snapshot) {
       setBaseBoard(res.snapshot)

@@ -4875,4 +4875,145 @@ describe('review state machine', () => {
     assert.equal(itemCard?.waitingForChildren, true)
     assert.equal(builtWithNeedsYou.cards.filter((c) => c.id === 'chat:parent-home').length, 0, 'no duplicate session card')
   })
+
+  test('new human turn after linked Needs-you item is snoozed/done/archived enters review without being swallowed, while active review/working item still suppresses duplicates', () => {
+    const t0 = 1_797_429_879_773
+    const chatId = 'ca923152-daf4-4e69-8497-c2299c5b26ae'
+    const item291: NeedsYouItem = {
+      id: 'item:291',
+      number: 291,
+      uid: 'uid-291',
+      title: '拆解 newsiteradar.app 的数据来源并给出自用复刻方案',
+      botName: '增长老师',
+      chatId,
+      chatTitle: 'newsiteradar数据来源与复刻',
+      questions: [{ prompt: '下一步选哪种方案？', options: [{ label: '方案 A' }, { label: '方案 B' }] }],
+      updatedAt: t0,
+      version: 16
+    }
+
+    const turn1Done = session({
+      id: chatId,
+      workspace: '增长老师',
+      repo: 'Bots',
+      isBotChat: true,
+      botName: '增长老师',
+      title: 'newsiteradar数据来源与复刻',
+      rawState: 'done',
+      prompt: '刚刚我没拆内存条显卡和纽扣电池的时候直接插键盘usb，键盘灯还是亮的，现在搞完这些插键盘键盘都不亮了',
+      lastAssistantMessage: '别慌，这个现象反而把原因缩得很小了！大概率是内存条没插到底，请断电重新插紧内存条。',
+      updatedAt: t0 + 12_752_121
+    })
+
+    const turn2Working = session({
+      ...turn1Done,
+      rawState: 'working',
+      prompt: '现在键盘亮了，显示器还是不亮',
+      stateStartedAt: t0 + 13_235_627,
+      updatedAt: t0 + 13_235_627
+    })
+
+    const turn2Done = session({
+      ...turn1Done,
+      rawState: 'done',
+      prompt: '现在键盘亮了，显示器还是不亮',
+      lastAssistantMessage: '好消息，键盘亮了说明主板已经过电自检！按顺序检查 Caps Lock、显示线和独显接口。',
+      updatedAt: t0 + 13_254_423
+    })
+
+    const runScenario = (mode: 'snoozed' | 'done' | 'archived') => {
+      const seedRec = reconcileSessions(emptyStore(), [turn1Done], {
+        now: t0 + 12_753_000,
+        seedExistingDoneOnFirstRun: true
+      })
+      const triageAt = t0 + 13_010_615
+      let triagedStore =
+        mode === 'snoozed'
+          ? snoozeNeedsYouItem(seedRec.store, item291, 'until_new_reply', triageAt)
+          : markNeedsYouItemDone(seedRec.store, item291, triageAt)
+      if (mode === 'archived') {
+        triagedStore = archiveNeedsYouItem(triagedStore, item291.id, triageAt + 500)
+      }
+
+      // Before any new turn: old linked chat must NOT bounce into review.
+      const beforeNewTurn = buildCards(triagedStore, [turn1Done], [], [item291])
+      assert.equal(beforeNewTurn.counts.review, 0, `${mode}: no review bounce before new human turn`)
+
+      // User sends a new message -> working -> done.
+      const recWorking = reconcileSessions(triagedStore, [turn2Working], {
+        now: t0 + 13_236_000,
+        seedExistingDoneOnFirstRun: true
+      })
+      const recDone = reconcileSessions(recWorking.store, [turn2Done], {
+        now: t0 + 13_255_687,
+        seedExistingDoneOnFirstRun: true
+      })
+      assert.equal(recDone.store.records[chatId]?.bucket, 'review')
+
+      const built = buildCards(recDone.store, [turn2Done], [], [item291])
+      assert.equal(built.counts.review, 1, `${mode}: new turn must appear in review`)
+      const reviewCard = built.cards.find((c) => c.id === chatId)
+      assert.equal(reviewCard?.bucket, 'review')
+      assert.ok(reviewCard?.promptPreview?.includes('现在键盘亮了'))
+
+      const pastSnap = built.cards.find((c) => c.isTurnSnapshot && c.sourceSessionId === chatId)
+      assert.ok(pastSnap, `${mode}: previous turn snapshot generated`)
+      assert.equal(pastSnap?.bucket, 'done')
+
+      if (mode === 'archived') {
+        assert.ok(built.archivedCards.some((c) => c.id === item291.id), 'archived item stays archived')
+        assert.equal(built.cards.some((c) => c.id === item291.id), false)
+      } else {
+        const itemCard = built.cards.find((c) => c.id === item291.id)
+        assert.equal(itemCard?.bucket, mode, `${mode}: original item remains in ${mode} without bouncing`)
+      }
+      return { recDone, built }
+    }
+
+    const snoozedRes = runScenario('snoozed')
+    runScenario('done')
+    runScenario('archived')
+
+    // Boundary: when the same chat has BOTH a snoozed item AND another active review item,
+    // hard suppression from the active review item still prevents duplicate review cards.
+    const activeItem: NeedsYouItem = {
+      ...item291,
+      id: 'item:292',
+      number: 292,
+      uid: 'uid-292',
+      title: '同会话新产生的活跃拍板项',
+      updatedAt: t0 + 13_255_000,
+      version: 1
+    }
+    const builtMixed = buildCards(snoozedRes.recDone.store, [turn2Done], [], [item291, activeItem])
+    assert.equal(builtMixed.counts.review, 1, 'active review item still suppresses duplicate chat review card')
+    assert.deepEqual(
+      builtMixed.cards.filter((c) => c.bucket === 'review').map((c) => c.id),
+      ['item:292']
+    )
+    assert.equal(builtMixed.cards.find((c) => c.id === item291.id)?.bucket, 'snoozed')
+
+    // Boundary: multiple triaged items on the same chat use the maximum triageBaselineAt.
+    const newerSnoozedItem: NeedsYouItem = {
+      ...item291,
+      id: 'item:293',
+      number: 293,
+      uid: 'uid-293',
+      title: '更晚被暂缓的关联项',
+      updatedAt: t0 + 13_260_000,
+      version: 1
+    }
+    const multiTriagedStore = snoozeNeedsYouItem(
+      snoozedRes.recDone.store,
+      newerSnoozedItem,
+      'until_new_reply',
+      t0 + 13_265_000
+    )
+    const builtMultiTriaged = buildCards(multiTriagedStore, [turn2Done], [], [item291, newerSnoozedItem])
+    assert.equal(
+      builtMultiTriaged.counts.review,
+      0,
+      'session turn older than the latest triaged item baseline stays suppressed'
+    )
+  })
 })

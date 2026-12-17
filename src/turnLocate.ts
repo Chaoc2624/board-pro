@@ -594,7 +594,7 @@ export function findChatFindInputInTree(treeText: string): ChatFindBarInfo | nul
       if (!disabled && nextButtonIndex === null && /(?:下一个结果|Next match)/i.test(n.rest)) {
         nextButtonIndex = n.index
       }
-      if (closeIndex === null && /(?:关闭|Close)(?:\s|$)/i.test(n.rest)) {
+      if (!disabled && closeIndex === null && /(?:关闭|Close\b)/i.test(n.rest)) {
         closeIndex = n.index
       }
     }

@@ -47,6 +47,11 @@ import {
   type ActiveChatTabProbeResult
 } from './activeChatProbe'
 import { isTidyUpBotChat, type TidyUpBotChatInput } from './state'
+import {
+  runNativeMacTurnLocate,
+  type NativeTurnLocateOptions,
+  type NativeTurnLocateOutcome
+} from './nativeTurnLocate'
 
 export { isTidyUpBotChat, type TidyUpBotChatInput }
 
@@ -67,6 +72,10 @@ export interface FocusNativeChatOptions {
 export interface LocateTurnInChatOptions {
   query: string
   chatHint?: string
+  /** Optional abort signal cancelled when a newer card jump starts or the worker disposes. */
+  signal?: AbortSignal
+  /** Auto-close Orca's native Find-in-chat bar after a match has scrolled into view (default: true). */
+  autoCloseFindBar?: boolean
 }
 
 export type LocateTurnFailureReason =
@@ -79,6 +88,7 @@ export type LocateTurnFailureReason =
   | 'input_failed'
   | 'no_results'
   | 'timeout'
+  | 'aborted'
 
 export interface LocateTurnInChatResult {
   ok: boolean
@@ -86,6 +96,10 @@ export interface LocateTurnInChatResult {
   reason?: LocateTurnFailureReason
   matchText?: string
   detail?: string
+  /** True when the Find-in-chat bar was confirmed closed (or already gone) after matching. */
+  findBarClosed?: boolean
+  /** Mechanism used to close the Find-in-chat bar after matching, if any. */
+  closeMethod?: 'close_button' | 'escape' | 'already_closed' | 'skipped'
 }
 
 export interface ListSessionsOptions {
@@ -539,8 +553,31 @@ export function findChatElementInTree(
   return findChatElementsInTree(treeText, title, options)[0] ?? null
 }
 
+export const LOCATE_MATCH_SETTLE_DELAY_MS = 140
+export const LOCATE_CLOSE_VERIFY_DELAY_MS = 70
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted || ms <= 0) return Promise.resolve()
+  return new Promise((resolve) => {
+    let settled = false
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
 }
 
 type RawAgentRow = {
@@ -2737,6 +2774,156 @@ function resolveSessionDbPath(): string | null {
   return resolveOrcaDbPath('agent-session-domain.db')
 }
 
+export function extractTranscriptMessagesFromJournalPayloads(
+  payloads: readonly (string | null | undefined)[]
+): TranscriptMessage[] {
+  const out: TranscriptMessage[] = []
+  for (const raw of payloads) {
+    if (!raw || !raw.trim()) continue
+    let parsed: {
+      body?: {
+        role?: unknown
+        text?: unknown
+        blocks?: { type?: unknown; text?: unknown }[]
+      }
+    }
+    try {
+      parsed = JSON.parse(raw)
+    } catch {
+      continue
+    }
+    const body = parsed?.body
+    const role = body?.role
+    if (role !== 'user' && role !== 'assistant') continue
+    let text = ''
+    if (Array.isArray(body?.blocks) && body.blocks.length > 0) {
+      const parts: string[] = []
+      for (const b of body.blocks) {
+        if (b && b.type === 'text' && typeof b.text === 'string' && b.text) {
+          parts.push(b.text)
+        }
+      }
+      text = parts.join('\n').trim()
+    } else if (typeof body?.text === 'string') {
+      text = body.text.trim()
+    }
+    if (!text) continue
+    out.push({ role, text })
+  }
+  return out
+}
+
+type NodeSqliteCtor = new (
+  location: string,
+  options?: { readOnly?: boolean; timeout?: number }
+) => {
+  prepare(sql: string): { all(...params: unknown[]): { payload_json?: string | null }[] }
+  close(): void
+}
+
+let cachedNodeSqliteCtor: NodeSqliteCtor | null | undefined
+
+async function getNodeSqliteCtor(): Promise<NodeSqliteCtor | null> {
+  if (cachedNodeSqliteCtor !== undefined) return cachedNodeSqliteCtor
+  try {
+    const modName = 'node:sqlite'
+    const mod = (await import(modName)) as { DatabaseSync?: NodeSqliteCtor }
+    cachedNodeSqliteCtor = typeof mod?.DatabaseSync === 'function' ? mod.DatabaseSync : null
+  } catch {
+    cachedNodeSqliteCtor = null
+  }
+  return cachedNodeSqliteCtor
+}
+
+async function readSessionTranscriptFromDb(
+  sessionId: string,
+  limit = 120
+): Promise<TranscriptMessage[] | null> {
+  const dbPath = resolveSessionDbPath()
+  const bare = bareSessionId(sessionId)
+  if (!dbPath || !bare) return null
+  const safeLimit = Math.max(20, Math.min(240, Math.trunc(limit)))
+
+  // Tier 1: Zero-subprocess in-process read-only SQLite (~0.8ms) when runtime provides `node:sqlite`.
+  const DatabaseSync = await getNodeSqliteCtor()
+  if (DatabaseSync) {
+    let db: InstanceType<NodeSqliteCtor> | null = null
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1000 })
+      const rows = db
+        .prepare(
+          `SELECT ji.payload_json
+           FROM journal_chat_state cs
+           JOIN journal_items ji
+             ON ji.session_id = cs.session_id
+            AND ji.epoch = cs.epoch
+            AND ji.hidden = 0
+           WHERE cs.session_id = ?
+             AND ji.kind = 'message'
+           ORDER BY ji.sequence DESC, ji.sequence_index DESC, ji.ordinal DESC, ji.rowid DESC
+           LIMIT ?`
+        )
+        .all(bare, safeLimit)
+      const ordered = rows.map((r) => r.payload_json).reverse()
+      const msgs = extractTranscriptMessagesFromJournalPayloads(ordered)
+      if (msgs.length > 0) return msgs
+    } catch {
+      // Fall through to python3 / CLI fallback.
+    } finally {
+      try {
+        db?.close()
+      } catch {
+        // ignore close error
+      }
+    }
+  }
+
+  // Tier 2: Read-only python3 sqlite3 (~30ms) when in-process `node:sqlite` is unavailable.
+  const uri = toReadOnlySqliteFileUri(dbPath)
+  const script = [
+    'import json, sqlite3, sys',
+    'con = sqlite3.connect(sys.argv[1], uri=True, timeout=1.0)',
+    'rows = con.execute("""',
+    '    SELECT ji.payload_json',
+    '    FROM journal_chat_state cs',
+    '    JOIN journal_items ji',
+    '      ON ji.session_id = cs.session_id',
+    '     AND ji.epoch = cs.epoch',
+    '     AND ji.hidden = 0',
+    '    WHERE cs.session_id = ?',
+    '      AND ji.kind = \'message\'',
+    '    ORDER BY ji.sequence DESC, ji.sequence_index DESC, ji.ordinal DESC, ji.rowid DESC',
+    '    LIMIT ?',
+    '""", (sys.argv[2], int(sys.argv[3]))).fetchall()',
+    'print(json.dumps([r[0] for r in reversed(rows)], ensure_ascii=False))'
+  ].join('\n')
+
+  return new Promise((resolve) => {
+    execFile(
+      'python3',
+      ['-c', script, uri, bare, String(safeLimit)],
+      { timeout: 2000, maxBuffer: 6 * 1024 * 1024 },
+      (err, stdout) => {
+        if (err || !stdout?.trim()) {
+          resolve(null)
+          return
+        }
+        try {
+          const payloads = JSON.parse(stdout) as (string | null)[]
+          if (!Array.isArray(payloads)) {
+            resolve(null)
+            return
+          }
+          const msgs = extractTranscriptMessagesFromJournalPayloads(payloads)
+          resolve(msgs.length > 0 ? msgs : null)
+        } catch {
+          resolve(null)
+        }
+      }
+    )
+  })
+}
+
 /** Parses one `agent_session_records.record_json` into the launch facts needed to follow the conversation's own model. */
 export function parseSessionLaunchRecord(recordJson: string): SessionLaunchInfo | null {
   let rec: {
@@ -4001,10 +4188,26 @@ export interface CreateOrcaCliAdapterDeps {
     timeoutMs?: number,
     cwd?: string
   ) => Promise<{ ok: boolean; result?: unknown; error?: string }>
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>
+  platform?: string
+  /** Optional native macOS single-process AX turn-locate runner (defaults to `runNativeMacTurnLocate` in production). */
+  runNativeTurnLocate?: (options: NativeTurnLocateOptions) => Promise<NativeTurnLocateOutcome>
+  /** Optional fast read-only DB transcript reader (defaults to `readSessionTranscriptFromDb` in production). */
+  readTranscriptFromDb?: (sessionId: string, limit?: number) => Promise<TranscriptMessage[] | null>
 }
 
 export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAdapter {
   const runJson = deps?.runOrcaJson ?? runOrcaJson
+  const wait = deps?.sleep ?? abortableSleep
+  const runtimePlatform = deps?.platform ?? process.platform
+  const hasCustomRunJson = Boolean(deps?.runOrcaJson)
+  const nativeTurnLocate =
+    deps?.runNativeTurnLocate ?? (!hasCustomRunJson && runtimePlatform === 'darwin' ? runNativeMacTurnLocate : null)
+  const dbTranscriptReader =
+    deps?.readTranscriptFromDb ?? (!hasCustomRunJson ? readSessionTranscriptFromDb : null)
+  let activeLocateController: AbortController | null = null
+  let cachedOrcaPid: number | null = null
+  let nativeAxUnavailableUntil = 0
   let cachedPluginKey: { key: string; at: number } | null = null
   const launchPromptCache = new Map<
     string,
@@ -4052,27 +4255,40 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
 
     let lastClickError: string | undefined
     for (let attempt = 0; attempt < queries.length; attempt += 1) {
-      if (attempt > 0) await sleep(attempt === 1 ? 240 : 320)
+      if (attempt > 0) await sleep(attempt === 1 ? 180 : 260)
       const query = queries[attempt]
-      const snap = await runOrcaJson(
-        [
-          'computer',
-          'get-app-state',
-          '--app',
-          ORCA_BUNDLE_ID,
-          `--query=${query}`,
-          '--no-screenshot',
-          '--json'
-        ],
-        8000,
-        tmpdir()
-      )
+      const usedCachedWinId = cachedOrcaWindowId
+      const buildSnapArgs = (winId: number | null): string[] => [
+        'computer',
+        'get-app-state',
+        '--app',
+        ORCA_BUNDLE_ID,
+        ...(typeof winId === 'number' ? ['--window-id', String(winId)] : []),
+        `--query=${query}`,
+        '--no-screenshot',
+        '--json'
+      ]
+      let snap = await runOrcaJson(buildSnapArgs(usedCachedWinId), 8000, tmpdir())
+      if (!snap.ok && usedCachedWinId !== null && !isAccessibilityPermissionError(snap.error)) {
+        cachedOrcaWindowId = null
+        snap = await runOrcaJson(buildSnapArgs(null), 8000, tmpdir())
+      }
       if (!snap.ok) {
         return { ok: false, error: snap.error || t('cli.snapshotFailed') }
       }
-      const treeText = (snap.result as { snapshot?: { treeText?: string } } | null)?.snapshot?.treeText || ''
+      const snapObj = (snap.result as { snapshot?: { treeText?: string; window?: { id?: number } } } | null)?.snapshot
+      if (typeof snapObj?.window?.id === 'number') {
+        cachedOrcaWindowId = snapObj.window.id
+      }
+      const treeText = snapObj?.treeText || ''
       const hits = findChatElementsInTree(treeText, clean, options)
-      if (hits.length === 0) continue
+      if (hits.length === 0) {
+        // Cached window ID could point to a secondary/stale window; clear it so next retry probes the front window.
+        if (usedCachedWinId !== null) {
+          cachedOrcaWindowId = null
+        }
+        continue
+      }
 
       let retryOnNextAttempt = false
       for (const hit of hits) {
@@ -4081,6 +4297,7 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
           'click',
           '--app',
           ORCA_BUNDLE_ID,
+          ...(typeof cachedOrcaWindowId === 'number' ? ['--window-id', String(cachedOrcaWindowId)] : []),
           '--element-index',
           String(hit.index),
           '--no-screenshot',
@@ -4095,6 +4312,7 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
         }
         lastClickError = clicked.error || t('cli.clickTabFailed')
         if (shouldFallbackToNextClickCandidate(clicked.error)) {
+          cachedOrcaWindowId = null
           retryOnNextAttempt = true
           continue
         }
@@ -4819,249 +5037,473 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
       if (!cleanQuery) {
         return { ok: false, matched: false, reason: 'empty_query' }
       }
-      if (process.platform !== 'darwin') {
+      if (runtimePlatform !== 'darwin') {
         return { ok: false, matched: false, reason: 'unsupported_platform' }
       }
+      if (options.signal?.aborted) {
+        return { ok: false, matched: false, reason: 'aborted' }
+      }
 
-      // 1. Confirm Orca window is open, visible, and not minimized.
-      const winRes = await runOrcaJson(['computer', 'list-windows', '--app', ORCA_BUNDLE_ID, '--json'], 6000, tmpdir())
-      if (!winRes.ok) {
-        return {
-          ok: false,
-          matched: false,
-          reason: isAccessibilityPermissionError(winRes.error) ? 'permission_denied' : 'window_not_ready',
-          detail: winRes.error
+      // Supersede any in-flight turn-locate run so rapid card switches never close a newer Find bar.
+      if (activeLocateController) {
+        activeLocateController.abort()
+      }
+      const localController = new AbortController()
+      activeLocateController = localController
+      const signal = localController.signal
+      const onExternalAbort = () => localController.abort()
+      options.signal?.addEventListener('abort', onExternalAbort, { once: true })
+      const isAborted = (): boolean => signal.aborted
+
+      try {
+        // Track A (macOS fast path): single-process native AXUIElement + CGEvent helper (~180-350ms,
+        // 1 subprocess, pruned AX scan skipping Board Pro & message bodies, local find-bar polling).
+        // Automatically bypassed for 5 minutes if host worker process cannot access Orca's AX tree directly.
+        if (nativeTurnLocate && Date.now() >= nativeAxUnavailableUntil) {
+          const nativeRes = await nativeTurnLocate({
+            query: cleanQuery,
+            autoCloseFindBar: options.autoCloseFindBar,
+            signal,
+            cachedOrcaPid
+          })
+          if (typeof nativeRes.orcaPid === 'number' && nativeRes.orcaPid > 0) {
+            cachedOrcaPid = nativeRes.orcaPid
+          }
+          if (isAborted() || nativeRes.reason === 'aborted') {
+            return { ok: false, matched: false, reason: 'aborted' }
+          }
+          if (nativeRes.fallbackRequired) {
+            const detail = nativeRes.detail || ''
+            if (
+              detail.startsWith('native_ax_untrusted') ||
+              detail.startsWith('native_orca_ax_unavailable') ||
+              detail.startsWith('framework_load') ||
+              detail.startsWith('spawn_failed')
+            ) {
+              nativeAxUnavailableUntil = Date.now() + 5 * 60_000
+            }
+          } else {
+            const { fallbackRequired: _fb, orcaPid: _pid, timingsMs: _t, ...cleanResult } = nativeRes
+            return cleanResult
+          }
         }
-      }
-      const windows =
-        ((winRes.result as {
-          windows?: { id?: number; isMinimized?: boolean; isOffscreen?: boolean }[]
-        } | null)?.windows ?? [])
-      const targetWin = windows.find((w) => typeof w.id === 'number' && !w.isMinimized && !w.isOffscreen)
-      if (!targetWin || typeof targetWin.id !== 'number') {
-        return { ok: false, matched: false, reason: 'window_not_ready', detail: 'Orca 窗口未显示或已最小化' }
-      }
-      const winArgs = ['--window-id', String(targetWin.id), '--session', 'board-pro-turn-locate']
 
-      const readTree = async (extraArgs: string[] = []): Promise<{ ok: boolean; treeText: string; error?: string }> => {
-        const snap = await runOrcaJson(
-          ['computer', 'get-app-state', '--app', ORCA_BUNDLE_ID, ...winArgs, ...extraArgs, '--no-screenshot', '--json'],
-          8000,
-          tmpdir()
-        )
-        if (!snap.ok) {
-          return { ok: false, treeText: '', error: snap.error }
+        // Track B (streamlined `orca computer` fallback): reuses cachedOrcaWindowId + inline action snapshots
+        // to eliminate redundant `list-windows` / `get-app-state` subprocesses and fixed sleeps.
+        const extractActionTree = (result: unknown): string =>
+          ((result as { snapshot?: { treeText?: string } } | null)?.snapshot?.treeText || '')
+
+        const resolveVisibleWindowId = async (): Promise<{
+          ok: boolean
+          windowId: number | null
+          error?: string
+        }> => {
+          const winRes = await runJson(['computer', 'list-windows', '--app', ORCA_BUNDLE_ID, '--json'], 6000, tmpdir())
+          if (isAborted()) {
+            return { ok: false, windowId: null, error: 'aborted' }
+          }
+          if (!winRes.ok) {
+            return { ok: false, windowId: null, error: winRes.error }
+          }
+          const windows =
+            ((winRes.result as {
+              windows?: { id?: number; isMinimized?: boolean; isOffscreen?: boolean }[]
+            } | null)?.windows ?? [])
+          const targetWin = windows.find((w) => typeof w.id === 'number' && !w.isMinimized && !w.isOffscreen)
+          if (!targetWin || typeof targetWin.id !== 'number') {
+            return { ok: false, windowId: null, error: 'Orca 窗口未显示或已最小化' }
+          }
+          cachedOrcaWindowId = targetWin.id
+          return { ok: true, windowId: targetWin.id }
         }
-        const treeText = (snap.result as { snapshot?: { treeText?: string } } | null)?.snapshot?.treeText || ''
-        return { ok: true, treeText }
-      }
 
-      // 2. Wait for the target native chat pane to finish rendering before pressing any keys.
-      let latestTree = ''
-      let anchor = findNativeChatAnchorInTree('')
-      const readyDelays = [180, 220, 240, 280, 320]
-      for (let i = 0; i < readyDelays.length; i += 1) {
-        await sleep(readyDelays[i])
-        const snap = await readTree()
-        if (!snap.ok) {
+        let targetWinId = cachedOrcaWindowId
+        if (targetWinId === null) {
+          const listed = await resolveVisibleWindowId()
+          if (isAborted()) {
+            return { ok: false, matched: false, reason: 'aborted' }
+          }
+          if (!listed.ok || listed.windowId === null) {
+            return {
+              ok: false,
+              matched: false,
+              reason: isAccessibilityPermissionError(listed.error) ? 'permission_denied' : 'window_not_ready',
+              detail: listed.error
+            }
+          }
+          targetWinId = listed.windowId
+        }
+        let winArgs = ['--window-id', String(targetWinId), '--session', 'board-pro-turn-locate']
+
+        const readTree = async (extraArgs: string[] = []): Promise<{ ok: boolean; treeText: string; error?: string }> => {
+          let snap = await runJson(
+            ['computer', 'get-app-state', '--app', ORCA_BUNDLE_ID, ...winArgs, ...extraArgs, '--no-screenshot', '--json'],
+            8000,
+            tmpdir()
+          )
+          if (isAborted()) {
+            return { ok: false, treeText: '', error: 'aborted' }
+          }
+          if (!snap.ok && cachedOrcaWindowId !== null && !isAccessibilityPermissionError(snap.error)) {
+            // Cached window id may have gone stale after window reopen — refresh once via list-windows.
+            cachedOrcaWindowId = null
+            const relisted = await resolveVisibleWindowId()
+            if (isAborted()) {
+              return { ok: false, treeText: '', error: 'aborted' }
+            }
+            if (relisted.ok && relisted.windowId !== null) {
+              winArgs = ['--window-id', String(relisted.windowId), '--session', 'board-pro-turn-locate']
+              snap = await runJson(
+                ['computer', 'get-app-state', '--app', ORCA_BUNDLE_ID, ...winArgs, ...extraArgs, '--no-screenshot', '--json'],
+                8000,
+                tmpdir()
+              )
+            }
+          }
+          if (!snap.ok) {
+            return { ok: false, treeText: '', error: snap.error }
+          }
+          const snapObj = (snap.result as { snapshot?: { treeText?: string; window?: { id?: number } } } | null)?.snapshot
+          if (typeof snapObj?.window?.id === 'number') {
+            cachedOrcaWindowId = snapObj.window.id
+          }
+          return { ok: true, treeText: snapObj?.treeText || '' }
+        }
+
+        // 2. Probe native chat readiness immediately (0ms initial wait), polling fast if view is still mounting.
+        let latestTree = ''
+        let anchor = findNativeChatAnchorInTree('')
+        const readyDelays = [0, 100, 160, 220, 280]
+        for (let i = 0; i < readyDelays.length; i += 1) {
+          if (readyDelays[i] > 0) {
+            await wait(readyDelays[i], signal)
+          }
+          if (isAborted()) {
+            return { ok: false, matched: false, reason: 'aborted' }
+          }
+          const snap = await readTree()
+          if (isAborted()) {
+            return { ok: false, matched: false, reason: 'aborted' }
+          }
+          if (!snap.ok) {
+            return {
+              ok: false,
+              matched: false,
+              reason: isAccessibilityPermissionError(snap.error) ? 'permission_denied' : 'window_not_ready',
+              detail: snap.error
+            }
+          }
+          latestTree = snap.treeText
+          anchor = findNativeChatAnchorInTree(latestTree)
+          if (anchor.chatReady) break
+        }
+        if (!anchor.chatReady) {
+          return { ok: false, matched: false, reason: 'chat_not_ready', detail: '未检测到已渲染的原生聊天视图' }
+        }
+
+        // 3. Open Orca's native "Find in chat" bar (`chat.find`, default Cmd+F) safely.
+        let findBar = findChatFindInputInTree(latestTree)
+        if (!findBar) {
+          const focused = parseFocusedElementFromTree(latestTree)
+          if (!focused || focused.inPluginPanel || !focused.inNativeChat) {
+            const focusTargetIndex = anchor.composerIndex ?? anchor.transcriptIndex
+            if (focusTargetIndex !== null) {
+              const clickArgs = [
+                'computer',
+                'click',
+                '--app',
+                ORCA_BUNDLE_ID,
+                ...winArgs,
+                '--element-index',
+                String(focusTargetIndex),
+                '--no-screenshot',
+                '--json'
+              ]
+              let clicked = await runJson(clickArgs, 6000, tmpdir())
+              if (isAborted()) {
+                return { ok: false, matched: false, reason: 'aborted' }
+              }
+              if (!clicked.ok && shouldRetryClickWithRestoreWindow(clicked.error)) {
+                clicked = await runJson([...clickArgs, '--restore-window'], 6000, tmpdir())
+                if (isAborted()) {
+                  return { ok: false, matched: false, reason: 'aborted' }
+                }
+              }
+              if (!clicked.ok && isAccessibilityPermissionError(clicked.error)) {
+                return { ok: false, matched: false, reason: 'permission_denied', detail: clicked.error }
+              }
+              const clickTree = extractActionTree(clicked.result)
+              const clickFocused = clickTree ? parseFocusedElementFromTree(clickTree) : null
+              if (!clickFocused || clickFocused.inPluginPanel || !clickFocused.inNativeChat) {
+                await wait(50, signal)
+              }
+              if (isAborted()) {
+                return { ok: false, matched: false, reason: 'aborted' }
+              }
+            }
+          }
+
+          const hotkeyArgs = [
+            'computer',
+            'hotkey',
+            '--app',
+            ORCA_BUNDLE_ID,
+            ...winArgs,
+            '--key',
+            'CmdOrCtrl+F',
+            '--no-screenshot',
+            '--json'
+          ]
+          let hk = await runJson(hotkeyArgs, 6000, tmpdir())
+          if (isAborted()) {
+            return { ok: false, matched: false, reason: 'aborted' }
+          }
+          if (!hk.ok && shouldRetryClickWithRestoreWindow(hk.error)) {
+            hk = await runJson([...hotkeyArgs, '--restore-window'], 6000, tmpdir())
+            if (isAborted()) {
+              return { ok: false, matched: false, reason: 'aborted' }
+            }
+          }
+          if (!hk.ok) {
+            return {
+              ok: false,
+              matched: false,
+              reason: isAccessibilityPermissionError(hk.error) ? 'permission_denied' : 'find_bar_not_opened',
+              detail: hk.error
+            }
+          }
+
+          // Fast path: reuse snapshot returned directly by `hotkey` (saves 140ms sleep + 330ms get-app-state).
+          const hkTree = extractActionTree(hk.result)
+          if (hkTree) {
+            const inlineBar = findChatFindInputInTree(hkTree)
+            if (inlineBar) {
+              latestTree = hkTree
+              findBar = inlineBar
+            }
+          }
+
+          // Verify the native "Find in chat" input actually appeared before typing anything.
+          if (!findBar) {
+            const openDelays = [60, 100, 140, 180]
+            for (const ms of openDelays) {
+              await wait(ms, signal)
+              if (isAborted()) {
+                return { ok: false, matched: false, reason: 'aborted' }
+              }
+              const snap = await readTree()
+              if (isAborted()) {
+                return { ok: false, matched: false, reason: 'aborted' }
+              }
+              if (!snap.ok) break
+              latestTree = snap.treeText
+              findBar = findChatFindInputInTree(latestTree)
+              if (findBar) break
+            }
+          }
+        }
+
+        if (!findBar) {
           return {
             ok: false,
             matched: false,
-            reason: isAccessibilityPermissionError(snap.error) ? 'permission_denied' : 'window_not_ready',
-            detail: snap.error
+            reason: 'find_bar_not_opened',
+            detail: '未能打开原聊天查找栏（快捷键可能已修改或焦点未进入聊天区）'
           }
         }
-        latestTree = snap.treeText
-        anchor = findNativeChatAnchorInTree(latestTree)
-        if (anchor.chatReady) break
-      }
-      if (!anchor.chatReady) {
-        return { ok: false, matched: false, reason: 'chat_not_ready', detail: '未检测到已渲染的原生聊天视图' }
-      }
 
-      // 3. Open Orca's native "Find in chat" bar (`chat.find`, default Cmd+F) safely.
-      let findBar = findChatFindInputInTree(latestTree)
-      if (!findBar) {
-        const focused = parseFocusedElementFromTree(latestTree)
-        if (!focused || focused.inPluginPanel || !focused.inNativeChat) {
-          const focusTargetIndex = anchor.composerIndex ?? anchor.transcriptIndex
-          if (focusTargetIndex !== null) {
-            const clickArgs = [
+        // 4. Fill the query ONLY into the verified Find-in-chat input (never into composer or sidebar).
+        const valueAlreadyApplied = (bar: ReturnType<typeof findChatFindInputInTree>): boolean =>
+          Boolean(bar && bar.inputValue && bar.inputValue.trim() === cleanQuery)
+
+        const isFocusInsideFindInput = (tree: string, expectedIdx: number): boolean => {
+          const f = parseFocusedElementFromTree(tree)
+          if (!f || f.inPluginPanel) return false
+          return f.index === expectedIdx || /(?:在聊天中查找|在对话中查找|Find in chat)/i.test(f.description)
+        }
+
+        const barStillOwnsMatchedQuery = (bar: ReturnType<typeof findChatFindInputInTree>): boolean => {
+          if (!bar || bar.status !== 'matched') return false
+          if (bar.inputValue !== null && bar.inputValue.trim() !== cleanQuery) return false
+          return true
+        }
+
+        const closeFindBarAfterMatch = async (
+          matchText: string | undefined
+        ): Promise<LocateTurnInChatResult> => {
+          if (options.autoCloseFindBar === false) {
+            return { ok: true, matched: true, matchText, findBarClosed: false, closeMethod: 'skipped' }
+          }
+          if (isAborted()) {
+            return { ok: false, matched: false, reason: 'aborted' }
+          }
+
+          // Give Orca's scrollIntoView / virtualized history jump a short beat to settle before dismissing Find.
+          await wait(LOCATE_MATCH_SETTLE_DELAY_MS, signal)
+          if (isAborted()) {
+            return { ok: false, matched: false, reason: 'aborted' }
+          }
+
+          // Re-verify Find bar presence & ownership right before closing so we never dismiss a user-owned bar or unrelated UI.
+          const settleSnap = await readTree()
+          if (isAborted()) {
+            return { ok: false, matched: false, reason: 'aborted' }
+          }
+          if (!settleSnap.ok) {
+            return { ok: true, matched: true, matchText, findBarClosed: false, closeMethod: 'skipped' }
+          }
+          let verifyTree = settleSnap.treeText
+          let freshBar = findChatFindInputInTree(verifyTree)
+          if (!freshBar) {
+            return { ok: true, matched: true, matchText, findBarClosed: true, closeMethod: 'already_closed' }
+          }
+          if (!barStillOwnsMatchedQuery(freshBar)) {
+            return { ok: true, matched: true, matchText, findBarClosed: false, closeMethod: 'skipped' }
+          }
+
+          // Tier 1 (safest): click the native Find bar's dedicated Close button (`关闭` / `Close`).
+          // Unlike a global Escape key, this cannot accidentally dismiss unrelated popovers, modals, or sidebars,
+          // and keeps the chat transcript scrolled at the matched turn without moving focus to the composer.
+          if (freshBar.closeIndex !== null) {
+            const closeClickArgs = [
               'computer',
               'click',
               '--app',
               ORCA_BUNDLE_ID,
               ...winArgs,
               '--element-index',
-              String(focusTargetIndex),
+              String(freshBar.closeIndex),
               '--no-screenshot',
               '--json'
             ]
-            let clicked = await runOrcaJson(clickArgs, 6000, tmpdir())
+            let clicked = await runJson(closeClickArgs, 6000, tmpdir())
+            if (isAborted()) {
+              return { ok: false, matched: false, reason: 'aborted' }
+            }
             if (!clicked.ok && shouldRetryClickWithRestoreWindow(clicked.error)) {
-              clicked = await runOrcaJson([...clickArgs, '--restore-window'], 6000, tmpdir())
+              clicked = await runJson([...closeClickArgs, '--restore-window'], 6000, tmpdir())
+              if (isAborted()) {
+                return { ok: false, matched: false, reason: 'aborted' }
+              }
             }
-            if (!clicked.ok && isAccessibilityPermissionError(clicked.error)) {
-              return { ok: false, matched: false, reason: 'permission_denied', detail: clicked.error }
+            if (clicked.ok) {
+              // Fast path: if `click` returned a full snapshot confirming Find bar is already gone, skip redundant get-app-state.
+              const closeTree = extractActionTree(clicked.result)
+              if (closeTree && closeTree.length > 400 && !findChatFindInputInTree(closeTree)) {
+                return { ok: true, matched: true, matchText, findBarClosed: true, closeMethod: 'close_button' }
+              }
+              await wait(LOCATE_CLOSE_VERIFY_DELAY_MS, signal)
+              if (isAborted()) {
+                return { ok: false, matched: false, reason: 'aborted' }
+              }
+              const afterClose = await readTree()
+              if (isAborted()) {
+                return { ok: false, matched: false, reason: 'aborted' }
+              }
+              if (!afterClose.ok) {
+                return { ok: true, matched: true, matchText, findBarClosed: true, closeMethod: 'close_button' }
+              }
+              verifyTree = afterClose.treeText
+              const stillBar = findChatFindInputInTree(verifyTree)
+              if (!stillBar) {
+                return { ok: true, matched: true, matchText, findBarClosed: true, closeMethod: 'close_button' }
+              }
+              if (!barStillOwnsMatchedQuery(stillBar)) {
+                return { ok: true, matched: true, matchText, findBarClosed: false, closeMethod: 'skipped' }
+              }
+              freshBar = stillBar
             }
-            await sleep(140)
           }
-        }
 
-        const hotkeyArgs = [
-          'computer',
-          'hotkey',
-          '--app',
-          ORCA_BUNDLE_ID,
-          ...winArgs,
-          '--key',
-          'CmdOrCtrl+F',
-          '--no-screenshot',
-          '--json'
-        ]
-        let hk = await runOrcaJson(hotkeyArgs, 6000, tmpdir())
-        if (!hk.ok && shouldRetryClickWithRestoreWindow(hk.error)) {
-          hk = await runOrcaJson([...hotkeyArgs, '--restore-window'], 6000, tmpdir())
-        }
-        if (!hk.ok) {
+          // Tier 2 (strictly guarded fallback): press Escape ONLY when AX focus is confirmed inside the Find input.
+          if (!isFocusInsideFindInput(verifyTree, freshBar.inputIndex)) {
+            return { ok: true, matched: true, matchText, findBarClosed: false, closeMethod: 'skipped' }
+          }
+          const escArgs = [
+            'computer',
+            'press-key',
+            '--app',
+            ORCA_BUNDLE_ID,
+            ...winArgs,
+            '--key',
+            'Escape',
+            '--no-screenshot',
+            '--json'
+          ]
+          let esc = await runJson(escArgs, 5000, tmpdir())
+          if (isAborted()) {
+            return { ok: false, matched: false, reason: 'aborted' }
+          }
+          if (!esc.ok && shouldRetryClickWithRestoreWindow(esc.error)) {
+            esc = await runJson([...escArgs, '--restore-window'], 5000, tmpdir())
+            if (isAborted()) {
+              return { ok: false, matched: false, reason: 'aborted' }
+            }
+          }
+          if (!esc.ok) {
+            return { ok: true, matched: true, matchText, findBarClosed: false, closeMethod: 'skipped' }
+          }
+          await wait(LOCATE_CLOSE_VERIFY_DELAY_MS, signal)
+          if (isAborted()) {
+            return { ok: false, matched: false, reason: 'aborted' }
+          }
+          const afterEsc = await readTree()
+          if (isAborted()) {
+            return { ok: false, matched: false, reason: 'aborted' }
+          }
+          const closedByEsc = !afterEsc.ok || !findChatFindInputInTree(afterEsc.treeText)
           return {
-            ok: false,
-            matched: false,
-            reason: isAccessibilityPermissionError(hk.error) ? 'permission_denied' : 'find_bar_not_opened',
-            detail: hk.error
+            ok: true,
+            matched: true,
+            matchText,
+            findBarClosed: closedByEsc,
+            closeMethod: closedByEsc ? 'escape' : 'skipped'
           }
         }
 
-        // Verify the native "Find in chat" input actually appeared before typing anything!
-        const openDelays = [140, 180, 220, 260]
-        for (const ms of openDelays) {
-          await sleep(ms)
-          const snap = await readTree()
-          if (!snap.ok) break
-          latestTree = snap.treeText
-          findBar = findChatFindInputInTree(latestTree)
-          if (findBar) break
-        }
-      }
+        let inlineMatchBar: ReturnType<typeof findChatFindInputInTree> = null
 
-      if (!findBar) {
-        return {
-          ok: false,
-          matched: false,
-          reason: 'find_bar_not_opened',
-          detail: '未能打开原聊天查找栏（快捷键可能已修改或焦点未进入聊天区）'
-        }
-      }
-
-      // 4. Fill the query ONLY into the verified Find-in-chat input (never into composer or sidebar).
-      const valueAlreadyApplied = (bar: ReturnType<typeof findChatFindInputInTree>): boolean =>
-        Boolean(bar && bar.inputValue && bar.inputValue.trim() === cleanQuery)
-
-      const isFocusInsideFindInput = (tree: string, expectedIdx: number): boolean => {
-        const f = parseFocusedElementFromTree(tree)
-        if (!f || f.inPluginPanel) return false
-        return f.index === expectedIdx || /(?:在聊天中查找|在对话中查找|Find in chat)/i.test(f.description)
-      }
-
-      if (valueAlreadyApplied(findBar) && findBar?.nextButtonIndex !== null && findBar) {
-        // Re-center viewport onto the existing match when re-clicking the same old-turn card.
-        await runOrcaJson(
-          [
-            'computer',
-            'click',
-            '--app',
-            ORCA_BUNDLE_ID,
-            ...winArgs,
-            '--element-index',
-            String(findBar.nextButtonIndex),
-            '--no-screenshot',
-            '--json'
-          ],
-          6000,
-          tmpdir()
-        )
-      } else if (!valueAlreadyApplied(findBar)) {
-        // Tier A: AX set-value directly on the Find input index (zero clipboard impact).
-        await runOrcaJson(
-          [
-            'computer',
-            'set-value',
-            '--app',
-            ORCA_BUNDLE_ID,
-            ...winArgs,
-            '--element-index',
-            String(findBar.inputIndex),
-            '--value',
-            cleanQuery,
-            '--no-screenshot',
-            '--json'
-          ],
-          6000,
-          tmpdir()
-        )
-        await sleep(180)
-        const afterSet = await readTree()
-        if (afterSet.ok) {
-          latestTree = afterSet.treeText
-          findBar = findChatFindInputInTree(latestTree)
-        }
-      }
-
-      if (findBar && !valueAlreadyApplied(findBar)) {
-        // Tier B: Focus verified Find input index, confirm AX focus is on Find input, then Cmd+A + paste-text.
-        await runOrcaJson(
-          [
-            'computer',
-            'click',
-            '--app',
-            ORCA_BUNDLE_ID,
-            ...winArgs,
-            '--element-index',
-            String(findBar.inputIndex),
-            '--no-screenshot',
-            '--json'
-          ],
-          6000,
-          tmpdir()
-        )
-        await sleep(100)
-        const focusSnap = await readTree()
-        if (!focusSnap.ok) {
-          return { ok: false, matched: false, reason: 'input_failed', detail: focusSnap.error }
-        }
-        latestTree = focusSnap.treeText
-        findBar = findChatFindInputInTree(latestTree)
-        if (!findBar || !isFocusInsideFindInput(latestTree, findBar.inputIndex)) {
-          return {
-            ok: false,
-            matched: false,
-            reason: 'input_failed',
-            detail: '未能确认查找输入框已获焦点，已中止输入以防误打字'
-          }
-        }
-        await runOrcaJson(
-          ['computer', 'hotkey', '--app', ORCA_BUNDLE_ID, ...winArgs, '--key', 'CmdOrCtrl+A', '--no-screenshot', '--json'],
-          5000,
-          tmpdir()
-        )
-        await sleep(60)
-        // Re-verify focus right before pasting/typing.
-        const pasted = await runOrcaJson(
-          ['computer', 'paste-text', '--app', ORCA_BUNDLE_ID, ...winArgs, '--text', cleanQuery, '--no-screenshot', '--json'],
-          6000,
-          tmpdir()
-        )
-        if (!pasted.ok) {
-          const typed = await runOrcaJson(
+        if (valueAlreadyApplied(findBar) && findBar?.nextButtonIndex !== null && findBar) {
+          // Re-center viewport onto the existing match when re-clicking the same old-turn card.
+          const recenterRes = await runJson(
             [
               'computer',
-              'type-text',
+              'click',
+              '--app',
+              ORCA_BUNDLE_ID,
+              ...winArgs,
+              '--element-index',
+              String(findBar.nextButtonIndex),
+              '--no-screenshot',
+              '--json'
+            ],
+            6000,
+            tmpdir()
+          )
+          if (isAborted()) {
+            return { ok: false, matched: false, reason: 'aborted' }
+          }
+          const recenterTree = extractActionTree(recenterRes.result)
+          if (recenterTree) {
+            const parsedBar = findChatFindInputInTree(recenterTree)
+            if (parsedBar) {
+              latestTree = recenterTree
+              findBar = parsedBar
+              inlineMatchBar = parsedBar
+            }
+          }
+        } else if (!valueAlreadyApplied(findBar)) {
+          // Tier A: AX set-value directly on the Find input index (zero clipboard impact).
+          const setRes = await runJson(
+            [
+              'computer',
+              'set-value',
               '--app',
               ORCA_BUNDLE_ID,
               ...winArgs,
               '--element-index',
               String(findBar.inputIndex),
-              '--text',
+              '--value',
               cleanQuery,
               '--no-screenshot',
               '--json'
@@ -5069,86 +5511,243 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
             6000,
             tmpdir()
           )
-          if (!typed.ok) {
-            return { ok: false, matched: false, reason: 'input_failed', detail: typed.error || pasted.error }
+          if (isAborted()) {
+            return { ok: false, matched: false, reason: 'aborted' }
           }
-        }
-      }
-
-      if (!findBar) {
-        return { ok: false, matched: false, reason: 'find_bar_not_opened' }
-      }
-
-      // 5. Wait for Orca's full-history search (including paging earlier turns) to settle and actually jump to `1/N`.
-      const pollDelays = [220, 300, 380, 460, 540, 620, 680, 720]
-      let sawNoResultsOnce = false
-      let jumpAttempts = 0
-      for (const ms of pollDelays) {
-        await sleep(ms)
-        const snap = await readTree()
-        if (!snap.ok) {
-          return {
-            ok: false,
-            matched: false,
-            reason: isAccessibilityPermissionError(snap.error) ? 'permission_denied' : 'timeout',
-            detail: snap.error
-          }
-        }
-        latestTree = snap.treeText
-        const curBar = findChatFindInputInTree(latestTree)
-        if (!curBar) {
-          return { ok: false, matched: false, reason: 'find_bar_not_opened' }
-        }
-        if (curBar.status === 'matched') {
-          return { ok: true, matched: true, matchText: curBar.statusText ?? undefined }
-        }
-        if (curBar.status === 'unfocused_match') {
-          // Orca found `0/N` history match(es) but has not scrolled/highlighted the 1st match yet.
-          // Clicking Next match (`下一个结果` / `Next match`) triggers `openAt(sequence)` and highlights `1/N`.
-          if (jumpAttempts < 2) {
-            jumpAttempts += 1
-            if (curBar.nextButtonIndex !== null) {
-              await runOrcaJson(
-                [
-                  'computer',
-                  'click',
-                  '--app',
-                  ORCA_BUNDLE_ID,
-                  ...winArgs,
-                  '--element-index',
-                  String(curBar.nextButtonIndex),
-                  '--no-screenshot',
-                  '--json'
-                ],
-                6000,
-                tmpdir()
-              )
-            } else if (isFocusInsideFindInput(latestTree, curBar.inputIndex)) {
-              await runOrcaJson(
-                ['computer', 'press-key', '--app', ORCA_BUNDLE_ID, ...winArgs, '--key', 'Return', '--no-screenshot', '--json'],
-                6000,
-                tmpdir()
-              )
+          // Fast path: inspect snapshot returned directly by `set-value` before sleeping or calling get-app-state!
+          const setTree = extractActionTree(setRes.result)
+          const setInlineBar = setTree ? findChatFindInputInTree(setTree) : null
+          if (setInlineBar && valueAlreadyApplied(setInlineBar)) {
+            latestTree = setTree
+            findBar = setInlineBar
+            inlineMatchBar = setInlineBar
+          } else {
+            await wait(80, signal)
+            if (isAborted()) {
+              return { ok: false, matched: false, reason: 'aborted' }
+            }
+            const afterSet = await readTree()
+            if (isAborted()) {
+              return { ok: false, matched: false, reason: 'aborted' }
+            }
+            if (afterSet.ok) {
+              latestTree = afterSet.treeText
+              findBar = findChatFindInputInTree(latestTree)
+              if (findBar && valueAlreadyApplied(findBar)) {
+                inlineMatchBar = findBar
+              }
             }
           }
-          continue
         }
-        if (curBar.status === 'no_results') {
-          if (!sawNoResultsOnce) {
-            // Give Orca's async backend history search one extra beat before declaring no match.
-            sawNoResultsOnce = true
-            continue
+
+        if (findBar && !valueAlreadyApplied(findBar)) {
+          // Tier B: Focus verified Find input index, confirm AX focus is on Find input, then Cmd+A + paste-text.
+          const focusClick = await runJson(
+            [
+              'computer',
+              'click',
+              '--app',
+              ORCA_BUNDLE_ID,
+              ...winArgs,
+              '--element-index',
+              String(findBar.inputIndex),
+              '--no-screenshot',
+              '--json'
+            ],
+            6000,
+            tmpdir()
+          )
+          if (isAborted()) {
+            return { ok: false, matched: false, reason: 'aborted' }
           }
-          return {
-            ok: false,
-            matched: false,
-            reason: 'no_results',
-            matchText: curBar.statusText ?? undefined
+          const focusClickTree = extractActionTree(focusClick.result)
+          const focusClickBar = focusClickTree ? findChatFindInputInTree(focusClickTree) : null
+          if (focusClickBar && isFocusInsideFindInput(focusClickTree, focusClickBar.inputIndex)) {
+            latestTree = focusClickTree
+            findBar = focusClickBar
+          } else {
+            await wait(60, signal)
+            if (isAborted()) {
+              return { ok: false, matched: false, reason: 'aborted' }
+            }
+            const focusSnap = await readTree()
+            if (isAborted()) {
+              return { ok: false, matched: false, reason: 'aborted' }
+            }
+            if (!focusSnap.ok) {
+              return { ok: false, matched: false, reason: 'input_failed', detail: focusSnap.error }
+            }
+            latestTree = focusSnap.treeText
+            findBar = findChatFindInputInTree(latestTree)
           }
+          if (!findBar || !isFocusInsideFindInput(latestTree, findBar.inputIndex)) {
+            return {
+              ok: false,
+              matched: false,
+              reason: 'input_failed',
+              detail: '未能确认查找输入框已获焦点，已中止输入以防误打字'
+            }
+          }
+          await runJson(
+            ['computer', 'hotkey', '--app', ORCA_BUNDLE_ID, ...winArgs, '--key', 'CmdOrCtrl+A', '--no-screenshot', '--json'],
+            5000,
+            tmpdir()
+          )
+          if (isAborted()) {
+            return { ok: false, matched: false, reason: 'aborted' }
+          }
+          await wait(30, signal)
+          if (isAborted()) {
+            return { ok: false, matched: false, reason: 'aborted' }
+          }
+          // Re-verify focus right before pasting/typing.
+          const pasted = await runJson(
+            ['computer', 'paste-text', '--app', ORCA_BUNDLE_ID, ...winArgs, '--text', cleanQuery, '--no-screenshot', '--json'],
+            6000,
+            tmpdir()
+          )
+          if (isAborted()) {
+            return { ok: false, matched: false, reason: 'aborted' }
+          }
+          if (!pasted.ok) {
+            const typed = await runJson(
+              [
+                'computer',
+                'type-text',
+                '--app',
+                ORCA_BUNDLE_ID,
+                ...winArgs,
+                '--element-index',
+                String(findBar.inputIndex),
+                '--text',
+                cleanQuery,
+                '--no-screenshot',
+                '--json'
+              ],
+              6000,
+              tmpdir()
+            )
+            if (isAborted()) {
+              return { ok: false, matched: false, reason: 'aborted' }
+            }
+            if (!typed.ok) {
+              return { ok: false, matched: false, reason: 'input_failed', detail: typed.error || pasted.error }
+            }
+          }
+        }
+
+        if (!findBar) {
+          return { ok: false, matched: false, reason: 'find_bar_not_opened' }
+        }
+
+        // 5. Wait for Orca's full-history search (including paging earlier turns) to settle and actually jump to `1/N`.
+        //    Check inline snapshot from `set-value`/recenter first so already-matched queries save an extra wait + tree scan.
+        const pollDelays = [80, 120, 160, 220, 280, 340, 420, 500]
+        let sawNoResultsOnce = false
+        let jumpAttempts = 0
+        const evaluateBar = async (
+          curBar: ReturnType<typeof findChatFindInputInTree>,
+          barTree: string
+        ): Promise<LocateTurnInChatResult | null> => {
+          if (!curBar) {
+            return { ok: false, matched: false, reason: 'find_bar_not_opened' }
+          }
+          if (!valueAlreadyApplied(curBar)) {
+            return null
+          }
+          if (curBar.status === 'matched') {
+            return closeFindBarAfterMatch(curBar.statusText ?? undefined)
+          }
+          if (curBar.status === 'unfocused_match') {
+            if (jumpAttempts < 2) {
+              jumpAttempts += 1
+              let jumpRes: { ok: boolean; result?: unknown; error?: string } | null = null
+              if (curBar.nextButtonIndex !== null) {
+                jumpRes = await runJson(
+                  [
+                    'computer',
+                    'click',
+                    '--app',
+                    ORCA_BUNDLE_ID,
+                    ...winArgs,
+                    '--element-index',
+                    String(curBar.nextButtonIndex),
+                    '--no-screenshot',
+                    '--json'
+                  ],
+                  6000,
+                  tmpdir()
+                )
+              } else if (isFocusInsideFindInput(barTree, curBar.inputIndex)) {
+                jumpRes = await runJson(
+                  ['computer', 'press-key', '--app', ORCA_BUNDLE_ID, ...winArgs, '--key', 'Return', '--no-screenshot', '--json'],
+                  6000,
+                  tmpdir()
+                )
+              }
+              if (isAborted()) {
+                return { ok: false, matched: false, reason: 'aborted' }
+              }
+              const jumpTree = jumpRes ? extractActionTree(jumpRes.result) : ''
+              if (jumpTree) {
+                const afterJumpBar = findChatFindInputInTree(jumpTree)
+                if (afterJumpBar && valueAlreadyApplied(afterJumpBar) && afterJumpBar.status === 'matched') {
+                  return closeFindBarAfterMatch(afterJumpBar.statusText ?? undefined)
+                }
+              }
+            }
+            return null
+          }
+          if (curBar.status === 'no_results') {
+            if (!sawNoResultsOnce) {
+              sawNoResultsOnce = true
+              return null
+            }
+            return {
+              ok: false,
+              matched: false,
+              reason: 'no_results',
+              matchText: curBar.statusText ?? undefined
+            }
+          }
+          return null
+        }
+
+        if (inlineMatchBar) {
+          const immediate = await evaluateBar(inlineMatchBar, latestTree)
+          if (immediate) return immediate
+        }
+
+        for (const ms of pollDelays) {
+          await wait(ms, signal)
+          if (isAborted()) {
+            return { ok: false, matched: false, reason: 'aborted' }
+          }
+          const snap = await readTree()
+          if (isAborted()) {
+            return { ok: false, matched: false, reason: 'aborted' }
+          }
+          if (!snap.ok) {
+            return {
+              ok: false,
+              matched: false,
+              reason: isAccessibilityPermissionError(snap.error) ? 'permission_denied' : 'timeout',
+              detail: snap.error
+            }
+          }
+          latestTree = snap.treeText
+          const curBar = findChatFindInputInTree(latestTree)
+          const outcome = await evaluateBar(curBar, latestTree)
+          if (outcome) return outcome
+        }
+
+        return { ok: false, matched: false, reason: 'timeout', detail: '等待原聊天查找结果超时' }
+      } finally {
+        options.signal?.removeEventListener('abort', onExternalAbort)
+        if (activeLocateController === localController) {
+          activeLocateController = null
         }
       }
-
-      return { ok: false, matched: false, reason: 'timeout', detail: '等待原聊天查找结果超时' }
     },
 
     async focusSession(session: LiveSession): Promise<{ ok: boolean; message?: string }> {
@@ -5545,7 +6144,13 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
     },
 
     async readSessionTranscript(sessionId: string): Promise<TranscriptMessage[]> {
-      const res = await runOrcaJson(
+      if (dbTranscriptReader) {
+        const fastMsgs = await dbTranscriptReader(sessionId, 120).catch(() => null)
+        if (fastMsgs && fastMsgs.length > 0) {
+          return fastMsgs
+        }
+      }
+      const res = await runJson(
         ['agent', 'read', '--json', '--id', formatSessionRef(sessionId), '--limit', '100'],
         10000
       )

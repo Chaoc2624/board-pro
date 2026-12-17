@@ -134,7 +134,7 @@ test('worker transitions working -> review, supports complete/reopen/reply, and 
   assert.equal(openRes.message, undefined)
   assert.equal(worker.host.callsOf('workspace.open').length, 1)
   assert.deepEqual(cli.focusedTabs, ['首页导航改版'])
-  assert.deepEqual(cli.focusedTabOptions, [{ initialDelayMs: 180 }])
+  assert.deepEqual(cli.focusedTabOptions, [{ initialDelayMs: 160 }])
 
   const snapAfterOpen = await worker.request('board.get', {})
   assert.equal(snapAfterOpen.cards[0].bucket, 'review')
@@ -2488,6 +2488,168 @@ test('card.open triggers Find-in-chat locate ONLY for historical turn snapshot c
   await worker2.deactivate()
 })
 
+test('rapid card switching aborts in-flight locateTurnInActiveChat and skips stale locate after slow transcript read', async () => {
+  const completedAt = new Date(2026, 11, 16, 22, 10, 0, 0).getTime()
+  const snapA = 'turn:bot-echo-home:fp-a'
+  const snapB = 'turn:bot-echo-home:fp-b'
+  const sessionsRef = {
+    list: [
+      {
+        id: 'bot-echo-home',
+        kind: 'chat' as const,
+        agent: 'antigravity',
+        rawState: 'done' as const,
+        worktreeId: 'folder:bot-3',
+        workspace: 'Echo',
+        repo: 'Bots',
+        paneKey: 'bot:Echo:bot-echo-home',
+        title: 'Echo 最新回合',
+        lastAssistantMessage: '最新回复',
+        updatedAt: completedAt + 60_000,
+        isBotChat: true,
+        isHomeChat: true,
+        botName: 'Echo'
+      }
+    ]
+  }
+
+  const cli = makeMockCli(sessionsRef)
+  const locateSignals: Array<{ query: string; signal?: AbortSignal }> = []
+  const firstLocateRelease: { fn?: () => void } = {}
+  let firstLocateStarted = false
+  let firstLocateAbortedInside = false
+
+  cli.locateTurnInActiveChat = async (opts) => {
+    locateSignals.push({ query: opts.query, signal: opts.signal })
+    if (locateSignals.length === 1) {
+      firstLocateStarted = true
+      await new Promise<void>((resolve) => {
+        firstLocateRelease.fn = resolve
+        opts.signal?.addEventListener(
+          'abort',
+          () => {
+            firstLocateAbortedInside = true
+            resolve()
+          },
+          { once: true }
+        )
+      })
+      return { ok: false, matched: false, reason: 'aborted' }
+    }
+    return { ok: true, matched: true, findBarClosed: true, closeMethod: 'close_button' }
+  }
+
+  workerModule.__setCliAdapterForTests(cli)
+  const host = mockHost({
+    storage: {
+      'triage-store-v2': {
+        version: 2,
+        bootstrapped: true,
+        records: {
+          'bot-echo-home': {
+            id: 'bot-echo-home',
+            bucket: 'done',
+            lastRawState: 'done',
+            lastUpdatedAt: completedAt + 60_000,
+            lastReplyHash: 'hash-latest',
+            reviewSinceAt: null,
+            completedAt: completedAt + 60_000,
+            ackCursor: { lastSeenUpdatedAt: completedAt + 60_000, lastSeenReplyHash: 'hash-latest' },
+            lastSeenAt: completedAt + 60_000
+          }
+        },
+        turnSnapshots: {
+          [snapA]: {
+            id: snapA,
+            sessionId: 'bot-echo-home',
+            turnFingerprint: 'fp-a',
+            title: '历史任务甲',
+            promptPreview: '请帮我排查第一个历史回合里的缓存雪崩问题',
+            replyPreview: '已定位缓存雪崩原因。',
+            replyHash: 'hash-a',
+            completedAt,
+            workspace: 'Echo',
+            repo: 'Bots',
+            worktreeId: 'folder:bot-3',
+            agent: 'antigravity',
+            isBotChat: true,
+            botName: 'Echo'
+          },
+          [snapB]: {
+            id: snapB,
+            sessionId: 'bot-echo-home',
+            turnFingerprint: 'fp-b',
+            title: '历史任务乙',
+            promptPreview: '请帮我核对第二个历史回合里的接口限流配置',
+            replyPreview: '已确认限流阈值。',
+            replyHash: 'hash-b',
+            completedAt: completedAt + 30_000,
+            workspace: 'Echo',
+            repo: 'Bots',
+            worktreeId: 'folder:bot-3',
+            agent: 'antigravity',
+            isBotChat: true,
+            botName: 'Echo'
+          }
+        }
+      }
+    }
+  })
+
+  const worker = await mountWorker(workerModule, { host })
+  await worker.request('board.get', { refresh: true })
+
+  // 1. Start opening snapshot A; while A is in-flight inside locateTurnInActiveChat, click snapshot B.
+  const openAPromise = worker.request('card.open', { id: snapA })
+  for (let i = 0; i < 20 && !firstLocateStarted; i += 1) {
+    await new Promise((r) => setTimeout(r, 1))
+  }
+  assert.equal(firstLocateStarted, true)
+
+  const openBRes = await worker.request('card.open', { id: snapB })
+  firstLocateRelease.fn?.()
+  const openARes = await openAPromise
+
+  assert.equal(firstLocateAbortedInside, true, 'clicking card B must immediately abort card A locate signal')
+  assert.equal(locateSignals[0]?.signal?.aborted, true)
+  assert.equal(locateSignals[1]?.signal?.aborted, false)
+  assert.equal(openARes.ok, true)
+  assert.equal(openARes.locateFallback, undefined, 'aborted stale card open must not emit locateFallback toast')
+  assert.equal(openBRes.ok, true)
+  assert.equal(openBRes.locateFallback, undefined)
+
+  // 2. If user switches to live card while transcript lookup for snapshot A is still pending, never call locateTurnInActiveChat.
+  const transcriptRelease: { fn?: () => void } = {}
+  let transcriptStarted = false
+  cli.readSessionTranscript = async () => {
+    transcriptStarted = true
+    await new Promise<void>((resolve) => {
+      transcriptRelease.fn = resolve
+    })
+    return [{ role: 'user', text: '请帮我排查第一个历史回合里的缓存雪崩问题' }]
+  }
+  const callsBeforeSlowTranscript = locateSignals.length
+  const staleOpenPromise = worker.request('card.open', { id: snapA })
+  for (let i = 0; i < 20 && !transcriptStarted; i += 1) {
+    await new Promise((r) => setTimeout(r, 1))
+  }
+  assert.equal(transcriptStarted, true)
+  const openLiveRes = await worker.request('card.open', { id: 'bot-echo-home' })
+  transcriptRelease.fn?.()
+  const staleOpenRes = await staleOpenPromise
+
+  assert.equal(openLiveRes.ok, true)
+  assert.equal(staleOpenRes.ok, true)
+  assert.equal(staleOpenRes.locateFallback, undefined)
+  assert.equal(
+    locateSignals.length,
+    callsBeforeSlowTranscript,
+    'must not invoke locateTurnInActiveChat once a newer card.open superseded the slow transcript read'
+  )
+
+  await worker.deactivate()
+})
+
 test('startup one-time cleanup purges existing non-owner turn snapshots, logs removed count, and does not repeat on second boot', async () => {
   const now = 1_797_090_000_000
   const ownerSnapId = 'turn:echo-home:p:34:1vd8fg3'
@@ -3467,7 +3629,7 @@ test('card.open passes exact sessionId, paneKey, expectedState, and sameTitleInd
   assert.deepEqual(cli.focusedTabs, [sameTitle])
   assert.deepEqual(cli.focusedTabOptions, [
     {
-      initialDelayMs: 180,
+      initialDelayMs: 160,
       sessionId: 'e36a300d-5953-4e41-9651-3443a27d8993',
       paneKey: 'structured-agent-session-e36a300d-5953-4e41-9651-3443a27d8993:0823',
       expectedState: 'failed',
@@ -3478,7 +3640,7 @@ test('card.open passes exact sessionId, paneKey, expectedState, and sameTitleInd
   const openRunning = await worker.request('card.open', { id: 'a9dd95b2-dd65-4caa-99af-b77ed40a77ee' })
   assert.equal(openRunning.ok, true)
   assert.deepEqual(cli.focusedTabOptions[1], {
-    initialDelayMs: 180,
+    initialDelayMs: 160,
     sessionId: 'a9dd95b2-dd65-4caa-99af-b77ed40a77ee',
     paneKey: 'structured-agent-session-a9dd95b2-dd65-4caa-99af-b77ed40a77ee:1111',
     expectedState: 'working',
@@ -3882,6 +4044,225 @@ test('Needs-you item shifts review -> active -> review with linked chat activity
   const snapBack2 = await worker.request('board.get', { refresh: true })
   assert.equal(snapBack2.cards.find((c) => c.id === 'item:404')?.bucket, 'review')
   assert.equal(snapBack2.recentArrivals?.reviewArrivedAt?.['item:404'], firstArrivedAt)
+
+  await worker.deactivate()
+})
+
+test('Done card.open ALWAYS performs authoritative session focus for workspace chats, Bot chats, and historical turn snapshots (never skips focus) while prefetching transcript in parallel', async () => {
+  const completedAt = new Date(2026, 11, 16, 22, 30, 0, 0).getTime()
+  const snapA = 'turn:bot-fast:fp-a'
+  const snapB = 'turn:bot-fast:fp-b'
+  const snapTrimmed = 'turn:bot-other:fp-trimmed'
+  const sessionsRef = {
+    list: [
+      {
+        id: 'bot-fast',
+        kind: 'chat' as const,
+        agent: 'antigravity',
+        rawState: 'done' as const,
+        worktreeId: 'folder:bot-fast',
+        workspace: 'FastBot',
+        repo: 'Bots',
+        paneKey: 'bot:FastBot:bot-fast',
+        title: 'FastBot 主对话',
+        lastAssistantMessage: '当前最新回复',
+        updatedAt: completedAt + 60_000,
+        isBotChat: true,
+        isHomeChat: true,
+        botName: 'FastBot'
+      },
+      {
+        id: 'bot-other',
+        kind: 'chat' as const,
+        agent: 'antigravity',
+        rawState: 'done' as const,
+        worktreeId: 'folder:bot-other',
+        workspace: 'OtherBot',
+        repo: 'Bots',
+        paneKey: 'bot:OtherBot:bot-other',
+        title: 'OtherBot 跨会话完成卡',
+        lastAssistantMessage: '跨会话 Bot 已完成答复',
+        updatedAt: completedAt + 50_000,
+        isBotChat: true,
+        botName: 'OtherBot'
+      },
+      {
+        id: 'ws-done-chat',
+        kind: 'chat' as const,
+        agent: 'codex',
+        rawState: 'done' as const,
+        worktreeId: 'wt-repo-done',
+        workspace: 'repo-done',
+        repo: 'repo-done',
+        paneKey: 'pane-ws-done',
+        title: '跨工作区已完成对话',
+        lastAssistantMessage: '普通工作区已完成答复',
+        updatedAt: completedAt + 40_000
+      }
+    ]
+  }
+
+  const cli = makeMockCli(sessionsRef)
+  const timeline: string[] = []
+  let transcriptCount = 0
+  let nextLocateOutcomes: Array<{ ok: boolean; matched: boolean; reason?: 'window_not_ready' | 'no_results' }> = [
+    { ok: true, matched: true },
+    { ok: false, matched: false, reason: 'window_not_ready' }
+  ]
+  cli.focusBotChat = async (botName, sessionId) => {
+    timeline.push(`focusBotChat:start:${sessionId}`)
+    cli.focusedBots.push({ botName, sessionId })
+    await new Promise((r) => setTimeout(r, 10))
+    timeline.push(`focusBotChat:end:${sessionId}`)
+    return { ok: true }
+  }
+  const focusedTabs: Array<{ title: string; initialDelayMs?: number }> = []
+  cli.focusNativeChatTab = async (title, opts) => {
+    focusedTabs.push({ title, initialDelayMs: opts?.initialDelayMs })
+    return { ok: true, via: 'tab' }
+  }
+  cli.readSessionTranscript = async () => {
+    transcriptCount += 1
+    timeline.push(`transcript:${transcriptCount}`)
+    return [
+      { role: 'user', text: '请帮我分析第一轮订单对账流水缺失的根本原因' },
+      { role: 'assistant', text: '已定位为时区偏移。' },
+      { role: 'user', text: '再帮我验证第二轮导出任务的内存峰值是否回落' },
+      { role: 'assistant', text: '内存峰值已回落至安全线。' }
+    ]
+  }
+  cli.locateTurnInActiveChat = async () => {
+    const out = nextLocateOutcomes.shift() ?? { ok: true, matched: true }
+    timeline.push(`locate:${out.matched ? 'matched' : out.reason}`)
+    return out
+  }
+
+  workerModule.__setCliAdapterForTests(cli)
+  const host = mockHost({
+    results: {
+      'workspace.list': {
+        workspaces: [
+          { id: 'wt-repo-done', kind: 'worktree', name: 'repo-done', project: 'repo-done', path: '/tmp/repo-done', branch: 'main', hostId: 'local' }
+        ],
+        truncated: false
+      },
+      'workspace.open': { opened: true }
+    },
+    storage: {
+      'triage-store-v2': {
+        version: 2,
+        bootstrapped: true,
+        records: {
+          'bot-fast': {
+            id: 'bot-fast',
+            bucket: 'done',
+            lastRawState: 'done',
+            lastUpdatedAt: completedAt + 60_000,
+            lastReplyHash: 'hash-latest',
+            reviewSinceAt: null,
+            completedAt: completedAt + 60_000,
+            ackCursor: { lastSeenUpdatedAt: completedAt + 60_000, lastSeenReplyHash: 'hash-latest' },
+            lastSeenAt: completedAt + 60_000
+          },
+          'bot-other': {
+            id: 'bot-other',
+            bucket: 'done',
+            lastRawState: 'done',
+            lastUpdatedAt: completedAt + 50_000,
+            lastReplyHash: 'hash-other',
+            reviewSinceAt: null,
+            completedAt: completedAt + 50_000,
+            ackCursor: { lastSeenUpdatedAt: completedAt + 50_000, lastSeenReplyHash: 'hash-other' },
+            lastSeenAt: completedAt + 50_000
+          },
+          'ws-done-chat': {
+            id: 'ws-done-chat',
+            bucket: 'done',
+            lastRawState: 'done',
+            lastUpdatedAt: completedAt + 40_000,
+            lastReplyHash: 'hash-ws',
+            reviewSinceAt: null,
+            completedAt: completedAt + 40_000,
+            ackCursor: { lastSeenUpdatedAt: completedAt + 40_000, lastSeenReplyHash: 'hash-ws' },
+            lastSeenAt: completedAt + 40_000
+          }
+        },
+        turnSnapshots: {
+          [snapA]: {
+            id: snapA,
+            sessionId: 'bot-fast',
+            turnFingerprint: 'fp-a',
+            title: '第一轮订单对账',
+            promptPreview: '请帮我分析第一轮订单对账流水缺失的根本原因',
+            replyPreview: '已定位为时区偏移。',
+            replyHash: 'hash-a',
+            completedAt,
+            workspace: 'FastBot',
+            repo: 'Bots',
+            worktreeId: 'folder:bot-fast',
+            agent: 'antigravity',
+            isBotChat: true,
+            botName: 'FastBot'
+          },
+          [snapB]: {
+            id: snapB,
+            sessionId: 'bot-fast',
+            turnFingerprint: 'fp-b',
+            title: '第二轮内存峰值',
+            promptPreview: '再帮我验证第二轮导出任务的内存峰值是否回落',
+            replyPreview: '内存峰值已回落至安全线。',
+            replyHash: 'hash-b',
+            completedAt: completedAt + 30_000,
+            workspace: 'FastBot',
+            repo: 'Bots',
+            worktreeId: 'folder:bot-fast',
+            agent: 'antigravity',
+            isBotChat: true,
+            botName: 'FastBot'
+          }
+        }
+      }
+    }
+  })
+
+  const worker = await mountWorker(workerModule, { host })
+  await worker.request('board.get', { refresh: true })
+
+  // 1. Historical turn snapshot jump: runs focusBotChat AND prefetches transcript in parallel before focusBotChat ends.
+  const resA = await worker.request('card.open', { id: snapA })
+  assert.equal(resA.ok, true)
+  assert.equal(cli.focusedBots.length, 1)
+  const transcriptIdx = timeline.indexOf('transcript:1')
+  const focusEndIdx = timeline.indexOf('focusBotChat:end:bot-fast')
+  assert.ok(transcriptIdx >= 0 && focusEndIdx > transcriptIdx, `expected parallel transcript prefetch before focusBotChat end, got ${timeline.join(' -> ')}`)
+
+  // 2. Clicking another turn snapshot of the same session within the grace window MUST STILL call focusBotChat
+  //    (never skip switching even if focusedSessionId matches or locate fails with window_not_ready).
+  const resB = await worker.request('card.open', { id: snapB })
+  assert.equal(resB.ok, true)
+  assert.equal(cli.focusedBots.length, 2, 'must never skip focusBotChat on turn snapshot card.open')
+  assert.equal(resB.locateFallback?.reason, 'window_not_ready')
+
+  // 3. Cross-session Done Bot card: ALWAYS calls focusBotChat.
+  const resOtherBot = await worker.request('card.open', { id: 'bot-other' })
+  assert.equal(resOtherBot.ok, true)
+  assert.equal(cli.focusedBots.length, 3)
+  assert.deepEqual(cli.focusedBots[2], { botName: 'OtherBot', sessionId: 'bot-other' })
+
+  // 4. Cross-session Done normal workspace card: ALWAYS calls workspace.open + focusNativeChatTab with safe initialDelayMs.
+  const resWs = await worker.request('card.open', { id: 'ws-done-chat' })
+  assert.equal(resWs.ok, true)
+  assert.equal(worker.host.callsOf('workspace.open').length, 1)
+  assert.deepEqual(worker.host.callsOf('workspace.open')[0], { workspaceId: 'wt-repo-done' })
+  assert.equal(focusedTabs.length, 1)
+  assert.equal(focusedTabs[0]?.title, '跨工作区已完成对话')
+  assert.ok((focusedTabs[0]?.initialDelayMs ?? 0) >= 140, 'workspace switch must give tab strip sufficient mount delay')
+
+  // 5. Stale cached `turn:<sid>:<fp>` card whose snapshot was trimmed across restart STILL focuses the live source session.
+  const resTrimmed = await worker.request('card.open', { id: snapTrimmed })
+  assert.equal(resTrimmed.ok, true)
+  assert.equal(cli.focusedBots.length, 4)
+  assert.deepEqual(cli.focusedBots[3], { botName: 'OtherBot', sessionId: 'bot-other' })
 
   await worker.deactivate()
 })

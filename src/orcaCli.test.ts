@@ -9,10 +9,13 @@ import {
   type ActiveChatTabProbeResult
 } from './activeChatProbe'
 import {
+  LOCATE_CLOSE_VERIFY_DELAY_MS,
+  LOCATE_MATCH_SETTLE_DELAY_MS,
   STALLED_GRACE_WINDOW_MS,
   applyWorktreeHierarchy,
   createOrcaCliAdapter,
   detectSessionInterruption,
+  extractTranscriptMessagesFromJournalPayloads,
   isCliTerminalPaneKey,
   isOrcaWorkerPreamble,
   isTidyUpBotChat,
@@ -1534,5 +1537,637 @@ describe('readOwnerUtterancesFromDbFile (strictly read-only journal_items delta 
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+})
+
+describe('locateTurnInActiveChat auto-close Find bar & cancellation guards', () => {
+  const buildChatTree = (opts: {
+    findBar?: {
+      query: string
+      statusText?: string
+      includeCloseButton?: boolean
+      closeDisabled?: boolean
+      includeNextButton?: boolean
+    } | null
+    focusedLine?: string
+  }): string => {
+    const lines = [
+      'App=com.stablyai.orca (pid 1001)',
+      'Window: "Orca", App: Orca.',
+      '',
+      '0 standard window Orca',
+      '\t1 container Orca',
+      '\t\t10 pop up button 聊天设置',
+      '\t\t20 container 对话',
+      '\t\t\t21 text 历史消息正文'
+    ]
+    if (opts.findBar) {
+      lines.push('\t\t50 container')
+      lines.push(`\t\t\t51 text field (settable) 在聊天中查找, Value: ${opts.findBar.query}`)
+      if (opts.findBar.statusText) {
+        lines.push(`\t\t\t52 text ${opts.findBar.statusText}`)
+      }
+      if (opts.findBar.includeNextButton !== false) {
+        lines.push('\t\t\t53 button 上一个结果')
+        lines.push('\t\t\t54 button 下一个结果')
+      }
+      if (opts.findBar.includeCloseButton !== false) {
+        lines.push(`\t\t\t55 button ${opts.findBar.closeDisabled ? '(disabled) ' : ''}关闭`)
+      }
+    }
+    lines.push('\t\t60 text entry area (settable) 有问题尽管问，@ 或 /')
+    if (opts.focusedLine) {
+      lines.push('')
+      lines.push(opts.focusedLine)
+    }
+    return lines.join('\n')
+  }
+
+  const listWindowsOk = { ok: true, result: { windows: [{ id: 42, isMinimized: false, isOffscreen: false }] } }
+  const snapOk = (treeText: string) => ({ ok: true, result: { snapshot: { treeText } } })
+
+  test('steps 0/1 -> 1/1, waits settle delay, clicks Find bar close button, and never sends Escape or composer click after match', async () => {
+    const query = '排查同一服务被分流到不同地区'
+    const commands: string[][] = []
+    const sleepLog: number[] = []
+    let findOpen = false
+    let findValue = ''
+    let findStage: 'empty' | 'unfocused' | 'matched' = 'empty'
+
+    const cli = createOrcaCliAdapter({
+      platform: 'darwin',
+      sleep: async (ms) => {
+        sleepLog.push(ms)
+      },
+      runOrcaJson: async (args) => {
+        commands.push(args)
+        const sub = args[1]
+        if (sub === 'list-windows') return listWindowsOk
+        if (sub === 'get-app-state') {
+          if (!findOpen) {
+            return snapOk(buildChatTree({ findBar: null, focusedLine: 'The focused UI element is 20 container 对话.' }))
+          }
+          const statusText =
+            findStage === 'matched' ? '1/1' : findStage === 'unfocused' ? '0/1' : undefined
+          return snapOk(
+            buildChatTree({
+              findBar: { query: findValue, statusText, includeCloseButton: true },
+              focusedLine: 'The focused UI element is 51 text field (settable) 在聊天中查找.'
+            })
+          )
+        }
+        if (sub === 'hotkey' && args.includes('CmdOrCtrl+F')) {
+          findOpen = true
+          return { ok: true, result: null }
+        }
+        if (sub === 'set-value') {
+          findValue = query
+          findStage = 'unfocused'
+          return { ok: true, result: null }
+        }
+        if (sub === 'click' && args.includes('54')) {
+          findStage = 'matched'
+          return { ok: true, result: null }
+        }
+        if (sub === 'click' && args.includes('55')) {
+          findOpen = false
+          return { ok: true, result: null }
+        }
+        return { ok: true, result: null }
+      }
+    })
+
+    const res = await cli.locateTurnInActiveChat!({ query })
+    assert.equal(res.ok, true)
+    assert.equal(res.matched, true)
+    assert.equal(res.matchText, '1/1')
+    assert.equal(res.findBarClosed, true)
+    assert.equal(res.closeMethod, 'close_button')
+
+    const closeClickIdx = commands.findIndex((c) => c[1] === 'click' && c.includes('55'))
+    const nextClickIdx = commands.findIndex((c) => c[1] === 'click' && c.includes('54'))
+    assert.ok(nextClickIdx >= 0, 'expected clicking Next match to jump from 0/1 to 1/1')
+    assert.ok(closeClickIdx > nextClickIdx, 'close button click must happen AFTER jumping to 1/1')
+    assert.equal(
+      commands.some((c) => c[1] === 'press-key' && c.includes('Escape')),
+      false,
+      'must not send Escape when Find bar close button already succeeded'
+    )
+    assert.equal(
+      commands.slice(closeClickIdx + 1).some((c) => c[1] === 'click' && c.includes('60')),
+      false,
+      'must never click chat composer after closing Find bar (would scroll back to bottom)'
+    )
+    assert.ok(sleepLog.includes(LOCATE_MATCH_SETTLE_DELAY_MS), 'expected settle delay before closing')
+    assert.ok(sleepLog.includes(LOCATE_CLOSE_VERIFY_DELAY_MS), 'expected verify delay after closing')
+  })
+
+  test('falls back to Escape ONLY when close button is absent/ineffective AND AX focus is strictly inside Find input', async () => {
+    const query = '确认仅焦点在查找栏内才发Escape'
+
+    // Case A: close button absent, focus inside Find input -> sends Escape and verifies closed.
+    let openA = true
+    const cmdsA: string[][] = []
+    const cliA = createOrcaCliAdapter({
+      platform: 'darwin',
+      sleep: async () => undefined,
+      runOrcaJson: async (args) => {
+        cmdsA.push(args)
+        const sub = args[1]
+        if (sub === 'list-windows') return listWindowsOk
+        if (sub === 'get-app-state') {
+          return snapOk(
+            buildChatTree({
+              findBar: openA ? { query, statusText: '1/2', includeCloseButton: false } : null,
+              focusedLine: openA
+                ? 'The focused UI element is 51 text field (settable) 在聊天中查找.'
+                : 'The focused UI element is 20 container 对话.'
+            })
+          )
+        }
+        if (sub === 'press-key' && args.includes('Escape')) {
+          openA = false
+          return { ok: true, result: null }
+        }
+        return { ok: true, result: null }
+      }
+    })
+    const resA = await cliA.locateTurnInActiveChat!({ query })
+    assert.equal(resA.ok, true)
+    assert.equal(resA.matched, true)
+    assert.equal(resA.findBarClosed, true)
+    assert.equal(resA.closeMethod, 'escape')
+    assert.equal(cmdsA.filter((c) => c[1] === 'press-key' && c.includes('Escape')).length, 1)
+
+    // Case B: close button absent, focus moved to an unrelated modal/composer -> MUST NOT send Escape!
+    const cmdsB: string[][] = []
+    const cliB = createOrcaCliAdapter({
+      platform: 'darwin',
+      sleep: async () => undefined,
+      runOrcaJson: async (args) => {
+        cmdsB.push(args)
+        const sub = args[1]
+        if (sub === 'list-windows') return listWindowsOk
+        if (sub === 'get-app-state') {
+          return snapOk(
+            buildChatTree({
+              findBar: { query, statusText: '1/2', includeCloseButton: false },
+              focusedLine: 'The focused UI element is 60 text entry area (settable) 有问题尽管问，@ 或 /.'
+            })
+          )
+        }
+        return { ok: true, result: null }
+      }
+    })
+    const resB = await cliB.locateTurnInActiveChat!({ query })
+    assert.equal(resB.ok, true)
+    assert.equal(resB.matched, true)
+    assert.equal(resB.findBarClosed, false)
+    assert.equal(resB.closeMethod, 'skipped')
+    assert.equal(
+      cmdsB.some((c) => c[1] === 'press-key' && c.includes('Escape')),
+      false,
+      'must NEVER send Escape when focus is outside Find input'
+    )
+  })
+
+  test('skips closing when user already dismissed Find bar or changed the query during settle window', async () => {
+    const query = '锚点词原值校验防误关'
+
+    // Case A: user manually closed Find bar during settle delay.
+    let stateCallsA = 0
+    const cmdsA: string[][] = []
+    const cliA = createOrcaCliAdapter({
+      platform: 'darwin',
+      sleep: async () => undefined,
+      runOrcaJson: async (args) => {
+        cmdsA.push(args)
+        if (args[1] === 'list-windows') return listWindowsOk
+        if (args[1] === 'get-app-state') {
+          stateCallsA += 1
+          const open = stateCallsA <= 2
+          return snapOk(
+            buildChatTree({
+              findBar: open ? { query, statusText: '1/1', includeCloseButton: true } : null,
+              focusedLine: 'The focused UI element is 20 container 对话.'
+            })
+          )
+        }
+        return { ok: true, result: null }
+      }
+    })
+    const resA = await cliA.locateTurnInActiveChat!({ query })
+    assert.equal(resA.ok, true)
+    assert.equal(resA.matched, true)
+    assert.equal(resA.findBarClosed, true)
+    assert.equal(resA.closeMethod, 'already_closed')
+    assert.equal(cmdsA.some((c) => c[1] === 'click' && c.includes('55')), false)
+    assert.equal(cmdsA.some((c) => c[1] === 'press-key' && c.includes('Escape')), false)
+
+    // Case B: user edited the Find bar query to something else during settle delay.
+    let stateCallsB = 0
+    const cmdsB: string[][] = []
+    const cliB = createOrcaCliAdapter({
+      platform: 'darwin',
+      sleep: async () => undefined,
+      runOrcaJson: async (args) => {
+        cmdsB.push(args)
+        if (args[1] === 'list-windows') return listWindowsOk
+        if (args[1] === 'get-app-state') {
+          stateCallsB += 1
+          const activeQuery = stateCallsB <= 2 ? query : '用户自己正在搜的新词'
+          return snapOk(
+            buildChatTree({
+              findBar: { query: activeQuery, statusText: '1/3', includeCloseButton: true },
+              focusedLine: 'The focused UI element is 51 text field (settable) 在聊天中查找.'
+            })
+          )
+        }
+        return { ok: true, result: null }
+      }
+    })
+    const resB = await cliB.locateTurnInActiveChat!({ query })
+    assert.equal(resB.ok, true)
+    assert.equal(resB.matched, true)
+    assert.equal(resB.findBarClosed, false)
+    assert.equal(resB.closeMethod, 'skipped')
+    assert.equal(cmdsB.some((c) => c[1] === 'click' && c.includes('55')), false)
+    assert.equal(cmdsB.some((c) => c[1] === 'press-key' && c.includes('Escape')), false)
+  })
+
+  test('never sends close click or Escape on no-op, unopened, no_results, or timeout failure branches', async () => {
+    const query = '根本搜不到的历史关键词'
+
+    // 1. empty_query & unsupported_platform do zero computer calls.
+    const noopCmds: string[][] = []
+    const noopCli = createOrcaCliAdapter({
+      platform: 'linux',
+      sleep: async () => undefined,
+      runOrcaJson: async (args) => {
+        noopCmds.push(args)
+        return listWindowsOk
+      }
+    })
+    assert.equal((await noopCli.locateTurnInActiveChat!({ query: '   ' })).reason, 'empty_query')
+    assert.equal((await noopCli.locateTurnInActiveChat!({ query })).reason, 'unsupported_platform')
+    assert.equal(noopCmds.length, 0)
+
+    // 2. find_bar_not_opened never sends Escape or close click.
+    const notOpenedCmds: string[][] = []
+    const notOpenedCli = createOrcaCliAdapter({
+      platform: 'darwin',
+      sleep: async () => undefined,
+      runOrcaJson: async (args) => {
+        notOpenedCmds.push(args)
+        if (args[1] === 'list-windows') return listWindowsOk
+        if (args[1] === 'get-app-state') {
+          return snapOk(buildChatTree({ findBar: null, focusedLine: 'The focused UI element is 20 container 对话.' }))
+        }
+        return { ok: true, result: null }
+      }
+    })
+    const notOpenedRes = await notOpenedCli.locateTurnInActiveChat!({ query })
+    assert.equal(notOpenedRes.ok, false)
+    assert.equal(notOpenedRes.reason, 'find_bar_not_opened')
+    assert.equal(notOpenedCmds.some((c) => c[1] === 'click' && c.includes('55')), false)
+    assert.equal(notOpenedCmds.some((c) => c[1] === 'press-key' && c.includes('Escape')), false)
+
+    // 3. no_results never closes Find bar.
+    const noResCmds: string[][] = []
+    const noResCli = createOrcaCliAdapter({
+      platform: 'darwin',
+      sleep: async () => undefined,
+      runOrcaJson: async (args) => {
+        noResCmds.push(args)
+        if (args[1] === 'list-windows') return listWindowsOk
+        if (args[1] === 'get-app-state') {
+          return snapOk(
+            buildChatTree({
+              findBar: { query, statusText: '没有结果', includeCloseButton: true },
+              focusedLine: 'The focused UI element is 51 text field (settable) 在聊天中查找.'
+            })
+          )
+        }
+        return { ok: true, result: null }
+      }
+    })
+    const noRes = await noResCli.locateTurnInActiveChat!({ query })
+    assert.equal(noRes.ok, false)
+    assert.equal(noRes.reason, 'no_results')
+    assert.equal(noResCmds.some((c) => c[1] === 'click' && c.includes('55')), false)
+    assert.equal(noResCmds.some((c) => c[1] === 'press-key' && c.includes('Escape')), false)
+  })
+
+  test('aborts cleanly during settle delay without closing, and newer locate supersedes older in-flight locate', async () => {
+    // 1. Explicit AbortSignal fired while waiting in settle delay must suppress close click & Escape.
+    const ac = new AbortController()
+    const abortedCmds: string[][] = []
+    const cliAbort = createOrcaCliAdapter({
+      platform: 'darwin',
+      sleep: async (ms) => {
+        if (ms === LOCATE_MATCH_SETTLE_DELAY_MS) {
+          ac.abort()
+        }
+      },
+      runOrcaJson: async (args) => {
+        abortedCmds.push(args)
+        if (args[1] === 'list-windows') return listWindowsOk
+        if (args[1] === 'get-app-state') {
+          return snapOk(
+            buildChatTree({
+              findBar: { query: '卡片A关键词', statusText: '1/1', includeCloseButton: true },
+              focusedLine: 'The focused UI element is 51 text field (settable) 在聊天中查找.'
+            })
+          )
+        }
+        return { ok: true, result: null }
+      }
+    })
+    const abortedRes = await cliAbort.locateTurnInActiveChat!({ query: '卡片A关键词', signal: ac.signal })
+    assert.equal(abortedRes.ok, false)
+    assert.equal(abortedRes.reason, 'aborted')
+    assert.equal(abortedCmds.some((c) => c[1] === 'click' && c.includes('55')), false)
+    assert.equal(abortedCmds.some((c) => c[1] === 'press-key' && c.includes('Escape')), false)
+
+    // 2. Same adapter: starting card B while card A is paused in settle delay must supersede A so A never closes B's Find bar.
+    let currentQuery = '卡片A历史锚点'
+    let barOpen = true
+    const settleRelease: { fn?: () => void } = {}
+    let firstEnteredSettle = false
+    const closeClicksByQuery: string[] = []
+
+    const cliRace = createOrcaCliAdapter({
+      platform: 'darwin',
+      sleep: async (ms, signal) => {
+        if (ms === LOCATE_MATCH_SETTLE_DELAY_MS && !firstEnteredSettle) {
+          firstEnteredSettle = true
+          await new Promise<void>((resolve) => {
+            settleRelease.fn = resolve
+            signal?.addEventListener('abort', () => resolve(), { once: true })
+          })
+        }
+      },
+      runOrcaJson: async (args) => {
+        const sub = args[1]
+        if (sub === 'list-windows') return listWindowsOk
+        if (sub === 'get-app-state') {
+          return snapOk(
+            buildChatTree({
+              findBar: barOpen ? { query: currentQuery, statusText: '1/1', includeCloseButton: true } : null,
+              focusedLine: 'The focused UI element is 51 text field (settable) 在聊天中查找.'
+            })
+          )
+        }
+        if (sub === 'set-value') {
+          const valIdx = args.indexOf('--value')
+          if (valIdx >= 0 && args[valIdx + 1]) currentQuery = args[valIdx + 1]
+          barOpen = true
+          return { ok: true, result: null }
+        }
+        if (sub === 'click' && args.includes('55')) {
+          closeClicksByQuery.push(currentQuery)
+          barOpen = false
+          return { ok: true, result: null }
+        }
+        return { ok: true, result: null }
+      }
+    })
+
+    const runA = cliRace.locateTurnInActiveChat!({ query: '卡片A历史锚点' })
+    // Wait until A is parked inside settle delay before launching B.
+    for (let i = 0; i < 20 && !firstEnteredSettle; i += 1) {
+      await new Promise((r) => setTimeout(r, 1))
+    }
+    assert.equal(firstEnteredSettle, true)
+    const runB = cliRace.locateTurnInActiveChat!({ query: '卡片B新锚点' })
+    settleRelease.fn?.()
+
+    const [resA, resB] = await Promise.all([runA, runB])
+    assert.equal(resA.ok, false)
+    assert.equal(resA.reason, 'aborted')
+    assert.equal(resB.ok, true)
+    assert.equal(resB.matched, true)
+    assert.equal(resB.findBarClosed, true)
+    assert.deepEqual(closeClicksByQuery, ['卡片B新锚点'])
+  })
+
+  test('dual-track locate uses native single-process fast-path with PID caching, and falls back seamlessly only on fallbackRequired', async () => {
+    const cliCommands: string[][] = []
+    const nativeCalls: Array<{ query: string; cachedOrcaPid?: number | null }> = []
+    let nativeMode: 'ok' | 'no_results' | 'fallback' = 'ok'
+
+    const cli = createOrcaCliAdapter({
+      platform: 'darwin',
+      sleep: async () => undefined,
+      runNativeTurnLocate: async (opts) => {
+        nativeCalls.push({ query: opts.query, cachedOrcaPid: opts.cachedOrcaPid })
+        if (nativeMode === 'ok') {
+          return {
+            ok: true,
+            matched: true,
+            matchText: '1/1',
+            findBarClosed: true,
+            closeMethod: 'close_button',
+            orcaPid: 703
+          }
+        }
+        if (nativeMode === 'no_results') {
+          return { ok: false, matched: false, reason: 'no_results', matchText: '没有结果', orcaPid: 703 }
+        }
+        return { ok: false, matched: false, fallbackRequired: true, orcaPid: 703, detail: 'focus_locked_in_plugin_webview' }
+      },
+      runOrcaJson: async (args) => {
+        cliCommands.push(args)
+        const sub = args[1]
+        if (sub === 'list-windows') return listWindowsOk
+        if (sub === 'get-app-state') {
+          return snapOk(
+            buildChatTree({
+              findBar: { query: '兜底关键词', statusText: '1/1', includeCloseButton: true },
+              focusedLine: 'The focused UI element is 51 text field (settable) 在聊天中查找.'
+            })
+          )
+        }
+        if (sub === 'click' && args.includes('55')) {
+          return snapOk(
+            buildChatTree({ findBar: null, focusedLine: 'The focused UI element is 20 container 对话.' }) +
+              '\n'.padEnd(420, ' ')
+          )
+        }
+        return { ok: true, result: null }
+      }
+    })
+
+    // 1. Native fast path succeeds with 0 `orca computer` CLI calls and caches PID 703.
+    const r1 = await cli.locateTurnInActiveChat!({ query: '首跳关键词' })
+    assert.equal(r1.ok, true)
+    assert.equal(r1.matched, true)
+    assert.equal(r1.findBarClosed, true)
+    assert.equal(cliCommands.length, 0)
+    assert.equal(nativeCalls[0]?.cachedOrcaPid, null)
+
+    // 2. Second jump passes cachedOrcaPid=703; deterministic no_results must NOT trigger fallback.
+    nativeMode = 'no_results'
+    const r2 = await cli.locateTurnInActiveChat!({ query: '搜不到的词' })
+    assert.equal(r2.ok, false)
+    assert.equal(r2.reason, 'no_results')
+    assert.equal(nativeCalls[1]?.cachedOrcaPid, 703)
+    assert.equal(cliCommands.length, 0)
+
+    // 3. When native returns fallbackRequired=true, seamlessly falls back to streamlined `orca computer` track.
+    nativeMode = 'fallback'
+    const r3 = await cli.locateTurnInActiveChat!({ query: '兜底关键词' })
+    assert.equal(r3.ok, true)
+    assert.equal(r3.matched, true)
+    assert.equal(r3.findBarClosed, true)
+    assert.equal(r3.closeMethod, 'close_button')
+    assert.ok(cliCommands.length > 0, 'expected fallback track to run orca computer commands')
+  })
+
+  test('persistent native AX unavailability trips cooldown circuit-breaker and routes directly to orca computer fallback', async () => {
+    let nativeInvocations = 0
+    const cliCommands: string[][] = []
+    const cli = createOrcaCliAdapter({
+      platform: 'darwin',
+      sleep: async () => undefined,
+      runNativeTurnLocate: async () => {
+        nativeInvocations += 1
+        return {
+          ok: false,
+          matched: false,
+          fallbackRequired: true,
+          reason: 'window_not_ready',
+          detail: 'native_orca_ax_unavailable(pids=[703],axErr=-25204)'
+        }
+      },
+      runOrcaJson: async (args) => {
+        cliCommands.push(args)
+        const sub = args[1]
+        if (sub === 'list-windows') return listWindowsOk
+        if (sub === 'get-app-state') {
+          return snapOk(
+            buildChatTree({
+              findBar: { query: '熔断兜底词', statusText: '1/1', includeCloseButton: true },
+              focusedLine: 'The focused UI element is 51 text field (settable) 在聊天中查找.'
+            })
+          )
+        }
+        if (sub === 'click' && args.includes('55')) {
+          return snapOk(
+            buildChatTree({ findBar: null, focusedLine: 'The focused UI element is 20 container 对话.' }) +
+              '\n'.padEnd(420, ' ')
+          )
+        }
+        return { ok: true, result: null }
+      }
+    })
+
+    const r1 = await cli.locateTurnInActiveChat!({ query: '熔断兜底词' })
+    assert.equal(r1.ok, true)
+    assert.equal(r1.matched, true)
+    assert.equal(r1.findBarClosed, true)
+    assert.equal(nativeInvocations, 1)
+
+    // Second call skips native helper completely during cooldown and succeeds via Track B directly.
+    const r2 = await cli.locateTurnInActiveChat!({ query: '熔断兜底词' })
+    assert.equal(r2.ok, true)
+    assert.equal(r2.matched, true)
+    assert.equal(nativeInvocations, 1, 'must bypass native AX helper while unavailable cooldown is active')
+    assert.ok(cliCommands.length >= 2)
+  })
+
+  test('streamlined orca computer fallback reuses inline action snapshots and caches window id across runs', async () => {
+    const query = '内联快照免二次扫描'
+    const cmds: string[][] = []
+    const fullClosedTree =
+      buildChatTree({ findBar: null, focusedLine: 'The focused UI element is 20 container 对话.' }) +
+      '\n' +
+      'x'.repeat(420)
+    const fullOpenEmptyTree = buildChatTree({
+      findBar: { query: '', includeCloseButton: true },
+      focusedLine: 'The focused UI element is 51 text field (settable) 在聊天中查找.'
+    })
+    const fullMatchedTree = buildChatTree({
+      findBar: { query, statusText: '1/1', includeCloseButton: true },
+      focusedLine: 'The focused UI element is 51 text field (settable) 在聊天中查找.'
+    })
+
+    const cli = createOrcaCliAdapter({
+      platform: 'darwin',
+      sleep: async () => undefined,
+      runOrcaJson: async (args) => {
+        cmds.push(args)
+        const sub = args[1]
+        if (sub === 'list-windows') return listWindowsOk
+        if (sub === 'get-app-state') {
+          return snapOk(
+            cmds.some((c) => c[1] === 'set-value')
+              ? fullMatchedTree
+              : buildChatTree({ findBar: null, focusedLine: 'The focused UI element is 20 container 对话.' })
+          )
+        }
+        if (sub === 'hotkey' && args.includes('CmdOrCtrl+F')) return snapOk(fullOpenEmptyTree)
+        if (sub === 'set-value') return snapOk(fullMatchedTree)
+        if (sub === 'click' && args.includes('55')) return snapOk(fullClosedTree)
+        return { ok: true, result: null }
+      }
+    })
+
+    const r1 = await cli.locateTurnInActiveChat!({ query })
+    assert.equal(r1.ok, true)
+    assert.equal(r1.matched, true)
+    assert.equal(r1.findBarClosed, true)
+    assert.equal(r1.closeMethod, 'close_button')
+    // Only 1 list-windows, 2 get-app-state (initial ready + pre-close settle guard), 1 hotkey, 1 set-value, 1 close click = 6 total (down from 12+).
+    assert.equal(cmds.filter((c) => c[1] === 'list-windows').length, 1)
+    assert.equal(cmds.filter((c) => c[1] === 'get-app-state').length, 2)
+
+    // Second run on same adapter skips `list-windows` via cachedOrcaWindowId.
+    const beforeRun2 = cmds.length
+    const r2 = await cli.locateTurnInActiveChat!({ query })
+    assert.equal(r2.ok, true)
+    assert.equal(cmds.slice(beforeRun2).filter((c) => c[1] === 'list-windows').length, 0)
+  })
+})
+
+describe('readSessionTranscript fast SQLite path and CLI fallback', () => {
+  test('extractTranscriptMessagesFromJournalPayloads parses blocks and plain text payloads cleanly', () => {
+    const msgs = extractTranscriptMessagesFromJournalPayloads([
+      JSON.stringify({ body: { role: 'user', blocks: [{ type: 'text', text: '第一句提问' }, { type: 'image' }] } }),
+      JSON.stringify({ body: { role: 'assistant', text: '纯文本回复' } }),
+      JSON.stringify({ body: { role: 'system', text: 'ignored' } }),
+      'invalid-json',
+      null
+    ])
+    assert.deepEqual(msgs, [
+      { role: 'user', text: '第一句提问' },
+      { role: 'assistant', text: '纯文本回复' }
+    ])
+  })
+
+  test('readSessionTranscript prefers readTranscriptFromDb and falls back to orca agent read when DB returns empty/null', async () => {
+    const cliCalls: string[][] = []
+    let dbResult: { role: 'user' | 'assistant'; text: string }[] | null = [
+      { role: 'user', text: '来自本地SQLite的毫秒直读' }
+    ]
+    const cli = createOrcaCliAdapter({
+      readTranscriptFromDb: async () => dbResult,
+      runOrcaJson: async (args) => {
+        cliCalls.push(args)
+        return {
+          ok: true,
+          result: { entries: [{ kind: 'message', role: 'user', text: '来自CLI兜底' }] }
+        }
+      }
+    })
+
+    const fast = await cli.readSessionTranscript!('sid-1')
+    assert.deepEqual(fast, [{ role: 'user', text: '来自本地SQLite的毫秒直读' }])
+    assert.equal(cliCalls.length, 0)
+
+    dbResult = null
+    const fallback = await cli.readSessionTranscript!('sid-1')
+    assert.deepEqual(fallback, [{ role: 'user', text: '来自CLI兜底' }])
+    assert.equal(cliCalls.length, 1)
   })
 })

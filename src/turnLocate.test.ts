@@ -241,4 +241,30 @@ describe('turnLocate Orca AX tree parsers', () => {
     assert.equal(isAccessibilityPermissionError('Accessibility permission denied (TCC)'), true)
     assert.equal(isAccessibilityPermissionError('Window not found'), false)
   })
+
+  test('recognizes localized close button variants and skips disabled close buttons', () => {
+    const treeCloseVariant = [
+      '0 standard window Orca',
+      '\t10 container 对话',
+      '\t20 container',
+      '\t\t21 text field (settable) 在聊天中查找, Value: 锚点',
+      '\t\t22 text 1/1',
+      '\t\t23 button 关闭查找'
+    ].join('\n')
+    const barVariant = findChatFindInputInTree(treeCloseVariant)
+    assert.ok(barVariant)
+    assert.equal(barVariant.closeIndex, 23)
+
+    const treeDisabledClose = [
+      '0 standard window Orca',
+      '\t10 container Conversation',
+      '\t20 container',
+      '\t\t21 text field (settable) Find in chat, Value: anchor',
+      '\t\t22 text 1/1',
+      '\t\t23 button (disabled) Close'
+    ].join('\n')
+    const barDisabled = findChatFindInputInTree(treeDisabledClose)
+    assert.ok(barDisabled)
+    assert.equal(barDisabled.closeIndex, null)
+  })
 })

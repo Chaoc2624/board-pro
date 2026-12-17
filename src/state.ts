@@ -3440,7 +3440,8 @@ export function buildCards(
     derivedChildrenByParentBare.set(pb, list)
   }
 
-  const needsYouChatIds = new Set<string>()
+  const activeNeedsYouChatIds = new Set<string>()
+  const triagedNeedsYouBaselineByChat = new Map<string, number>()
   const workingNeedsYouChatIds = new Set<string>()
   const seenItemIds = new Set<string>()
   for (const item of needsYouItems) {
@@ -3458,15 +3459,26 @@ export function buildCards(
     )
     const { matchedSession, linkedChatBare } = resolved
     const itemBucket = resolved.bucket
+    const triage = store.itemTriage?.[item.id]
     if (linkedChatBare) {
-      needsYouChatIds.add(linkedChatBare)
-      if (itemBucket === 'working') {
-        workingNeedsYouChatIds.add(linkedChatBare)
+      if (itemBucket === 'review' || itemBucket === 'working') {
+        activeNeedsYouChatIds.add(linkedChatBare)
+        if (itemBucket === 'working') {
+          workingNeedsYouChatIds.add(linkedChatBare)
+        }
+      } else {
+        const triageBaselineAt = Math.max(
+          item.updatedAt || 0,
+          triage?.snooze?.snoozedAt || 0,
+          triage?.completedAt || 0,
+          triage?.archivedAt || 0
+        )
+        const prevBaseline = triagedNeedsYouBaselineByChat.get(linkedChatBare) ?? 0
+        triagedNeedsYouBaselineByChat.set(linkedChatBare, Math.max(prevBaseline, triageBaselineAt))
       }
     }
     const primaryQuestion = item.questions[0]?.prompt || item.questionSummary || ''
     const previewSource = primaryQuestion || item.context || ''
-    const triage = store.itemTriage?.[item.id]
     const isArchivedItem = itemBucket === 'done' && Boolean(triage?.archivedAt && triage.archivedAt > 0)
     const itemIsWorking = itemBucket === 'working'
     const itemActiveChildCount = itemIsWorking
@@ -3564,8 +3576,21 @@ export function buildCards(
       : s.rawState === 'working' || activeChildCount > 0
         ? 'working'
         : 'review'
-    if (bucket === 'review' && needsYouChatIds.has(sessionBare)) {
-      continue
+    if (bucket === 'review') {
+      if (activeNeedsYouChatIds.has(sessionBare)) {
+        continue
+      }
+      const triagedBaselineAt = triagedNeedsYouBaselineByChat.get(sessionBare)
+      if (triagedBaselineAt !== undefined) {
+        const hasNewerTurnAfterTriage =
+          Boolean(rec) &&
+          ((rec.lastHumanPromptAt ?? 0) > triagedBaselineAt ||
+            (s.updatedAt || 0) > triagedBaselineAt ||
+            (rec.manualReopenAt ?? 0) > triagedBaselineAt)
+        if (!hasNewerTurnAfterTriage) {
+          continue
+        }
+      }
     }
     if (bucket === 'working' && workingNeedsYouChatIds.has(sessionBare)) {
       continue
