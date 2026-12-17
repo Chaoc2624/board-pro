@@ -3344,16 +3344,6 @@ export interface NeedsYouItemRuntimeResolution {
   workingSinceAt: number | null
 }
 
-function isSessionActivelyWorking(
-  session: LiveSession,
-  store: PersistedReviewStore,
-  activeDescendantsByBare?: ReadonlyMap<string, ReadonlySet<string>>
-): boolean {
-  if (session.rawState === 'working' || (session.activeChildCount ?? 0) > 0) return true
-  if ((activeDescendantsByBare?.get(bareId(session.id))?.size ?? 0) > 0) return true
-  return store.records[session.id]?.bucket === 'working'
-}
-
 function findLinkedSessionForNeedsYouItem(
   item: NeedsYouItem,
   sessions: readonly LiveSession[],
@@ -3380,8 +3370,8 @@ export function resolveNeedsYouItemRuntime(
   store: PersistedReviewStore,
   sessions: readonly LiveSession[],
   sessionByBareId: ReadonlyMap<string, LiveSession>,
-  derivedChildrenByParentBare: ReadonlyMap<string, readonly LiveSession[]>,
-  activeDescendantsByBare?: ReadonlyMap<string, ReadonlySet<string>>
+  _derivedChildrenByParentBare?: ReadonlyMap<string, readonly LiveSession[]>,
+  _activeDescendantsByBare?: ReadonlyMap<string, ReadonlySet<string>>
 ): NeedsYouItemRuntimeResolution {
   const matchedSession = findLinkedSessionForNeedsYouItem(item, sessions, sessionByBareId)
   const linkedChatBare = bareId(matchedSession?.id) || bareId(item.chatId)
@@ -3400,98 +3390,10 @@ export function resolveNeedsYouItemRuntime(
     }
   }
 
-  const childCandidates = new Map<string, LiveSession>()
-  for (const cid of matchedSession?.activeChildSessionIds ?? []) {
-    const hit = sessionByBareId.get(bareId(cid))
-    if (hit && bareId(hit.id) !== linkedChatBare) {
-      childCandidates.set(hit.id, hit)
-    }
-  }
-  if (linkedChatBare) {
-    for (const descBare of activeDescendantsByBare?.get(linkedChatBare) ?? []) {
-      const hit = sessionByBareId.get(descBare)
-      if (hit && bareId(hit.id) !== linkedChatBare) {
-        childCandidates.set(hit.id, hit)
-      }
-    }
-    for (const derived of derivedChildrenByParentBare.get(linkedChatBare) ?? []) {
-      if (bareId(derived.id) !== linkedChatBare) {
-        childCandidates.set(derived.id, derived)
-      }
-    }
-  }
-
-  const runningWorkers: LiveSession[] = []
-  for (const ch of childCandidates.values()) {
-    if (isSessionActivelyWorking(ch, store, activeDescendantsByBare)) {
-      runningWorkers.push(ch)
-    }
-  }
-  const childSessionIds =
-    childCandidates.size > 0
-      ? [...childCandidates.values()]
-          .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
-          .map((c) => c.id)
-      : []
-
-  const matchedRec = matchedSession ? store.records[matchedSession.id] : undefined
-  const hasRunningWorkers = runningWorkers.length > 0
-  // High-priority blocking protection: a Needs-you decision card must NEVER be suppressed into `working`
-  // solely because its linked chat carries a cross-Bot external wait (`waitingForExternal`) while idle
-  // with zero live local workers.
-  const matchedOnlyWaitingExternal = Boolean(
-    matchedSession &&
-      matchedSession.waitingForExternal &&
-      matchedSession.rawState !== 'working' &&
-      (matchedSession.activeChildCount ?? 0) === 0 &&
-      !hasRunningWorkers
-  )
-  const matchedSessionRunning =
-    matchedSession && !matchedOnlyWaitingExternal
-      ? isSessionActivelyWorking(matchedSession, store, activeDescendantsByBare)
-      : false
-
-  if (matchedSessionRunning || hasRunningWorkers) {
-    const waitingForChildren = Boolean(
-      hasRunningWorkers || (matchedSession?.activeChildCount ?? 0) > 0 || matchedRec?.waitingForChildren
-    )
-    const isDirectlyWorking = Boolean(
-      matchedSession &&
-        (matchedSession.rawState === 'working' || (matchedRec?.bucket === 'working' && !waitingForChildren))
-    )
-    const earliestWorkerStart = runningWorkers.reduce<number | null>((acc, w) => {
-      const wRec = store.records[w.id]
-      const ts =
-        wRec?.workingSinceAt ??
-        (w.stateStartedAt && w.stateStartedAt > 0 ? w.stateStartedAt : w.updatedAt > 0 ? w.updatedAt : null)
-      if (!ts) return acc
-      return acc === null ? ts : Math.min(acc, ts)
-    }, null)
-    const workingSinceAt =
-      matchedRec?.workingSinceAt ??
-      (matchedSession?.stateStartedAt && matchedSession.stateStartedAt > 0
-        ? matchedSession.stateStartedAt
-        : matchedSession?.rawState === 'working' && matchedSession.updatedAt > 0
-          ? matchedSession.updatedAt
-          : earliestWorkerStart ??
-            (matchedSession?.updatedAt && matchedSession.updatedAt > 0
-              ? matchedSession.updatedAt
-              : item.updatedAt > 0
-                ? item.updatedAt
-                : null))
-
-    return {
-      bucket: 'working',
-      matchedSession,
-      linkedChatBare,
-      runningWorkers,
-      childSessionIds,
-      isDirectlyWorking,
-      waitingForChildren,
-      workingSinceAt
-    }
-  }
-
+  // Dual-track invariant (Plan A2): an active (untriaged) Needs-you decision item ALWAYS stays in
+  // `review` so owner approval cards are never suppressed into `working` by concurrent subtasks,
+  // cross-Bot handoffs, or brief callback wakeups on the linked chat. The linked chat itself
+  // stays in `working` whenever it is directly running or carries active children/subtask trees.
   return {
     bucket: 'review',
     matchedSession,
@@ -3623,7 +3525,6 @@ export function buildCards(
 
   const activeNeedsYouChatIds = new Set<string>()
   const triagedNeedsYouBaselineByChat = new Map<string, number>()
-  const workingNeedsYouChatIds = new Set<string>()
   const seenItemIds = new Set<string>()
   for (const item of needsYouItems) {
     if (!item?.id || seenItemIds.has(item.id)) continue
@@ -3642,11 +3543,8 @@ export function buildCards(
     const itemBucket = resolved.bucket
     const triage = store.itemTriage?.[item.id]
     if (linkedChatBare) {
-      if (itemBucket === 'review' || itemBucket === 'working') {
+      if (itemBucket === 'review') {
         activeNeedsYouChatIds.add(linkedChatBare)
-        if (itemBucket === 'working') {
-          workingNeedsYouChatIds.add(linkedChatBare)
-        }
       } else {
         const triageBaselineAt = Math.max(
           item.updatedAt || 0,
@@ -3661,35 +3559,18 @@ export function buildCards(
     const primaryQuestion = item.questions[0]?.prompt || item.questionSummary || ''
     const previewSource = primaryQuestion || item.context || ''
     const isArchivedItem = itemBucket === 'done' && Boolean(triage?.archivedAt && triage.archivedAt > 0)
-    const itemIsWorking = itemBucket === 'working'
-    const itemActiveChildCount = itemIsWorking
-      ? Math.max(matchedSession?.activeChildCount ?? 0, resolved.runningWorkers.length)
-      : 0
-    const itemWorkingPhase = itemIsWorking
-      ? resolved.waitingForChildren && !resolved.isDirectlyWorking
-        ? ('waiting_children' as const)
-        : matchedSession?.activeToolName
-          ? ('executing' as const)
-          : ('thinking' as const)
-      : undefined
-    const itemPromptDerived = itemIsWorking
-      ? getDerivedPromptPreview(matchedSession?.prompt || previewSource)
-      : null
     const resolvedChatId = item.chatId || matchedSession?.id
     const itemReplyRoute = options?.itemReplyRoutes?.get(item.id)
 
     const itemCard: ReviewCard = {
       id: item.id,
       kind: 'item',
-      agent: matchedSession?.agent || resolved.runningWorkers[0]?.agent || 'antigravity',
-      rawState: itemIsWorking ? (resolved.isDirectlyWorking ? 'working' : 'done') : 'waiting',
+      agent: matchedSession?.agent || 'antigravity',
+      rawState: 'waiting',
       bucket: itemBucket,
       needsDecision: true,
-      activeChildCount: itemActiveChildCount,
-      waitingForChildren: itemIsWorking && resolved.waitingForChildren,
-      ...(itemWorkingPhase ? { workingPhase: itemWorkingPhase } : {}),
-      ...(itemIsWorking && matchedSession?.activeToolName ? { activeToolName: matchedSession.activeToolName } : {}),
-      ...(itemIsWorking && resolved.childSessionIds.length > 0 ? { childSessionIds: resolved.childSessionIds } : {}),
+      activeChildCount: 0,
+      waitingForChildren: false,
       worktreeId: matchedSession?.worktreeId || `bot:${item.botName}`,
       workspace: item.botName,
       repo: 'Bots',
@@ -3702,8 +3583,6 @@ export function buildCards(
       botName: item.botName,
       title: item.title,
       replyPreview: compactReply(previewSource, 160),
-      ...(itemPromptDerived?.preview ? { promptPreview: itemPromptDerived.preview } : {}),
-      ...(itemPromptDerived?.truncated ? { promptTruncated: true } : {}),
       ...(item.number > 0 ? { itemNumber: item.number } : {}),
       ...(item.uid ? { itemUid: item.uid } : {}),
       ...(resolvedChatId ? { itemChatId: resolvedChatId } : {}),
@@ -3713,7 +3592,7 @@ export function buildCards(
       itemVersion: item.version,
       ...(itemReplyRoute ? { itemReplyRoute } : {}),
       updatedAt: item.updatedAt,
-      workingSinceAt: itemIsWorking ? resolved.workingSinceAt : null,
+      workingSinceAt: null,
       reviewSinceAt: itemBucket === 'review' ? item.updatedAt : null,
       completedAt: itemBucket === 'done' ? (triage?.completedAt ?? item.updatedAt) : null,
       ...(isArchivedItem ? { archivedAt: triage!.archivedAt } : {}),
@@ -3776,13 +3655,9 @@ export function buildCards(
         }
       }
     }
-    if (bucket === 'working' && workingNeedsYouChatIds.has(sessionBare)) {
-      continue
-    }
     if (
       bucket === 'working' &&
       activeNeedsYouChatIds.has(sessionBare) &&
-      !workingNeedsYouChatIds.has(sessionBare) &&
       s.rawState !== 'working' &&
       activeChildCount === 0
     ) {

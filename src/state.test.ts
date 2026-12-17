@@ -4611,7 +4611,7 @@ describe('review state machine', () => {
     ])
   })
 
-  test('Needs-you item moves to working when linked chat or linked worker runs, avoids duplicates, returns to review when idle, and respects manual itemTriage', () => {
+  test('Needs-you item stays in review while linked chat or subtasks run, keeps linked chat in working without orphans, deduplicates on idle, and respects manual itemTriage', () => {
     const t0 = 1_800_000_000_000
     const item: NeedsYouItem = {
       id: 'item:301',
@@ -4641,15 +4641,18 @@ describe('review state machine', () => {
 
     const recIdle = reconcileSessions(emptyStore(), [idleChat], {
       now: t0 + 1000,
-      seedExistingDoneOnFirstRun: true
+      seedExistingDoneOnFirstRun: true,
+      activeNeedsYouItems: [item]
     })
     const builtIdle = buildCards(recIdle.store, [idleChat], [], [item])
     const idleItemCard = builtIdle.cards.find((c) => c.id === 'item:301')
     assert.equal(idleItemCard?.bucket, 'review', 'idle linked chat keeps Needs-you item in review')
     assert.equal(idleItemCard?.reviewSinceAt, t0)
     assert.equal(builtIdle.counts.review, 1)
+    assert.equal(builtIdle.counts.needsDecision, 1)
     assert.equal(builtIdle.counts.working, 0)
 
+    // Dual-track: while linked chat itself runs, Needs-you decision card stays in review and linked chat stays in working.
     const workingChat = session({
       ...idleChat,
       rawState: 'working',
@@ -4659,21 +4662,27 @@ describe('review state machine', () => {
     })
     const recWorking = reconcileSessions(recIdle.store, [workingChat], {
       now: t0 + 6000,
-      seedExistingDoneOnFirstRun: true
+      seedExistingDoneOnFirstRun: true,
+      activeNeedsYouItems: [item]
     })
     const builtWorking = buildCards(recWorking.store, [workingChat], [], [item])
     const workingItemCard = builtWorking.cards.find((c) => c.id === 'item:301')
-    assert.equal(workingItemCard?.bucket, 'working', 'working linked chat moves Needs-you item into active bucket')
-    assert.equal(workingItemCard?.rawState, 'working')
-    assert.equal(workingItemCard?.workingPhase, 'thinking')
+    const workingChatCard = builtWorking.cards.find((c) => c.id === 'chat:bot-301')
+    assert.equal(workingItemCard?.bucket, 'review', 'active Needs-you item stays in review even while linked chat runs')
+    assert.equal(workingItemCard?.needsDecision, true)
     assert.equal(workingItemCard?.itemNumber, 301)
-    assert.equal(workingItemCard?.workingSinceAt, t0 + 5000)
-    assert.ok(workingItemCard?.promptPreview?.includes('发布冲突'))
-    assert.equal(builtWorking.cards.filter((c) => c.id === 'chat:bot-301').length, 0, 'linked chat must not duplicate active item card')
-    assert.equal(builtWorking.counts.review, 0)
+    assert.equal(workingChatCard?.bucket, 'working', 'running linked chat stays in working tab')
+    assert.equal(workingChatCard?.rawState, 'working')
+    assert.equal(workingChatCard?.workingPhase, 'thinking')
+    assert.equal(workingChatCard?.workingSinceAt, t0 + 5000)
+    assert.ok(workingChatCard?.promptPreview?.includes('发布冲突'))
+    assert.equal(builtWorking.counts.review, 1)
+    assert.equal(builtWorking.counts.needsDecision, 1)
     assert.equal(builtWorking.counts.working, 1)
+    assert.equal(builtWorking.workspaces.find((w) => w.name === 'AtlasBot')?.reviewCount, 1)
     assert.equal(builtWorking.workspaces.find((w) => w.name === 'AtlasBot')?.workingCount, 1)
 
+    // Dual-track with running child worker: item remains in review while linked chat anchors the subtask tree in working.
     const runningWorker = session({
       id: 'worker-301-a',
       workspace: 'gateway-check',
@@ -4695,16 +4704,23 @@ describe('review state machine', () => {
     })
     const recWithWorker = reconcileSessions(recWorking.store, [chatWaitingWorker, runningWorker], {
       now: t0 + 12_000,
-      seedExistingDoneOnFirstRun: true
+      seedExistingDoneOnFirstRun: true,
+      activeNeedsYouItems: [item]
     })
     const builtWithWorker = buildCards(recWithWorker.store, [chatWaitingWorker, runningWorker], [], [item])
     const workerDrivenItem = builtWithWorker.cards.find((c) => c.id === 'item:301')
-    assert.equal(workerDrivenItem?.bucket, 'working', 'running linked worker keeps Needs-you item in active bucket')
-    assert.equal(workerDrivenItem?.workingPhase, 'waiting_children')
-    assert.equal(workerDrivenItem?.waitingForChildren, true)
-    assert.deepEqual(workerDrivenItem?.childSessionIds, ['worker-301-a'])
-    assert.equal(builtWithWorker.cards.filter((c) => c.id === 'chat:bot-301').length, 0)
+    const parentInWorking = builtWithWorker.cards.find((c) => c.id === 'chat:bot-301')
+    const childInWorking = builtWithWorker.cards.find((c) => c.id === 'worker-301-a')
+    assert.equal(workerDrivenItem?.bucket, 'review', 'running linked worker never suppresses Needs-you item out of review')
+    assert.equal(builtWithWorker.counts.needsDecision, 1)
+    assert.equal(parentInWorking?.bucket, 'working', 'linked chat stays in working to anchor its running worker')
+    assert.equal(parentInWorking?.workingPhase, 'waiting_children')
+    assert.equal(parentInWorking?.waitingForChildren, true)
+    assert.deepEqual(parentInWorking?.childSessionIds, ['worker-301-a'])
+    assert.equal(childInWorking?.bucket, 'working')
+    assert.equal(childInWorking?.parentSessionId, 'chat:bot-301')
 
+    // Once workers finish and linked chat returns idle -> linked chat exits working and is deduplicated in review.
     const chatReturnedIdle = session({
       ...idleChat,
       rawState: 'done',
@@ -4715,22 +4731,25 @@ describe('review state machine', () => {
     })
     const recBackIdle = reconcileSessions(recWithWorker.store, [chatReturnedIdle], {
       now: t0 + 150_000,
-      seedExistingDoneOnFirstRun: true
+      seedExistingDoneOnFirstRun: true,
+      activeNeedsYouItems: [item]
     })
     const builtBackIdle = buildCards(recBackIdle.store, [chatReturnedIdle], [], [item])
     const returnedItem = builtBackIdle.cards.find((c) => c.id === 'item:301')
-    assert.equal(returnedItem?.bucket, 'review', 'idle linked chat with no running workers returns Needs-you item to review')
+    assert.equal(returnedItem?.bucket, 'review', 'idle linked chat with no running workers keeps only Needs-you item in review')
     assert.equal(returnedItem?.reviewSinceAt, t0)
+    assert.equal(builtBackIdle.cards.filter((c) => c.id === 'chat:bot-301' && c.bucket === 'review').length, 0)
     assert.equal(builtBackIdle.counts.review, 1)
+    assert.equal(builtBackIdle.counts.needsDecision, 1)
     assert.equal(builtBackIdle.counts.working, 0)
 
     const snoozedStore = snoozeNeedsYouItem(recWorking.store, item, '2h', t0 + 7000)
     const builtSnoozed = buildCards(snoozedStore, [workingChat], [], [item])
-    assert.equal(builtSnoozed.cards.find((c) => c.id === 'item:301')?.bucket, 'snoozed', 'manual snooze overrides running linked chat')
+    assert.equal(builtSnoozed.cards.find((c) => c.id === 'item:301')?.bucket, 'snoozed', 'manual snooze overrides active item')
 
     const doneStore = markNeedsYouItemDone(recWorking.store, item, t0 + 7500)
     const builtDone = buildCards(doneStore, [workingChat], [], [item])
-    assert.equal(builtDone.cards.find((c) => c.id === 'item:301')?.bucket, 'done', 'manual done overrides running linked chat')
+    assert.equal(builtDone.cards.find((c) => c.id === 'item:301')?.bucket, 'done', 'manual done overrides active item')
 
     const titleMatchedItem: NeedsYouItem = {
       ...item,
@@ -4739,9 +4758,9 @@ describe('review state machine', () => {
       chatId: undefined,
       chatTitle: '网关迁移方案'
     }
-    const builtByTitle = buildCards(recWorking.store, [workingChat], [], [titleMatchedItem])
-    assert.equal(builtByTitle.cards.find((c) => c.id === 'item:302')?.bucket, 'working', 'matches linked chat by botName + chatTitle when chatId is absent')
-    assert.equal(builtByTitle.cards.filter((c) => c.id === 'chat:bot-301').length, 0)
+    const builtByTitle = buildCards(recBackIdle.store, [chatReturnedIdle], [], [titleMatchedItem])
+    assert.equal(builtByTitle.cards.find((c) => c.id === 'item:302')?.bucket, 'review', 'matches linked chat by botName + chatTitle when chatId is absent')
+    assert.equal(builtByTitle.cards.filter((c) => c.id === 'chat:bot-301' && c.bucket === 'review').length, 0)
   })
 
   test('idle parent with running direct/cross-Bot/grandchild subtasks stays in working and recovers cleanly once all finish', () => {
@@ -4860,7 +4879,8 @@ describe('review state machine', () => {
     assert.deepEqual([...(cycActiveMap.get('cyc-a') ?? [])], ['cyc-w'])
     assert.deepEqual([...(cycActiveMap.get('cyc-b') ?? [])], ['cyc-w'])
 
-    // 5. Needs-you item linked to parent also switches to working when a multi-level grandson worker runs.
+    // 5. Dual-track: Needs-you item linked to parent stays in review while multi-level grandson worker runs,
+    //    and the parent chat remains in working to anchor the subtask hierarchy without creating orphans.
     const item: NeedsYouItem = {
       id: 'item:501',
       number: 501,
@@ -4875,9 +4895,166 @@ describe('review state machine', () => {
     }
     const builtWithNeedsYou = buildCards(recRunning.store, [parentIdle, midHandoffIdle, leafRunning], [], [item])
     const itemCard = builtWithNeedsYou.cards.find((c) => c.id === 'item:501')
-    assert.equal(itemCard?.bucket, 'working', 'Needs-you item moves into working while grandson worker runs')
-    assert.equal(itemCard?.waitingForChildren, true)
-    assert.equal(builtWithNeedsYou.cards.filter((c) => c.id === 'chat:parent-home').length, 0, 'no duplicate session card')
+    const parentWorkingCard = builtWithNeedsYou.cards.find((c) => c.id === 'chat:parent-home')
+    assert.equal(itemCard?.bucket, 'review', 'Needs-you item stays in review while grandson worker runs')
+    assert.equal(itemCard?.needsDecision, true)
+    assert.equal(builtWithNeedsYou.counts.needsDecision, 1)
+    assert.equal(parentWorkingCard?.bucket, 'working', 'linked parent chat stays in working to anchor subtask tree')
+    assert.equal(parentWorkingCard?.waitingForChildren, true)
+    assert.equal(builtWithNeedsYou.cards.filter((c) => c.id === 'chat:parent-home' && c.bucket === 'review').length, 0)
+  })
+
+  test('Plan A2 regression: Needs-you item stays pinned in review across cross-Bot handoffs, grandson workers, and brief callback wakeups while linked chat anchors working tree and deduplicates when idle', () => {
+    const t0 = 1_797_537_000_000
+    const parentId = 'chat:ops-backup-parent'
+    const childBotAId = 'chat:alert-bot-handoff'
+    const childBotBId = 'chat:growth-bot-handoff'
+    const grandsonWorkerId = 'worker-migration-leaf'
+
+    const itemNeedsApproval: NeedsYouItem = {
+      id: 'item:632',
+      number: 632,
+      uid: 'uid-632',
+      title: '部署无头运行底座与异地冷备方案',
+      botName: 'OpsBot',
+      chatId: parentId,
+      chatTitle: '无头工作流迁移评估',
+      questions: [{ prompt: '是否批准部署？', options: [{ label: '批准执行' }, { label: '暂缓' }] }],
+      updatedAt: t0 + 10_000,
+      version: 3
+    }
+
+    const parentIdleWithHandoffs = session({
+      id: parentId,
+      workspace: 'OpsBot',
+      repo: 'Bots',
+      isBotChat: true,
+      botName: 'OpsBot',
+      title: '无头工作流迁移评估',
+      rawState: 'done',
+      activeChildCount: 3,
+      activeChildSessionIds: [grandsonWorkerId, childBotAId, childBotBId],
+      lastAssistantMessage: '已移交告警与增长任务，请在 #632 批准底座与冷备变更。',
+      updatedAt: t0 + 10_000
+    })
+    const childBotA = session({
+      id: childBotAId,
+      workspace: 'AlertBot',
+      repo: 'Bots',
+      isBotChat: true,
+      botName: 'AlertBot',
+      title: '迁移线上异常告警守夜服务',
+      rawState: 'working',
+      parentSessionId: parentId,
+      activeChildCount: 2,
+      activeChildSessionIds: [grandsonWorkerId, childBotBId],
+      stateStartedAt: t0 + 5_000,
+      updatedAt: t0 + 12_000
+    })
+    const childBotB = session({
+      id: childBotBId,
+      workspace: 'GrowthBot',
+      repo: 'Bots',
+      isBotChat: true,
+      botName: 'GrowthBot',
+      title: '跨平台迁移与部署准备',
+      rawState: 'done',
+      parentSessionId: childBotAId,
+      activeChildCount: 1,
+      activeChildSessionIds: [grandsonWorkerId],
+      updatedAt: t0 + 12_000
+    })
+    const grandsonWorker = session({
+      id: grandsonWorkerId,
+      workspace: 'feat-headless-migration',
+      repo: 'demo-kit',
+      title: '无头工作流跨平台改造',
+      rawState: 'working',
+      parentSessionId: childBotBId,
+      hasLiveParent: true,
+      isSupervisedWorker: true,
+      stateStartedAt: t0 + 8_000,
+      updatedAt: t0 + 13_000
+    })
+
+    // Phase 1: Idle parent holds active Needs-you + 2 cross-Bot handoffs + 1 grandson worker.
+    const r1 = reconcileSessions(emptyStore(), [parentIdleWithHandoffs, childBotA, childBotB, grandsonWorker], {
+      now: t0 + 14_000,
+      seedExistingDoneOnFirstRun: false,
+      activeNeedsYouItems: [itemNeedsApproval]
+    })
+    const b1 = buildCards(r1.store, [parentIdleWithHandoffs, childBotA, childBotB, grandsonWorker], [], [itemNeedsApproval])
+    assert.equal(b1.cards.find((c) => c.id === 'item:632')?.bucket, 'review', 'Needs-you card must surface in review despite running cross-Bot children')
+    assert.equal(b1.counts.review, 1)
+    assert.equal(b1.counts.needsDecision, 1)
+    assert.equal(b1.cards.filter((c) => c.id === parentId && c.bucket === 'review').length, 0, 'linked chat must not duplicate in review')
+    const workingParent1 = b1.cards.find((c) => c.id === parentId)
+    assert.equal(workingParent1?.bucket, 'working', 'linked chat stays in working to anchor running child tree')
+    assert.equal(workingParent1?.waitingForChildren, true)
+    const workingCards1 = b1.cards.filter((c) => c.bucket === 'working')
+    assert.equal(workingCards1.length, 4)
+    assert.equal(b1.cards.find((c) => c.id === childBotAId)?.parentSessionId, parentId)
+    assert.equal(b1.cards.find((c) => c.id === childBotBId)?.parentSessionId, childBotAId)
+    assert.equal(b1.cards.find((c) => c.id === grandsonWorkerId)?.parentSessionId, childBotBId)
+
+    // Phase 2: Parent briefly wakes to `working` for 2s on a child Bot callback -> item:632 must NEVER flicker out of review.
+    const parentCallbackWorking = session({
+      ...parentIdleWithHandoffs,
+      rawState: 'working',
+      prompt: 'GrowthBot 回调：已启动迁移 Worker',
+      promptMailType: 'handoff',
+      stateStartedAt: t0 + 20_000,
+      updatedAt: t0 + 21_000
+    })
+    const r2 = reconcileSessions(r1.store, [parentCallbackWorking, childBotA, childBotB, grandsonWorker], {
+      now: t0 + 21_000,
+      seedExistingDoneOnFirstRun: false,
+      activeNeedsYouItems: [itemNeedsApproval]
+    })
+    const b2 = buildCards(r2.store, [parentCallbackWorking, childBotA, childBotB, grandsonWorker], [], [itemNeedsApproval])
+    assert.equal(b2.cards.find((c) => c.id === 'item:632')?.bucket, 'review', 'brief callback working state must never bounce Needs-you card out of review')
+    assert.equal(b2.counts.needsDecision, 1)
+    assert.equal(b2.cards.find((c) => c.id === parentId)?.bucket, 'working')
+    assert.equal(b2.cards.find((c) => c.id === parentId)?.rawState, 'working')
+
+    // Phase 3: All cross-Bot children & grandson worker finish, parent settles idle -> parent leaves working and is deduplicated in review.
+    const parentAllIdle = session({
+      ...parentIdleWithHandoffs,
+      rawState: 'done',
+      activeChildCount: 0,
+      activeChildSessionIds: [],
+      lastAssistantMessage: '子任务已全部就绪，等待你在 #632 批准底座与冷备部署。',
+      updatedAt: t0 + 90_000
+    })
+    const childBotADone = session({ ...childBotA, rawState: 'done', activeChildCount: 0, activeChildSessionIds: [], updatedAt: t0 + 85_000 })
+    const childBotBDone = session({ ...childBotB, rawState: 'done', activeChildCount: 0, activeChildSessionIds: [], updatedAt: t0 + 84_000 })
+    const grandsonDone = session({ ...grandsonWorker, rawState: 'done', updatedAt: t0 + 83_000 })
+    const r3 = reconcileSessions(r2.store, [parentAllIdle, childBotADone, childBotBDone, grandsonDone], {
+      now: t0 + 145_000,
+      seedExistingDoneOnFirstRun: false,
+      activeNeedsYouItems: [itemNeedsApproval]
+    })
+    const r3Settled = reconcileSessions(r3.store, [parentAllIdle, childBotADone, childBotBDone, grandsonDone], {
+      now: t0 + 195_000,
+      seedExistingDoneOnFirstRun: false,
+      activeNeedsYouItems: [itemNeedsApproval]
+    })
+    const b3 = buildCards(r3Settled.store, [parentAllIdle, childBotADone, childBotBDone, grandsonDone], [], [itemNeedsApproval])
+    assert.equal(b3.cards.find((c) => c.id === 'item:632')?.bucket, 'review')
+    assert.equal(b3.counts.needsDecision, 1)
+    assert.equal(b3.counts.working, 0)
+    assert.equal(b3.cards.filter((c) => c.id === parentId && c.bucket === 'review').length, 0, 'deduplicated in review once children settle')
+
+    // Phase 4: Manual snooze & markDone still override cleanly even while children are running.
+    const snoozed = snoozeNeedsYouItem(r1.store, itemNeedsApproval, '2h', t0 + 15_000)
+    const bSnoozed = buildCards(snoozed, [parentIdleWithHandoffs, childBotA, childBotB, grandsonWorker], [], [itemNeedsApproval])
+    assert.equal(bSnoozed.cards.find((c) => c.id === 'item:632')?.bucket, 'snoozed')
+    assert.equal(bSnoozed.counts.needsDecision, 0)
+
+    const done = markNeedsYouItemDone(r1.store, itemNeedsApproval, t0 + 16_000)
+    const bDone = buildCards(done, [parentIdleWithHandoffs, childBotA, childBotB, grandsonWorker], [], [itemNeedsApproval])
+    assert.equal(bDone.cards.find((c) => c.id === 'item:632')?.bucket, 'done')
+    assert.equal(bDone.counts.needsDecision, 0)
   })
 
   test('new human turn after linked Needs-you item is snoozed/done/archived enters review without being swallowed, while active review/working item still suppresses duplicates', () => {

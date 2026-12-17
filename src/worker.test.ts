@@ -3968,7 +3968,7 @@ test('newly arriving review cards persist in recentArrivals.reviewIds across ref
   await worker.deactivate()
 })
 
-test('Needs-you item shifts review -> active -> review with linked chat activity without duplicates or arrival flicker, and card.open still focuses the chat', async () => {
+test('Needs-you item stays pinned in review across linked chat activity while linked chat runs in working without review duplicates or arrival flicker, and card.open still focuses the chat', async () => {
   const t0 = 1_800_000_000_000
   const item: NeedsYouItem = {
     id: 'item:404',
@@ -4015,6 +4015,7 @@ test('Needs-you item shifts review -> active -> review with linked chat activity
   const snapIdle = await worker.request('board.get', { refresh: true })
   assert.equal(snapIdle.cards.find((c) => c.id === 'item:404')?.bucket, 'review')
   assert.equal(snapIdle.counts.review, 1)
+  assert.equal(snapIdle.counts.needsDecision, 1)
   assert.equal(snapIdle.counts.working, 0)
 
   sessionsRef.list = [
@@ -4027,11 +4028,13 @@ test('Needs-you item shifts review -> active -> review with linked chat activity
     }
   ]
   const snapWorking = await worker.request('board.get', { refresh: true })
-  const activeCard = snapWorking.cards.find((c) => c.id === 'item:404')
-  assert.equal(activeCard?.bucket, 'working')
-  assert.equal(activeCard?.itemNumber, 404)
-  assert.equal(snapWorking.cards.filter((c) => c.id === 'chat:bot-404').length, 0)
-  assert.equal(snapWorking.counts.review, 0)
+  const activeItemCard = snapWorking.cards.find((c) => c.id === 'item:404')
+  const workingChatCard = snapWorking.cards.find((c) => c.id === 'chat:bot-404')
+  assert.equal(activeItemCard?.bucket, 'review', 'Needs-you item stays in review while linked chat runs')
+  assert.equal(activeItemCard?.itemNumber, 404)
+  assert.equal(workingChatCard?.bucket, 'working', 'linked chat stays visible in working tab')
+  assert.equal(snapWorking.counts.review, 1)
+  assert.equal(snapWorking.counts.needsDecision, 1)
   assert.equal(snapWorking.counts.working, 1)
 
   const openRes = await worker.request('card.open', { id: 'item:404' })
@@ -4048,10 +4051,11 @@ test('Needs-you item shifts review -> active -> review with linked chat activity
   ]
   const snapBack1 = await worker.request('board.get', { refresh: true })
   assert.equal(snapBack1.cards.find((c) => c.id === 'item:404')?.bucket, 'review')
+  assert.equal(snapBack1.cards.filter((c) => c.id === 'chat:bot-404' && c.bucket === 'review').length, 0)
   assert.equal(snapBack1.counts.review, 1)
+  assert.equal(snapBack1.counts.needsDecision, 1)
   assert.equal(snapBack1.counts.working, 0)
   const firstArrivedAt = snapBack1.recentArrivals?.reviewArrivedAt?.['item:404']
-  assert.equal(typeof firstArrivedAt, 'number')
 
   const snapBack2 = await worker.request('board.get', { refresh: true })
   assert.equal(snapBack2.cards.find((c) => c.id === 'item:404')?.bucket, 'review')
