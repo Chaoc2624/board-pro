@@ -73,12 +73,13 @@ function makeCli(
   opts: {
     launch?: OrcaCliAdapter['launchAgentChat']
     sendBotHandoff?: OrcaCliAdapter['sendBotHandoff'] | null
-    bots?: string[]
+    bots?: Array<string | { name: string; agent?: string }>
     workerRows?: Awaited<ReturnType<NonNullable<OrcaCliAdapter['listWorkerRows']>>>
     accounts?: AgentAccountInfo[]
     selectAccount?: OrcaCliAdapter['selectAgentAccount']
     setBotModel?: OrcaCliAdapter['setBotModel']
     catalog?: ResumeAgentOption[]
+    transcripts?: Record<string, { role: 'user' | 'assistant'; text: string }[]>
   } = {}
 ): OrcaCliAdapter & { calls: Calls } {
   const calls: Calls = { launches: [], handoffs: [], modelQueries: [], selects: [], botSets: [], replies: [] }
@@ -109,8 +110,13 @@ function makeCli(
     async readLatestReply() {
       return { ok: true, text: '' }
     },
+    async readSessionTranscript(sessionId) {
+      return opts.transcripts?.[sessionId] ?? []
+    },
     async listBots() {
-      return (opts.bots ?? ['Atlas']).map((name) => ({ id: `bot:${name}`, name }))
+      return (opts.bots ?? ['Atlas']).map((b) =>
+        typeof b === 'string' ? { id: `bot:${b}`, name: b } : { id: `bot:${b.name}`, name: b.name, ...(b.agent ? { agent: b.agent } : {}) }
+      )
     },
     async listResumeAgents(worktreeId, o) {
       calls.modelQueries.push({ worktreeId, refresh: o?.refresh })
@@ -362,21 +368,64 @@ test('Worker ids come from `worker-list` rows (terminal structworker_<session>) 
   await worker.deactivate()
 })
 
-test('Bot main chat: no switcher route — options and switch are refused with a pointer to the native picker, nothing is launched', async () => {
-  const botQuota = { ...BOT_CHAT, id: 'bot-quota', rawState: 'done' as const, interruption: { kind: 'quota' as const, label: '配额不足' }, lastAssistantMessage: 'quota reached' }
-  const cli = makeCli([botQuota])
+test('Bot chat card unlocks relay switching in its Bot folder workspace, skips Side chat failed status mail via transcript fallback, and archives the old card', async () => {
+  const botQuota: LiveSession = {
+    ...BOT_CHAT,
+    id: 'bot-quota',
+    agent: 'antigravity',
+    rawState: 'done',
+    prompt: '──── From: ORCA_SESSION_ID:side-1 (status) ────\nSubject: Side chat failed: 生成周报\nA turn in "生成周报" failed with 403.',
+    promptMailType: 'status',
+    interruption: { kind: 'quota', label: '配额不足', detail: '403 pricingUrl' },
+    lastAssistantMessage: 'inference.remoteChat.stream failed (403): {"pricingUrl":"https://qoder.com/pricing"}'
+  }
+  const cli = makeCli([botQuota], {
+    transcripts: {
+      'bot-quota': [
+        { role: 'user', text: '帮我生成本周发布复盘并核对回滚步骤' },
+        { role: 'assistant', text: '正在整理发布复盘…' },
+        { role: 'user', text: 'Subject: Side chat failed: 生成周报' }
+      ]
+    }
+  })
   const worker = await mount(cli)
   const snap = await worker.request('board.get', { refresh: true })
   assert.equal(snap.cards.find((c) => c.id === 'bot-quota')?.resumeSwitch, 'native')
+
   const opts = await worker.request('card.resumeOptions', { id: 'bot-quota' })
-  assert.equal(opts.ok, false)
-  assert.ok(opts.message?.includes('native chat picker'))
-  const res = await worker.request('card.resumeWith', { id: 'bot-quota', agent: 'claude', model: 'claude-model' })
-  assert.equal(res.ok, false)
-  assert.ok(res.message?.includes('native chat picker'))
-  assert.equal(cli.calls.launches.length, 0)
+  assert.equal(opts.ok, true)
+  assert.equal(opts.route, 'relay')
+  assert.equal(opts.isBotRelay, true)
+  assert.equal(opts.recommendedAgent, 'claude')
+
+  const res = await worker.request('card.resumeWith', { id: 'bot-quota', agent: 'claude', model: 'claude-model', effort: 'high' })
+  assert.equal(res.ok, true)
+  assert.equal(res.route, 'relay')
+  assert.equal(res.newSessionId, 'new-session-1')
   assert.equal(cli.calls.handoffs.length, 0)
+  assert.equal(cli.calls.launches.length, 1)
+  const launchArgs = cli.calls.launches[0]
+  assert.equal(launchArgs[launchArgs.indexOf('--worktree') + 1], 'folder:bot-1')
+  const promptArg = launchArgs.find((a) => a.startsWith('--prompt=')) || ''
+  assert.ok(promptArg.includes('帮我生成本周发布复盘并核对回滚步骤'), 'Bot relay prompt must pull last real owner message from transcript')
+  assert.equal(promptArg.includes('Side chat failed'), false, 'Bot relay prompt must skip Side chat failed system notice')
+
+  const after = res.snapshot!.cards.find((c) => c.id === 'bot-quota')
+  assert.equal(after?.bucket, 'done')
+  assert.equal(after?.handoff?.toAgent, 'claude')
+  assert.equal(after?.handoff?.route, 'relay')
   await worker.deactivate()
+
+  const noWorkspaceBot: LiveSession = { ...botQuota, id: 'bot-no-wt', worktreeId: '' }
+  const cliNoWt = makeCli([noWorkspaceBot])
+  const w2 = await mount(cliNoWt)
+  await w2.request('board.get', { refresh: true })
+  const optsNoWt = await w2.request('card.resumeOptions', { id: 'bot-no-wt' })
+  assert.equal(optsNoWt.ok, false)
+  const resNoWt = await w2.request('card.resumeWith', { id: 'bot-no-wt', agent: 'claude', model: 'claude-model' })
+  assert.equal(resNoWt.ok, false)
+  assert.equal(cliNoWt.calls.launches.length, 0)
+  await w2.deactivate()
 })
 
 // ───────────────────────────── 切换额度并继续 ─────────────────────────────
@@ -506,7 +555,7 @@ function botQuotaSession(): LiveSession {
   }
 }
 
-test('quota switch on a Bot main chat: sets the Bot model in place, sends 「继续」 to the same chat, never relays, and tells the owner how to restore', async () => {
+test('quota switch on a Bot main chat: prefers in-place model continuation, also exposes cross-Agent relayFork target, and tells the owner how to restore', async () => {
   const cli = makeCli([botQuotaSession()], { catalog: BUCKET_CATALOG })
   const worker = await mount(cli)
   const snap = await worker.request('board.get', { refresh: true })
@@ -514,16 +563,20 @@ test('quota switch on a Bot main chat: sets the Bot model in place, sends 「继
 
   const opts = await worker.request('card.quotaSwitchOptions', { id: 'bot-quota-1' })
   assert.equal(opts.ok, true)
-  assert.deepEqual(opts.targets.map((x) => x.key), ['model:antigravity:claude-opus-5-5', 'model:antigravity:claude-sonnet-5-5'])
+  assert.deepEqual(
+    opts.targets.map((x) => x.key),
+    ['model:antigravity:claude-opus-5-5', 'model:antigravity:claude-sonnet-5-5', 'agent:claude']
+  )
   assert.equal(opts.targets[0].persistent, true)
   assert.equal(opts.targets[0].restoreCommand, 'orca bot set --bot "Atlas" --model gemini-4-neon')
+  assert.equal(opts.targets[2].relayFork, true)
   assert.equal(opts.defaultKey, 'model:antigravity:claude-opus-5-5')
 
   const res = await worker.request('card.quotaSwitch', { id: 'bot-quota-1', key: 'model:antigravity:claude-opus-5-5' })
   assert.equal(res.ok, true)
   assert.deepEqual(cli.calls.botSets, [{ bot: 'Atlas', model: 'claude-opus-5-5' }])
-  assert.equal(cli.calls.replies.length, 1, '「继续」 goes to the original chat')
-  assert.equal(cli.calls.launches.length, 0, 'no relay chat is launched')
+  assert.equal(cli.calls.replies.length, 1, 'in-place target sends continue to the original chat')
+  assert.equal(cli.calls.launches.length, 0, 'in-place target does not launch a relay chat')
   assert.ok(res.message?.includes('Atlas'))
   assert.ok(res.message?.includes('orca bot set --bot "Atlas" --model gemini-4-neon'))
   const after = res.snapshot!.cards.find((c) => c.id === 'bot-quota-1')
@@ -552,13 +605,230 @@ test('Bot main chat already on the target model: bot set is idempotent, 「继�
   await w2.deactivate()
 })
 
-test('Bot main chat with no model bucket info and no spare account: explicit message pointing to the native picker (no relay fallback)', async () => {
+test('Bot main chat with no model bucket info and no spare account relays to another available Agent via relayFork and archives old card, or fails cleanly when all Agents are exhausted', async () => {
   const cli = makeCli([botQuotaSession()])
   const worker = await mount(cli)
   await worker.request('board.get', { refresh: true })
   const opts = await worker.request('card.quotaSwitchOptions', { id: 'bot-quota-1' })
-  assert.equal(opts.ok, false)
-  assert.ok(/native picker/i.test(opts.message || ''))
+  assert.equal(opts.ok, true)
+  assert.deepEqual(opts.targets.map((x) => x.key), ['agent:claude'])
+  assert.equal(opts.targets[0].relayFork, true)
+
+  const res = await worker.request('card.quotaSwitch', { id: 'bot-quota-1', key: 'agent:claude' })
+  assert.equal(res.ok, true)
+  assert.equal(res.route, 'relay')
+  assert.equal(cli.calls.botSets.length, 0)
+  assert.equal(cli.calls.launches.length, 1)
+  assert.equal(cli.calls.launches[0][cli.calls.launches[0].indexOf('--worktree') + 1], 'folder:bot-1')
+  const after = res.snapshot!.cards.find((c) => c.id === 'bot-quota-1')
+  assert.equal(after?.bucket, 'done')
+  assert.equal(after?.handoff?.toAgent, 'claude')
+  await worker.deactivate()
+
+  const allExhausted = CATALOG.map((a) => ({
+    ...a,
+    quota: { ...a.quota, usedPercent: 100, exhausted: true }
+  }))
+  const cliEmpty = makeCli([botQuotaSession()], { catalog: allExhausted })
+  const w2 = await mount(cliEmpty)
+  await w2.request('board.get', { refresh: true })
+  const emptyOpts = await w2.request('card.quotaSwitchOptions', { id: 'bot-quota-1' })
+  assert.equal(emptyOpts.ok, false)
+  assert.ok(/native picker/i.test(emptyOpts.message || ''))
+  await w2.deactivate()
+})
+
+test('Worker card degrades directly to relay launch when coordinator Bot is interrupted or shares the exhausted Agent, never sending handoff', async () => {
+  const deadCoordinator: LiveSession = {
+    ...BOT_CHAT,
+    id: 'bot-coord-dead',
+    agent: 'qoder-cn',
+    rawState: 'done',
+    interruption: {
+      kind: 'quota',
+      label: '配额不足',
+      detail: 'inference.remoteChat.stream failed (403): {"pricingUrl":"https://qoder.com/pricing?client=qoder"}'
+    }
+  }
+  const deadWorker = workerSession({
+    id: 'worker-qoder-dead',
+    agent: 'qoder-cn',
+    parentSessionId: 'bot-coord-dead',
+    interruption: {
+      kind: 'quota',
+      label: '配额不足',
+      detail: 'inference.remoteChat.stream failed (403): {"pricingUrl":"https://qoder.com/pricing?client=qoder"}'
+    }
+  })
+  const qoderCatalog: ResumeAgentOption[] = [
+    agent('qoder-cn', 'Qoder CN', {
+      quota: { status: 'ok', usedPercent: 100, sessionPercent: 100, weeklyPercent: null, resetsAt: NOW + 3_600_000, exhausted: true }
+    }),
+    agent('antigravity', 'Antigravity', {
+      quota: { status: 'ok', usedPercent: 15, sessionPercent: 15, weeklyPercent: null, resetsAt: null, exhausted: false }
+    })
+  ]
+
+  const cli1 = makeCli([deadCoordinator, deadWorker], {
+    bots: [{ name: 'Atlas', agent: 'qoder-cn' }],
+    catalog: qoderCatalog
+  })
+  const w1 = await mount(cli1)
+  await w1.request('board.get', { refresh: true })
+  const opts1 = await w1.request('card.resumeOptions', { id: 'worker-qoder-dead' })
+  assert.equal(opts1.ok, true)
+  assert.equal(opts1.route, 'relay')
+  assert.equal(opts1.fallbackReasonCode, 'coordinator_interrupted')
+  assert.ok(opts1.fallbackReason?.includes('Atlas'))
+
+  const res1 = await w1.request('card.resumeWith', {
+    id: 'worker-qoder-dead',
+    agent: 'antigravity',
+    model: 'antigravity-model',
+    effort: 'high'
+  })
+  assert.equal(res1.ok, true)
+  assert.equal(res1.route, 'relay')
+  assert.equal(cli1.calls.handoffs.length, 0, 'dead coordinator must never receive handoff')
+  assert.equal(cli1.calls.launches.length, 1)
+  assert.equal(cli1.calls.launches[0][cli1.calls.launches[0].indexOf('--worktree') + 1], 'id:repo-1::/tmp/feat-x')
+  const done1 = res1.snapshot!.cards.find((c) => c.id === 'worker-qoder-dead')
+  assert.equal(done1?.bucket, 'done')
+  assert.equal(done1?.handoff?.route, 'relay')
+  await w1.deactivate()
+
+  const idleSameAgentCoord: LiveSession = {
+    ...BOT_CHAT,
+    id: 'bot-coord-same-agent',
+    agent: 'qoder-cn',
+    rawState: 'done',
+    interruption: undefined
+  }
+  const cli2 = makeCli([idleSameAgentCoord, workerSession({ id: 'worker-qoder-2', agent: 'qoder-cn', parentSessionId: 'bot-coord-same-agent' })], {
+    bots: [{ name: 'Atlas', agent: 'qoder-cn' }],
+    catalog: qoderCatalog
+  })
+  const w2 = await mount(cli2)
+  await w2.request('board.get', { refresh: true })
+  const opts2 = await w2.request('card.resumeOptions', { id: 'worker-qoder-2' })
+  assert.equal(opts2.route, 'relay')
+  assert.equal(opts2.fallbackReasonCode, 'coordinator_same_exhausted_agent')
+  const res2 = await w2.request('card.resumeWith', {
+    id: 'worker-qoder-2',
+    agent: 'antigravity',
+    model: 'antigravity-model',
+    effort: 'high'
+  })
+  assert.equal(res2.ok, true)
+  assert.equal(res2.route, 'relay')
+  assert.equal(cli2.calls.handoffs.length, 0, 'exhausted coordinator must never receive handoff')
+  assert.equal(cli2.calls.launches.length, 1)
+  await w2.deactivate()
+})
+
+test('board.batchRelayOptions and board.batchRelay validate up front, skip non-eligible/handed-off cards idempotently, persist once, and support retrying failed items', async () => {
+  const deadCoord: LiveSession = {
+    ...BOT_CHAT,
+    id: 'coord-dead',
+    agent: 'antigravity',
+    rawState: 'done',
+    interruption: { kind: 'quota', label: '配额不足', detail: '403 pricingUrl' }
+  }
+  const workerCard = workerSession({
+    id: 'batch-worker-1',
+    parentSessionId: 'coord-dead',
+    agent: 'antigravity',
+    title: 'Worker A'
+  })
+  const botCard: LiveSession = {
+    ...BOT_CHAT,
+    id: 'batch-bot-2',
+    isHomeChat: false,
+    agent: 'antigravity',
+    rawState: 'done',
+    title: 'Bot Side Chat B',
+    prompt: '核对发布脚本',
+    interruption: { kind: 'quota', label: '配额不足', detail: '403 pricingUrl' }
+  }
+  const failFirstCard = quotaSession({
+    id: 'batch-chat-3',
+    title: 'Flaky Chat C',
+    worktreeId: 'repo-1::/tmp/flaky'
+  })
+  const normalCard: LiveSession = {
+    ...quotaSession({ id: 'batch-normal-4', title: 'Normal Done D' }),
+    interruption: undefined
+  }
+
+  let failFlakyOnce = true
+  let launchSeq = 0
+  const cli = makeCli([deadCoord, workerCard, botCard, failFirstCard, normalCard], {
+    launch: async (args) => {
+      if (failFlakyOnce && args.includes('id:repo-1::/tmp/flaky')) {
+        failFlakyOnce = false
+        return { ok: false, message: 'transient_launch_err' }
+      }
+      launchSeq += 1
+      return { ok: true, sessionId: `batch-new-${launchSeq}` }
+    }
+  })
+  const worker = await mount(cli)
+  await worker.request('board.get', { refresh: true })
+
+  const opts = await worker.request('board.batchRelayOptions', { cardIds: ['batch-worker-1', 'batch-bot-2'] })
+  assert.equal(opts.ok, true)
+  assert.equal(opts.recommendedAgent, 'claude')
+
+  const badChoice = await worker.request('board.batchRelay', {
+    cardIds: ['batch-worker-1', 'batch-bot-2'],
+    agent: 'antigravity',
+    model: 'antigravity-model'
+  })
+  assert.equal(badChoice.ok, false)
+  assert.equal(cli.calls.launches.length, 0, 'invalid choice must abort before any launch')
+
+  const countStoreWrites = () =>
+    (worker.host.callsOf('storage.set') as { key: string; value: unknown }[]).filter((c) => c.key === 'triage-store-v2')
+      .length
+  const writesBefore = countStoreWrites()
+  const run1 = await worker.request('board.batchRelay', {
+    cardIds: ['batch-worker-1', 'batch-bot-2', 'batch-chat-3', 'batch-normal-4', 'missing-card'],
+    agent: 'claude',
+    model: 'claude-model',
+    effort: 'high'
+  })
+  assert.equal(run1.ok, false)
+  assert.equal(run1.succeededCount, 2)
+  assert.equal(run1.skippedCount, 2)
+  assert.equal(run1.failedCount, 1)
+  assert.equal(cli.calls.handoffs.length, 0, 'dead coordinator worker in batch must degrade to relay')
+  assert.equal(run1.results.find((r) => r.cardId === 'batch-worker-1')?.status, 'succeeded')
+  assert.equal(run1.results.find((r) => r.cardId === 'batch-bot-2')?.status, 'succeeded')
+  assert.equal(run1.results.find((r) => r.cardId === 'batch-chat-3')?.status, 'failed')
+  assert.equal(run1.results.find((r) => r.cardId === 'batch-normal-4')?.status, 'skipped')
+  assert.equal(run1.results.find((r) => r.cardId === 'missing-card')?.status, 'skipped')
+
+  const writesAfter = countStoreWrites()
+  assert.equal(writesAfter - writesBefore, 1, 'batch relay must persist triage-store-v2 exactly once after convergence')
+
+  const afterRun1 = run1.snapshot!
+  assert.equal(afterRun1.cards.find((c) => c.id === 'batch-worker-1')?.bucket, 'done')
+  assert.equal(afterRun1.cards.find((c) => c.id === 'batch-bot-2')?.bucket, 'done')
+  assert.equal(afterRun1.cards.find((c) => c.id === 'batch-chat-3')?.bucket, 'review')
+
+  const retry = await worker.request('board.batchRelay', {
+    cardIds: ['batch-worker-1', 'batch-chat-3'],
+    agent: 'claude',
+    model: 'claude-model',
+    effort: 'high'
+  })
+  assert.equal(retry.ok, true)
+  assert.equal(retry.succeededCount, 1)
+  assert.equal(retry.skippedCount, 1)
+  assert.equal(retry.failedCount, 0)
+  assert.equal(retry.results.find((r) => r.cardId === 'batch-worker-1')?.status, 'skipped', 'already handed-off card must be skipped idempotently')
+  assert.equal(retry.results.find((r) => r.cardId === 'batch-chat-3')?.status, 'succeeded')
+  assert.equal(retry.snapshot!.cards.find((c) => c.id === 'batch-chat-3')?.bucket, 'done')
   await worker.deactivate()
 })
 

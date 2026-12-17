@@ -26,12 +26,30 @@ export interface SessionInterruption {
 /**
  * How a stopped card can be continued with a different Agent / model:
  * - `relay`: plain Chat / terminal card — a new chat is launched in the original workspace.
- * - `worker`: supervised Worker card — the coordinator Bot is asked (handoff) to `worker-start --retry-of`.
- * - `native`: Bot main chat — Orca's own in-chat picker is the only real switch.
+ * - `worker`: supervised Worker card — the coordinator Bot is asked (handoff) to `worker-start --retry-of`,
+ *   or degraded to direct `relay` when the coordinator is interrupted / on the same exhausted Agent.
+ * - `native`: Bot chat — in-place switch via Orca's native picker or cross-Agent relay in the Bot workspace.
  */
 export type ResumeSwitchSupport = 'relay' | 'worker' | 'native'
 /** The concrete route a switch would take right now. */
 export type ResumeSwitchRoute = 'relay' | 'handoff'
+
+export type RelayFallbackReasonCode =
+  | 'coordinator_interrupted'
+  | 'coordinator_same_exhausted_agent'
+  | 'no_coordinator'
+  | 'no_handoff_channel'
+  | 'coordinator_not_bot'
+  | 'no_worker_identity'
+
+export type CoordinatorAvailability =
+  | { available: true; coordinatorName: string; coordinatorSessionId?: string }
+  | {
+      available: false
+      reasonCode: 'coordinator_interrupted' | 'coordinator_same_exhausted_agent'
+      coordinatorName: string
+      coordinatorAgent?: string
+    }
 
 /** Persisted result of switching an interrupted card to another Agent / model. */
 export interface ResumeHandoffInfo {
@@ -91,6 +109,42 @@ export interface NeedsYouItem {
   updatedAt: number
   version: number
 }
+
+export type NeedsYouDeadReason =
+  | 'origin_quota'
+  | 'origin_failed'
+  | 'origin_agent_exhausted'
+  | 'origin_missing_bot_exhausted'
+
+export interface NeedsYouLiveChatCandidate {
+  sessionId: string
+  title: string
+  agent: string
+  rawState: RawAgentState
+  isHomeChat: boolean
+  updatedAt: number
+}
+
+export type NeedsYouReplyRoute =
+  | {
+      kind: 'direct'
+      chatId?: string
+    }
+  | {
+      kind: 'reroute_required'
+      reason: NeedsYouDeadReason
+      originChatId?: string
+      originAgent?: string
+      originDetail?: string
+      botDefaultAgentExhausted: boolean
+      botWorktreeId?: string
+      liveCandidates: NeedsYouLiveChatCandidate[]
+    }
+
+export type NeedsYouReplyDelivery =
+  | { mode: 'origin' }
+  | { mode: 'chat'; chatId: string }
+  | { mode: 'relay'; agent: string; model?: string; effort?: string }
 
 export interface LiveSession {
   id: string
@@ -193,6 +247,8 @@ export interface ReviewCard {
   isBotChat?: boolean
   isHomeChat?: boolean
   botName?: string
+  /** True when the underlying session is a system status notice (e.g. `Side chat failed:`) rather than a user task. */
+  isSystemNotice?: boolean
   /** True when this card is a historical completed-turn snapshot from a multi-turn chat. */
   isTurnSnapshot?: boolean
   /** Original chat session id when `isTurnSnapshot === true` (clicking opens this chat). */
@@ -225,6 +281,8 @@ export interface ReviewCard {
   itemContext?: string
   itemQuestions?: NeedsYouQuestion[]
   itemVersion?: number
+  /** Precomputed reply route for `kind === 'item'` cards so dead/exhausted origin chats are never replied to blindly. */
+  itemReplyRoute?: NeedsYouReplyRoute
   updatedAt: number
   /** Stable timestamp locked when entering `working` so concurrent running cards never reorder on `updatedAt` ticks. */
   workingSinceAt?: number | null
@@ -312,6 +370,12 @@ export interface ClearNonBlockingResult extends ActionResult {
   expiresAt?: number
 }
 
+export interface AnswerNeedsYouResult extends ActionResult {
+  code?: 'ORIGIN_SESSION_UNAVAILABLE'
+  route?: NeedsYouReplyRoute
+  newSessionId?: string
+}
+
 export type ResumeQuotaStatus = 'ok' | 'unknown'
 
 /** Quota snapshot of one agent provider (from `orca account list` rateLimits). */
@@ -383,6 +447,10 @@ export interface ResumeOptionsResult {
   coordinator?: string
   /** Why a Worker card falls back to `relay` (shown on the panel). */
   fallbackReason?: string
+  /** Machine-readable fallback reason so UI can style coordinator failures distinctly. */
+  fallbackReasonCode?: RelayFallbackReasonCode
+  /** True when a Bot chat (`native`) card is switching via cross-Agent relay in the Bot workspace. */
+  isBotRelay?: boolean
 }
 
 export interface ResumeWithResult extends ActionResult {
@@ -411,6 +479,73 @@ export interface QuotaSwitchTarget {
   persistent?: boolean
   /** Bot main chats: how to put the Bot's default model back (`model` kind). */
   restoreCommand?: string
+  /** Bot chats: true when this cross-Agent target forks a new relay chat in the Bot workspace instead of resuming in place. */
+  relayFork?: boolean
+}
+
+export type BatchRelayExclusionReason =
+  | 'system_notice'
+  | 'covered_by_workers'
+  | 'already_handed_off'
+
+export interface BatchRelayCandidate {
+  cardId: string
+  title: string
+  workspace: string
+  agent: string
+  interruptionKind: InterruptionKind
+  role: 'worker' | 'bot_chat' | 'chat'
+  defaultSelected: boolean
+  exclusionReason?: BatchRelayExclusionReason
+  coveredWorkerCount?: number
+  parentCardId?: string
+}
+
+export interface BatchRelayPlan {
+  candidates: BatchRelayCandidate[]
+  defaultSelectedIds: string[]
+  skippedSystemNoticeCount: number
+  dedupedCoordinatorCount: number
+}
+
+export interface BatchRelayOptionsInput {
+  cardIds: string[]
+  refresh?: boolean
+}
+
+export interface BatchRelayOptionsResult {
+  ok: boolean
+  message?: string
+  agents: ResumeAgentOption[]
+  recommendedAgent: string | null
+  prefs: ResumeSwitchPrefs
+}
+
+export interface BatchRelayInput {
+  cardIds: string[]
+  agent: string
+  model?: string
+  effort?: string
+}
+
+export interface BatchRelayItemResult {
+  cardId: string
+  title: string
+  status: 'succeeded' | 'skipped' | 'failed'
+  route?: ResumeSwitchRoute
+  newSessionId?: string
+  message: string
+}
+
+export interface BatchRelayResult {
+  ok: boolean
+  message?: string
+  summary?: string
+  succeededCount: number
+  skippedCount: number
+  failedCount: number
+  results: BatchRelayItemResult[]
+  snapshot?: BoardSnapshot
 }
 
 export interface QuotaSwitchOptionsResult {
@@ -800,8 +935,16 @@ declare module 'orca' {
       output: ResumeWithResult
     }
     'item.answer': {
-      input: { id: string; answer: string; answers?: QuestionAnswerEntry[] }
-      output: ActionResult
+      input: { id: string; answer: string; answers?: QuestionAnswerEntry[]; delivery?: NeedsYouReplyDelivery }
+      output: AnswerNeedsYouResult
+    }
+    'board.batchRelayOptions': {
+      input: BatchRelayOptionsInput
+      output: BatchRelayOptionsResult
+    }
+    'board.batchRelay': {
+      input: BatchRelayInput
+      output: BatchRelayResult
     }
     'card.detail': {
       input: { id: string }

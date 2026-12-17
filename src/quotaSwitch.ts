@@ -8,8 +8,8 @@
 //   1. same Agent, a model whose own quota bucket still has room (Antigravity: Gemini bucket full → Claude models);
 //   2. another account of the SAME provider (only when the provider has ≥ 2 identities, counting `system`);
 //   3. another Agent whose quota is not exhausted (known-lowest usage first, remembered agent first).
-// Bot main chats (`nativeBot`) continue IN PLACE: only 1 and 2 apply (`orca bot set --model` + 「继续」 / account select +
-// 「继续」); relaying to another Agent would fork the Bot's chat, so 3 is left out.
+// Bot chats (`nativeBot`) prefer in-place targets 1 and 2 (`orca bot set --model` / account select + 「继续」),
+// and also append cross-Agent relay targets (3) marked `relayFork: true` so exhausted Bots are never deadlocked.
 import {
   pickDefaultEffort,
   pickDefaultModel,
@@ -103,10 +103,12 @@ export function buildQuotaSwitchTargets(input: {
   agents: readonly ResumeAgentOption[]
   prefs: ResumeSwitchPrefs
   accounts: readonly AgentAccountInfo[]
-  /** Bot main chat: continue in place, never relay to another Agent. */
+  /** Bot chat: prefers in-place model/account targets first; when `allowBotCrossAgentRelay` is true, appends cross-Agent targets with `relayFork: true`. */
   botName?: string
+  /** Opt-in flag enabled once the caller (`worker.ts`) handles `relayFork: true` cross-Agent launches for Bot chats. */
+  allowBotCrossAgentRelay?: boolean
 }): QuotaSwitchTarget[] {
-  const { currentAgent, agents, prefs, accounts, botName } = input
+  const { currentAgent, agents, prefs, accounts, botName, allowBotCrossAgentRelay = false } = input
   const targets: QuotaSwitchTarget[] = []
 
   // 1. Same Agent, model with quota left (per-model buckets only).
@@ -150,8 +152,8 @@ export function buildQuotaSwitchTargets(input: {
     }
   }
 
-  // 3. Other agents that still have quota (not for Bot main chats: that would fork the chat).
-  if (botName) return targets
+  // 3. Other agents that still have quota (for Bot chats, only emitted when caller handles `relayFork: true`).
+  if (botName && !allowBotCrossAgentRelay) return targets
   for (const agent of rankSwitchCandidates(quotaSwitchCandidates(currentAgent, agents), prefs)) {
     targets.push({
       key: agentTargetKey(agent.id),
@@ -159,7 +161,8 @@ export function buildQuotaSwitchTargets(input: {
       agent: agent.id,
       agentName: agent.name,
       usedPercent: agent.quota.usedPercent,
-      ...modelFields(agent, prefs)
+      ...modelFields(agent, prefs),
+      ...(botName ? { relayFork: true } : {})
     })
   }
   return targets

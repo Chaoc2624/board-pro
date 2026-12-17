@@ -2,9 +2,11 @@ import { assert, test } from 'orca/testing'
 import type { LiveSession, ResumeAgentOption } from './protocol'
 import {
   buildAgentLaunchArgs,
+  buildBotRelayPrompt,
   buildCoordinatorHandoff,
   buildRelayPrompt,
   classifyResumeSwitch,
+  evaluateCoordinatorAvailability,
   extractDispatchIdentity,
   extractTaskText,
   normalizeResumeSwitchStore,
@@ -377,4 +379,157 @@ test('resume store: remembers last choice per agent, drops unusable effort, norm
   assert.equal(Object.keys(big.handoffs).length, RESUME_HANDOFF_MAX_ENTRIES)
   assert.ok(big.handoffs['s-' + (RESUME_HANDOFF_MAX_ENTRIES + 14)])
   assert.equal(big.handoffs['s-0'], undefined)
+})
+
+// ── coordinator availability & Bot relay prompt ──────────────────────
+
+test('evaluateCoordinatorAvailability detects interrupted coordinator and same-exhausted-agent deadlock', () => {
+  const interruptedCoord = session({
+    id: 'chat:bot-coord',
+    agent: 'qoder-cn',
+    isBotChat: true,
+    isHomeChat: true,
+    botName: 'AtlasBot',
+    rawState: 'done',
+    interruption: { kind: 'failed', label: '执行失败', detail: '403 {"pricingUrl":"https://qoder.com/pricing"}' }
+  })
+  const worker = session({
+    id: 'chat:w-1',
+    agent: 'qoder-cn',
+    isSupervisedWorker: true,
+    parentSessionId: 'chat:bot-coord',
+    interruption: { kind: 'quota', label: '配额不足' }
+  })
+  const rInterrupted = evaluateCoordinatorAvailability({
+    session: worker,
+    coordinatorName: 'AtlasBot',
+    liveSessions: [interruptedCoord, worker]
+  })
+  assert.deepEqual(rInterrupted, {
+    available: false,
+    reasonCode: 'coordinator_interrupted',
+    coordinatorName: 'AtlasBot',
+    coordinatorAgent: 'qoder-cn'
+  })
+
+  // Coordinator has no interruption of its own, matched via Home Chat fallback, but shares exhausted agent with Worker
+  const idleHomeCoord = session({
+    id: 'chat:bot-home',
+    agent: 'qoder-cn',
+    isBotChat: true,
+    isHomeChat: true,
+    botName: 'AtlasBot',
+    rawState: 'done'
+  })
+  const workerNoParent = session({
+    id: 'chat:w-2',
+    agent: 'qoder-cn',
+    isSupervisedWorker: true,
+    interruption: { kind: 'failed', label: '执行失败', detail: '403 {"pricingUrl":"https://qoder.com/pricing"}' }
+  })
+  const rSameAgent = evaluateCoordinatorAvailability({
+    session: workerNoParent,
+    coordinatorName: 'atlasbot',
+    liveSessions: [idleHomeCoord, workerNoParent]
+  })
+  assert.deepEqual(rSameAgent, {
+    available: false,
+    reasonCode: 'coordinator_same_exhausted_agent',
+    coordinatorName: 'atlasbot',
+    coordinatorAgent: 'qoder-cn'
+  })
+
+  // Missing coordinator session still checks bot catalog default agent against exhausted set
+  const rCatalogExhausted = evaluateCoordinatorAvailability({
+    session: workerNoParent,
+    coordinatorName: 'AtlasBot',
+    liveSessions: [workerNoParent],
+    bots: [{ name: 'AtlasBot', agent: 'qoder-cn' }]
+  })
+  assert.deepEqual(rCatalogExhausted, {
+    available: false,
+    reasonCode: 'coordinator_same_exhausted_agent',
+    coordinatorName: 'AtlasBot',
+    coordinatorAgent: 'qoder-cn'
+  })
+
+  // Actively working coordinator stays available even if agent appears in exhausted set
+  const workingCoord = session({
+    id: 'chat:bot-working',
+    agent: 'qoder-cn',
+    isBotChat: true,
+    isHomeChat: true,
+    botName: 'AtlasBot',
+    rawState: 'working'
+  })
+  const rWorking = evaluateCoordinatorAvailability({
+    session: session({ id: 'chat:w-3', agent: 'qoder-cn', promptMailFromSessionId: 'orca_session_id:bot-working', interruption: { kind: 'quota', label: '配额不足' } }),
+    coordinatorName: 'AtlasBot',
+    liveSessions: [workingCoord]
+  })
+  assert.deepEqual(rWorking, {
+    available: true,
+    coordinatorName: 'AtlasBot',
+    coordinatorSessionId: 'chat:bot-working'
+  })
+
+  // Healthy coordinator on a different agent is available
+  const healthyCoord = session({
+    id: 'chat:bot-healthy',
+    agent: 'antigravity',
+    isBotChat: true,
+    isHomeChat: true,
+    botName: 'AtlasBot',
+    rawState: 'done'
+  })
+  const rHealthy = evaluateCoordinatorAvailability({
+    session: workerNoParent,
+    coordinatorName: 'AtlasBot',
+    liveSessions: [healthyCoord, workerNoParent]
+  })
+  assert.deepEqual(rHealthy, {
+    available: true,
+    coordinatorName: 'AtlasBot',
+    coordinatorSessionId: 'chat:bot-healthy'
+  })
+})
+
+test('buildBotRelayPrompt skips Side chat failed system notices and uses the latest valid transcript user prompt', () => {
+  const prompt = buildBotRelayPrompt({
+    botName: 'DocsBot',
+    topic: '发布前文档核对',
+    fromAgentLabel: 'Qoder',
+    interruptionLabel: '配额不足',
+    latestPrompt: [
+      '──── From: ORCA_SESSION_ID:1111 (orca_session_id:1111) (status) ────',
+      'Subject: Side chat failed: 同步文档',
+      'A turn in "同步文档" failed with 403.'
+    ].join('\n'),
+    transcriptUserMessages: [
+      '第一条旧消息',
+      '请核对 README 与发布清单，补齐缺失的配置说明',
+      'Subject: Side chat failed: 另一个侧聊'
+    ],
+    lastReply: '已核对 README 前两节，待补齐配置说明。',
+    toLabel: 'Antigravity · Gemini 4 Neon'
+  })
+  assert.ok(prompt.length <= RELAY_PROMPT_MAX_CHARS)
+  assert.ok(prompt.includes('DocsBot'))
+  assert.ok(prompt.includes('发布前文档核对'))
+  assert.ok(prompt.includes('Antigravity · Gemini 4 Neon'))
+  assert.ok(prompt.includes('请核对 README 与发布清单，补齐缺失的配置说明'))
+  assert.equal(prompt.includes('Side chat failed'), false)
+  assert.ok(prompt.includes('已核对 README 前两节'))
+
+  const direct = buildBotRelayPrompt({
+    botName: 'DocsBot',
+    topic: '日常巡检',
+    fromAgentLabel: 'Qoder',
+    latestPrompt: '帮我检查昨天的构建日志',
+    transcriptUserMessages: ['更早的问题'],
+    lastReply: '',
+    toLabel: 'Claude'
+  })
+  assert.ok(direct.includes('帮我检查昨天的构建日志'))
+  assert.equal(direct.includes('更早的问题'), false)
 })

@@ -4911,3 +4911,201 @@ test('worker keeps cross-Bot externally waiting chat in working with zero idle s
     await worker.deactivate()
   }
 })
+
+test('Needs-you item injects itemReplyRoute, fails closed on dead origin chat, and supports reroute-to-live-chat and fresh-relay delivery', async () => {
+  const now = Date.now()
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'chat:dead-qoder-76',
+        kind: 'chat',
+        agent: 'qoder-cn',
+        rawState: 'done',
+        worktreeId: 'folder:bot-doc',
+        workspace: 'DocBot',
+        repo: 'Bots',
+        paneKey: 'p-dead',
+        title: '旧 403 会话',
+        isBotChat: true,
+        isHomeChat: false,
+        botName: 'DocBot',
+        interruption: {
+          kind: 'quota',
+          label: '配额不足',
+          detail: 'inference.remoteChat.stream failed (403): {"pricingUrl":"https://qoder.com/pricing?client=qoder"}'
+        },
+        lastAssistantMessage: 'inference.remoteChat.stream failed (403)',
+        updatedAt: now - 30_000
+      },
+      {
+        id: 'chat:live-neon-99',
+        kind: 'chat',
+        agent: 'antigravity',
+        rawState: 'done',
+        worktreeId: 'folder:bot-doc',
+        workspace: 'DocBot',
+        repo: 'Bots',
+        paneKey: 'p-live',
+        title: 'Neon 存活侧聊',
+        isBotChat: true,
+        isHomeChat: false,
+        botName: 'DocBot',
+        lastAssistantMessage: '就绪',
+        updatedAt: now - 5_000
+      }
+    ]
+  }
+  const itemsRef: { list: NeedsYouItem[] } = {
+    list: [
+      {
+        id: 'item:76',
+        uid: 'uid-76',
+        number: 76,
+        version: 1,
+        botName: 'DocBot',
+        chatId: 'chat:dead-qoder-76',
+        title: '确认上线方案',
+        context: '等待拍板是否采用方案 A',
+        questions: [{ prompt: '选哪个方案？', options: [{ label: '方案 A' }, { label: '方案 B' }] }],
+        updatedAt: now - 20_000
+      }
+    ]
+  }
+
+  const answerCalls: Array<{ itemNumber: number; answer: string; targetChatId?: string; bodyOverride?: string }> = []
+  const launchCalls: string[][] = []
+  const cli = makeMockCli(sessionsRef)
+  cli.listNeedsYouItems = async () => [...itemsRef.list]
+  cli.listBots = async () => [{ id: 'bot:doc', name: 'DocBot', agent: 'qoder-cn' }]
+  cli.answerNeedsYouItem = async (item, answer, options) => {
+    answerCalls.push({
+      itemNumber: item.number,
+      answer,
+      targetChatId: options?.targetChatId,
+      bodyOverride: options?.bodyOverride
+    })
+    return { ok: true, via: 'handoff' }
+  }
+  cli.listResumeAgents = async () => ({
+    ok: true,
+    agents: [
+      {
+        id: 'qoder-cn',
+        name: 'Qoder CN',
+        isCurrent: false,
+        quota: { status: 'ok', usedPercent: 100, sessionPercent: 100, weeklyPercent: null, resetsAt: now + 3_600_000, exhausted: true },
+        models: [{ id: 'qoder-default', label: 'Qoder', isDefault: true, efforts: [] }]
+      },
+      {
+        id: 'antigravity',
+        name: 'Antigravity',
+        isCurrent: false,
+        quota: { status: 'ok', usedPercent: 10, sessionPercent: 10, weeklyPercent: null, resetsAt: null, exhausted: false },
+        models: [
+          {
+            id: 'gemini-4-neon',
+            label: 'Gemini 4 Neon',
+            isDefault: true,
+            efforts: [{ value: 'high', label: 'High' }],
+            defaultEffort: 'high'
+          }
+        ]
+      }
+    ]
+  })
+  cli.launchAgentChat = async (args) => {
+    launchCalls.push(args)
+    return { ok: true, sessionId: 'chat:relay-item-76' }
+  }
+
+  workerModule.__setCliAdapterForTests(cli)
+  const host = mockHost({ settings: { seedExistingDoneOnFirstRun: false } })
+  const worker = await mountWorker(workerModule, { host })
+
+  try {
+    const snap = await worker.request('board.get', { refresh: true })
+    const itemCard = snap.cards.find((c) => c.id === 'item:76')
+    assert.equal(itemCard?.itemReplyRoute?.kind, 'reroute_required')
+    if (itemCard?.itemReplyRoute?.kind === 'reroute_required') {
+      assert.equal(itemCard.itemReplyRoute.reason, 'origin_quota')
+      assert.equal(itemCard.itemReplyRoute.botDefaultAgentExhausted, true)
+      assert.equal(itemCard.itemReplyRoute.botWorktreeId, 'folder:bot-doc')
+      assert.deepEqual(
+        itemCard.itemReplyRoute.liveCandidates.map((c) => c.sessionId),
+        ['chat:live-neon-99']
+      )
+    }
+
+    const writesBeforeIdle = host.callsOf('storage.set').length
+    await worker.request('board.get', { refresh: true })
+    assert.equal(host.callsOf('storage.set').length, writesBeforeIdle, 'steady refresh with itemReplyRoute writes 0 bytes')
+
+    const blockedDefault = await worker.request('item.answer', { id: 'item:76', answer: '方案 A' })
+    assert.equal(blockedDefault.ok, false)
+    assert.equal(blockedDefault.code, 'ORIGIN_SESSION_UNAVAILABLE')
+    assert.equal(blockedDefault.route?.kind, 'reroute_required')
+    assert.equal(answerCalls.length, 0)
+
+    const blockedStaleChat = await worker.request('item.answer', {
+      id: 'item:76',
+      answer: '方案 A',
+      delivery: { mode: 'chat', chatId: 'chat:dead-qoder-76' }
+    })
+    assert.equal(blockedStaleChat.ok, false)
+    assert.equal(blockedStaleChat.code, 'ORIGIN_SESSION_UNAVAILABLE')
+    assert.equal(answerCalls.length, 0)
+
+    const rerouted = await worker.request('item.answer', {
+      id: 'item:76',
+      answer: '方案 A',
+      delivery: { mode: 'chat', chatId: 'chat:live-neon-99' }
+    })
+    assert.equal(rerouted.ok, true)
+    assert.equal(answerCalls.length, 1)
+    assert.equal(answerCalls[0].targetChatId, 'chat:live-neon-99')
+    assert.ok(answerCalls[0].bodyOverride?.includes('#76'))
+    assert.ok(answerCalls[0].bodyOverride?.includes('方案 A'))
+    assert.equal(rerouted.snapshot?.cards.find((c) => c.id === 'item:76'), undefined, 'answered Needs you item leaves unread optimistically')
+    assert.equal(rerouted.snapshot?.cards.find((c) => c.id === 'chat:live-neon-99')?.bucket, 'working')
+    assert.equal(rerouted.snapshot?.cards.find((c) => c.id === 'chat:dead-qoder-76')?.bucket, 'review', 'dead origin chat must not be marked working')
+
+    itemsRef.list = [
+      {
+        id: 'item:77',
+        uid: 'uid-77',
+        number: 77,
+        version: 1,
+        botName: 'DocBot',
+        chatId: 'chat:dead-qoder-76',
+        title: '开启灰度发布',
+        questions: [],
+        updatedAt: now - 10_000
+      }
+    ]
+    await worker.request('board.get', { refresh: true })
+
+    const badRelay = await worker.request('item.answer', {
+      id: 'item:77',
+      answer: '灰度 10%',
+      delivery: { mode: 'relay', agent: 'antigravity', model: 'non-existent-model' }
+    })
+    assert.equal(badRelay.ok, false)
+    assert.equal(launchCalls.length, 0, 'invalid relay model must be rejected before launch')
+
+    const relayed = await worker.request('item.answer', {
+      id: 'item:77',
+      answer: '灰度 10%',
+      delivery: { mode: 'relay', agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' }
+    })
+    assert.equal(relayed.ok, true)
+    assert.equal(relayed.newSessionId, 'chat:relay-item-76')
+    assert.equal(answerCalls.length, 1, 'relay mode must not call answerNeedsYouItem')
+    assert.equal(launchCalls.length, 1)
+    assert.equal(launchCalls[0][launchCalls[0].indexOf('--worktree') + 1], 'folder:bot-doc')
+    assert.ok(launchCalls[0].find((a) => a.startsWith('--prompt='))?.includes('#77'))
+    assert.ok(launchCalls[0].find((a) => a.startsWith('--prompt='))?.includes('灰度 10%'))
+    assert.equal(relayed.snapshot?.cards.find((c) => c.id === 'item:77'), undefined)
+  } finally {
+    await worker.deactivate()
+  }
+})

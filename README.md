@@ -13,8 +13,8 @@
 1. **Review Board (Right Sidebar)**
    - **Anti-bounce monotonic state machine**: persistent `ackCursor` + fencing token prevents completed or snoozed cards from falsely resurrecting on transient `working` flickers, subtask timeouts, `NO_REPLY`, or restarts.
    - **Four triage buckets**: **Review / Working / Snoozed / Done** with workspace filtering, keyword search, Compact/Standard density switch, and one-click batch clear (auto-skipping decision items) with 60-second Undo.
-   - **Inline `Needs You` decisions**: answer structured Bot questions directly from the sidebar (including custom free-text replies) without switching tabs.
-   - **Interrupted session model-switch resume**: resume interrupted or quota-exhausted chats by switching Agent, model, or reasoning effort from the split **Continue ▾** control. Quota-failed cards also get a one-click **Switch quota & continue** button that moves to a model of the same Agent whose quota bucket still has room (e.g. Antigravity Gemini full → its Claude models), another account of the same provider, or an Agent that still has quota. On Bot main chats it continues in place: it runs `orca bot set --model` (a persistent change of that Bot's default model, stated in the menu, with a restore command in the confirmation) and sends “Continue” to the same chat.
+   - **Inline `Needs You` decisions**: answer structured Bot questions directly from the sidebar (including custom free-text replies) without switching tabs. When the originating chat is dead or quota-exhausted, Board Pro blocks blind sends to the dead chat and lets you reroute the decision to a live chat of the same Bot or open a fresh relay chat with an available model.
+   - **Interrupted session model-switch & batch relay**: resume interrupted or quota-exhausted chats (including `403 + pricingUrl` quota errors and Bot chats) by switching Agent, model, or reasoning effort from the split **Continue ▾** control. Supervised Workers automatically degrade to a direct workspace relay when their coordinator Bot is also interrupted or on the same exhausted Agent. Quota-failed cards also get a one-click **Switch quota & continue** button (same-Agent model bucket → spare account → cross-Agent relay fork), and the Unread subbar offers **Batch relay** to switch multiple interrupted cards at once while skipping system-notice cards and deduplicating coordinators covered by child workers.
    - **AI semantic titles (on by default, one switch to turn off)**: new conversations are retitled automatically (and `retitle-active` retitles on demand) using that conversation's own Agent and model; extracts crisp, date-free topic titles from early conversation turns and renders relative timestamps dynamically in the UI.
 2. **Command Room (Full-Width Hub)**
    - Live **Bot Topology Overview** showing each Bot, its supervised child workers, active progress, and pending decisions.
@@ -104,8 +104,8 @@ Licensed under the [MIT License](./LICENSE).
 1. **审查看板（右侧栏）**
    - **防回弹单调状态机**：持久化 `ackCursor` + Fencing Token，彻底避免已完成或已暂缓卡片在 `working` 闪断、子任务超时、`NO_REPLY` 或重启恢复时误复活。
    - **四栏高效分流**：**待审 / 进行中 / 暂缓 / 已完成**，支持工作区筛选、关键词检索、标准/紧凑密度一键切换，以及「清空非阻塞」（自动跳过需拍板项）与 60 秒无损撤销。
-   - **Needs You 原地拍板**：直接在右侧栏回答 Bot 提问（含选项与「其他」自定义输入），无需跳出当前代码视图。
-   - **中断换模型续跑**：额度耗尽或中断卡片提供「继续 ▾」分体按钮，支持切换 Agent、模型与推理强度后原地续跑；额度类失败还有一键「切换额度并继续」，自动换到同 Agent 内仍有额度的模型（如 Antigravity Gemini 额度桶用尽时换其 Claude 模型）、同厂商另一账号或仍有额度的 Agent；Bot 主会话则原地继续：执行 `orca bot set --model`（会持久更改该 Bot 默认模型，菜单里写明，确认提示附还原命令）后向原会话发「继续」。
+   - **Needs You 原地拍板与防撞死会话**：直接在右侧栏回答 Bot 提问（含选项与「其他」自定义输入），无需跳出当前代码视图；当原会话已中断或配额耗尽时，自动拦截盲发死会话，支持改投同 Bot 存活会话或换可用模型新开接力会话处理。
+   - **中断换模型接力与一键批量续跑**：精准识别配额耗尽（含 `403 + pricingUrl`），为普通会话、Worker 与 Bot 聊天卡提供「继续 ▾」换模型接力；当 Worker 的协调者 Bot 同时中断或同在欠费 Agent 时，自动降级在原 worktree 直接启动新模型接力，不再撞死协调者；未读顶栏在存在多张中断卡时提供「批量换模型继续」抽屉，自动跳过 `Side chat failed` 系统通知卡并对已被子任务覆盖的协调者卡去重。
    - **AI 语义改标题（默认开启，设置里一键可关）**：新对话会自动改标题（也可通过命令面板手动执行 `retitle-active`），默认使用该对话自身的 Agent 与模型，根据前几轮对话提炼 8–18 字纯净主题并动态渲染相对时间，不写死日期前缀。
 2. **指挥室（全屏大看板）**
    - **Bot 拓扑总览**：实时展示每个 Bot 及其子 Worker 的执行状态、进度与待拍板队列。

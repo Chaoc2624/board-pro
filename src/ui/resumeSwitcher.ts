@@ -8,16 +8,39 @@ import type {
   ResumeSwitchPrefs,
   ReviewCard
 } from '../protocol'
-import { getLocale, t, type Locale } from '../i18n/index'
+import { getLocale, t as i18nT, type Locale, type MessageKey, type MessageParams } from '../i18n/index'
+import { isQuotaFailure } from '../quotaErrors'
 import { pickDefaultEffort, pickDefaultModel } from '../resumeSwitch'
 import { esc } from './shared'
 
-export const NATIVE_PICKER_HINT = t('resume.nativePickerHint', undefined, 'en')
+export type TranslatorFn = (key: MessageKey, params?: MessageParams) => string
+export type TranslateOrLocale = TranslatorFn | Locale
+
+export function resolveTranslator(tOrLocale?: TranslateOrLocale): TranslatorFn {
+  if (typeof tOrLocale === 'function') return tOrLocale
+  const locale = tOrLocale ?? getLocale()
+  return (key, params) => i18nT(key, params, locale)
+}
+
+export function resolveLocaleHint(tOrLocale?: TranslateOrLocale): Locale {
+  return typeof tOrLocale === 'string' ? tOrLocale : getLocale()
+}
+
+export interface ModelCatalogSource {
+  ok: boolean
+  message?: string
+  agents: ResumeAgentOption[]
+  recommendedAgent: string | null
+  prefs: ResumeSwitchPrefs
+  currentAgent?: string
+}
+
+export const NATIVE_PICKER_HINT = i18nT('resume.nativePickerHint', undefined, 'en')
 export const SEARCH_RESULT_LIMIT = 40
 export const SUCCESS_STRIP_TTL_MS = 6000
 
 export function nativePickerHint(locale: Locale = getLocale()): string {
-  return t('resume.nativePickerHint', undefined, locale)
+  return i18nT('resume.nativePickerHint', undefined, locale)
 }
 
 export interface SwitcherDraft {
@@ -52,17 +75,104 @@ export function createSwitcherState(cardId: string): SwitcherState {
   return { cardId, phase: 'loading', options: null, draft: { agent: '', model: null, effort: null }, query: '', error: null }
 }
 
-function selectableAgent(a: ResumeAgentOption): boolean {
+export function isSelectableResumeAgent(a: ResumeAgentOption): boolean {
   return !a.modelsError && a.models.length > 0 && !a.quota.exhausted
+}
+
+function selectableAgent(a: ResumeAgentOption): boolean {
+  return isSelectableResumeAgent(a)
+}
+
+/** Model + effort for an agent from any Agent/Model catalog: remembered choice when still valid, else catalog default. */
+export function draftForCatalogAgent(
+  catalog: Pick<ModelCatalogSource, 'agents' | 'prefs'>,
+  agentId: string
+): SwitcherDraft {
+  const agent = catalog.agents.find((a) => a.id === agentId)
+  if (!agent) return { agent: agentId, model: null, effort: null }
+  const model = pickDefaultModel(agent, catalog.prefs)
+  if (!model) return { agent: agent.id, model: null, effort: null }
+  return { agent: agent.id, model: model.id, effort: pickDefaultEffort(model, catalog.prefs.byAgent[agent.id]?.effort) }
+}
+
+/** Picks the best initial Agent/Model/Effort draft from a catalog (recommended → current → first usable). */
+export function pickDefaultDraftFromCatalog(catalog: ModelCatalogSource): SwitcherDraft {
+  const target =
+    (catalog.recommendedAgent && catalog.agents.find((a) => a.id === catalog.recommendedAgent && selectableAgent(a))) ||
+    (catalog.currentAgent && catalog.agents.find((a) => a.id === catalog.currentAgent && selectableAgent(a))) ||
+    catalog.agents.find(selectableAgent)
+  return target ? draftForCatalogAgent(catalog, target.id) : { agent: '', model: null, effort: null }
+}
+
+export function selectCatalogAgent(
+  catalog: ModelCatalogSource | null | undefined,
+  draft: SwitcherDraft,
+  agentId: string
+): SwitcherDraft {
+  if (!catalog) return draft
+  const agent = catalog.agents.find((a) => a.id === agentId)
+  if (!agent || !selectableAgent(agent)) return draft
+  return draftForCatalogAgent(catalog, agentId)
+}
+
+export function selectCatalogModel(
+  catalog: ModelCatalogSource | null | undefined,
+  draft: SwitcherDraft,
+  modelId: string,
+  agentId?: string
+): SwitcherDraft {
+  if (!catalog) return draft
+  const targetAgentId = agentId ?? draft.agent
+  const agent = catalog.agents.find((a) => a.id === targetAgentId)
+  const model = agent?.models.find((m) => m.id === modelId)
+  if (!agent || !model || !selectableAgent(agent)) return draft
+  const sameAgent = draft.agent === agent.id
+  const effort = pickDefaultEffort(
+    model,
+    sameAgent ? (draft.effort ?? undefined) : catalog.prefs.byAgent[agent.id]?.effort
+  )
+  return { agent: agent.id, model: model.id, effort }
+}
+
+export function selectCatalogEffort(
+  catalog: ModelCatalogSource | null | undefined,
+  draft: SwitcherDraft,
+  effort: string
+): SwitcherDraft {
+  const { model } = resolveCatalogSelection(catalog, draft)
+  if (!model || !model.efforts.some((e) => e.value === effort)) return draft
+  return { ...draft, effort }
+}
+
+export function resolveCatalogSelection(
+  catalog: ModelCatalogSource | null | undefined,
+  draft: SwitcherDraft
+): { agent?: ResumeAgentOption; model?: ResumeModelOption; valid: boolean } {
+  if (!catalog?.ok) return { valid: false }
+  const agent = catalog.agents.find((a) => a.id === draft.agent)
+  if (!agent || !selectableAgent(agent)) return { agent, valid: false }
+  const model = agent.models.find((m) => m.id === draft.model)
+  if (!model) return { agent, valid: false }
+  return { agent, model, valid: true }
+}
+
+export function catalogDraftToPayload(
+  catalog: ModelCatalogSource | null | undefined,
+  draft: SwitcherDraft
+): { agent: string; model?: string; effort?: string } | null {
+  const { valid, model } = resolveCatalogSelection(catalog, draft)
+  if (!valid || !model) return null
+  const effort = draft.effort && model.efforts.some((e) => e.value === draft.effort) ? draft.effort : undefined
+  return {
+    agent: draft.agent,
+    model: model.id,
+    ...(effort ? { effort } : {})
+  }
 }
 
 /** Model + effort for an agent: the remembered choice when still valid, else the catalog default. */
 export function draftForAgent(options: ResumeOptionsResult, agentId: string): SwitcherDraft {
-  const agent = options.agents.find((a) => a.id === agentId)
-  if (!agent) return { agent: agentId, model: null, effort: null }
-  const model = pickDefaultModel(agent, options.prefs)
-  if (!model) return { agent: agent.id, model: null, effort: null }
-  return { agent: agent.id, model: model.id, effort: pickDefaultEffort(model, options.prefs.byAgent[agent.id]?.effort) }
+  return draftForCatalogAgent(options, agentId)
 }
 
 /** First open: preselect the worker-recommended agent (quota aware), else the card's own agent, else any usable. */
@@ -72,42 +182,36 @@ export function applyOptions(
   locale: Locale = getLocale()
 ): SwitcherState {
   if (!options.ok) {
-    return { ...state, phase: 'ready', options, error: options.message || t('resume.loadFailed', undefined, locale) }
+    return { ...state, phase: 'ready', options, error: options.message || i18nT('resume.loadFailed', undefined, locale) }
   }
-  const target =
-    (options.recommendedAgent && options.agents.find((a) => a.id === options.recommendedAgent && selectableAgent(a))) ||
-    options.agents.find((a) => a.id === options.currentAgent && selectableAgent(a)) ||
-    options.agents.find(selectableAgent)
   return {
     ...state,
     phase: 'ready',
     options,
     error: null,
-    draft: target ? draftForAgent(options, target.id) : { agent: '', model: null, effort: null }
+    draft: pickDefaultDraftFromCatalog(options)
   }
 }
 
 export function chooseAgent(state: SwitcherState, agentId: string): SwitcherState {
   if (!state.options) return state
-  const agent = state.options.agents.find((a) => a.id === agentId)
-  if (!agent || !selectableAgent(agent)) return state
-  return { ...state, draft: draftForAgent(state.options, agentId), error: null }
+  const next = selectCatalogAgent(state.options, state.draft, agentId)
+  if (next === state.draft) return state
+  return { ...state, draft: next, error: null }
 }
 
 export function chooseModel(state: SwitcherState, agentId: string, modelId: string): SwitcherState {
   if (!state.options) return state
-  const agent = state.options.agents.find((a) => a.id === agentId)
-  const model = agent?.models.find((m) => m.id === modelId)
-  if (!agent || !model || !selectableAgent(agent)) return state
-  const sameAgent = state.draft.agent === agent.id
-  const effort = pickDefaultEffort(model, sameAgent ? (state.draft.effort ?? undefined) : state.options.prefs.byAgent[agent.id]?.effort)
-  return { ...state, draft: { agent: agent.id, model: model.id, effort }, error: null }
+  const next = selectCatalogModel(state.options, state.draft, modelId, agentId)
+  if (next === state.draft) return state
+  return { ...state, draft: next, error: null }
 }
 
 export function chooseEffort(state: SwitcherState, effort: string): SwitcherState {
-  const model = selectedModel(state)
-  if (!model || !model.efforts.some((e) => e.value === effort)) return state
-  return { ...state, draft: { ...state.draft, effort }, error: null }
+  if (!state.options) return state
+  const next = selectCatalogEffort(state.options, state.draft, effort)
+  if (next === state.draft) return state
+  return { ...state, draft: next, error: null }
 }
 
 export function setQuery(state: SwitcherState, query: string): SwitcherState {
@@ -176,21 +280,20 @@ export function formatResetTime(resetsAt: number | null, now: number): string {
 export function quotaLabel(
   agent: ResumeAgentOption,
   now: number,
-  locale: Locale = getLocale()
+  tOrLocale?: TranslateOrLocale
 ): { text: string; tone: 'danger' | 'warn' | 'neutral' } | null {
+  const tr = resolveTranslator(tOrLocale)
   const q = agent.quota
   if (q.exhausted) {
     const reset = formatResetTime(q.resetsAt, now)
     return {
-      text: reset
-        ? t('resume.quotaExhaustedWithReset', { time: reset }, locale)
-        : t('resume.quotaExhausted', undefined, locale),
+      text: reset ? tr('resume.quotaExhaustedWithReset', { time: reset }) : tr('resume.quotaExhausted'),
       tone: 'danger'
     }
   }
   if (q.status === 'ok' && q.usedPercent !== null) {
     return {
-      text: t('resume.quotaUsed', { percent: q.usedPercent }, locale),
+      text: tr('resume.quotaUsed', { percent: q.usedPercent }),
       tone: q.usedPercent >= 85 ? 'warn' : 'neutral'
     }
   }
@@ -198,15 +301,25 @@ export function quotaLabel(
 }
 
 /** Hover text of an agent icon (the rail has no visible text). */
-export function agentTooltip(agent: ResumeAgentOption, now: number, locale: Locale = getLocale()): string {
-  if (agent.modelsError) return t('resume.modelsUnavailable', { name: agent.name }, locale)
-  const q = quotaLabel(agent, now, locale)
+export function agentTooltip(agent: ResumeAgentOption, now: number, tOrLocale?: TranslateOrLocale): string {
+  const tr = resolveTranslator(tOrLocale)
+  if (agent.modelsError) return tr('resume.modelsUnavailable', { name: agent.name })
+  const q = quotaLabel(agent, now, tr)
   return q ? `${agent.name} · ${q.text}` : agent.name
 }
 
 /** 「模型名 · Agent 名」 — the Agent name is only appended when the model label does not already carry it. */
 export function modelRowText(agent: Pick<ResumeAgentOption, 'name'>, model: Pick<ResumeModelOption, 'label'>): string {
   return model.label.toLowerCase().includes(agent.name.toLowerCase()) ? model.label : `${model.label} · ${agent.name}`
+}
+
+export function isCoordinatorFallbackWarning(
+  options: Pick<ResumeOptionsResult, 'fallbackReasonCode'> | null | undefined
+): boolean {
+  return (
+    options?.fallbackReasonCode === 'coordinator_interrupted' ||
+    options?.fallbackReasonCode === 'coordinator_same_exhausted_agent'
+  )
 }
 
 export function routeNote(
@@ -216,22 +329,23 @@ export function routeNote(
   locale: Locale = getLocale()
 ): string {
   if (options.route === 'handoff' && options.coordinator) {
-    return t(
+    return i18nT(
       'resume.routeHandoff',
       {
         coordinator: options.coordinator,
-        target: modelLabel || agentName || t('resume.selectedModelFallback', undefined, locale)
+        target: modelLabel || agentName || i18nT('resume.selectedModelFallback', undefined, locale)
       },
       locale
     )
   }
-  const base = t(
-    'resume.routeRelay',
-    { agent: agentName || t('resume.selectedAgentFallback', undefined, locale) },
+  const baseKey = options.isBotRelay ? 'resume.routeBotRelay' : 'resume.routeRelay'
+  const base = i18nT(
+    baseKey,
+    { agent: agentName || i18nT('resume.selectedAgentFallback', undefined, locale) },
     locale
   )
   return options.fallbackReason
-    ? t('resume.routeFallbackJoin', { reason: options.fallbackReason, base }, locale)
+    ? i18nT('resume.routeFallbackJoin', { reason: options.fallbackReason, base }, locale)
     : base
 }
 
@@ -241,8 +355,8 @@ export function modelHasNativeOnlyModes(model: ResumeModelOption | undefined): b
 
 export function confirmLabel(state: SwitcherState, locale: Locale = getLocale()): string {
   return state.phase === 'submitting'
-    ? t('resume.confirmBusy', undefined, locale)
-    : t('resume.confirm', undefined, locale)
+    ? i18nT('resume.confirmBusy', undefined, locale)
+    : i18nT('resume.confirm', undefined, locale)
 }
 
 // ───────────────────────────── effort slider ─────────────────────────────
@@ -314,13 +428,13 @@ export function renderSplitResume(
   const disabled = flags.busy || flags.resuming ? 'disabled' : ''
   const main = `<button class="btn btn-solid-resume split-main" type="button" data-action="resume" data-id="${idAttr}" ${disabled}>${
     flags.resuming
-      ? esc(t('resume.buttonBusy', undefined, locale))
-      : `<svg class="resume-ico" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 2.2 9.6 6 3 9.8Z" /></svg>${esc(t('resume.button', undefined, locale))}`
+      ? esc(i18nT('resume.buttonBusy', undefined, locale))
+      : `<svg class="resume-ico" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 2.2 9.6 6 3 9.8Z" /></svg>${esc(i18nT('resume.button', undefined, locale))}`
   }</button>`
-  if (card.resumeSwitch !== 'relay' && card.resumeSwitch !== 'worker') {
+  if (card.resumeSwitch !== 'relay' && card.resumeSwitch !== 'worker' && card.resumeSwitch !== 'native') {
     return main
   }
-  const caretLbl = esc(t('resume.caretLabel', undefined, locale))
+  const caretLbl = esc(i18nT('resume.caretLabel', undefined, locale))
   return `<div class="split-btn${flags.open ? ' is-open' : ''}">${main}<button class="btn btn-solid-resume split-caret" type="button" data-action="rs-toggle" data-id="${idAttr}" aria-label="${caretLbl}" aria-expanded="${flags.open}" title="${caretLbl}" ${disabled}><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.6 5 6.6 8 3.6" /></svg></button></div>`
 }
 
@@ -340,8 +454,8 @@ function renderAgentRail(state: SwitcherState, now: number, locale: Locale): str
 
 function renderModelList(state: SwitcherState, locale: Locale): string {
   const agent = selectedAgent(state)
-  if (!agent) return `<div class="rs-empty">${esc(t('resume.noAgents', undefined, locale))}</div>`
-  if (agent.models.length === 0) return `<div class="rs-empty">${esc(t('resume.noModels', undefined, locale))}</div>`
+  if (!agent) return `<div class="rs-empty">${esc(i18nT('resume.noAgents', undefined, locale))}</div>`
+  if (agent.models.length === 0) return `<div class="rs-empty">${esc(i18nT('resume.noModels', undefined, locale))}</div>`
   return agent.models
     .map((model) => {
       const selected = state.draft.model === model.id
@@ -353,7 +467,7 @@ function renderModelList(state: SwitcherState, locale: Locale): string {
 function renderSearchResults(state: SwitcherState, now: number, locale: Locale): string {
   const rows = searchModels(state.options, state.query)
   if (rows.length === 0) {
-    return `<div class="rs-empty">${esc(t('resume.noSearchMatch', { query: state.query.trim() }, locale))}</div>`
+    return `<div class="rs-empty">${esc(i18nT('resume.noSearchMatch', { query: state.query.trim() }, locale))}</div>`
   }
   return rows
     .map(({ agent, model }) => {
@@ -366,18 +480,18 @@ function renderSearchResults(state: SwitcherState, now: number, locale: Locale):
 
 /** The list area only — re-rendered on its own so the search input keeps focus while typing. */
 export function renderSwitcherLists(state: SwitcherState, now: number, locale: Locale = getLocale()): string {
-  if (state.phase === 'loading') return `<div class="rs-empty">${esc(t('resume.loading', undefined, locale))}</div>`
+  if (state.phase === 'loading') return `<div class="rs-empty">${esc(i18nT('resume.loading', undefined, locale))}</div>`
   if (!state.options?.ok) {
-    return `<div class="rs-empty">${esc(state.options?.message || state.error || t('resume.readFailed', undefined, locale))}</div>`
+    return `<div class="rs-empty">${esc(state.options?.message || state.error || i18nT('resume.readFailed', undefined, locale))}</div>`
   }
   if (state.query.trim()) return `<div class="rs-results" role="listbox">${renderSearchResults(state, now, locale)}</div>`
-  return `<div class="rs-cols"><div class="rs-agents" role="toolbar" aria-label="${esc(t('resume.agentRailAria', undefined, locale))}">${renderAgentRail(state, now, locale)}</div><div class="rs-models" role="listbox" aria-label="${esc(t('resume.modelListAria', undefined, locale))}">${renderModelList(state, locale)}</div></div>`
+  return `<div class="rs-cols"><div class="rs-agents" role="toolbar" aria-label="${esc(i18nT('resume.agentRailAria', undefined, locale))}">${renderAgentRail(state, now, locale)}</div><div class="rs-models" role="listbox" aria-label="${esc(i18nT('resume.modelListAria', undefined, locale))}">${renderModelList(state, locale)}</div></div>`
 }
 
 export function effortLabel(state: SwitcherState, locale: Locale = getLocale()): string {
   const model = selectedModel(state)
   if (!model) return ''
-  const def = t('common.default', undefined, locale)
+  const def = i18nT('common.default', undefined, locale)
   if (model.efforts.length === 0) return def
   return model.efforts.find((e) => e.value === state.draft.effort)?.label ?? def
 }
@@ -390,11 +504,11 @@ export function renderEffortBar(state: SwitcherState, locale: Locale = getLocale
   const idx = Math.max(0, selectedEffortIndex(state))
   const label = `<span class="rs-effort-label" data-rs-effort-label>${esc(effortLabel(state, locale))}</span>`
   if (n === 0) {
-    return `<div class="rs-bar">${label}<span class="rs-effort-none">${esc(t('resume.noEfforts', undefined, locale))}</span></div>`
+    return `<div class="rs-bar">${label}<span class="rs-effort-none">${esc(i18nT('resume.noEfforts', undefined, locale))}</span></div>`
   }
   const nm1 = Math.max(1, n - 1)
   const pips = model.efforts.map((e, k) => `<i class="rs-pip${k <= idx ? ' is-on' : ''}" style="--k:${k}" title="${esc(e.label)}"></i>`).join('')
-  return `<div class="rs-bar">${label}<div class="rs-slider" data-rs-slider="${esc(state.cardId)}" role="slider" tabindex="0" aria-label="${esc(t('resume.effortAria', undefined, locale))}" aria-valuemin="0" aria-valuemax="${n - 1}" aria-valuenow="${idx}" aria-valuetext="${esc(model.efforts[idx].label)}" style="--rs-i:${idx};--rs-nm1:${nm1}"><span class="rs-track"><span class="rs-fill"></span></span>${pips}<span class="rs-thumb"></span></div></div>`
+  return `<div class="rs-bar">${label}<div class="rs-slider" data-rs-slider="${esc(state.cardId)}" role="slider" tabindex="0" aria-label="${esc(i18nT('resume.effortAria', undefined, locale))}" aria-valuemin="0" aria-valuemax="${n - 1}" aria-valuenow="${idx}" aria-valuetext="${esc(model.efforts[idx].label)}" style="--rs-i:${idx};--rs-nm1:${nm1}"><span class="rs-track"><span class="rs-fill"></span></span>${pips}<span class="rs-thumb"></span></div></div>`
 }
 
 export function renderSwitcher(state: SwitcherState, now: number, locale: Locale = getLocale()): string {
@@ -408,14 +522,97 @@ export function renderSwitcher(state: SwitcherState, now: number, locale: Locale
     current && current.quota.exhausted && agent && agent.id !== current.id ? quotaLabel(current, now, locale) : null
   const submitting = state.phase === 'submitting'
   const note = showBody && options ? routeNote(options, agent?.name || '', model?.label, locale) : ''
+  const warnNote = Boolean(showBody && isCoordinatorFallbackWarning(options))
   return `<div class="rs-panel" data-rs-card="${id}">
-    <label class="rs-search"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.4" /><path d="m10.4 10.4 3.4 3.4" /></svg><input type="text" data-rs-search="${id}" value="${esc(state.query)}" placeholder="${esc(t('resume.searchPlaceholder', undefined, locale))}" aria-label="${esc(t('resume.searchAria', undefined, locale))}" autocomplete="off" spellcheck="false" ${showBody ? '' : 'disabled'} /></label>
+    <label class="rs-search"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.4" /><path d="m10.4 10.4 3.4 3.4" /></svg><input type="text" data-rs-search="${id}" value="${esc(state.query)}" placeholder="${esc(i18nT('resume.searchPlaceholder', undefined, locale))}" aria-label="${esc(i18nT('resume.searchAria', undefined, locale))}" autocomplete="off" spellcheck="false" ${showBody ? '' : 'disabled'} /></label>
     <div class="rs-lists" data-rs-lists="${id}">${renderSwitcherLists(state, now, locale)}</div>
     ${showBody ? renderEffortBar(state, locale) : ''}
     ${showBody && modelHasNativeOnlyModes(model) ? `<div class="rs-hint">${esc(nativePickerHint(locale))}</div>` : ''}
     ${exhaustedCurrent && current ? `<div class="rs-warn">${esc(current.name)} ${esc(exhaustedCurrent.text)}</div>` : ''}
     ${state.error ? `<div class="rs-error" role="alert">${esc(state.error)}</div>` : ''}
-    <div class="rs-foot"><span class="rs-note">${esc(note)}</span><span class="rs-btns"><button class="rs-btn" type="button" data-action="rs-cancel" data-id="${id}" ${submitting ? 'disabled' : ''}>${esc(t('common.cancel', undefined, locale))}</button><button class="rs-btn is-primary" type="button" data-action="rs-confirm" data-id="${id}" ${canConfirm(state) ? '' : 'disabled'}>${esc(confirmLabel(state, locale))}</button></span></div>
+    <div class="rs-foot"><span class="rs-note${warnNote ? ' is-warn' : ''}">${esc(note)}</span><span class="rs-btns"><button class="rs-btn" type="button" data-action="rs-cancel" data-id="${id}" ${submitting ? 'disabled' : ''}>${esc(i18nT('common.cancel', undefined, locale))}</button><button class="rs-btn is-primary" type="button" data-action="rs-confirm" data-id="${id}" ${canConfirm(state) ? '' : 'disabled'}>${esc(confirmLabel(state, locale))}</button></span></div>
+  </div>`
+}
+
+export interface CompactModelPickerConfig {
+  agentAction: string
+  modelAction: string
+  effortAction: string
+  cardId?: string
+  loading: boolean
+  error?: string | null
+  catalog?: ModelCatalogSource | null
+  draft: SwitcherDraft
+  disabled?: boolean
+  now?: number
+  tOrLocale?: TranslateOrLocale
+}
+
+/** Shared compact Agent/Model/Effort selector used by inline Needs-you relay and the batch relay drawer. */
+export function renderCompactModelPicker(cfg: CompactModelPickerConfig): string {
+  const tr = resolveTranslator(cfg.tOrLocale)
+  const now = cfg.now ?? Date.now()
+  const cardAttrs = cfg.cardId ? ` data-card-id="${esc(cfg.cardId)}" data-id="${esc(cfg.cardId)}"` : ''
+
+  if (cfg.loading) {
+    return `<div class="cmp-picker is-loading"><div class="cmp-status">${esc(tr('resume.loading'))}</div></div>`
+  }
+  if (cfg.error || !cfg.catalog?.ok) {
+    const msg = cfg.error || cfg.catalog?.message || tr('resume.loadFailed')
+    return `<div class="cmp-picker is-error"><div class="cmp-error" role="alert">${esc(msg)}</div></div>`
+  }
+  const agents = cfg.catalog.agents
+  const usableAgents = agents.filter(isSelectableResumeAgent)
+  if (agents.length === 0 || usableAgents.length === 0) {
+    return `<div class="cmp-picker is-empty"><div class="cmp-status">${esc(tr('resume.noAgents'))}</div></div>`
+  }
+
+  const disabledAttr = cfg.disabled ? ' disabled' : ''
+  const selectedAg = agents.find((a) => a.id === cfg.draft.agent && isSelectableResumeAgent(a)) ?? usableAgents[0]
+  const selectedMod = selectedAg.models.find((m) => m.id === cfg.draft.model) ?? selectedAg.models[0]
+
+  const agentOptions = agents
+    .map((a) => {
+      const selectable = isSelectableResumeAgent(a)
+      const label = agentTooltip(a, now, tr)
+      const selected = a.id === selectedAg.id
+      return `<option value="${esc(a.id)}"${selected ? ' selected' : ''}${selectable ? '' : ' disabled'}>${esc(label)}</option>`
+    })
+    .join('')
+
+  const modelOptions = selectedAg.models
+    .map((m) => {
+      const selected = m.id === selectedMod?.id
+      return `<option value="${esc(m.id)}"${selected ? ' selected' : ''}>${esc(m.label)}</option>`
+    })
+    .join('')
+
+  let effortHtml = ''
+  if (selectedMod) {
+    if (selectedMod.efforts.length === 0) {
+      effortHtml = `<div class="cmp-effort-none">${esc(tr('resume.noEfforts'))}</div>`
+    } else {
+      const buttons = selectedMod.efforts
+        .map((e) => {
+          const active = cfg.draft.effort === e.value
+          return `<button class="cmp-effort-btn${active ? ' is-selected' : ''}" type="button" data-action="${esc(cfg.effortAction)}"${cardAttrs} data-effort="${esc(e.value)}" aria-pressed="${active}"${disabledAttr}>${esc(e.label)}</button>`
+        })
+        .join('')
+      effortHtml = `<div class="cmp-efforts" role="group" aria-label="${esc(tr('resume.effortAria'))}">${buttons}</div>`
+    }
+  }
+
+  const nativeHintHtml = modelHasNativeOnlyModes(selectedMod)
+    ? `<div class="cmp-hint">${esc(tr('resume.nativePickerHint'))}</div>`
+    : ''
+
+  return `<div class="cmp-picker">
+    <div class="cmp-selects">
+      <select class="select-input cmp-select" data-action="${esc(cfg.agentAction)}"${cardAttrs} aria-label="${esc(tr('resume.agentRailAria'))}"${disabledAttr}>${agentOptions}</select>
+      <select class="select-input cmp-select" data-action="${esc(cfg.modelAction)}"${cardAttrs} aria-label="${esc(tr('resume.modelListAria'))}"${disabledAttr}>${modelOptions}</select>
+    </div>
+    ${effortHtml}
+    ${nativeHintHtml}
   </div>`
 }
 
@@ -424,24 +621,29 @@ export function renderSwitchSuccessStrip(card: Pick<ReviewCard, 'id'>, success: 
   return `<div class="rs-done" role="status" data-rs-result="${esc(card.id)}"><span class="rs-done-ico">✓</span><span>${esc(success.message)}</span></div>`
 }
 
-/** Bot main chats have no plugin-callable switch: point at Orca's own picker (quota stops only). */
+/** Quota-stopped Bot chats can now open a relay chat via the Continue dropdown; re-check detail for legacy failed cards. */
 export function renderNativeSwitchHint(
   card: Pick<ReviewCard, 'resumeSwitch' | 'interruption'>,
   locale: Locale = getLocale()
 ): string {
-  if (card.resumeSwitch !== 'native' || card.interruption?.kind !== 'quota') return ''
-  return `<div class="rs-native-hint">${esc(t('resume.nativeSwitchHint', undefined, locale))}</div>`
+  if (card.resumeSwitch !== 'native' || !isQuotaFailure(card.interruption)) return ''
+  return `<div class="rs-native-hint">${esc(i18nT('resume.botRelayHint', undefined, locale))}</div>`
 }
 
 /** Persisted handoff line shown on the card after the switch (e.g. in Done). */
-export function renderHandoffLine(card: Pick<ReviewCard, 'handoff'>, locale: Locale = getLocale()): string {
+export function renderHandoffLine(
+  card: Pick<ReviewCard, 'handoff'> & Partial<Pick<ReviewCard, 'resumeSwitch'>>,
+  locale: Locale = getLocale()
+): string {
   const h = card.handoff
   if (!h) return ''
   const target = [h.toAgentLabel, h.modelLabel, h.effort].filter(Boolean).join(' · ')
   const text =
     h.route === 'handoff' && h.coordinator
-      ? t('resume.handoffLine', { coordinator: h.coordinator, target }, locale)
-      : t('resume.relayLine', { target }, locale)
+      ? i18nT('resume.handoffLine', { coordinator: h.coordinator, target }, locale)
+      : card.resumeSwitch === 'native'
+        ? i18nT('resume.botRelayLine', { target }, locale)
+        : i18nT('resume.relayLine', { target }, locale)
   return `<div class="rs-handoff-line" title="${esc(text)}">↪ ${esc(text)}</div>`
 }
 

@@ -2,9 +2,12 @@
 // Uses persistent Odometer counters for 60fps rolling digits and a fixed bottom-right toast dock.
 import type { OrcaFrameApi } from 'orca/frame'
 import type {
+  AnswerNeedsYouResult,
   BoardSearchCardHit,
   BoardSnapshot,
   DensityMode,
+  NeedsYouReplyDelivery,
+  NeedsYouReplyRoute,
   ReviewBucket,
   ReviewCard,
   TodoItem,
@@ -13,6 +16,7 @@ import type {
   WorklogEntry,
   WorklogSnapshot
 } from '../protocol'
+import { buildBatchRelayPlan, isBatchRelayEligibleInterruption } from '../batchRelay'
 
 declare const orca: OrcaFrameApi
 import {
@@ -140,6 +144,43 @@ import {
   type SwitchSuccess,
   type SwitcherState
 } from './resumeSwitcher'
+import {
+  applyNeedsYouRelayOptions,
+  beginNeedsYouRelayOptionsLoad,
+  chooseNeedsYouRelayAgent,
+  chooseNeedsYouRelayEffort,
+  chooseNeedsYouRelayModel,
+  failNeedsYouRelayOptions,
+  renderNeedsYouRouteSection,
+  resolveNeedsYouDelivery,
+  selectNeedsYouLiveChat,
+  setNeedsYouRouteMode,
+  syncNeedsYouRouteDraft,
+  type NeedsYouRouteDraft,
+  type NeedsYouRouteMode
+} from './needsYouRouteUi'
+import {
+  applyBatchRelayOptions,
+  applyBatchRelayResult,
+  beginBatchRelaySubmit,
+  chooseBatchRelayAgent,
+  chooseBatchRelayEffort,
+  chooseBatchRelayModel,
+  clearBatchRelaySelection,
+  closeBatchRelayDrawer,
+  createBatchRelayDrawerState,
+  failBatchRelayOptions,
+  failBatchRelaySubmit,
+  openBatchRelayDrawer,
+  renderBatchRelayDrawer,
+  renderBatchRelaySubbarButton,
+  selectAllBatchRelayItems,
+  selectFailedBatchRelayItems,
+  selectRecommendedBatchRelayItems,
+  syncBatchRelayDrawerPlan,
+  toggleBatchRelayItem,
+  type BatchRelayDrawerState
+} from './batchRelayDrawer'
 import {
   buildLocalSearchHitMap,
   buildSearchHitFingerprint,
@@ -333,6 +374,7 @@ function setBaseBoard(next: BoardSnapshot | null): void {
   baseBoard = next
   board = boardOverlay.project(baseBoard)
   reviewArrivalTracker.syncBoard(board)
+  syncNeedsYouRoutesFromBoard(board)
   recomputeActiveSearchHits()
 }
 
@@ -452,6 +494,9 @@ let detailCacheVersion = 0
 let openReplyCardId: string | null = null
 let replyDrafts = new Map<string, string>()
 let questionDrafts: QuestionDraftStore = new Map()
+const needsYouRouteDrafts = new Map<string, NeedsYouRouteDraft>()
+const needsYouRouteOverrides = new Map<string, NeedsYouReplyRoute>()
+let batchRelayState: BatchRelayDrawerState = createBatchRelayDrawerState()
 let isImeComposing = false
 let deferredReviewRender = false
 const cardRenderHtmlCache = new WeakMap<HTMLElement, string>()
@@ -513,6 +558,7 @@ const todoListEl = document.getElementById('todo-list') as HTMLElement
 const todoQuickForm = document.getElementById('todo-quick-form') as HTMLFormElement
 const todoQuickInput = document.getElementById('todo-quick-input') as HTMLInputElement
 const todoQuickErrorEl = document.getElementById('todo-quick-error') as HTMLElement | null
+const batchRelayRootEl = document.getElementById('batch-relay-root') as HTMLElement | null
 const toastDockEl = document.getElementById('toast-dock') as HTMLElement
 
 function setTodoQuickError(message: string | null): void {
@@ -1791,6 +1837,111 @@ function clearQuestionFieldErrorInDom(cardId: string): void {
   article.querySelectorAll<HTMLElement>('[data-q-inline-err]').forEach((el) => el.remove())
 }
 
+function syncNeedsYouRoutesFromBoard(snap: BoardSnapshot | null): void {
+  if (!snap) {
+    needsYouRouteDrafts.clear()
+    needsYouRouteOverrides.clear()
+    return
+  }
+  const activeItemIds = new Set<string>()
+  for (const card of snap.cards) {
+    if (card.kind !== 'item') continue
+    activeItemIds.add(card.id)
+    if (card.itemReplyRoute?.kind === 'reroute_required') {
+      needsYouRouteOverrides.delete(card.id)
+    }
+    const effective = needsYouRouteOverrides.get(card.id) ?? card.itemReplyRoute
+    if (effective?.kind === 'reroute_required' && needsYouRouteDrafts.has(card.id)) {
+      needsYouRouteDrafts.set(card.id, syncNeedsYouRouteDraft(effective, needsYouRouteDrafts.get(card.id)))
+    }
+  }
+  for (const id of [...needsYouRouteDrafts.keys()]) {
+    if (!activeItemIds.has(id)) needsYouRouteDrafts.delete(id)
+  }
+  for (const id of [...needsYouRouteOverrides.keys()]) {
+    if (!activeItemIds.has(id)) needsYouRouteOverrides.delete(id)
+  }
+}
+
+function getEffectiveNeedsYouRoute(card: ReviewCard | undefined): NeedsYouReplyRoute | undefined {
+  if (!card || card.kind !== 'item') return undefined
+  return needsYouRouteOverrides.get(card.id) ?? card.itemReplyRoute
+}
+
+function getSyncedNeedsYouRouteDraft(
+  cardId: string,
+  route: NeedsYouReplyRoute | undefined
+): NeedsYouRouteDraft {
+  const synced = syncNeedsYouRouteDraft(route, needsYouRouteDrafts.get(cardId))
+  needsYouRouteDrafts.set(cardId, synced)
+  return synced
+}
+
+async function ensureNeedsYouRelayOptionsLoaded(
+  cardId: string,
+  route: NeedsYouReplyRoute
+): Promise<void> {
+  if (route.kind !== 'reroute_required') return
+  const current = getSyncedNeedsYouRouteDraft(cardId, route)
+  if (current.mode !== 'relay' || current.optionsLoading || current.options) return
+  needsYouRouteDrafts.set(cardId, beginNeedsYouRelayOptionsLoad(current))
+  renderReviewView({ forceCardId: cardId })
+  const req = latestRequests.next(`ny-relay-opts:${cardId}`)
+  const probeIds = [route.originChatId, route.liveCandidates[0]?.sessionId].filter(
+    (v): v is string => Boolean(v && v.trim())
+  )
+  try {
+    const res = await orca.plugin.request('board.batchRelayOptions', { cardIds: probeIds })
+    if (!req.isCurrent()) return
+    const latest = needsYouRouteDrafts.get(cardId) ?? current
+    needsYouRouteDrafts.set(cardId, applyNeedsYouRelayOptions(latest, res, t))
+  } catch (err) {
+    if (!req.isCurrent()) return
+    const latest = needsYouRouteDrafts.get(cardId) ?? current
+    needsYouRouteDrafts.set(cardId, failNeedsYouRelayOptions(latest, (err as Error).message || t('resume.loadFailed')))
+  }
+  renderReviewView({ forceCardId: cardId })
+}
+
+function prepareNeedsYouDelivery(cardId: string): NeedsYouReplyDelivery | null {
+  const card = board?.cards.find((c) => c.id === cardId)
+  const route = getEffectiveNeedsYouRoute(card)
+  const draft = needsYouRouteDrafts.get(cardId)
+  const resolved = resolveNeedsYouDelivery(route, draft, t)
+  if (!resolved.ok) {
+    pushToast(resolved.reason, { tone: 'warning' })
+    if (route?.kind === 'reroute_required') {
+      const synced = getSyncedNeedsYouRouteDraft(cardId, route)
+      if (synced.mode === 'relay' && !synced.options && !synced.optionsLoading) {
+        void ensureNeedsYouRelayOptionsLoaded(cardId, route)
+      }
+    }
+    return null
+  }
+  return resolved.delivery
+}
+
+function handleNeedsYouAnswerResult(cardId: string, res: AnswerNeedsYouResult): AnswerNeedsYouResult {
+  if (res.ok) {
+    needsYouRouteDrafts.delete(cardId)
+    needsYouRouteOverrides.delete(cardId)
+    return res
+  }
+  if (res.code === 'ORIGIN_SESSION_UNAVAILABLE' && res.route) {
+    needsYouRouteOverrides.set(cardId, res.route)
+    const synced = syncNeedsYouRouteDraft(res.route, needsYouRouteDrafts.get(cardId))
+    needsYouRouteDrafts.set(cardId, synced)
+    if (synced.mode === 'relay' && !synced.options && !synced.optionsLoading) {
+      void ensureNeedsYouRelayOptionsLoaded(cardId, res.route)
+    }
+    return {
+      ...res,
+      message: t('card.needsYouRoute.blockedRetry')
+    }
+  }
+  return res
+}
+
 function submitCardQuestionAnswers(cardId: string): void {
   const card = board?.cards.find((c) => c.id === cardId)
   if (!card?.itemQuestions?.length) return
@@ -1812,15 +1963,20 @@ function submitCardQuestionAnswers(cardId: string): void {
     return
   }
 
+  const delivery = prepareNeedsYouDelivery(cardId)
+  if (!delivery) return
+
   questionFieldErrors.delete(cardId)
   void runCardAction(
     cardId,
     async () => {
-      const res = await orca.plugin.request('item.answer', {
+      const raw = await orca.plugin.request('item.answer', {
         id: cardId,
         answer: payload.answer,
-        answers: payload.answers
+        answers: payload.answers,
+        delivery
       })
+      const res = handleNeedsYouAnswerResult(cardId, raw)
       if (res.ok) {
         clearCardQuestionDrafts(questionDrafts, cardId)
         questionFieldErrors.delete(cardId)
@@ -1847,10 +2003,13 @@ function submitReplyComposer(cardId: string, mode: 'reply' | 'decision'): void {
   replyFieldErrors.delete(cardId)
   const text = validation.value
   if (mode === 'decision') {
+    const delivery = prepareNeedsYouDelivery(cardId)
+    if (!delivery) return
     void runCardAction(
       cardId,
       async () => {
-        const res = await orca.plugin.request('item.answer', { id: cardId, answer: text })
+        const raw = await orca.plugin.request('item.answer', { id: cardId, answer: text, delivery })
+        const res = handleNeedsYouAnswerResult(cardId, raw)
         if (res.ok) {
           clearCardQuestionDrafts(questionDrafts, cardId)
           questionFieldErrors.delete(cardId)
@@ -2096,6 +2255,21 @@ function renderNeedsYouCard(card: ReviewCard, currentId: string | null): string 
     questionsHtml = `<div class="question-stack">${blocksHtml}${submitBar}</div>`
   }
 
+  const effectiveRoute = getEffectiveNeedsYouRoute(card)
+  let routeSectionHtml = ''
+  if (effectiveRoute?.kind === 'reroute_required') {
+    const routeDraft = getSyncedNeedsYouRouteDraft(card.id, effectiveRoute)
+    if (routeDraft.mode === 'relay' && !routeDraft.options && !routeDraft.optionsLoading && !routeDraft.optionsError) {
+      queueMicrotask(() => {
+        void ensureNeedsYouRelayOptionsLoaded(card.id, effectiveRoute)
+      })
+    }
+    routeSectionHtml = renderNeedsYouRouteSection(card.id, effectiveRoute, routeDraft, t, {
+      busy,
+      now: Date.now()
+    })
+  }
+
   return `
     <article class="${classes.join(' ')}" data-card-id="${esc(card.id)}" data-session-key="${esc(resolveCardSessionKey(card))}" data-question-sig="${esc(questionSig)}"${renderWorkingCardOpenAttrs(card.id, isCurrent)}>
       ${isNew ? `${renderNewReviewBadge3d()}${renderCardDrawSheenLayer()}` : ''}
@@ -2119,6 +2293,7 @@ function renderNeedsYouCard(card: ReviewCard, currentId: string | null): string 
       <div class="card-title wrap" aria-label="${esc(card.title)}">${renderHighlightedTitleText(card.title, searchQuery, getActiveSearchHit(card.id))}</div>
       ${renderTaskStepsBlock(card)}
       ${contextBlock}
+      ${routeSectionHtml}
       ${questionsHtml}
       ${
         showReply
@@ -3109,6 +3284,7 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
     newPendingAboveCount = 0
     syncNewAboveBannerDom()
     transitionReviewListToEmpty(emptyHtml, allowExitAnimation)
+    renderBatchRelayDrawerRoot()
     return
   }
 
@@ -3119,14 +3295,23 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
     lastStaticListHtml = ''
     const clearableIds = bucketCards.filter((c) => c.kind !== 'item' && !c.needsDecision).map((c) => c.id)
     const clearAllTitle = esc(t('panel.review.subbar.clearNonBlockingTitle'))
+    const batchPlan = buildBatchRelayPlan(bucketCards)
+    const batchEligibleCount = bucketCards.filter(
+      (c) => c.kind !== 'item' && !c.needsDecision && !c.handoff && isBatchRelayEligibleInterruption(c.interruption)
+    ).length
+    const batchBtnHtml = renderBatchRelaySubbarButton(batchPlan, batchEligibleCount, t, {
+      disabled: batchRelayState.submitting
+    })
+    const clearBtnHtml =
+      clearableIds.length > 0
+        ? `<button class="btn btn-xs subbar-clear-btn" type="button" data-action="clear-non-blocking" title="${clearAllTitle}" aria-label="${clearAllTitle}">${esc(t('panel.review.subbar.clearNonBlocking', { count: clearableIds.length }))}</button>`
+        : ''
+    const actionsGroupHtml =
+      batchBtnHtml || clearBtnHtml ? `<div class="subbar-actions">${batchBtnHtml}${clearBtnHtml}</div>` : ''
     const subbar = `
       <div class="subbar">
         <span>${esc(t('panel.review.subbar.pending', { count: bucketCards.length }))}</span>
-        ${
-          clearableIds.length > 0
-            ? `<button class="btn btn-xs subbar-clear-btn" type="button" data-action="clear-non-blocking" title="${clearAllTitle}" aria-label="${clearAllTitle}">${esc(t('panel.review.subbar.clearNonBlocking', { count: clearableIds.length }))}</button>`
-            : ''
-        }
+        ${actionsGroupHtml}
       </div>`
     syncReviewListDom(subbar, bucketCards, currentId, opts?.forceCardId ?? null, allowExitAnimation)
     if (pendingRestoreScrollTop !== null) {
@@ -3134,8 +3319,10 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
       pendingRestoreScrollTop = null
       syncNewAboveBannerDom()
     }
+    renderBatchRelayDrawerRoot()
     return
   }
+  renderBatchRelayDrawerRoot()
 
   if (newPendingAboveCount > 0 || (newAboveDockEl && !newAboveDockEl.hidden)) {
     newPendingAboveCount = 0
@@ -4039,6 +4226,71 @@ async function confirmSwitcher(cardId: string): Promise<void> {
   })
 }
 
+async function openBatchRelayModal(): Promise<void> {
+  const unreadCards = getOrderedReviewCards(getFilteredCards())
+  const plan = buildBatchRelayPlan(unreadCards)
+  if (plan.candidates.length === 0) return
+  if (switcher && switcher.phase !== 'submitting') closeSwitcher()
+  if (quotaSwitch && !isQuotaSwitchBusy(quotaSwitch)) closeQuotaSwitch()
+  batchRelayState = openBatchRelayDrawer(plan)
+  renderBatchRelayDrawerRoot()
+  const req = latestRequests.next('batch-relay-opts')
+  try {
+    const res = await orca.plugin.request('board.batchRelayOptions', {
+      cardIds: plan.candidates.map((c) => c.cardId)
+    })
+    if (!req.isCurrent() || !batchRelayState.open) return
+    batchRelayState = applyBatchRelayOptions(batchRelayState, res, t)
+  } catch (err) {
+    if (!req.isCurrent() || !batchRelayState.open) return
+    batchRelayState = failBatchRelayOptions(batchRelayState, (err as Error).message || t('resume.loadFailed'))
+  }
+  renderBatchRelayDrawerRoot()
+}
+
+function getCurrentBatchRelayPlan() {
+  return buildBatchRelayPlan(getOrderedReviewCards(getFilteredCards()))
+}
+
+function renderBatchRelayDrawerRoot(): void {
+  if (!batchRelayRootEl) return
+  if (!batchRelayState.open) {
+    if (batchRelayRootEl.innerHTML !== '') batchRelayRootEl.innerHTML = ''
+    return
+  }
+  const plan = getCurrentBatchRelayPlan()
+  if (!batchRelayState.submitting && !batchRelayState.result) {
+    batchRelayState = syncBatchRelayDrawerPlan(batchRelayState, plan)
+  }
+  batchRelayRootEl.innerHTML = renderBatchRelayDrawer(batchRelayState, plan, t, { now: Date.now() })
+}
+
+async function submitBatchRelay(): Promise<void> {
+  await submitGuard.run('batch-relay-submit', async () => {
+    const begun = beginBatchRelaySubmit(batchRelayState, t)
+    batchRelayState = begun.state
+    renderBatchRelayDrawerRoot()
+    if (!begun.ok) return
+    try {
+      const res = await orca.plugin.request('board.batchRelay', begun.input)
+      if (res.snapshot) setBaseBoard(res.snapshot)
+      batchRelayState = applyBatchRelayResult(batchRelayState, res)
+      if (res.summary) {
+        pushToast(res.summary, { tone: res.failedCount > 0 ? 'warning' : 'success', ttlMs: 5000 })
+      } else if (!res.ok && res.message) {
+        pushToast(res.message, { tone: 'danger' })
+      }
+    } catch (err) {
+      const msg = (err as Error).message || t('common.requestFailed')
+      batchRelayState = failBatchRelaySubmit(batchRelayState, msg)
+      pushToast(msg, { tone: 'danger' })
+    } finally {
+      renderReviewView()
+      renderBatchRelayDrawerRoot()
+    }
+  })
+}
+
 async function handleArchiveCard(cardId: string): Promise<void> {
   await runOptimisticBoardAction(
     cardId,
@@ -4722,6 +4974,15 @@ reviewListEl.addEventListener('click', (ev) => {
     void handleClearNonBlocking()
     return
   }
+  if (action === 'batch-relay-open') {
+    ev.stopPropagation()
+    void openBatchRelayModal()
+    return
+  }
+  if (action === 'ny-route-chat' || action === 'ny-relay-agent' || action === 'ny-relay-model') {
+    ev.stopPropagation()
+    return
+  }
   if (action === 'toggle-archived') {
     tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
     showingArchivedDone = !showingArchivedDone
@@ -4775,6 +5036,31 @@ reviewListEl.addEventListener('click', (ev) => {
     syncWorkingSubtaskDetailToTaskStepsOverride(id, nowExpanded, taskStepsOpenOverride)
     persistCollapsedWorkingProgressIds()
     renderReviewView()
+    return
+  }
+  if (action === 'ny-route-mode') {
+    ev.stopPropagation()
+    const card = board?.cards.find((c) => c.id === id)
+    const route = getEffectiveNeedsYouRoute(card)
+    const mode = btn.dataset.mode as NeedsYouRouteMode | undefined
+    if (!route || route.kind !== 'reroute_required' || (mode !== 'chat' && mode !== 'relay')) return
+    const nextDraft = setNeedsYouRouteMode(getSyncedNeedsYouRouteDraft(id, route), route, mode)
+    needsYouRouteDrafts.set(id, nextDraft)
+    renderReviewView({ forceCardId: id })
+    if (nextDraft.mode === 'relay') {
+      void ensureNeedsYouRelayOptionsLoaded(id, route)
+    }
+    return
+  }
+  if (action === 'ny-relay-effort') {
+    ev.stopPropagation()
+    const card = board?.cards.find((c) => c.id === id)
+    const route = getEffectiveNeedsYouRoute(card)
+    const effort = btn.dataset.effort || ''
+    if (!route || route.kind !== 'reroute_required' || !effort) return
+    const nextDraft = chooseNeedsYouRelayEffort(getSyncedNeedsYouRouteDraft(id, route), effort)
+    needsYouRouteDrafts.set(id, nextDraft)
+    renderReviewView({ forceCardId: id })
     return
   }
   if (action === 'quota-switch') {
@@ -4885,9 +5171,17 @@ reviewListEl.addEventListener('click', (ev) => {
   } else if (action === 'answer-option') {
     const answer = btn.dataset.answer || ''
     if (!answer) return
-    void runCardAction(id, () => orca.plugin.request('item.answer', { id, answer }), undefined, {
-      consumeReviewAction: isReviewConsumingAction(action)
-    })
+    const delivery = prepareNeedsYouDelivery(id)
+    if (!delivery) return
+    void runCardAction(
+      id,
+      async () => {
+        const raw = await orca.plugin.request('item.answer', { id, answer, delivery })
+        return handleNeedsYouAnswerResult(id, raw)
+      },
+      undefined,
+      { consumeReviewAction: isReviewConsumingAction(action) }
+    )
   } else if (action === 'select-item-option') {
     const qIdx = Number(btn.dataset.qIdx)
     const oIdx = Number(btn.dataset.oIdx)
@@ -4912,6 +5206,113 @@ reviewListEl.addEventListener('click', (ev) => {
     submitCardQuestionAnswers(id)
   } else if (action === 'submit-item-answer') {
     submitReplyComposer(id, 'decision')
+  }
+})
+
+reviewListEl.addEventListener('change', (ev) => {
+  const target = ev.target as HTMLSelectElement | null
+  const action = target?.dataset?.action
+  const id = target?.dataset?.id || target?.dataset?.cardId || ''
+  if (!action || !id) return
+  if (action === 'ny-route-chat') {
+    ev.stopPropagation()
+    const card = board?.cards.find((c) => c.id === id)
+    const route = getEffectiveNeedsYouRoute(card)
+    if (!route || route.kind !== 'reroute_required') return
+    needsYouRouteDrafts.set(id, selectNeedsYouLiveChat(getSyncedNeedsYouRouteDraft(id, route), route, target.value))
+    renderReviewView({ forceCardId: id })
+    return
+  }
+  if (action === 'ny-relay-agent') {
+    ev.stopPropagation()
+    const card = board?.cards.find((c) => c.id === id)
+    const route = getEffectiveNeedsYouRoute(card)
+    if (!route || route.kind !== 'reroute_required') return
+    needsYouRouteDrafts.set(id, chooseNeedsYouRelayAgent(getSyncedNeedsYouRouteDraft(id, route), target.value))
+    renderReviewView({ forceCardId: id })
+    return
+  }
+  if (action === 'ny-relay-model') {
+    ev.stopPropagation()
+    const card = board?.cards.find((c) => c.id === id)
+    const route = getEffectiveNeedsYouRoute(card)
+    if (!route || route.kind !== 'reroute_required') return
+    needsYouRouteDrafts.set(id, chooseNeedsYouRelayModel(getSyncedNeedsYouRouteDraft(id, route), target.value))
+    renderReviewView({ forceCardId: id })
+  }
+})
+
+batchRelayRootEl?.addEventListener('click', (ev) => {
+  const target = (ev.target as HTMLElement).closest<HTMLElement>('[data-action]')
+  if (!target) return
+  const action = target.dataset.action
+  if (action === 'batch-relay-close') {
+    if (batchRelayState.submitting) return
+    latestRequests.invalidate('batch-relay-opts')
+    batchRelayState = closeBatchRelayDrawer(batchRelayState)
+    renderBatchRelayDrawerRoot()
+    return
+  }
+  if (action === 'batch-relay-select-all') {
+    batchRelayState = selectAllBatchRelayItems(batchRelayState, getCurrentBatchRelayPlan())
+    renderBatchRelayDrawerRoot()
+    return
+  }
+  if (action === 'batch-relay-select-recommended') {
+    batchRelayState = selectRecommendedBatchRelayItems(batchRelayState, getCurrentBatchRelayPlan())
+    renderBatchRelayDrawerRoot()
+    return
+  }
+  if (action === 'batch-relay-clear') {
+    batchRelayState = clearBatchRelaySelection(batchRelayState)
+    renderBatchRelayDrawerRoot()
+    return
+  }
+  if (action === 'batch-relay-effort') {
+    const effort = target.dataset.effort || ''
+    if (!effort) return
+    batchRelayState = chooseBatchRelayEffort(batchRelayState, effort)
+    renderBatchRelayDrawerRoot()
+    return
+  }
+  if (action === 'batch-relay-submit') {
+    void submitBatchRelay()
+    return
+  }
+  if (action === 'batch-relay-retry-failed') {
+    batchRelayState = selectFailedBatchRelayItems(batchRelayState)
+    renderBatchRelayDrawerRoot()
+    void submitBatchRelay()
+  }
+})
+
+batchRelayRootEl?.addEventListener('change', (ev) => {
+  const target = ev.target as HTMLInputElement | HTMLSelectElement | null
+  const action = target?.dataset?.action
+  if (!action) return
+  if (action === 'batch-relay-toggle') {
+    const cardId = target.dataset.id || target.dataset.cardId || ''
+    if (!cardId) return
+    batchRelayState = toggleBatchRelayItem(batchRelayState, cardId)
+    renderBatchRelayDrawerRoot()
+    return
+  }
+  if (action === 'batch-relay-agent') {
+    batchRelayState = chooseBatchRelayAgent(batchRelayState, target.value)
+    renderBatchRelayDrawerRoot()
+    return
+  }
+  if (action === 'batch-relay-model') {
+    batchRelayState = chooseBatchRelayModel(batchRelayState, target.value)
+    renderBatchRelayDrawerRoot()
+  }
+})
+
+window.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape' && batchRelayState.open && !batchRelayState.submitting) {
+    latestRequests.invalidate('batch-relay-opts')
+    batchRelayState = closeBatchRelayDrawer(batchRelayState)
+    renderBatchRelayDrawerRoot()
   }
 })
 

@@ -6,15 +6,19 @@
 // 3. `reconcileSessions` computes an exact `dirty` bit ignoring routine `lastSeenAt` heartbeats (zero idle disk writes).
 // 4. Offline records stay anchored for 90 days; offline `done` records >7d compact to minimal anchors.
 // 5. Persisted copy is always fitted under 200 KiB (`fitReviewStoreForStorage`); active records are never dropped.
+import { isSystemNoticeSession } from './batchRelay'
+import type { Locale } from './i18n/index'
 import type {
   LiveSession,
   NeedsYouItem,
+  NeedsYouReplyRoute,
   RawAgentState,
   ReviewBucket,
   ReviewCard,
   SnoozeModeSetting,
   WorkspaceOption
 } from './protocol'
+import { normalizeQuotaInterruption } from './quotaErrors'
 import { classifyResumeSwitch } from './resumeSwitch'
 import { JsonRecordMapSizer, measureJsonBytes, STORAGE_SAFE_BUDGET_BYTES } from './storageBudget'
 import {
@@ -257,6 +261,23 @@ export function interruptionSignature(session: LiveSession): string | null {
   if (!session.interruption) return null
   const normHash = normalizeReplyHash(session.lastAssistantMessage)
   return `${session.interruption.kind}|${session.updatedAt || 0}|${normHash}`
+}
+
+/**
+ * Matches an acknowledged interruption signature against the current one, treating legacy `failed|<ts>|<hash>`
+ * as equivalent to upgraded `quota|<ts>|<hash>` so previously read 403 cards do not resurrect after quota matching widens.
+ */
+export function isSameAckedInterruption(
+  ackedSig?: string | null,
+  currentSig?: string | null
+): boolean {
+  if (!ackedSig || !currentSig) return false
+  if (ackedSig === currentSig) return true
+  return (
+    ackedSig.startsWith('failed|') &&
+    currentSig.startsWith('quota|') &&
+    ackedSig.slice('failed|'.length) === currentSig.slice('quota|'.length)
+  )
 }
 
 export function mergeAckCursor(
@@ -1714,7 +1735,7 @@ export function reconcileSessions(
     const preservedAckedInterruptionSig = old?.ackedInterruptionSig ?? null
     const curInterruptionSig = interruptionSignature(s)
     const hasUnackedInterruption = Boolean(
-      curInterruptionSig && preservedAckedInterruptionSig !== curInterruptionSig
+      curInterruptionSig && !isSameAckedInterruption(preservedAckedInterruptionSig, curInterruptionSig)
     )
     const preservedArchivedAt = old?.archivedAt ?? null
     const baseTitle = (s.title || '').trim() || old?.title
@@ -3554,12 +3575,18 @@ export function resolveSessionCardDisplayTitle(
   return s.title || s.workspace || '未命名对话'
 }
 
+export interface BuildCardsOptions {
+  itemReplyRoutes?: ReadonlyMap<string, NeedsYouReplyRoute>
+  locale?: Locale
+}
+
 export function buildCards(
   store: PersistedReviewStore,
   sessions: readonly LiveSession[],
   hiddenWorkspaces: readonly string[],
   needsYouItems: readonly NeedsYouItem[] = [],
-  titleLedger?: Readonly<Record<string, TitleLedgerRecord>>
+  titleLedger?: Readonly<Record<string, TitleLedgerRecord>>,
+  options?: BuildCardsOptions
 ): {
   cards: ReviewCard[]
   archivedCards: ReviewCard[]
@@ -3649,6 +3676,7 @@ export function buildCards(
       ? getDerivedPromptPreview(matchedSession?.prompt || previewSource)
       : null
     const resolvedChatId = item.chatId || matchedSession?.id
+    const itemReplyRoute = options?.itemReplyRoutes?.get(item.id)
 
     const itemCard: ReviewCard = {
       id: item.id,
@@ -3683,6 +3711,7 @@ export function buildCards(
       ...(item.context ? { itemContext: item.context } : {}),
       itemQuestions: item.questions,
       itemVersion: item.version,
+      ...(itemReplyRoute ? { itemReplyRoute } : {}),
       updatedAt: item.updatedAt,
       workingSinceAt: itemIsWorking ? resolved.workingSinceAt : null,
       reviewSinceAt: itemBucket === 'review' ? item.updatedAt : null,
@@ -3819,7 +3848,12 @@ export function buildCards(
         : undefined
 
     const isArchivedDone = bucket === 'done' && Boolean(rec?.archivedAt && rec.archivedAt > 0)
-    const resumeSwitchInfo = bucket !== 'working' && s.interruption ? classifyResumeSwitch(s, sessionByBareId) : null
+    const normalizedInterruption =
+      bucket !== 'working' && s.interruption
+        ? normalizeQuotaInterruption(s.interruption, options?.locale)
+        : undefined
+    const isSystemNotice = isSystemNoticeSession(s)
+    const resumeSwitchInfo = bucket !== 'working' && normalizedInterruption ? classifyResumeSwitch(s, sessionByBareId) : null
     const card: ReviewCard = {
       id: s.id,
       kind: s.kind,
@@ -3836,7 +3870,7 @@ export function buildCards(
         ? { pendingQuestions: s.pendingQuestions }
         : {}),
       ...(s.taskSteps && s.taskSteps.length > 0 ? { taskSteps: s.taskSteps } : {}),
-      ...(bucket !== 'working' && s.interruption ? { interruption: s.interruption } : {}),
+      ...(normalizedInterruption ? { interruption: normalizedInterruption } : {}),
       ...(resumeSwitchInfo ? { resumeSwitch: resumeSwitchInfo.support } : {}),
       ...(resumeSwitchInfo?.coordinator ? { resumeCoordinator: resumeSwitchInfo.coordinator } : {}),
       ...(delegatedReviewerName ? { delegatedReviewerName } : {}),
@@ -3850,6 +3884,7 @@ export function buildCards(
       ...(s.isBotChat ? { isBotChat: true } : {}),
       ...(s.isHomeChat ? { isHomeChat: true } : {}),
       ...(s.botName ? { botName: s.botName } : {}),
+      ...(isSystemNotice ? { isSystemNotice: true } : {}),
       title: resolveSessionCardDisplayTitle(s, rec, sessionBare ? titleLedger?.[sessionBare] : undefined),
       replyPreview,
       ...(promptPreview ? { promptPreview } : {}),

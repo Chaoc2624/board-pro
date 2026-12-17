@@ -1,5 +1,5 @@
 import { assert, describe, test } from 'orca/testing'
-import type { LiveSession, NeedsYouItem } from './protocol'
+import type { LiveSession, NeedsYouItem, NeedsYouReplyRoute } from './protocol'
 import {
   INTERRUPTION_RECENCY_WINDOW_MS,
   OPEN_DISPATCH_INTERRUPTION_WINDOW_MS,
@@ -40,6 +40,8 @@ import {
   computeActiveDescendantsByBareId,
   emptyStore,
   fitReviewStoreForStorageWithReport,
+  interruptionSignature,
+  isSameAckedInterruption,
   markCardDone,
   markCardWorking,
   markNeedsYouItemDone,
@@ -5320,5 +5322,132 @@ describe('review state machine', () => {
     })
     assert.equal(rProp.store.records['chat:parent-a']?.bucket, 'working')
     assert.equal(rProp.store.records['chat:parent-a']?.waitingForChildren, true)
+  })
+
+  test('isSameAckedInterruption prevents acknowledged legacy failed-403 cards from resurrecting as quota while allowing genuinely new failures', () => {
+    const t0 = 1_800_000_000_000
+    assert.equal(isSameAckedInterruption('failed|100|abc', 'quota|100|abc'), true)
+    assert.equal(isSameAckedInterruption('quota|100|abc', 'quota|100|abc'), true)
+    assert.equal(isSameAckedInterruption('failed|100|abc', 'quota|200|abc'), false)
+    assert.equal(isSameAckedInterruption('failed|100|abc', 'quota|100|def'), false)
+    assert.equal(isSameAckedInterruption('quota|100|abc', 'failed|100|abc'), false)
+    assert.equal(isSameAckedInterruption(null, 'quota|100|abc'), false)
+
+    const detail403 = 'inference.remoteChat.stream failed (403): {"pricingUrl":"https://qoder.com/pricing?client=qoder"}'
+    const legacyFailed = session({
+      id: 'chat:qoder-403',
+      agent: 'qoder-cn',
+      rawState: 'done',
+      lastAssistantMessage: detail403,
+      updatedAt: t0,
+      interruption: { kind: 'failed', label: '执行失败', detail: detail403 }
+    })
+
+    const initial = reconcileSessions(emptyStore(), [legacyFailed], {
+      now: t0 + 1000,
+      seedExistingDoneOnFirstRun: false
+    })
+    assert.equal(initial.store.records['chat:qoder-403']?.bucket, 'review')
+
+    const ackedStore = markCardDone(initial.store, legacyFailed, t0 + 2000)
+    assert.ok(ackedStore.records['chat:qoder-403']?.ackedInterruptionSig?.startsWith('failed|'))
+
+    // After P0-1 upgrade, the exact same 403 turn is classified as `quota`: must stay in `done` with dirty=false.
+    const upgradedQuota = session({
+      ...legacyFailed,
+      interruption: { kind: 'quota', label: '配额不足', detail: detail403 }
+    })
+    assert.equal(
+      isSameAckedInterruption(
+        ackedStore.records['chat:qoder-403']?.ackedInterruptionSig,
+        interruptionSignature(upgradedQuota)
+      ),
+      true
+    )
+    const afterUpgrade = reconcileSessions(ackedStore, [upgradedQuota], {
+      now: t0 + 3000,
+      seedExistingDoneOnFirstRun: false
+    })
+    assert.equal(afterUpgrade.store.records['chat:qoder-403']?.bucket, 'done')
+    assert.equal(afterUpgrade.dirty, false)
+
+    // A genuinely new 403 interruption on a later turn MUST still wake into `review`.
+    const newerQuota = session({
+      ...upgradedQuota,
+      updatedAt: t0 + 60_000
+    })
+    const afterNewTurn = reconcileSessions(afterUpgrade.store, [newerQuota], {
+      now: t0 + 61_000,
+      seedExistingDoneOnFirstRun: false
+    })
+    assert.equal(afterNewTurn.store.records['chat:qoder-403']?.bucket, 'review')
+  })
+
+  test('buildCards normalizes legacy failed-403 interruptions to quota, marks isSystemNotice only when true, and attaches optional itemReplyRoutes', () => {
+    const t0 = 1_800_000_000_000
+    const detail403 = 'inference.remoteChat.stream failed (403): {"pricingUrl":"https://qoder.com/pricing?client=qoder"}'
+    const legacy403 = session({
+      id: 'chat:legacy-403',
+      agent: 'qoder-cn',
+      rawState: 'done',
+      lastAssistantMessage: detail403,
+      updatedAt: t0,
+      interruption: { kind: 'failed', label: '执行失败', detail: detail403 }
+    })
+    const noticeHome = session({
+      id: 'chat:bot-notice',
+      agent: 'qoder-cn',
+      isBotChat: true,
+      isHomeChat: true,
+      botName: 'DocsBot',
+      workspace: 'DocsBot',
+      repo: 'Bots',
+      rawState: 'done',
+      promptMailType: 'status',
+      prompt: '──── From: ORCA_SESSION_ID:x (status) ────\nSubject: Side chat failed: 生成文档\nA turn failed.',
+      lastAssistantMessage: detail403,
+      updatedAt: t0 + 1000,
+      interruption: { kind: 'quota', label: '配额不足', detail: detail403 }
+    })
+    const item: NeedsYouItem = {
+      id: 'item:76',
+      number: 76,
+      uid: 'uid-76',
+      title: '确认是否切换模型',
+      botName: 'DocsBot',
+      chatId: 'chat:dead-76',
+      questions: [{ prompt: '切换吗？', options: [{ label: '切换' }] }],
+      updatedAt: t0 + 2000,
+      version: 1
+    }
+    const route: NeedsYouReplyRoute = {
+      kind: 'reroute_required',
+      reason: 'origin_quota',
+      originChatId: 'chat:dead-76',
+      originAgent: 'qoder-cn',
+      botDefaultAgentExhausted: true,
+      botWorktreeId: 'folder:docs-bot',
+      liveCandidates: []
+    }
+
+    const rec = reconcileSessions(emptyStore(), [legacy403, noticeHome], {
+      now: t0 + 3000,
+      seedExistingDoneOnFirstRun: false
+    })
+    const built = buildCards(rec.store, [legacy403, noticeHome], [], [item], undefined, {
+      itemReplyRoutes: new Map([['item:76', route]]),
+      locale: 'zh'
+    })
+
+    const card403 = built.cards.find((c) => c.id === 'chat:legacy-403')
+    assert.equal(card403?.interruption?.kind, 'quota')
+    assert.equal(card403?.interruption?.label, '配额不足')
+    assert.equal('isSystemNotice' in (card403 || {}), false, 'non-notice cards must omit isSystemNotice to keep snapshots clean')
+
+    const noticeCard = built.cards.find((c) => c.id === 'chat:bot-notice')
+    assert.equal(noticeCard?.isSystemNotice, true)
+
+    const itemCard = built.cards.find((c) => c.id === 'item:76')
+    assert.deepEqual(itemCard?.itemReplyRoute, route)
   })
 })

@@ -9,6 +9,7 @@ import {
   agentTooltip,
   applyOptions,
   canConfirm,
+  catalogDraftToPayload,
   chooseAgent,
   chooseEffort,
   chooseModel,
@@ -18,10 +19,13 @@ import {
   draftToRequest,
   effortIndexFromRatio,
   formatResetTime,
+  isCoordinatorFallbackWarning,
   mergeGhostCards,
   modelRowText,
+  pickDefaultDraftFromCatalog,
   pruneExpiredSuccess,
   quotaLabel,
+  renderCompactModelPicker,
   renderHandoffLine,
   renderNativeSwitchHint,
   renderSplitResume,
@@ -30,6 +34,9 @@ import {
   renderSwitcherLists,
   routeNote,
   searchModels,
+  selectCatalogAgent,
+  selectCatalogEffort,
+  selectCatalogModel,
   setQuery,
   stepEffort,
   type SwitchSuccess
@@ -121,8 +128,8 @@ function readyState(over: Partial<ResumeOptionsResult> = {}) {
 }
 
 describe('split「继续 ▾」button', () => {
-  test('relay and worker cards get main + caret inside ONE grid cell; main keeps data-action=resume', () => {
-    for (const support of ['relay', 'worker'] as const) {
+  test('relay, worker, and native Bot cards get main + caret inside ONE grid cell; main keeps data-action=resume', () => {
+    for (const support of ['relay', 'worker', 'native'] as const) {
       const html = renderSplitResume({ id: 'chat:s-1', resumeSwitch: support }, { busy: false, resuming: false, open: false })
       assert.ok(html.startsWith('<div class="split-btn'))
       assert.ok(html.includes('data-action="resume" data-id="chat:s-1"'))
@@ -131,19 +138,17 @@ describe('split「继续 ▾」button', () => {
       assert.equal((html.match(/<button/g) ?? []).length, 2)
       assert.equal((html.match(/^<div/g) ?? []).length, 1)
     }
-    const open = renderSplitResume({ id: 'c', resumeSwitch: 'relay' }, { busy: false, resuming: false, open: true })
+    const open = renderSplitResume({ id: 'c', resumeSwitch: 'native' }, { busy: false, resuming: false, open: true })
     assert.ok(open.includes('split-btn is-open'))
     assert.ok(open.includes('aria-expanded="true"'))
   })
 
-  test('Bot main chats (native) and unknown cards keep the plain single 继续 button with no arrow', () => {
-    for (const support of ['native', undefined] as const) {
-      const html = renderSplitResume({ id: 'bot-1', resumeSwitch: support }, { busy: false, resuming: false, open: false })
-      assert.equal(html.includes('split-caret'), false)
-      assert.equal(html.includes('rs-toggle'), false)
-      assert.ok(html.startsWith('<button'))
-      assert.ok(html.includes('data-action="resume"'))
-    }
+  test('cards without resumeSwitch keep the plain single Continue button with no arrow', () => {
+    const html = renderSplitResume({ id: 'bot-1', resumeSwitch: undefined }, { busy: false, resuming: false, open: false })
+    assert.equal(html.includes('split-caret'), false)
+    assert.equal(html.includes('rs-toggle'), false)
+    assert.ok(html.startsWith('<button'))
+    assert.ok(html.includes('data-action="resume"'))
   })
 
   test('busy / resuming disables both halves and shows Resuming… / 继续中…', () => {
@@ -155,14 +160,24 @@ describe('split「继续 ▾」button', () => {
     assert.ok(resumingZh.includes('继续中…'))
   })
 
-  test('native Bot quota stop shows a one-line pointer to Orca\'s own picker, other stops do not', () => {
+  test('native Bot quota stop (including legacy 403+pricingUrl failed card) points to Continue dropdown relay; non-quota stops stay empty', () => {
     const hint = renderNativeSwitchHint(makeCard({ resumeSwitch: 'native' }))
-    assert.ok(hint.includes('native picker'))
-    assert.ok(hint.includes('Click the card'))
+    assert.ok(hint.includes('Continue dropdown'))
+    assert.equal(hint.includes('native picker'), false)
     const hintZh = renderNativeSwitchHint(makeCard({ resumeSwitch: 'native' }), 'zh')
-    assert.ok(hintZh.includes('原生模型选择器'))
-    assert.ok(hintZh.includes('点卡片回到原窗口'))
-    assert.equal(hintZh.includes('点「查看」'), false)
+    assert.ok(hintZh.includes('继续 ▾'))
+    assert.ok(hintZh.includes('新开会话接力'))
+    assert.equal(hintZh.includes('原生模型选择器'), false)
+
+    const legacy403 = makeCard({
+      resumeSwitch: 'native',
+      interruption: {
+        kind: 'failed',
+        label: '执行失败',
+        detail: 'inference.remoteChat.stream failed (403): {"pricingUrl":"https://qoder.com/pricing?client=qoder"}'
+      }
+    })
+    assert.ok(renderNativeSwitchHint(legacy403, 'zh').includes('继续 ▾'))
     assert.equal(renderNativeSwitchHint(makeCard({ resumeSwitch: 'native', interruption: { kind: 'network', label: 'x' } })), '')
     assert.equal(renderNativeSwitchHint(makeCard({ resumeSwitch: 'relay' })), '')
   })
@@ -385,6 +400,82 @@ describe('switcher markup (native model picker structure)', () => {
     assert.ok(/class="rs-btn is-primary"[^>]*>Continue</.test(html))
   })
 
+  test('footer note: coordinator degradation highlights .rs-note.is-warn and Bot relay shows Bot workspace copy', () => {
+    for (const code of ['coordinator_interrupted', 'coordinator_same_exhausted_agent'] as const) {
+      const opts = options({
+        route: 'relay',
+        fallbackReasonCode: code,
+        fallbackReason: '原协调者「Atlas」已中断，将改由新模型在原 worktree 直接接力'
+      })
+      assert.equal(isCoordinatorFallbackWarning(opts), true)
+      const html = renderSwitcher(applyOptions(createSwitcherState('c'), opts), NOW, 'zh')
+      assert.ok(html.includes('class="rs-note is-warn"'))
+      assert.ok(html.includes('原协调者「Atlas」已中断'))
+    }
+
+    const normalFallback = options({ route: 'relay', fallbackReasonCode: 'no_coordinator', fallbackReason: 'No coordinator' })
+    assert.equal(isCoordinatorFallbackWarning(normalFallback), false)
+    const normalHtml = renderSwitcher(applyOptions(createSwitcherState('c'), normalFallback), NOW)
+    assert.ok(normalHtml.includes('class="rs-note">'))
+    assert.equal(normalHtml.includes('rs-note is-warn'), false)
+
+    const botRelay = options({ route: 'relay', isBotRelay: true })
+    assert.equal(
+      routeNote(botRelay, 'Claude', 'Sonnet 5.5', 'en'),
+      'Will start a new Claude relay chat in this Bot workspace (original card moves to Done)'
+    )
+    assert.equal(
+      routeNote(botRelay, 'Claude', 'Sonnet 5.5', 'zh'),
+      '将在该 Bot 工作区新开 Claude 接力会话（原卡自动移入已完成）'
+    )
+    const botHtml = renderSwitcher(applyOptions(createSwitcherState('c'), botRelay), NOW, 'zh')
+    assert.ok(botHtml.includes('将在该 Bot 工作区新开 Claude 接力会话'))
+  })
+
+  test('shared compact model picker primitives select valid models, skip exhausted agents, and render cleanly', () => {
+    const catalog = options()
+    let draft = pickDefaultDraftFromCatalog(catalog)
+    assert.deepEqual(draft, { agent: 'claude', model: 'claude-sonnet', effort: 'high' })
+    assert.deepEqual(catalogDraftToPayload(catalog, draft), { agent: 'claude', model: 'claude-sonnet', effort: 'high' })
+
+    // Exhausted agent cannot be chosen
+    assert.equal(selectCatalogAgent(catalog, draft, 'antigravity').agent, 'claude')
+    draft = selectCatalogAgent(catalog, draft, 'codex')
+    assert.equal(draft.agent, 'codex')
+    draft = selectCatalogModel(catalog, draft, 'codex-b')
+    assert.equal(draft.model, 'codex-b')
+    draft = selectCatalogEffort(catalog, draft, 'low')
+    assert.equal(draft.effort, 'low')
+
+    const html = renderCompactModelPicker({
+      agentAction: 'test-agent',
+      modelAction: 'test-model',
+      effortAction: 'test-effort',
+      cardId: 'item:1',
+      loading: false,
+      catalog,
+      draft,
+      now: NOW,
+      tOrLocale: 'zh'
+    })
+    assert.ok(html.includes('data-action="test-agent"'))
+    assert.ok(html.includes('data-action="test-model"'))
+    assert.ok(html.includes('data-action="test-effort"'))
+    assert.ok(html.includes('data-card-id="item:1"'))
+    assert.ok(html.includes('value="antigravity" disabled'))
+    assert.ok(html.includes('aria-pressed="true"'))
+
+    const loadingHtml = renderCompactModelPicker({
+      agentAction: 'a',
+      modelAction: 'm',
+      effortAction: 'e',
+      loading: true,
+      draft,
+      tOrLocale: 'en'
+    })
+    assert.ok(loadingHtml.includes('Loading Agents'))
+  })
+
   test('exhausted current agent is called out in one plain line (no boxes) while another agent is preselected', () => {
     const html = renderSwitcher(readyState(), NOW)
     assert.match(html, /<div class="rs-warn">Antigravity Quota exhausted, resets \d{2}:\d{2}<\/div>/)
@@ -432,6 +523,11 @@ describe('in-place result', () => {
     assert.ok(strip.includes('role="status"'))
     const relay = renderHandoffLine({ handoff: { toAgent: 'claude', toAgentLabel: 'Claude', modelLabel: 'Sonnet 5.5', effort: 'high', route: 'relay', at: NOW } })
     assert.ok(relay.includes('Handed off to new Claude · Sonnet 5.5 · high chat'))
+    const botRelay = renderHandoffLine({
+      resumeSwitch: 'native',
+      handoff: { toAgent: 'claude', toAgentLabel: 'Claude', modelLabel: 'Sonnet 5.5', effort: 'high', route: 'relay', at: NOW }
+    })
+    assert.ok(botRelay.includes('Handed off to new Claude · Sonnet 5.5 · high relay chat'))
     const handoff = renderHandoffLine({ handoff: { toAgent: 'claude', toAgentLabel: 'Claude', modelLabel: 'Sonnet 5.5', route: 'handoff', coordinator: 'Atlas', at: NOW } })
     assert.ok(handoff.includes('Asked Atlas to continue with Claude · Sonnet 5.5'))
     assert.equal(renderHandoffLine({}), '')

@@ -124,20 +124,51 @@ describe('per-model quota buckets (Antigravity)', () => {
       ...over
     }, 100)
 
-  test('same-Agent model comes first for chats and workers; Bot main chats get only in-place targets (persistent, with restore command)', () => {
+  test('same-Agent model and same-provider account come first for Bot chats, followed by cross-Agent targets marked relayFork', () => {
     const agents = [own(), agent('claude', {}, 5)]
     const chat = buildQuotaSwitchTargets({ currentAgent: 'antigravity', agents, prefs: PREFS, accounts: [] })
     assert.deepEqual(chat.map((x) => x.key), [modelTargetKey('antigravity', 'claude-opus-5-5'), agentTargetKey('claude')])
     assert.equal(chat[0].kind, 'model')
     assert.equal(chat[0].persistent, undefined)
+    assert.equal(chat[1].relayFork, undefined)
 
-    const bot = buildQuotaSwitchTargets({ currentAgent: 'antigravity', agents, prefs: PREFS, accounts: [], botName: 'Atlas' })
-    assert.deepEqual(bot.map((x) => x.key), [modelTargetKey('antigravity', 'claude-opus-5-5')])
+    const spareAccounts = [{ agent: 'antigravity', identities: [{ id: 'a1', label: 'old' }, { id: 'a2', label: 'spare' }], currentId: 'a1' }]
+    const bot = buildQuotaSwitchTargets({
+      currentAgent: 'antigravity',
+      agents,
+      prefs: PREFS,
+      accounts: spareAccounts,
+      botName: 'Atlas',
+      allowBotCrossAgentRelay: true
+    })
+    assert.deepEqual(bot.map((x) => x.key), [
+      modelTargetKey('antigravity', 'claude-opus-5-5'),
+      accountTargetKey('antigravity', 'a2'),
+      agentTargetKey('claude')
+    ])
     assert.equal(bot[0].persistent, true)
     assert.equal(bot[0].restoreCommand, botSetCommand('Atlas', 'gemini-4-neon'))
+    assert.equal(bot[0].relayFork, undefined)
+    assert.equal(bot[1].kind, 'account')
+    assert.equal(bot[1].relayFork, undefined)
+    assert.equal(bot[2].kind, 'agent')
+    assert.equal(bot[2].relayFork, true)
+
+    // Without allowBotCrossAgentRelay, Bot chats keep in-place targets only (safe before caller wires relayFork).
+    const botInPlaceOnly = buildQuotaSwitchTargets({
+      currentAgent: 'antigravity',
+      agents,
+      prefs: PREFS,
+      accounts: spareAccounts,
+      botName: 'Atlas'
+    })
+    assert.deepEqual(botInPlaceOnly.map((x) => x.key), [
+      modelTargetKey('antigravity', 'claude-opus-5-5'),
+      accountTargetKey('antigravity', 'a2')
+    ])
   })
 
-  test('no per-model info → no model targets', () => {
+  test('no per-model info and no other agents with quota → empty list', () => {
     const t = buildQuotaSwitchTargets({ currentAgent: 'antigravity', agents: [own({ exhaustedModels: undefined })], prefs: PREFS, accounts: [], botName: 'Atlas' })
     assert.deepEqual(t, [])
   })

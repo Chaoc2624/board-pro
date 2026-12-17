@@ -2943,3 +2943,106 @@ describe('Cross-Bot pending ask & Waiting Item external wait tracking', () => {
     assert.equal(enriched.find((s) => s.id === 'home-stale-target')?.parentSessionId, undefined, 'Bot Home Chat with fresh human turn must NOT bind to stale question')
   })
 })
+
+describe('quota 403 detection and Needs you reroute CLI delivery', () => {
+  test('detectSessionInterruption classifies qoder-cn 403 + pricingUrl as quota even on success turnOutcome, while leaving plain 403 Forbidden as failed', () => {
+    const now = Date.now()
+    const qoder403 = 'inference.remoteChat.stream failed (403): {"pricingUrl":"https://qoder.com/pricing?client=qoder"}'
+
+    const fromHardError = detectSessionInterruption({
+      rawState: 'done',
+      turnOutcome: 'failed',
+      statusErrorText: qoder403,
+      updatedAt: now - 10_000,
+      now
+    })
+    assert.equal(fromHardError?.kind, 'quota')
+    assert.ok(fromHardError?.detail?.includes('pricingUrl'))
+
+    const fromSuccessBody = detectSessionInterruption({
+      rawState: 'done',
+      turnOutcome: 'success',
+      lastAssistantMessage: qoder403,
+      updatedAt: now - 10_000,
+      now
+    })
+    assert.equal(fromSuccessBody?.kind, 'quota')
+
+    const plain403 = detectSessionInterruption({
+      rawState: 'done',
+      turnOutcome: 'failed',
+      statusErrorText: 'HTTP 403 Forbidden: missing repository permission',
+      updatedAt: now - 10_000,
+      now
+    })
+    assert.equal(plain403?.kind, 'failed')
+  })
+
+  test('answerNeedsYouItem sends --chat <bareLiveChatId> without --item when targetChatId is set and never falls back to dead origin chat', async () => {
+    const item = {
+      id: 'item:76',
+      uid: 'uid-76',
+      number: 76,
+      version: 1,
+      botName: 'DocBot',
+      chatId: 'chat:dead-qoder-76',
+      title: '确认上线方案',
+      questionSummary: '选方案 A 还是 B',
+      questions: [],
+      updatedAt: Date.now()
+    }
+
+    const successCalls: string[][] = []
+    const okCli = createOrcaCliAdapter({
+      runOrcaJson: async (args) => {
+        successCalls.push(args)
+        return { ok: true, result: { sent: true } }
+      }
+    })
+    const okRes = await okCli.answerNeedsYouItem(item, '选 A', {
+      targetChatId: 'chat:live-neon-99',
+      bodyOverride: '【改投接手事项 #76】自定义改投正文'
+    })
+    assert.equal(okRes.ok, true)
+    assert.equal(okRes.via, 'handoff')
+    assert.equal(successCalls.length, 1)
+    const sentArgs = successCalls[0]
+    assert.equal(sentArgs[0], 'orchestration')
+    assert.equal(sentArgs[1], 'send')
+    assert.ok(sentArgs.includes('--to') && sentArgs[sentArgs.indexOf('--to') + 1] === 'bot:DocBot')
+    assert.ok(sentArgs.includes('--chat') && sentArgs[sentArgs.indexOf('--chat') + 1] === 'live-neon-99')
+    assert.equal(sentArgs.includes('--item'), false, 'reroute must never pass --item')
+    assert.ok(sentArgs.some((a) => a === '--body=【改投接手事项 #76】自定义改投正文'))
+
+    const failCalls: string[][] = []
+    const failCli = createOrcaCliAdapter({
+      runOrcaJson: async (args) => {
+        failCalls.push(args)
+        return { ok: false, error: 'target busy' }
+      }
+    })
+    const failRes = await failCli.answerNeedsYouItem(item, '选 A', {
+      targetChatId: 'orca_session_id:live-neon-99',
+      bodyOverride: '改投正文'
+    })
+    assert.equal(failRes.ok, false)
+    assert.equal(failCalls.length, 1, 'reroute failure must NOT fall back to agent send on dead origin chat')
+    assert.equal(failCalls[0][0], 'orchestration')
+    assert.equal(failCalls[0][failCalls[0].indexOf('--chat') + 1], 'live-neon-99')
+
+    const directCalls: string[][] = []
+    const directCli = createOrcaCliAdapter({
+      runOrcaJson: async (args) => {
+        directCalls.push(args)
+        if (args[0] === 'orchestration') return { ok: false, error: 'handoff err' }
+        return { ok: true, result: { ok: true } }
+      }
+    })
+    const directRes = await directCli.answerNeedsYouItem(item, '直接回复')
+    assert.equal(directRes.ok, true)
+    assert.equal(directRes.via, 'agent_send')
+    assert.equal(directCalls.length, 2)
+    assert.equal(directCalls[1][0], 'agent')
+    assert.equal(directCalls[1][1], 'send')
+  })
+})

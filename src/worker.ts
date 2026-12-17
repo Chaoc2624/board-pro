@@ -11,6 +11,11 @@ import path from 'node:path'
 import type { OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
 import type {
   ActionResult,
+  AnswerNeedsYouResult,
+  BatchRelayInput,
+  BatchRelayItemResult,
+  BatchRelayOptionsResult,
+  BatchRelayResult,
   BoardSearchResult,
   BoardSettingsView,
   BoardSnapshot,
@@ -21,9 +26,12 @@ import type {
   LanguageSetting,
   LiveSession,
   NeedsYouItem,
+  NeedsYouReplyRoute,
   QuotaSwitchOptionsResult,
   QuotaSwitchTarget,
+  RelayFallbackReasonCode,
   ResumeAgentOption,
+  ResumeHandoffInfo,
   ResumeOptionsResult,
   ResumeWithResult,
   RawAgentState,
@@ -43,16 +51,20 @@ import type {
 import { LANGUAGE_STORAGE_KEY, getLocale, localizeSentinelText, normalizeLocale, setLocale, t, type Locale } from './i18n/index'
 import { createUtteranceIndexStore } from './utteranceIndex'
 import { searchBoardCards } from './utteranceSearch'
-import { buildCommandRoomSnapshot } from './commandRoom'
+import { buildCommandRoomSnapshot, type BotCatalogRow } from './commandRoom'
 import {
   RESUME_SWITCH_STORE_KEY,
   buildAgentLaunchArgs,
+  buildBotRelayPrompt,
   buildCoordinatorHandoff,
   buildRelayPrompt,
   choiceSummary,
   classifyResumeSwitch,
   emptyResumeSwitchStore,
+  evaluateCoordinatorAvailability,
   extractTaskText,
+  handoffForSession,
+  isRealBotChat,
   normalizeResumeSwitchStore,
   pickRecommendedAgent,
   recordHandoff,
@@ -65,6 +77,13 @@ import {
   type WorkerIdentity
 } from './resumeSwitch'
 import { buildQuotaSwitchTargets } from './quotaSwitch'
+import { isQuotaFailure } from './quotaErrors'
+import { isBatchRelayEligibleInterruption, isSystemNoticeSession } from './batchRelay'
+import {
+  buildNeedsYouRelayPrompt,
+  buildNeedsYouRerouteBody,
+  resolveNeedsYouReplyRoute
+} from './needsYouRoute'
 import {
   buildTitleContextFromTranscript,
   computeHomeChatTurnFingerprint,
@@ -489,6 +508,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   const titleFailures = new Map<string, { count: number; nextRetryAt: number }>()
   let liveSessions: LiveSession[] = []
   let liveNeedsYouItems: NeedsYouItem[] = []
+  let cachedBots: BotCatalogRow[] = []
+  const cachedAgentQuotas: Record<string, { exhausted: boolean }> = {}
   let knownNeedsYouIds = new Set<string>()
   let needsYouBaselineEstablished = false
   const optimisticAnsweredItems = new Map<string, { version: number; answeredAt: number }>()
@@ -1959,12 +1980,26 @@ export default function activate(orca: OrcaWorkerApi): void {
         cachedTitleLedger.records
       )
     const { archivedCards, workspaces, counts } = built
+    const activeItems = getActiveNeedsYouItems()
+    const activeItemById = activeItems.length > 0 ? new Map(activeItems.map((it) => [it.id, it])) : null
     const handoffs = cachedResume.handoffs
+    const hasHandoffs = Object.keys(handoffs).length > 0
     const cards =
-      Object.keys(handoffs).length === 0
+      !hasHandoffs && !activeItemById
         ? built.cards
         : built.cards.map((c) => {
-            const h = c.kind === 'item' ? undefined : handoffs[bareSessionId(c.id)]
+            if (c.kind === 'item') {
+              const item = activeItemById?.get(c.id)
+              if (!item) return c
+              const itemReplyRoute = resolveNeedsYouReplyRoute({
+                item,
+                liveSessions,
+                bots: cachedBots,
+                rateLimits: cachedAgentQuotas
+              })
+              return { ...c, itemReplyRoute }
+            }
+            const h = hasHandoffs ? handoffs[bareSessionId(c.id)] : undefined
             return h ? { ...c, handoff: h } : c
           })
     return {
@@ -2473,6 +2508,14 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     // Update live session & Needs you item tracking maps.
     liveSessions = fetched
+    if (effectiveTrack === 'slow' && activeNeedsYou.length > 0 && cachedBots.length === 0 && cli.listBots) {
+      await cli
+        .listBots()
+        .then((rows) => {
+          if (Array.isArray(rows)) cachedBots = rows
+        })
+        .catch(() => undefined)
+    }
     rememberSessionPriorContent(fetched)
     feedLiveSessionPromptsToIndex(fetched)
     const itemReconciled = reconcileNeedsYouItems(reconciled.store, activeNeedsYou, now)
@@ -3643,24 +3686,93 @@ export default function activate(orca: OrcaWorkerApi): void {
     coordinator?: string
     identity?: WorkerIdentity
     fallbackReason?: string
+    fallbackReasonCode?: RelayFallbackReasonCode
+    isBotRelay?: boolean
+  }
+
+  function recordAgentQuotas(agents: readonly ResumeAgentOption[]): void {
+    for (const a of agents) {
+      if (!a?.id) continue
+      cachedAgentQuotas[a.id.trim().toLowerCase()] = { exhausted: Boolean(a.quota?.exhausted) }
+    }
+  }
+
+  async function readBotCatalog(forceRefresh = false): Promise<BotCatalogRow[]> {
+    if (!cli.listBots) return cachedBots
+    if (!forceRefresh && cachedBots.length > 0) return cachedBots
+    try {
+      const rows = await cli.listBots()
+      if (Array.isArray(rows)) cachedBots = rows
+    } catch {
+      // Keep last known catalog when CLI lookup fails.
+    }
+    return cachedBots
+  }
+
+  function resolveItemBotWorktreeId(item: NeedsYouItem, route: NeedsYouReplyRoute): string | undefined {
+    if (route.kind === 'reroute_required' && route.botWorktreeId) return route.botWorktreeId
+    const botLower = (item.botName || '').trim().toLowerCase()
+    const isRealWt = (wt: string | undefined): wt is string => Boolean(wt && wt.trim() && !wt.startsWith('bot:'))
+    const sameBot = liveSessions.filter(
+      (s) => s.isBotChat === true && (s.botName || '').trim().toLowerCase() === botLower && isRealWt(s.worktreeId)
+    )
+    const home = sameBot.find((s) => s.isHomeChat)
+    if (home) return home.worktreeId.trim()
+    if (sameBot.length > 0) {
+      return [...sameBot].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0].worktreeId.trim()
+    }
+    return undefined
   }
 
   /** Decides how a switch for this session would run right now (Worker → coordinator handoff, else relay launch). */
   async function resolveResumeRoute(session: LiveSession): Promise<ResumeRouteInfo> {
     const byBare = new Map(liveSessions.map((s) => [bareSessionId(s.id), s]))
     const cls = classifyResumeSwitch(session, byBare)
+    if (cls.support === 'native') {
+      return { support: 'native', route: 'relay', isBotRelay: true }
+    }
     if (cls.support !== 'worker') return { support: cls.support, route: 'relay' }
     if (!cls.coordinator) {
-      return { support: 'worker', route: 'relay', fallbackReason: t('worker.resume.noCoordinator') }
+      return {
+        support: 'worker',
+        route: 'relay',
+        fallbackReasonCode: 'no_coordinator',
+        fallbackReason: t('worker.resume.noCoordinator')
+      }
+    }
+    const bots = await readBotCatalog(true)
+    const coordAvail = evaluateCoordinatorAvailability({
+      session,
+      coordinatorName: cls.coordinator,
+      liveSessions,
+      bots,
+      rateLimits: cachedAgentQuotas
+    })
+    if (!coordAvail.available) {
+      return {
+        support: 'worker',
+        route: 'relay',
+        coordinator: cls.coordinator,
+        fallbackReasonCode: coordAvail.reasonCode,
+        fallbackReason:
+          coordAvail.reasonCode === 'coordinator_interrupted'
+            ? t('worker.resume.coordinatorInterrupted', { coordinator: cls.coordinator })
+            : t('worker.resume.coordinatorSameExhaustedAgent', { coordinator: cls.coordinator })
+      }
     }
     if (!cli.sendBotHandoff) {
-      return { support: 'worker', route: 'relay', fallbackReason: t('worker.resume.noHandoffChannel') }
+      return {
+        support: 'worker',
+        route: 'relay',
+        fallbackReasonCode: 'no_handoff_channel',
+        fallbackReason: t('worker.resume.noHandoffChannel')
+      }
     }
-    const bots = cli.listBots ? await cli.listBots() : []
     if (bots.length > 0 && !bots.some((b) => b.name === cls.coordinator)) {
       return {
         support: 'worker',
         route: 'relay',
+        fallbackReasonCode: 'coordinator_not_bot',
         fallbackReason: t('worker.resume.coordinatorNotBot', { name: cls.coordinator })
       }
     }
@@ -3682,7 +3794,12 @@ export default function activate(orca: OrcaWorkerApi): void {
       })
     }
     if (!identity) {
-      return { support: 'worker', route: 'relay', fallbackReason: t('worker.resume.noWorkerIdentity') }
+      return {
+        support: 'worker',
+        route: 'relay',
+        fallbackReasonCode: 'no_worker_identity',
+        fallbackReason: t('worker.resume.noWorkerIdentity')
+      }
     }
     return { support: 'worker', route: 'handoff', coordinator: cls.coordinator, identity }
   }
@@ -3705,15 +3822,19 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!session) return fail(t('worker.err.chatMissing'))
     if (!cli.listResumeAgents) return fail(t('worker.resume.listUnsupported'))
     const route = await resolveResumeRoute(session)
-    if (route.support === 'native') {
-      return fail(t('worker.resume.nativeBotOnly'))
+    if (route.support === 'native' && !session.worktreeId?.trim()) {
+      return fail(t('worker.resume.botWorkspaceMissing'))
     }
     const listed = await cli.listResumeAgents(session.worktreeId, { refresh: refresh === true })
     if (!listed.ok) return fail(listed.message || t('resume.loadFailed'))
+    recordAgentQuotas(listed.agents)
     const agents = listed.agents.map((a) => ({ ...a, isCurrent: a.id === session.agent }))
+    const effectiveInterruptionKind = isQuotaFailure(session.interruption)
+      ? 'quota'
+      : session.interruption?.kind
     const recommendedAgent = pickRecommendedAgent({
       currentAgent: session.agent,
-      interruptionKind: session.interruption?.kind,
+      interruptionKind: effectiveInterruptionKind,
       agents,
       prefs: cachedResume.prefs
     })
@@ -3723,20 +3844,32 @@ export default function activate(orca: OrcaWorkerApi): void {
       currentAgent: session.agent,
       recommendedAgent,
       prefs: cachedResume.prefs,
-      ...(session.interruption ? { interruptionKind: session.interruption.kind } : {}),
+      ...(effectiveInterruptionKind ? { interruptionKind: effectiveInterruptionKind } : {}),
       route: route.route,
       ...(route.coordinator ? { coordinator: route.coordinator } : {}),
-      ...(route.fallbackReason ? { fallbackReason: route.fallbackReason } : {})
+      ...(route.fallbackReason ? { fallbackReason: route.fallbackReason } : {}),
+      ...(route.fallbackReasonCode ? { fallbackReasonCode: route.fallbackReasonCode } : {}),
+      ...(route.isBotRelay ? { isBotRelay: true } : {})
     }
   })
 
-  /** Shared tail of「继续 ▾」and「切换额度并继续」: hand the task to the validated choice (coordinator handoff or relay chat), then close the card. */
-  async function performResumeSwitch(
+  type ResumeSwitchLaunchOutcome =
+    | {
+        ok: true
+        route: 'relay' | 'handoff'
+        summary: string
+        newSessionId?: string
+        handoffInfo: ResumeHandoffInfo
+        message: string
+      }
+    | { ok: false; message: string }
+
+  async function executeResumeSwitchLaunch(
     original: LiveSession,
     agents: readonly ResumeAgentOption[],
     checked: Extract<ValidatedChoice, { ok: true }>,
     routeInfo: ResumeRouteInfo
-  ): Promise<ResumeWithResult> {
+  ): Promise<ResumeSwitchLaunchOutcome> {
     const summary = choiceSummary(checked.agentName, checked.modelLabel, checked.effort)
     const fromAgentLabel = agents.find((a) => a.id === original.agent)?.name || original.agent
     const selector = worktreeSelector(original.worktreeId)
@@ -3772,21 +3905,44 @@ export default function activate(orca: OrcaWorkerApi): void {
       handoffNote = routeInfo.fallbackReason
     }
 
+    const isBotRelay = Boolean(routeInfo.isBotRelay || isRealBotChat(original))
     if (route === 'relay') {
-      let task = extractTaskText(original.prompt)
-      if (!task && cli.readSessionTranscript) {
-        const transcript = await cli.readSessionTranscript(original.id)
-        const lastUser = [...transcript].reverse().find((m) => m.role === 'user')
-        task = extractTaskText(lastUser?.text)
+      let prompt = ''
+      if (isBotRelay) {
+        let transcriptUserMessages: string[] | undefined
+        const needsTranscript =
+          !original.prompt?.trim() || isSystemNoticeSession(original) || /\bSide chat failed:/i.test(original.prompt)
+        if (needsTranscript && cli.readSessionTranscript) {
+          const transcript = await cli.readSessionTranscript(original.id)
+          transcriptUserMessages = transcript.filter((m) => m.role === 'user').map((m) => m.text)
+        }
+        prompt = buildBotRelayPrompt({
+          botName: original.botName || original.workspace,
+          topic: original.activityTitle || original.title || original.workspace,
+          fromAgentLabel,
+          interruptionLabel: original.interruption?.label,
+          latestPrompt: original.prompt,
+          transcriptUserMessages,
+          lastReply: original.lastAssistantMessage || '',
+          toLabel: summary
+        })
+      } else {
+        let task = extractTaskText(original.prompt)
+        if (!task && cli.readSessionTranscript) {
+          const transcript = await cli.readSessionTranscript(original.id)
+          const lastUser = [...transcript].reverse().find((m) => m.role === 'user')
+          task = extractTaskText(lastUser?.text)
+        }
+        prompt = buildRelayPrompt({
+          workspace: original.workspace,
+          fromAgentLabel,
+          interruptionLabel: original.interruption?.label,
+          task,
+          lastReply: original.lastAssistantMessage || '',
+          toLabel: summary
+        })
       }
-      const prompt = buildRelayPrompt({
-        workspace: original.workspace,
-        fromAgentLabel,
-        interruptionLabel: original.interruption?.label,
-        task,
-        lastReply: original.lastAssistantMessage || '',
-        toLabel: summary
-      })
+
       const launched = await cli.launchAgentChat!(
         buildAgentLaunchArgs({
           agent: checked.agent,
@@ -3805,30 +3961,60 @@ export default function activate(orca: OrcaWorkerApi): void {
       newSessionId = launched.sessionId
     }
 
-    await persistResumeStore(
-      recordHandoff(
-        rememberChoice(cachedResume, { agent: checked.agent, model: checked.model, effort: checked.effort }),
-        original.id,
-        {
-          toAgent: checked.agent,
-          toAgentLabel: checked.agentName,
-          ...(checked.modelLabel ? { modelLabel: checked.modelLabel } : {}),
-          ...(checked.effort ? { effort: checked.effort } : {}),
-          ...(newSessionId ? { newSessionId } : {}),
-          route,
-          ...(route === 'handoff' && routeInfo.coordinator ? { coordinator: routeInfo.coordinator } : {}),
-          at: now
-        }
-      )
-    )
-    const nextStore = markCardDone(cachedStore, original, now)
-    const snapshot = await commitUserMutation(nextStore)
+    const handoffInfo: ResumeHandoffInfo = {
+      toAgent: checked.agent,
+      toAgentLabel: checked.agentName,
+      ...(checked.modelLabel ? { modelLabel: checked.modelLabel } : {}),
+      ...(checked.effort ? { effort: checked.effort } : {}),
+      ...(newSessionId ? { newSessionId } : {}),
+      route,
+      ...(route === 'handoff' && routeInfo.coordinator ? { coordinator: routeInfo.coordinator } : {}),
+      at: now
+    }
     const noteSuffix = handoffNote ? (getLocale() === 'zh' ? `（${handoffNote}）` : ` (${handoffNote})`) : ''
     const message =
       route === 'handoff'
         ? t('worker.resume.okHandoff', { coordinator: routeInfo.coordinator || '', summary })
-        : t('worker.resume.okRelay', { summary, note: noteSuffix })
-    return { ok: true, message, summary, route, ...(newSessionId ? { newSessionId } : {}), snapshot }
+        : isBotRelay
+          ? t('worker.resume.okBotRelay', { summary, note: noteSuffix })
+          : t('worker.resume.okRelay', { summary, note: noteSuffix })
+    return {
+      ok: true,
+      route,
+      summary,
+      ...(newSessionId ? { newSessionId } : {}),
+      handoffInfo,
+      message
+    }
+  }
+
+  /** Shared tail of「继续 ▾」and「切换额度并继续」: hand the task to the validated choice (coordinator handoff or relay chat), then close the card. */
+  async function performResumeSwitch(
+    original: LiveSession,
+    agents: readonly ResumeAgentOption[],
+    checked: Extract<ValidatedChoice, { ok: true }>,
+    routeInfo: ResumeRouteInfo
+  ): Promise<ResumeWithResult> {
+    const launched = await executeResumeSwitchLaunch(original, agents, checked, routeInfo)
+    if (!launched.ok) return launched
+
+    await persistResumeStore(
+      recordHandoff(
+        rememberChoice(cachedResume, { agent: checked.agent, model: checked.model, effort: checked.effort }),
+        original.id,
+        launched.handoffInfo
+      )
+    )
+    const nextStore = markCardDone(cachedStore, original, launched.handoffInfo.at)
+    const snapshot = await commitUserMutation(nextStore)
+    return {
+      ok: true,
+      message: launched.message,
+      summary: launched.summary,
+      route: launched.route,
+      ...(launched.newSessionId ? { newSessionId: launched.newSessionId } : {}),
+      snapshot
+    }
   }
 
   orca.panels.handle('card.resumeWith', async ({ id, agent, model, effort }): Promise<ResumeWithResult> => {
@@ -3842,11 +4028,12 @@ export default function activate(orca: OrcaWorkerApi): void {
       return { ok: false, message: t('worker.resume.switchUnsupported') }
     }
     const routeInfo = await resolveResumeRoute(original)
-    if (routeInfo.support === 'native') {
-      return { ok: false, message: t('worker.resume.nativeBotOnly') }
+    if (routeInfo.support === 'native' && !original.worktreeId?.trim()) {
+      return { ok: false, message: t('worker.resume.botWorkspaceMissing') }
     }
     const listed = await cli.listResumeAgents(original.worktreeId)
     if (!listed.ok) return { ok: false, message: listed.message || t('resume.loadFailed') }
+    recordAgentQuotas(listed.agents)
     const checked = validateSwitchChoice({ agent, model, effort }, listed.agents)
     if (!checked.ok) return { ok: false, message: checked.message }
 
@@ -3868,6 +4055,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (nativeBot && !botName) return { ok: false, message: t('worker.resume.nativeBotOnly') }
     const listed = await cli.listResumeAgents(original.worktreeId, { refresh: opts.refresh === true })
     if (!listed.ok) return { ok: false, message: listed.message || t('resume.loadFailed') }
+    recordAgentQuotas(listed.agents)
     const accounts = cli.listAgentAccounts ? await cli.listAgentAccounts() : []
     return {
       ok: true,
@@ -3878,7 +4066,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         agents: listed.agents,
         prefs: cachedResume.prefs,
         accounts,
-        ...(nativeBot ? { botName } : {})
+        ...(nativeBot ? { botName, allowBotCrossAgentRelay: Boolean(original.worktreeId?.trim()) } : {})
       })
     }
   }
@@ -3935,14 +4123,17 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       accountNote = t('worker.quota.accountSwitchedNote', { account: accountLabel })
       const refreshed = await cli.listResumeAgents(original.worktreeId, { refresh: true })
-      if (refreshed.ok) agents = refreshed.agents
+      if (refreshed.ok) {
+        agents = refreshed.agents
+        recordAgentQuotas(refreshed.agents)
+      }
     }
 
-    // Bot main chat: continue IN PLACE (no relay, no fork).
-    if (loaded.nativeBot) {
+    // Bot chats keep in-place continuation for same-Agent model/account targets; cross-Agent `relayFork` targets
+    // fall through to `performResumeSwitch` (relay launch in the Bot workspace + archive old dead card).
+    if (loaded.nativeBot && !target.relayFork) {
       if (target.kind === 'model' && target.model) {
         if (!cli.setBotModel) return { ok: false, message: t('worker.resume.switchUnsupported') }
-        // Idempotent: a Bot already on this model simply gets 「继续」.
         const set = await cli.setBotModel(original.botName || '', target.model)
         if (!set.ok) {
           return {
@@ -3981,7 +4172,237 @@ export default function activate(orca: OrcaWorkerApi): void {
     return res.ok || !accountNote ? res : { ...res, message: `${res.message || ''} ${accountNote}`.trim() }
   })
 
-  orca.panels.handle('item.answer', async ({ id, answer, answers }): Promise<ActionResult> => {
+  orca.panels.handle('board.batchRelayOptions', async ({ cardIds, refresh }): Promise<BatchRelayOptionsResult> => {
+    const fail = (message: string): BatchRelayOptionsResult => ({
+      ok: false,
+      message,
+      agents: [],
+      recommendedAgent: null,
+      prefs: cachedResume.prefs
+    })
+    await ensureStoreLoaded()
+    if (refreshedAt === 0 && liveSessions.length === 0) {
+      await refreshInternal({ track: 'slow', push: false })
+    }
+    if (!cli.listResumeAgents) return fail(t('worker.resume.listUnsupported'))
+    const requested = Array.isArray(cardIds) ? cardIds : []
+    const matchedSessions = requested
+      .map((cid) => liveSessions.find((s) => s.id === cid))
+      .filter((s): s is LiveSession => Boolean(s))
+    const probeWorktreeId =
+      matchedSessions.find((s) => Boolean(s.worktreeId?.trim()))?.worktreeId ||
+      liveSessions.find((s) => Boolean(s.worktreeId?.trim()))?.worktreeId ||
+      focusedWorkspaceId ||
+      ''
+    const listed = await cli.listResumeAgents(probeWorktreeId, { refresh: refresh === true })
+    if (!listed.ok) return fail(listed.message || t('resume.loadFailed'))
+    recordAgentQuotas(listed.agents)
+
+    const agentFreq = new Map<string, number>()
+    for (const s of matchedSessions) {
+      const id = (s.agent || '').trim()
+      if (!id) continue
+      agentFreq.set(id, (agentFreq.get(id) ?? 0) + 1)
+    }
+    const dominantAgent =
+      [...agentFreq.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || matchedSessions[0]?.agent || ''
+    const hasQuota = matchedSessions.some((s) => isQuotaFailure(s.interruption))
+    const recommendedAgent = pickRecommendedAgent({
+      currentAgent: dominantAgent,
+      interruptionKind: hasQuota ? 'quota' : matchedSessions[0]?.interruption?.kind,
+      agents: listed.agents,
+      prefs: cachedResume.prefs
+    })
+    return {
+      ok: true,
+      agents: listed.agents,
+      recommendedAgent,
+      prefs: cachedResume.prefs
+    }
+  })
+
+  orca.panels.handle('board.batchRelay', async (input: BatchRelayInput): Promise<BatchRelayResult> => {
+    const emptyFail = (message: string): BatchRelayResult => ({
+      ok: false,
+      message,
+      succeededCount: 0,
+      skippedCount: 0,
+      failedCount: 0,
+      results: []
+    })
+    await ensureStoreLoaded()
+    if (refreshedAt === 0 && liveSessions.length === 0) {
+      await refreshInternal({ track: 'slow', push: false })
+    }
+    const uniqueIds: string[] = []
+    const seen = new Set<string>()
+    for (const rawId of Array.isArray(input?.cardIds) ? input.cardIds : []) {
+      const id = (rawId || '').trim()
+      if (!id || seen.has(id)) continue
+      seen.add(id)
+      uniqueIds.push(id)
+    }
+    if (uniqueIds.length === 0) return emptyFail(t('worker.batchRelay.emptySelection'))
+    if (!cli.listResumeAgents || !cli.launchAgentChat) {
+      return emptyFail(t('worker.resume.switchUnsupported'))
+    }
+
+    const probeSession =
+      uniqueIds.map((cid) => liveSessions.find((s) => s.id === cid)).find((s) => Boolean(s?.worktreeId?.trim())) ??
+      liveSessions.find((s) => Boolean(s.worktreeId?.trim()))
+    const probeWorktreeId = probeSession?.worktreeId || focusedWorkspaceId || ''
+    const listed = await cli.listResumeAgents(probeWorktreeId)
+    if (!listed.ok) return emptyFail(listed.message || t('resume.loadFailed'))
+    recordAgentQuotas(listed.agents)
+
+    const checked = validateSwitchChoice(
+      { agent: input.agent, model: input.model, effort: input.effort },
+      listed.agents,
+      getLocale()
+    )
+    if (!checked.ok) return emptyFail(checked.message)
+
+    const fullSettings = await readSettings()
+    const currentBuild = buildCards(
+      cachedStore,
+      liveSessions,
+      fullSettings.hiddenWorkspaces,
+      getActiveNeedsYouItems(),
+      cachedTitleLedger.records
+    )
+    const reviewCardIds = new Set(currentBuild.cards.filter((c) => c.bucket === 'review').map((c) => c.id))
+    const sessionById = new Map(liveSessions.map((s) => [s.id, s]))
+
+    const results: BatchRelayItemResult[] = new Array(uniqueIds.length)
+    const succeededEntries: Array<{ session: LiveSession; handoffInfo: ResumeHandoffInfo }> = []
+    const BATCH_CONCURRENCY = 2
+    let cursor = 0
+
+    const runSlot = async (): Promise<void> => {
+      while (cursor < uniqueIds.length) {
+        const idx = cursor
+        cursor += 1
+        const cardId = uniqueIds[idx]
+        const session = sessionById.get(cardId)
+        if (!session) {
+          results[idx] = {
+            cardId,
+            title: cardId,
+            status: 'skipped',
+            message: t('worker.batchRelay.skippedMissing')
+          }
+          continue
+        }
+        const cardTitle = session.activityTitle || session.title || session.workspace || cardId
+        const existingHandoff = handoffForSession(cachedResume, session.id)
+        if (existingHandoff && existingHandoff.at >= (session.updatedAt || 0)) {
+          results[idx] = {
+            cardId,
+            title: cardTitle,
+            status: 'skipped',
+            message: t('worker.batchRelay.skippedHandedOff')
+          }
+          continue
+        }
+        if (!reviewCardIds.has(session.id)) {
+          results[idx] = {
+            cardId,
+            title: cardTitle,
+            status: 'skipped',
+            message: t('worker.batchRelay.skippedNotUnread')
+          }
+          continue
+        }
+        if (!isBatchRelayEligibleInterruption(session.interruption)) {
+          results[idx] = {
+            cardId,
+            title: cardTitle,
+            status: 'skipped',
+            message: t('worker.batchRelay.skippedNotEligible')
+          }
+          continue
+        }
+
+        const routeInfo = await resolveResumeRoute(session)
+        if (routeInfo.support === 'native' && !session.worktreeId?.trim()) {
+          results[idx] = {
+            cardId,
+            title: cardTitle,
+            status: 'failed',
+            message: t('worker.resume.botWorkspaceMissing')
+          }
+          continue
+        }
+
+        const launched = await executeResumeSwitchLaunch(session, listed.agents, checked, routeInfo)
+        if (!launched.ok) {
+          results[idx] = {
+            cardId,
+            title: cardTitle,
+            status: 'failed',
+            message: launched.message
+          }
+          continue
+        }
+
+        succeededEntries.push({ session, handoffInfo: launched.handoffInfo })
+        results[idx] = {
+          cardId,
+          title: cardTitle,
+          status: 'succeeded',
+          route: launched.route,
+          ...(launched.newSessionId ? { newSessionId: launched.newSessionId } : {}),
+          message: t('worker.batchRelay.itemSucceeded', { summary: launched.summary })
+        }
+      }
+    }
+
+    const workerCount = Math.min(BATCH_CONCURRENCY, uniqueIds.length)
+    await Promise.all(Array.from({ length: workerCount }, () => runSlot()))
+
+    let snapshot: BoardSnapshot | undefined
+    if (succeededEntries.length > 0) {
+      let nextResume = rememberChoice(cachedResume, {
+        agent: checked.agent,
+        model: checked.model,
+        effort: checked.effort
+      })
+      let nextReview = cachedStore
+      for (const entry of succeededEntries) {
+        nextResume = recordHandoff(nextResume, entry.session.id, entry.handoffInfo)
+        nextReview = markCardDone(nextReview, entry.session, entry.handoffInfo.at)
+      }
+      await persistResumeStore(nextResume)
+      snapshot = await commitUserMutation(nextReview)
+    } else if (latestSnapshot) {
+      snapshot = latestSnapshot
+    }
+
+    let succeededCount = 0
+    let skippedCount = 0
+    let failedCount = 0
+    for (const r of results) {
+      if (r.status === 'succeeded') succeededCount += 1
+      else if (r.status === 'skipped') skippedCount += 1
+      else failedCount += 1
+    }
+    const summary = t('worker.batchRelay.summary', {
+      succeeded: succeededCount,
+      skipped: skippedCount,
+      failed: failedCount
+    })
+    return {
+      ok: failedCount === 0,
+      summary,
+      succeededCount,
+      skippedCount,
+      failedCount,
+      results,
+      ...(snapshot ? { snapshot } : {})
+    }
+  })
+
+  orca.panels.handle('item.answer', async ({ id, answer, answers, delivery }): Promise<AnswerNeedsYouResult> => {
     await ensureStoreLoaded()
     if (refreshedAt === 0 && liveNeedsYouItems.length === 0) {
       await refreshInternal({ track: 'slow', push: false })
@@ -3999,20 +4420,138 @@ export default function activate(orca: OrcaWorkerApi): void {
     const text = (answer || '').trim() || serializedFromStructured.trim()
     if (!text) return { ok: false, message: t('worker.item.emptyAnswer') }
 
-    const res = await cli.answerNeedsYouItem(item, text)
-    if (!res.ok) {
-      return { ok: false, message: res.message || t('worker.item.submitFailed') }
+    const bots = await readBotCatalog(false)
+    const route = resolveNeedsYouReplyRoute({
+      item,
+      liveSessions,
+      bots,
+      rateLimits: cachedAgentQuotas
+    })
+
+    // Fail-Closed guard: never send to an interrupted or quota-exhausted origin session when caller asks for origin.
+    if ((!delivery || delivery.mode === 'origin') && route.kind === 'reroute_required') {
+      return {
+        ok: false,
+        code: 'ORIGIN_SESSION_UNAVAILABLE',
+        message: t('worker.item.originUnavailable'),
+        route
+      }
     }
 
     const now = Date.now()
+    let message = ''
+    let newSessionId: string | undefined
+    let optimisticTargetChatId: string | undefined = item.chatId
+
+    if (delivery?.mode === 'chat') {
+      const requestedBare = bareSessionId(delivery.chatId)
+      const matchedCandidate =
+        route.kind === 'reroute_required'
+          ? route.liveCandidates.find((c) => bareSessionId(c.sessionId) === requestedBare)
+          : undefined
+      if (route.kind === 'reroute_required' && !matchedCandidate) {
+        return {
+          ok: false,
+          code: 'ORIGIN_SESSION_UNAVAILABLE',
+          message: t('worker.item.targetChatMissing'),
+          route
+        }
+      }
+      const liveTargetSession = liveSessions.find((s) => bareSessionId(s.id) === requestedBare)
+      if (!matchedCandidate && (!liveTargetSession || !liveTargetSession.isBotChat)) {
+        return { ok: false, message: t('worker.item.targetChatMissing'), route }
+      }
+      const targetSessionId = matchedCandidate?.sessionId || liveTargetSession!.id
+      const targetTitle =
+        matchedCandidate?.title ||
+        liveTargetSession?.activityTitle ||
+        liveTargetSession?.title ||
+        item.botName
+      const rerouteBody = buildNeedsYouRerouteBody({
+        item,
+        answer: text,
+        originChatId: item.chatId,
+        originAgent: route.kind === 'reroute_required' ? route.originAgent : undefined
+      })
+      const res = await cli.answerNeedsYouItem(item, text, {
+        targetChatId: targetSessionId,
+        bodyOverride: rerouteBody
+      })
+      if (!res.ok) {
+        return { ok: false, message: res.message || t('worker.item.submitFailed'), route }
+      }
+      message = t('worker.item.sentRerouted', { bot: item.botName, chat: targetTitle, num: item.number })
+      optimisticTargetChatId = targetSessionId
+    } else if (delivery?.mode === 'relay') {
+      if (!cli.listResumeAgents || !cli.launchAgentChat) {
+        return { ok: false, message: t('worker.resume.switchUnsupported'), route }
+      }
+      const botWorktreeId = resolveItemBotWorktreeId(item, route)
+      if (!botWorktreeId) {
+        return { ok: false, message: t('worker.item.botWorkspaceMissing'), route }
+      }
+      const listed = await cli.listResumeAgents(botWorktreeId)
+      if (!listed.ok) {
+        return { ok: false, message: listed.message || t('resume.loadFailed'), route }
+      }
+      recordAgentQuotas(listed.agents)
+      const checked = validateSwitchChoice(
+        { agent: delivery.agent, model: delivery.model, effort: delivery.effort },
+        listed.agents,
+        getLocale()
+      )
+      if (!checked.ok) {
+        return { ok: false, message: checked.message, route }
+      }
+      const summary = choiceSummary(checked.agentName, checked.modelLabel, checked.effort)
+      const relayPrompt = buildNeedsYouRelayPrompt({
+        item,
+        answer: text,
+        toLabel: summary,
+        originAgent: route.kind === 'reroute_required' ? route.originAgent : undefined,
+        originDetail: route.kind === 'reroute_required' ? route.originDetail : undefined
+      })
+      const launched = await cli.launchAgentChat(
+        buildAgentLaunchArgs({
+          agent: checked.agent,
+          model: checked.model,
+          effort: checked.effort,
+          worktreeId: botWorktreeId,
+          prompt: relayPrompt
+        })
+      )
+      if (!launched.ok) {
+        return {
+          ok: false,
+          message: t('worker.resume.launchFailed', { reason: launched.message || t('worker.resume.newChatFailed') }),
+          route
+        }
+      }
+      newSessionId = launched.sessionId
+      await persistResumeStore(
+        rememberChoice(cachedResume, {
+          agent: checked.agent,
+          model: checked.model,
+          effort: checked.effort
+        })
+      )
+      message = t('worker.item.sentRelay', { bot: item.botName, num: item.number, summary })
+      optimisticTargetChatId = undefined
+    } else {
+      const res = await cli.answerNeedsYouItem(item, text)
+      if (!res.ok) {
+        return { ok: false, message: res.message || t('worker.item.submitFailed') }
+      }
+      message = res.message || t('worker.item.sent', { bot: item.botName, num: item.number })
+    }
+
     optimisticAnsweredItems.set(item.id, { version: item.version, answeredAt: now })
     activeArrivalReviewMap.delete(item.id)
     consecutiveIdlePolls = 0
 
-    // Also optimistically mark matching Bot session as working if present, so it moves to 进行中 rather than bouncing into 待审.
     let nextStore = reopenNeedsYouItem(cachedStore, item.id)
-    if (item.chatId) {
-      const targetBare = bareSessionId(item.chatId)
+    if (optimisticTargetChatId) {
+      const targetBare = bareSessionId(optimisticTargetChatId)
       const matched = liveSessions.find((s) => bareSessionId(s.id) === targetBare)
       if (matched) {
         nextStore = markCardWorking(nextStore, matched, now)
@@ -4042,7 +4581,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     return {
       ok: true,
-      message: res.message || t('worker.item.sent', { bot: item.botName, num: item.number }),
+      message,
+      ...(newSessionId ? { newSessionId } : {}),
       snapshot
     }
   })

@@ -11,6 +11,7 @@
 //   only ever mentioned as a hint; nothing here ever sends them.
 import { getLocale, t, type Locale } from './i18n/index'
 import type {
+  CoordinatorAvailability,
   InterruptionKind,
   LiveSession,
   ResumeAgentOption,
@@ -19,8 +20,10 @@ import type {
   ResumeModelOption,
   ResumeSwitchPrefs,
   ResumeSwitchRoute,
-  ResumeSwitchSupport
+  ResumeSwitchSupport,
+  SessionInterruption
 } from './protocol'
+import { isQuotaFailure } from './quotaErrors'
 
 export const RESUME_SWITCH_STORE_KEY = 'resume-switch-v1'
 export const RESUME_HANDOFF_MAX_ENTRIES = 80
@@ -79,6 +82,139 @@ export function classifyResumeSwitch(
     return coordinator ? { support: 'worker', coordinator } : { support: 'worker' }
   }
   return { support: 'relay' }
+}
+
+export interface EvaluateCoordinatorAvailabilityInput {
+  session: Pick<LiveSession, 'agent' | 'parentSessionId' | 'promptMailFromSessionId' | 'interruption'>
+  coordinatorName: string
+  liveSessions: readonly LiveSession[]
+  bots?: readonly { name: string; agent?: string }[]
+  exhaustedAgents?: ReadonlySet<string>
+  rateLimits?: Readonly<Record<string, RawRateLimit | { exhausted?: boolean | null } | null | undefined>> | null
+  now?: number
+}
+
+function normalizeAgentId(agent: string | null | undefined): string {
+  return (agent || '').trim().toLowerCase()
+}
+
+function isHardSessionInterruption(interruption: SessionInterruption | null | undefined): boolean {
+  if (!interruption) return false
+  if (isQuotaFailure(interruption)) return true
+  return (
+    interruption.kind === 'quota' ||
+    interruption.kind === 'failed' ||
+    interruption.kind === 'network' ||
+    interruption.kind === 'cancelled'
+  )
+}
+
+/**
+ * Checks whether a supervised Worker's coordinator Bot can safely receive a `handoff` right now.
+ * If the coordinator is hard-interrupted or shares an exhausted Agent (including the Worker's own quota-failed Agent)
+ * while not actively working, the caller degrades directly to `relay` instead of waking a dead coordinator.
+ */
+export function evaluateCoordinatorAvailability(
+  input: EvaluateCoordinatorAvailabilityInput
+): CoordinatorAvailability {
+  const { session, coordinatorName, liveSessions, bots = [], rateLimits, now = Date.now() } = input
+  const coordLower = coordinatorName.trim().toLowerCase()
+
+  const byBare = new Map<string, LiveSession>()
+  for (const s of liveSessions) {
+    const key = bare(s.id)
+    if (key && !byBare.has(key)) byBare.set(key, s)
+  }
+
+  let coordinatorSession: LiveSession | undefined
+  for (const ref of [session.parentSessionId, session.promptMailFromSessionId]) {
+    const key = bare(ref)
+    if (!key) continue
+    const hit = byBare.get(key)
+    if (hit) {
+      coordinatorSession = hit
+      break
+    }
+  }
+  if (!coordinatorSession && coordLower) {
+    const homeMatches = liveSessions
+      .filter(
+        (s) =>
+          isRealBotChat(s) &&
+          s.isHomeChat === true &&
+          (s.botName || '').trim().toLowerCase() === coordLower
+      )
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    coordinatorSession = homeMatches[0]
+  }
+
+  const botRow = coordLower
+    ? bots.find((b) => (b.name || '').trim().toLowerCase() === coordLower)
+    : undefined
+  const coordAgent = (coordinatorSession?.agent || botRow?.agent || '').trim() || undefined
+
+  if (
+    coordinatorSession &&
+    coordinatorSession.rawState !== 'working' &&
+    isHardSessionInterruption(coordinatorSession.interruption)
+  ) {
+    return {
+      available: false,
+      reasonCode: 'coordinator_interrupted',
+      coordinatorName,
+      ...(coordAgent ? { coordinatorAgent: coordAgent } : {})
+    }
+  }
+
+  const exhausted = new Set<string>()
+  if (input.exhaustedAgents) {
+    for (const a of input.exhaustedAgents) {
+      const norm = normalizeAgentId(a)
+      if (norm) exhausted.add(norm)
+    }
+  }
+  if (rateLimits && typeof rateLimits === 'object') {
+    for (const [rawKey, entry] of Object.entries(rateLimits)) {
+      if (!entry || typeof entry !== 'object') continue
+      const isOut =
+        typeof (entry as { exhausted?: unknown }).exhausted === 'boolean'
+          ? (entry as { exhausted: boolean }).exhausted
+          : quotaFromRateLimit(entry as RawRateLimit, now).exhausted
+      if (!isOut) continue
+      const normKey = normalizeAgentId(rawKey)
+      if (!normKey) continue
+      exhausted.add(normKey)
+      for (const [agentId, limitKey] of Object.entries(AGENT_RATE_LIMIT_KEY)) {
+        if (normalizeAgentId(limitKey) === normKey) exhausted.add(normalizeAgentId(agentId))
+      }
+    }
+  }
+  for (const s of liveSessions) {
+    if (s.rawState === 'working') continue
+    if (!isQuotaFailure(s.interruption)) continue
+    const norm = normalizeAgentId(s.agent)
+    if (norm) exhausted.add(norm)
+  }
+  if (isQuotaFailure(session.interruption)) {
+    const ownAgent = normalizeAgentId(session.agent)
+    if (ownAgent) exhausted.add(ownAgent)
+  }
+
+  const coordAgentNorm = normalizeAgentId(coordAgent)
+  if (coordAgentNorm && exhausted.has(coordAgentNorm) && coordinatorSession?.rawState !== 'working') {
+    return {
+      available: false,
+      reasonCode: 'coordinator_same_exhausted_agent',
+      coordinatorName,
+      coordinatorAgent: coordAgent
+    }
+  }
+
+  return {
+    available: true,
+    coordinatorName,
+    ...(coordinatorSession ? { coordinatorSessionId: coordinatorSession.id } : {})
+  }
 }
 
 // ───────────────────────────── quota ─────────────────────────────
@@ -451,6 +587,61 @@ export function buildRelayPrompt(input: {
     task ? `【原任务】\n${task}` : '',
     reply ? `【原会话最后的进展】\n${reply}` : '',
     '请先快速核对工作区现状（git status、相关文件改动），再从中断处继续；已完成的部分不要重做。完成后用简短中文汇报结果。'
+  ].filter(Boolean)
+  return truncateKeepHead(parts.join('\n\n'), RELAY_PROMPT_MAX_CHARS)
+}
+
+export interface BuildBotRelayPromptInput {
+  botName: string
+  topic: string
+  fromAgentLabel: string
+  interruptionLabel?: string
+  latestPrompt?: string | null
+  transcriptUserMessages?: readonly string[]
+  lastReply?: string | null
+  toLabel: string
+}
+
+const SYSTEM_NOTICE_PROMPT_RE = /\bSide chat failed:/i
+
+function pickEffectiveBotUserMessage(
+  latestPrompt: string | null | undefined,
+  transcriptUserMessages: readonly string[] | undefined
+): string {
+  const tryExtract = (raw: string | null | undefined): string => {
+    const text = (raw || '').trim()
+    if (!text || SYSTEM_NOTICE_PROMPT_RE.test(text)) return ''
+    return extractTaskText(text)
+  }
+  const fromLatest = tryExtract(latestPrompt)
+  if (fromLatest) return fromLatest
+  if (Array.isArray(transcriptUserMessages)) {
+    for (let i = transcriptUserMessages.length - 1; i >= 0; i -= 1) {
+      const hit = tryExtract(transcriptUserMessages[i])
+      if (hit) return hit
+    }
+  }
+  return ''
+}
+
+/**
+ * Builds the relay prompt for launching a fresh side chat in a Bot's workspace (`isRealBotChat`),
+ * skipping `Side chat failed:` system status mail in favor of the latest real owner message from transcript.
+ */
+export function buildBotRelayPrompt(input: BuildBotRelayPromptInput): string {
+  const botName = (input.botName || '').trim() || 'Bot'
+  const topic = truncateKeepHead(input.topic || botName, 160)
+  const userMessage = truncateKeepHead(
+    pickEffectiveBotUserMessage(input.latestPrompt, input.transcriptUserMessages),
+    RELAY_TASK_MAX_CHARS
+  )
+  const reply = truncateKeepTail(input.lastReply || '', RELAY_REPLY_MAX_CHARS)
+  const why = input.interruptionLabel ? `因「${input.interruptionLabel}」` : ''
+  const parts = [
+    `你是 Bot「${botName}」的接力会话（${input.toLabel}）：原对话「${topic}」（${input.fromAgentLabel}）${why}中断，主人让你在当前 Bot 工作区接力继续推进。`,
+    userMessage ? `【最近一条有效用户消息】\n${userMessage}` : '',
+    reply ? `【原会话最后的助手回复摘要】\n${reply}` : '',
+    '请先快速核对当前工作区上下文与已有产出，再从中断处继续完成；已完成的部分不要重复执行。完成后用简短中文汇报结果。'
   ].filter(Boolean)
   return truncateKeepHead(parts.join('\n\n'), RELAY_PROMPT_MAX_CHARS)
 }

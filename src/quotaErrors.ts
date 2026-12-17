@@ -4,6 +4,9 @@
 // 范围边界：只收「账号/套餐额度、用量上限、限流 429、资源耗尽」；
 // 「服务过载 / 容量不足 / 网络抖动」（overloaded、at capacity、503）属于瞬时故障，不是换额度能解决的，刻意不收。
 
+import { interruptionLabel, type Locale } from './i18n/index'
+import type { SessionInterruption } from './protocol'
+
 export interface QuotaErrorPattern {
   /** Stable id for tests / debugging. */
   id: string
@@ -37,6 +40,12 @@ export const QUOTA_ERROR_PATTERNS: readonly QuotaErrorPattern[] = [
   { id: 'rate-limit-exceeded', re: /rate[_ -]?limit(?:ed)?[_ -]?exceeded/i, strong: true },
   { id: 'too-many-requests', re: /too many requests/i },
   { id: 'http-429', re: /\b(?:http|status(?: code)?|error(?: code)?|code)[\s:=]*429\b|\b429\b[^\n]{0,40}(?:rate|quota|limit|too many)/i },
+  // Billing-gated HTTP 403 payloads that include a pricingUrl (e.g. qoder-cn)
+  {
+    id: 'http-403-pricing-url',
+    re: /\b403\b[\s\S]{0,160}["']?pricingUrl["']?\s*[:=]|["']?pricingUrl["']?\s*[:=][\s\S]{0,160}\b403\b/i,
+    strong: true
+  },
   // gRPC / Google API
   { id: 'resource-exhausted', re: /resource[_ ]exhausted/i, strong: true },
   // Credits / billing
@@ -77,4 +86,23 @@ export function isQuotaFailure(
   if (interruption.kind === 'quota') return true
   if (interruption.kind === 'failed' || interruption.kind === 'stalled') return isQuotaErrorText(interruption.detail)
   return false
+}
+
+/**
+ * Reclassifies persisted `failed` / `stalled` interruptions whose detail matches a quota pattern into `kind: 'quota'`
+ * while preserving `detail` and any extra fields (e.g. `updatedAt`).
+ */
+export function normalizeQuotaInterruption<T extends SessionInterruption>(
+  interruption?: T,
+  locale?: Locale
+): T | undefined {
+  if (!interruption) return undefined
+  if (interruption.kind === 'quota' || !isQuotaFailure(interruption)) {
+    return interruption
+  }
+  return {
+    ...interruption,
+    kind: 'quota',
+    label: interruptionLabel('quota', locale)
+  }
 }

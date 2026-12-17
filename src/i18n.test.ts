@@ -67,7 +67,7 @@ const SRC_DIR = path.dirname(fileURLToPath(import.meta.url))
 const PLUGIN_DIR = path.resolve(SRC_DIR, '..')
 
 const RAW_KEY_PATTERN =
-  /\b(?:common|lang|time|panel|card|interruption|tool|question|resume|toast|todo|hub|room|worklog|worker|turnLocate|cli)\.[a-zA-Z0-9_.]+\b/
+  /\b(?:common|lang|time|panel|card|interruption|tool|question|resume|quota|toast|todo|hub|room|worklog|worker|turnLocate|cli)\.[a-zA-Z0-9_.]+\b/
 
 function extractPlaceholders(template: string): string[] {
   const names = new Set<string>()
@@ -125,7 +125,54 @@ describe('i18n dictionary integrity & strict key parity gate', () => {
 
       assertNoRawKeyLeak(enVal, `en[${key}]`)
       assertNoRawKeyLeak(zhVal, `zh[${key}]`)
+      assert.equal(zhVal.includes('待审'), false, `zh[${key}] must use 未读/已读 terminology instead of 待审`)
     }
+  })
+
+  test('quota relay, needs-you reroute, and batch relay keys interpolate cleanly in en and zh without raw-key leaks', () => {
+    const samples: Array<[MessageKey, Record<string, string | number> | undefined]> = [
+      ['card.needsYouRoute.warnOriginQuota', { agent: 'qoder-cn' }],
+      ['card.needsYouRoute.warnOriginFailed', undefined],
+      ['card.needsYouRoute.warnOriginAgentExhausted', { agent: 'qoder-cn' }],
+      ['card.needsYouRoute.warnBotExhausted', { agent: 'qoder-cn' }],
+      ['card.needsYouRoute.modeChatOption', { title: 'Neon Relay', agent: 'antigravity' }],
+      ['card.needsYouRoute.botDefaultExhaustedHint', { agent: 'qoder-cn' }],
+      ['card.needsYouRoute.blockedRetry', undefined],
+      ['worker.resume.coordinatorInterrupted', { coordinator: 'Atlas' }],
+      ['worker.resume.coordinatorSameExhaustedAgent', { coordinator: 'Atlas' }],
+      ['resume.routeBotRelay', { agent: 'Antigravity' }],
+      ['resume.botRelayLine', { target: 'Antigravity · Neon' }],
+      ['panel.review.subbar.batchRelay', { count: 3 }],
+      ['resume.batch.subtitle', { selected: 2, total: 4 }],
+      ['resume.batch.excludeSystemNotice', undefined],
+      ['resume.batch.excludeCoveredByWorkers', { count: 2 }],
+      ['resume.batch.excludeAlreadyHandedOff', undefined],
+      ['resume.batch.resultSummary', { succeeded: 2, skipped: 1, failed: 1 }],
+      ['resume.batch.retryFailed', { count: 1 }],
+      ['worker.batchRelay.summary', { succeeded: 2, skipped: 1, failed: 0 }]
+    ]
+
+    for (const [key, params] of samples) {
+      for (const locale of ['en', 'zh'] as const) {
+        const rendered = t(key, params, locale)
+        assert.ok(rendered.trim().length > 0, `${locale}.${key} rendered empty`)
+        assert.equal(rendered.includes('{'), false, `${locale}.${key} left unresolved placeholder: ${rendered}`)
+        assertNoRawKeyLeak(rendered, `${locale}.${key}`)
+      }
+    }
+
+    assert.equal(
+      t('worker.resume.coordinatorInterrupted', { coordinator: 'Atlas' }, 'zh'),
+      '原协调者「Atlas」已中断，将改由新模型在原 worktree 直接接力'
+    )
+    assert.equal(
+      t('worker.resume.coordinatorSameExhaustedAgent', { coordinator: 'Atlas' }, 'zh'),
+      '原协调者「Atlas」与当前任务同在欠费 Agent，将改由新模型在原 worktree 直接接力'
+    )
+    assert.equal(t('panel.review.subbar.batchRelay', { count: 3 }, 'zh'), '批量换模型继续 (3)')
+    assert.equal(t('resume.batch.excludeSystemNotice', undefined, 'zh'), '系统通知（默认跳过）')
+    assert.equal(t('resume.batch.excludeCoveredByWorkers', { count: 2 }, 'zh'), '已由 2 个子任务覆盖')
+    assert.equal(t('resume.batch.excludeAlreadyHandedOff', undefined, 'zh'), '已交接')
   })
 
   test('defaults to English (en), normalizes variants, interpolates params, and localizes legacy sentinels', () => {

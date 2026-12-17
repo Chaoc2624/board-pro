@@ -109,12 +109,18 @@ export interface ListSessionsOptions {
   forceOrchestration?: boolean
 }
 
+export interface AnswerNeedsYouItemOptions {
+  targetChatId?: string
+  bodyOverride?: string
+}
+
 export interface OrcaCliAdapter {
   listSessions(options?: ListSessionsOptions): Promise<LiveSession[]>
   listNeedsYouItems(): Promise<NeedsYouItem[]>
   answerNeedsYouItem(
     item: NeedsYouItem,
-    answer: string
+    answer: string,
+    options?: AnswerNeedsYouItemOptions
   ): Promise<{ ok: boolean; via?: 'handoff' | 'agent_send'; message?: string }>
   focusSession(session: LiveSession): Promise<{ ok: boolean; message?: string }>
   focusBotChat(botName: string, sessionId: string): Promise<{ ok: boolean; error?: string }>
@@ -5661,22 +5667,34 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
 
     async answerNeedsYouItem(
       item: NeedsYouItem,
-      answer: string
+      answer: string,
+      options?: AnswerNeedsYouItemOptions
     ): Promise<{ ok: boolean; via?: 'handoff' | 'agent_send'; message?: string }> {
       const body = answer.trim()
-      if (!body) return { ok: false, message: t('cli.answerEmpty') }
+      const overrideBody = options?.bodyOverride?.trim() || ''
+      if (!body && !overrideBody) return { ok: false, message: t('cli.answerEmpty') }
+
+      const rerouteTarget = options?.targetChatId ? bareSessionId(options.targetChatId) : ''
 
       // Empirically verified on local Orca (1.4.302): `orca bot item comment` rejects non-bot callers
       // (`Only a bot writes items, from one of its own chats`). Route the owner's decision directly to the owning
       // Bot's conversation via `orchestration send --type handoff` (requiring `--from` in a clean worker env)
       // so the Bot wakes immediately, executes the decision, and transitions item #<number> out of Needs you.
-      const handoffBody = [
-        `针对事项 #${item.number}「${item.title}」的拍板回复：`,
-        '',
-        body,
-        '',
-        `请按此决定继续推进，并将事项 #${item.number} 状态更新为 in-progress 或完成后关闭。`
-      ].join('\n')
+      const handoffBody =
+        overrideBody ||
+        [
+          `针对事项 #${item.number}「${item.title}」的拍板回复：`,
+          '',
+          body,
+          '',
+          `请按此决定继续推进，并将事项 #${item.number} 状态更新为 in-progress 或完成后关闭。`
+        ].join('\n')
+
+      const targetArgs = rerouteTarget
+        ? ['--chat', rerouteTarget]
+        : item.chatId
+          ? ['--chat', bareSessionId(item.chatId)]
+          : ['--item', String(item.number)]
 
       const orchArgs = [
         'orchestration',
@@ -5685,7 +5703,7 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
         'plugin:board-pro',
         '--to',
         `bot:${item.botName}`,
-        ...(item.chatId ? ['--chat', bareSessionId(item.chatId)] : ['--item', String(item.number)]),
+        ...targetArgs,
         '--type',
         'handoff',
         '--subject',
@@ -5693,18 +5711,20 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
         `--body=${handoffBody}`,
         '--json'
       ]
-      const orchRes = await runOrcaJson(orchArgs, 15000)
+      const orchRes = await runJson(orchArgs, 15000)
       if (orchRes.ok) {
         return {
           ok: true,
           via: 'handoff',
-          message: t('cli.answerSentHandoff', { bot: item.botName, num: item.number })
+          message: rerouteTarget
+            ? t('cli.answerSentRerouted', { bot: item.botName, num: item.number })
+            : t('cli.answerSentHandoff', { bot: item.botName, num: item.number })
         }
       }
 
-      // Fallback: if the item has a live chatId, send directly to the chat session.
-      if (item.chatId) {
-        const directRes = await runOrcaJson(
+      // Reroute mode never falls back to `agent send` against the dead origin item.chatId.
+      if (!rerouteTarget && item.chatId) {
+        const directRes = await runJson(
           ['agent', 'send', '--json', '--id', formatSessionRef(item.chatId), `--text=${handoffBody}`],
           15000
         )
