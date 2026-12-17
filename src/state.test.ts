@@ -48,7 +48,9 @@ import {
   purgeNonOwnerTurnSnapshots,
   reconcileNeedsYouItems,
   reconcileSessions,
+  renameTurnSnapshot,
   reopenNeedsYouItem,
+  resolveSessionCardDisplayTitle,
   snoozeCard,
   snoozeNeedsYouItem,
   reopenCardToReview,
@@ -5014,6 +5016,172 @@ describe('review state machine', () => {
       builtMultiTriaged.counts.review,
       0,
       'session turn older than the latest triaged item baseline stays suppressed'
+    )
+  })
+
+  test('buildCards projects 0ms activeTurn.title on new regular turns without mutating LiveSession.title, honors 4-tier priority, and protects past turn snapshots', () => {
+    const t0 = 1_800_000_000_000
+    const s1 = session({
+      id: 'chat:ca923152',
+      title: 'newsiteradar数据来源与复刻',
+      activityTitle: 'newsiteradar数据来源与复刻',
+      rawState: 'done',
+      prompt: '帮我拆解一下 newsiteradar 的数据来源和复刻成本',
+      lastAssistantMessage: '已完成 newsiteradar 数据源与技术栈拆解，共梳理 4 个采集渠道。',
+      updatedAt: t0
+    })
+
+    // Turn 1 settles in store.
+    const r1 = reconcileSessions(emptyStore(), [s1], { now: t0, seedExistingDoneOnFirstRun: true })
+    const fp1 = r1.store.records[s1.id]?.activeTurn?.fingerprint
+    assert.ok(fp1, 'turn 1 must record activeTurn fingerprint')
+
+    // Turn 2 starts: Orca native title is still turn 1's old title, while prompt switches to hardware troubleshooting.
+    const s2Working = {
+      ...s1,
+      rawState: 'working' as const,
+      prompt: '现在键盘亮了，显示器还是不亮',
+      lastAssistantMessage: '正在分析开机无显示原因。',
+      updatedAt: t0 + 60_000
+    }
+    const r2 = reconcileSessions(r1.store, [s2Working], { now: t0 + 60_000, seedExistingDoneOnFirstRun: false })
+    const fp2 = r2.store.records[s1.id]?.activeTurn?.fingerprint
+    assert.ok(fp2 && fp2 !== fp1, 'turn 2 must compute a distinct fingerprint')
+
+    // 1. Priority 3 (0ms instant switch): card immediately shows turn 2 activeTurn.title, while LiveSession.title stays untouched for tryClickNativeChat!
+    const ledgerTurn1 = {
+      ca923152: {
+        title: 'newsiteradar数据来源与复刻',
+        turnCount: 1,
+        updatedAt: t0,
+        settled: true,
+        turnFingerprint: fp1!
+      }
+    }
+    const builtInstant = buildCards(r2.store, [s2Working], [], [], ledgerTurn1)
+    const liveCardInstant = builtInstant.cards.find((c) => c.id === s1.id)
+    assert.equal(liveCardInstant?.title, '现在键盘亮了，显示器还是不亮')
+    assert.equal(s2Working.title, 'newsiteradar数据来源与复刻', 'LiveSession.title must NEVER be mutated')
+    assert.equal(s2Working.activityTitle, 'newsiteradar数据来源与复刻', 'LiveSession.activityTitle must NEVER be mutated')
+
+    // Historical turn 1 snapshot preserves turn 1's title independently.
+    const snapCard = builtInstant.cards.find((c) => c.isTurnSnapshot && c.sourceSessionId === s1.id)
+    assert.ok(snapCard, 'turn 1 must be captured as historical snapshot card')
+    assert.equal(snapCard?.title, 'newsiteradar数据来源与复刻')
+
+    // 2. Priority 2 (AI polished title matching current fp2): overrides instant prompt truncation cleanly.
+    const ledgerAiTurn2 = {
+      ca923152: {
+        title: '键盘亮但显示器无信号排查',
+        turnCount: 2,
+        updatedAt: t0 + 62_000,
+        settled: true,
+        turnFingerprint: fp2!
+      }
+    }
+    const builtAi = buildCards(r2.store, [s2Working], [], [], ledgerAiTurn2)
+    assert.equal(builtAi.cards.find((c) => c.id === s1.id)?.title, '键盘亮但显示器无信号排查')
+
+    // 3. Priority 1 (Manual locked title for current fp2): overrides AI & instant title; unlocks when turn 3 arrives.
+    const ledgerManualTurn2 = {
+      ca923152: {
+        title: '我的显示器黑屏排查',
+        turnCount: 2,
+        updatedAt: t0 + 65_000,
+        settled: true,
+        turnFingerprint: fp2!,
+        manual: true,
+        manualTurnFingerprint: fp2!
+      }
+    }
+    const builtManual = buildCards(r2.store, [s2Working], [], [], ledgerManualTurn2)
+    assert.equal(builtManual.cards.find((c) => c.id === s1.id)?.title, '我的显示器黑屏排查')
+
+    // Turn 3 unlocks manual lock automatically!
+    const s3Working = {
+      ...s1,
+      rawState: 'working' as const,
+      prompt: '帮我写一份 Docker Compose 部署脚本',
+      lastAssistantMessage: '',
+      updatedAt: t0 + 120_000
+    }
+    const r3 = reconcileSessions(r2.store, [s3Working], { now: t0 + 120_000, seedExistingDoneOnFirstRun: false })
+    const builtUnlocked = buildCards(r3.store, [s3Working], [], [], ledgerManualTurn2)
+    assert.equal(builtUnlocked.cards.find((c) => c.id === s1.id)?.title, '帮我写一份 Docker Compose 部署…')
+
+    // 4. Native sidebar rename in the same turn is respected on regular chats once observed by reconcileSessions.
+    const s2NativeRenamed = { ...s2Working, title: '侧栏手动改的名' }
+    const r2NativeRenamed = reconcileSessions(r2.store, [s2NativeRenamed], {
+      now: t0 + 66_000,
+      seedExistingDoneOnFirstRun: false
+    })
+    const nativeRenamed = resolveSessionCardDisplayTitle(
+      s2NativeRenamed,
+      r2NativeRenamed.store.records[s1.id],
+      ledgerAiTurn2.ca923152
+    )
+    assert.equal(nativeRenamed, '侧栏手动改的名')
+
+    // 5. renameTurnSnapshot updates ONLY the targeted snapshot card without touching source session or other snapshots.
+    const renamedStore = renameTurnSnapshot(r2.store, snapCard!.id, '旧回合手动重命名')
+    const builtAfterSnapRename = buildCards(renamedStore, [s2Working], [], [], ledgerAiTurn2)
+    assert.equal(builtAfterSnapRename.cards.find((c) => c.id === snapCard!.id)?.title, '旧回合手动重命名')
+    assert.equal(builtAfterSnapRename.cards.find((c) => c.id === s1.id)?.title, '键盘亮但显示器无信号排查')
+  })
+
+  test('CLI terminal sessions (qoder) display local title-ledger-v1 fallback even when native rename failed or activeTurn fingerprint is empty', () => {
+    const t0 = 1_797_490_000_000
+    const qoderSess: LiveSession = {
+      id: 'qoder-term-1',
+      kind: 'terminal',
+      agent: 'qoder',
+      rawState: 'done',
+      worktreeId: 'wt-qoder',
+      workspace: 'demo-repo',
+      repo: 'demo-repo',
+      paneKey: '11111111-1111-1111-1111-111111111111:22222222-2222-2222-2222-222222222222',
+      title: 'qoder',
+      prompt: '排查支付回调签名校验失败的问题',
+      lastAssistantMessage: '已定位到时间戳格式不一致导致的 HMAC 校验失败。',
+      updatedAt: t0,
+      activeChildCount: 0,
+      hasLiveParent: false
+    }
+
+    // Generic 'qoder' native title yields instant 0ms activeTurn.title from concrete prompt.
+    const r1 = reconcileSessions(emptyStore(), [qoderSess], { now: t0, seedExistingDoneOnFirstRun: false })
+    const rec1 = r1.store.records[qoderSess.id]!
+    assert.ok(rec1.activeTurn?.title.includes('支付回调签名校验'))
+
+    // Local-only AI ledger (`nativeSynced: false`) wins over unchanged native title 'qoder' (never mistaken for manual sidebar rename).
+    const fp1 = rec1.activeTurn!.fingerprint
+    const localLedger = {
+      'qoder-term-1': {
+        title: '支付回调HMAC签名校验排查',
+        turnCount: 1,
+        updatedAt: t0 + 1000,
+        settled: true,
+        turnFingerprint: fp1,
+        nativeSynced: false as const,
+        nativeTitleAtWrite: 'qoder'
+      }
+    }
+    const built = buildCards(r1.store, [qoderSess], [], [], localLedger)
+    assert.equal(built.cards.find((c) => c.id === qoderSess.id)?.title, '支付回调HMAC签名校验排查')
+
+    // Even when a CLI terminal has no activeTurn fingerprint, resolveSessionCardDisplayTitle still projects local ledger title.
+    const noFpRec = { ...rec1, activeTurn: null }
+    assert.equal(
+      resolveSessionCardDisplayTitle(qoderSess, noFpRec, localLedger['qoder-term-1']),
+      '支付回调HMAC签名校验排查'
+    )
+
+    // If the user later genuinely renames the native tab in Orca away from nativeTitleAtWrite, honor the new native rename.
+    const renamedNativeSess = { ...qoderSess, title: '支付验签手动改名' }
+    const rNative = reconcileSessions(r1.store, [renamedNativeSess], { now: t0 + 5000, seedExistingDoneOnFirstRun: false })
+    assert.equal(
+      resolveSessionCardDisplayTitle(renamedNativeSess, rNative.store.records[qoderSess.id], localLedger['qoder-term-1']),
+      '支付验签手动改名'
     )
   })
 })

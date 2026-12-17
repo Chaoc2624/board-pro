@@ -21,6 +21,7 @@ import {
   isTidyUpBotChat,
   isWorkerActivelyRunning,
   isWorkerDispatchClosed,
+  matchTerminalHandleForSession,
   parseAgentListRows,
   readOwnerUtterancesFromDbFile,
   resolveAgentSessionKind,
@@ -2169,5 +2170,70 @@ describe('readSessionTranscript fast SQLite path and CLI fallback', () => {
     const fallback = await cli.readSessionTranscript!('sid-1')
     assert.deepEqual(fallback, [{ role: 'user', text: '来自CLI兜底' }])
     assert.equal(cliCalls.length, 1)
+  })
+})
+
+describe('CLI terminal handle matching and renameSessionTitle fallback', () => {
+  test('matchTerminalHandleForSession supports tabId:leafId, prefixed terminal/pty keys, direct handles, and unique tabId', () => {
+    const terms = [
+      { handle: 'term_aaa', tabId: '11111111-1111-1111-1111-111111111111', leafId: '22222222-2222-2222-2222-222222222222' },
+      { handle: 'term_bbb', tabId: '33333333-3333-3333-3333-333333333333', leafId: '44444444-4444-4444-4444-444444444444' }
+    ]
+    assert.equal(
+      matchTerminalHandleForSession(terms, '11111111-1111-1111-1111-111111111111:22222222-2222-2222-2222-222222222222'),
+      'term_aaa'
+    )
+    assert.equal(
+      matchTerminalHandleForSession(terms, 'terminal:11111111-1111-1111-1111-111111111111:22222222-2222-2222-2222-222222222222'),
+      'term_aaa'
+    )
+    assert.equal(matchTerminalHandleForSession(terms, 'pty:term_bbb'), 'term_bbb')
+    assert.equal(matchTerminalHandleForSession(terms, '33333333-3333-3333-3333-333333333333'), 'term_bbb')
+    assert.equal(matchTerminalHandleForSession(terms, 'unmatched-key'), null)
+  })
+
+  test('renameSessionTitle falls back from chat rename to terminal rename and set-pane-title for qoder CLI sessions', async () => {
+    const calls: string[][] = []
+    const cli = createOrcaCliAdapter({
+      runOrcaJson: async (args) => {
+        calls.push(args)
+        if (args[0] === 'chat' && args[1] === 'rename') {
+          return { ok: false, error: 'No chat with session id' }
+        }
+        if (args[0] === 'terminal' && args[1] === 'list') {
+          return {
+            ok: true,
+            result: {
+              terminals: [
+                {
+                  handle: 'term_qoder_1',
+                  tabId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+                  leafId: 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'
+                }
+              ]
+            }
+          }
+        }
+        if (args[0] === 'terminal' && args[1] === 'rename') {
+          return { ok: false, error: 'tab rename unsupported' }
+        }
+        if (args[0] === 'terminal' && args[1] === 'set-pane-title') {
+          return { ok: true, result: { updated: true } }
+        }
+        return { ok: false }
+      }
+    })
+
+    const ok = await cli.renameSessionTitle!(
+      {
+        id: 'qoder-sess-1',
+        kind: 'terminal',
+        paneKey: 'terminal:aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'
+      },
+      '排查qoder自动标题'
+    )
+    assert.equal(ok, true)
+    assert.ok(calls.some((c) => c[0] === 'terminal' && c[1] === 'rename' && c.includes('term_qoder_1')))
+    assert.ok(calls.some((c) => c[0] === 'terminal' && c[1] === 'set-pane-title' && c.includes('term_qoder_1')))
   })
 })

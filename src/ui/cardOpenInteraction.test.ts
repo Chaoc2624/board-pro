@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { assert, describe, test } from 'orca/testing'
 import {
   CARD_CLICK_DRAG_THRESHOLD_PX,
+  canRenameCardTitle,
   createCardPointerGestureTracker,
   hasNonEmptySelection,
   isCardOpenInteractiveTarget,
@@ -729,5 +730,42 @@ describe('ui/cardOpenInteraction — 已完成与暂缓卡片按钮精简', () =
     assert.equal(isCardOpenInteractiveTarget(subCliBadge), true)
     assert.equal(subCliBadge.closest('[data-action]')?.dataset.action, 'open')
     assert.equal(subCliBadge.closest('[data-action]')?.dataset.id, 'term:sub-cli-1')
+  })
+
+  test('inline title rename pencil button and input never trigger card.open, and item cards stay read-only', () => {
+    assert.equal(canRenameCardTitle({ kind: 'chat' }), true)
+    assert.equal(canRenameCardTitle({ kind: 'terminal' }), true)
+    assert.equal(canRenameCardTitle({ kind: 'item' }), false)
+
+    const card = makeClickableCard('chat:rename-1')
+    const titleWrap = makeChild(card, { tag: 'div', classes: ['card-title', 'has-rename-affordance'] })
+    const editBtn = makeChild(titleWrap, {
+      tag: 'button',
+      classes: ['card-title-edit-btn'],
+      dataset: { action: 'start-rename', id: 'chat:rename-1' }
+    })
+    const svg = makeChild(editBtn, { tag: 'svg' })
+    const editWrap = makeChild(card, {
+      tag: 'div',
+      classes: ['card-title', 'is-editing'],
+      dataset: { cardRenameWrap: 'chat:rename-1' }
+    })
+    const input = makeChild(editWrap, {
+      tag: 'input',
+      classes: ['card-title-input'],
+      dataset: { renameInput: 'chat:rename-1' }
+    })
+
+    for (const target of [editBtn, svg, editWrap, input]) {
+      assert.equal(isCardOpenInteractiveTarget(target), true)
+      const tracker = createCardPointerGestureTracker()
+      tracker.onPointerDown({ button: 0, clientX: 80, clientY: 20, target })
+      assert.equal(
+        tracker.shouldOpenOnClick({ clientX: 80, clientY: 20, target, selection: '' }),
+        false
+      )
+    }
+    assert.equal(resolveCardOpenIdOnKeydown({ key: 'Enter', target: input }), null)
+    assert.equal(resolveCardOpenIdOnKeydown({ key: ' ', target: editBtn }), null)
   })
 })

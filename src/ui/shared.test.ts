@@ -33,6 +33,7 @@ import {
   resolveSmartTitlePrefix,
   resolveWorkingAnimationPeriodMs,
   resolveWorkingDurationTier,
+  shouldShowRetitleSkeleton,
   stripLegacyTitlePrefix,
   summarizeTaskSteps,
   syncUnreadReviewState
@@ -1270,5 +1271,34 @@ describe('ui/shared helpers', () => {
       hierarchy.groups[0]?.children.map((c) => c.id),
       ['worker-301-a']
     )
+  })
+
+  test('shouldShowRetitleSkeleton only masks unreadable placeholders/legacy stamps and never blanks readable instant titles', () => {
+    assert.equal(shouldShowRetitleSkeleton(''), true)
+    assert.equal(shouldShowRetitleSkeleton('主聊天'), true)
+    assert.equal(shouldShowRetitleSkeleton('Home'), true)
+    assert.equal(shouldShowRetitleSkeleton('Home Chat'), true)
+    assert.equal(shouldShowRetitleSkeleton('未命名对话'), true)
+    assert.equal(shouldShowRetitleSkeleton('1211 | 探索 | 看板重构'), true)
+    assert.equal(shouldShowRetitleSkeleton('/plan 检查接口'), true)
+    assert.equal(shouldShowRetitleSkeleton('qoder'), true)
+    assert.equal(shouldShowRetitleSkeleton('qoder-cn'), true)
+    assert.equal(shouldShowRetitleSkeleton('qodercli'), true)
+    assert.equal(shouldShowRetitleSkeleton('qoder 1a2b3c'), true)
+    assert.equal(shouldShowRetitleSkeleton('omp'), true)
+
+    // Readable instant activeTurn titles or polished titles must NEVER be wiped into blank skeletons.
+    assert.equal(shouldShowRetitleSkeleton('现在键盘亮了，显示器还是不亮'), false)
+    assert.equal(shouldShowRetitleSkeleton('newsiteradar数据来源与复刻'), false)
+    assert.equal(shouldShowRetitleSkeleton('排查显示器黑屏问题'), false)
+
+    const uiDir = path.dirname(fileURLToPath(import.meta.url))
+    const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
+    const cssSrc = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
+    assert.ok(panelSrc.includes('isCardRetitling(card.id) && shouldShowRetitleSkeleton(card.title)'))
+    assert.ok(panelSrc.includes('data-action="start-rename"'))
+    assert.ok(panelSrc.includes('data-rename-input='))
+    assert.ok(cssSrc.includes('.card-title-edit-btn::before'))
+    assert.ok(cssSrc.includes('.card-title-input'))
   })
 })

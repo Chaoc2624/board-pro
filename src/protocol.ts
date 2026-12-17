@@ -890,6 +890,10 @@ declare module 'orca' {
       input: { sessionId: string; force?: boolean }
       output: { ok: boolean; title?: string; message?: string; snapshot?: BoardSnapshot }
     }
+    'title.rename': {
+      input: { cardId: string; title: string }
+      output: { ok: boolean; title?: string; message?: string; snapshot?: BoardSnapshot }
+    }
     'settings.setLanguage': {
       input: { language: LanguageSetting }
       output: { ok: boolean; language: LanguageSetting; snapshot?: BoardSnapshot }

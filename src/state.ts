@@ -26,7 +26,8 @@ import {
   isVagueOpeningMessage,
   stripLeadingSystemHints,
   stripLegacyStampPrefix,
-  stripMailEnvelopeHeader
+  stripMailEnvelopeHeader,
+  type TitleLedgerRecord
 } from './titler'
 
 export interface AckCursor {
@@ -983,7 +984,8 @@ function isRecordSemanticallyEqual(a: StoredSessionRecord, b: StoredSessionRecor
   )
 }
 
-const GENERIC_TURN_TITLE_RE = /^(?:主聊天|Home|Home Chat|未命名对话|未分组工作区)$/i
+const GENERIC_TURN_TITLE_RE =
+  /^(?:主聊天|Home|Home Chat|未命名对话|未分组工作区|(?:claude|codex|antigravity|opencode|cursor|qoder|qoder-cn|qodercli|qoderclicn|omp|dsh|pi|kimi|kiro|grok|minimax-code|hermes)(?:\s+[0-9a-f]{4,})?)$/i
 
 function isGenericTurnTitle(title: string | null | undefined, botName?: string): boolean {
   const t = (title || '').trim()
@@ -1321,7 +1323,17 @@ function updateActiveTurnAndCaptureSnapshot(
 
   if (!switchedToNewSubstantiveTurn && prevTurn) {
     let nextTitle = prevTurn.title
+    const prevStoredNative = (stripLegacyStampPrefix(old?.title || '').trim() || (old?.title || '').trim())
+    const nativeRenamedInSameTurn = Boolean(
+      !s.isHomeChat &&
+        prevStoredNative &&
+        cleanSessionTitle &&
+        cleanSessionTitle !== prevStoredNative &&
+        !isGenericTurnTitle(cleanSessionTitle, s.botName)
+    )
     if (s.isHomeChat && cleanSessionTitle && !isGenericTurnTitle(cleanSessionTitle, s.botName)) {
+      nextTitle = cleanSessionTitle
+    } else if (nativeRenamedInSameTurn) {
       nextTitle = cleanSessionTitle
     } else if (!nextTitle && cleanSessionTitle && !isGenericTurnTitle(cleanSessionTitle, s.botName)) {
       nextTitle = cleanSessionTitle
@@ -2833,6 +2845,30 @@ export function unarchiveCard(
   }
 }
 
+/** Renames a historical completed-turn snapshot card without affecting its source session or sibling snapshots. */
+export function renameTurnSnapshot(
+  prevInput: PersistedReviewStore,
+  snapshotId: string,
+  nextTitle: string
+): PersistedReviewStore {
+  const clean = (nextTitle || '').trim()
+  if (!clean) return normalizeStore(prevInput)
+  const prev = normalizeStore(prevInput)
+  const snap = prev.turnSnapshots?.[snapshotId]
+  if (!snap) return prev
+  if (snap.title === clean) return prev
+  return {
+    ...prev,
+    turnSnapshots: {
+      ...prev.turnSnapshots,
+      [snapshotId]: {
+        ...snap,
+        title: clean
+      }
+    }
+  }
+}
+
 /**
  * Batch-archives visible non-blocking `review` sessions to `done` with monotonic `ackCursor`.
  * Safety rail: ALWAYS skips `blocked` / `waiting` (needsDecision) sessions.
@@ -3401,11 +3437,83 @@ export function resolveNeedsYouItemRuntime(
   }
 }
 
+const LEGACY_STAMP_PREFIX_RE =
+  /^(?:\d{4}\s*[|｜]\s*)?(?:探索|优化|修复|新建|文档|重构|调研|测试|部署|排查|设计|开发|配置|讨论|咨询|分析|总结)\s*[|｜]\s*/
+
+/**
+ * Resolves the display title projected onto a session `ReviewCard` without mutating `LiveSession.title`
+ * (so `tryClickNativeChat` tab/sidebar matching stays 100% anchored to Orca's native title):
+ *  1. User manual locked title (`title-ledger-v1`, locked to current `activeTurn.fingerprint`; unlocks on new turn)
+ *  2. AI polished title matching current `activeTurn.fingerprint` (still honoring native sidebar renames in same turn)
+ *  3. Instant 0ms `activeTurn.title` when switched into a new concrete turn (or Home Chat waiting for AI)
+ *  4. Native `s.title` -> `s.workspace` -> `'未命名对话'`
+ */
+export function resolveSessionCardDisplayTitle(
+  s: Pick<LiveSession, 'title' | 'workspace' | 'isHomeChat' | 'botName'>,
+  rec: StoredSessionRecord | undefined,
+  ledgerRec?: TitleLedgerRecord
+): string {
+  const nativeTitle = (s.title || '').trim()
+  const cleanNative = stripLegacyStampPrefix(nativeTitle).trim() || nativeTitle
+  const curFp = (rec?.activeTurn?.fingerprint || '').trim()
+  const activeTurnTitle = (rec?.activeTurn?.title || '').trim()
+  const ledgerTitle = (ledgerRec?.title || '').trim()
+
+  if (ledgerRec?.manual && ledgerTitle) {
+    const lockedFp = (ledgerRec.manualTurnFingerprint || ledgerRec.turnFingerprint || '').trim()
+    if (!lockedFp || !curFp || lockedFp === curFp) {
+      return ledgerTitle
+    }
+  }
+
+  if (ledgerRec && !ledgerRec.manual && ledgerTitle) {
+    const ledgerFp = (ledgerRec.turnFingerprint || '').trim()
+    const fpMatches = !curFp || !ledgerFp || ledgerFp === curFp
+    if (fpMatches) {
+      // Only treat native title as a same-turn sidebar manual rename when:
+      // 1. Native title was previously synced (not a local-only fallback where native rename failed), OR
+      //    native title genuinely changed away from the title observed at write time; AND
+      // 2. reconcileSessions already observed `s.title` changing within this turn (`activeTurnTitle === cleanNative`).
+      const nativeUnchangedFallback =
+        ledgerRec.nativeSynced === false &&
+        (!ledgerRec.nativeTitleAtWrite || cleanNative === ledgerRec.nativeTitleAtWrite)
+      if (
+        !s.isHomeChat &&
+        !nativeUnchangedFallback &&
+        cleanNative &&
+        cleanNative !== ledgerTitle &&
+        activeTurnTitle === cleanNative &&
+        !LEGACY_STAMP_PREFIX_RE.test(nativeTitle)
+      ) {
+        return nativeTitle
+      }
+      return ledgerTitle
+    }
+  }
+
+  if (activeTurnTitle && !isGenericTurnTitle(activeTurnTitle, s.botName)) {
+    if (s.isHomeChat) {
+      if (isGenericTurnTitle(cleanNative, s.botName)) {
+        return activeTurnTitle
+      }
+    } else {
+      const ledgerFpStale = Boolean(ledgerRec?.turnFingerprint && curFp && ledgerRec.turnFingerprint !== curFp)
+      const divergedFromNative = Boolean(cleanNative && activeTurnTitle !== cleanNative)
+      if (ledgerFpStale || divergedFromNative || !nativeTitle) {
+        return activeTurnTitle
+      }
+    }
+  }
+
+  return s.title || s.workspace || '未命名对话'
+}
+
 export function buildCards(
   store: PersistedReviewStore,
   sessions: readonly LiveSession[],
   hiddenWorkspaces: readonly string[],
-  needsYouItems: readonly NeedsYouItem[] = []
+  needsYouItems: readonly NeedsYouItem[] = [],
+  titleLedger?: Readonly<Record<string, TitleLedgerRecord>>
 ): {
   cards: ReviewCard[]
   archivedCards: ReviewCard[]
@@ -3684,7 +3792,7 @@ export function buildCards(
       ...(s.isBotChat ? { isBotChat: true } : {}),
       ...(s.isHomeChat ? { isHomeChat: true } : {}),
       ...(s.botName ? { botName: s.botName } : {}),
-      title: s.title || s.workspace || '未命名对话',
+      title: resolveSessionCardDisplayTitle(s, rec, sessionBare ? titleLedger?.[sessionBare] : undefined),
       replyPreview,
       ...(promptPreview ? { promptPreview } : {}),
       ...(replyTruncated ? { replyTruncated: true } : {}),

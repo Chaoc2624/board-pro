@@ -141,6 +141,9 @@ function resolveBaseElementKey(el: HTMLElement): string {
   const replyInputId = el.getAttribute('data-reply-input')
   if (replyInputId) return `replyin:${tag}:${replyInputId}`
 
+  const renameInputId = el.getAttribute('data-rename-input')
+  if (renameInputId) return `renamein:${tag}:${renameInputId}`
+
   if (el.getAttribute('data-subtask-row') === '1' && typeof el.querySelector === 'function') {
     const openEl = el.querySelector('[data-subtask-open]')
     const openId = openEl?.getAttribute('data-subtask-open')

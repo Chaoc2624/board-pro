@@ -5,7 +5,9 @@ import {
   buildClaudeCliArgs,
   buildCodexCliArgs,
   buildTitleContextFromTranscript,
+  buildTitlePrompt,
   computeHomeChatTurnFingerprint,
+  computeTitleRetryCooldownMs,
   extractOwnerPromptText,
   generateSemanticTitle,
   isNonOwnerPersistedTurnText,
@@ -15,6 +17,7 @@ import {
   parseAgyPrintJson,
   rememberTitle,
   resolveHomeChatDisplayTitle,
+  resolveModelForDefaultProvider,
   resolveSessionTitleRoute,
   sanitizeGeneratedTitle,
   shouldFollowSessionModel,
@@ -586,5 +589,219 @@ describe('AI titling follows the conversation\'s own Agent and model (default)',
     assert.equal(parseSessionLaunchRecord('{not json'), null)
     assert.equal(parseSessionLaunchRecord('{}'), null)
     assert.equal(parseSessionLaunchRecord(JSON.stringify({ provider: 'omp' }))?.model, null)
+  })
+
+  test('regular multi-turn sessions unlock AI retitling on new turnFingerprint, respect manual locks per turn, and build tail-window prompts with previousTitle', () => {
+    const fp1 = computeHomeChatTurnFingerprint({ prompt: '分析 newsiteradar 数据来源并评估复刻方案' })!
+    const fp2 = computeHomeChatTurnFingerprint({ prompt: '现在键盘亮了，显示器还是不亮怎么排查' })!
+    const fp3 = computeHomeChatTurnFingerprint({ prompt: '帮我写一份 Nginx 反向代理 HTTPS 证书续期配置' })!
+    assert.ok(fp1 && fp2 && fp3 && fp1 !== fp2 && fp2 !== fp3)
+
+    // 1. Settled turn 1 stays locked on same turnFingerprint (0 redundant AI calls).
+    const settledRec = {
+      title: 'newsiteradar数据来源与复刻',
+      turnCount: 1,
+      updatedAt: 1000,
+      settled: true,
+      turnFingerprint: fp1
+    }
+    assert.equal(
+      titleNeedsAiUpgrade('newsiteradar数据来源与复刻', settledRec, { isHomeChat: false, turnFingerprint: fp1 }),
+      false
+    )
+
+    // 2. Switching to concrete turn 2 unlocks regular session retitling.
+    assert.equal(
+      titleNeedsAiUpgrade('newsiteradar数据来源与复刻', settledRec, { isHomeChat: false, turnFingerprint: fp2 }),
+      true
+    )
+
+    // 3. Legacy settled record without turnFingerprint unlocks only when activeTurn.title diverged from stale native title.
+    const legacyRec = {
+      title: 'newsiteradar数据来源与复刻',
+      turnCount: 1,
+      updatedAt: 1000,
+      settled: true
+    }
+    assert.equal(
+      titleNeedsAiUpgrade('newsiteradar数据来源与复刻', legacyRec, { isHomeChat: false, turnFingerprint: fp1 }),
+      false
+    )
+    assert.equal(
+      titleNeedsAiUpgrade('newsiteradar数据来源与复刻', legacyRec, {
+        isHomeChat: false,
+        turnFingerprint: fp2,
+        turnTitleDiverged: true
+      }),
+      true
+    )
+
+    // 4. Manual rename locks the current turnFingerprint against AI overwrite, then unlocks on a brand-new concrete turn 3.
+    const manualRec = {
+      title: '排查显示器黑屏故障',
+      turnCount: 2,
+      updatedAt: 2000,
+      settled: true,
+      turnFingerprint: fp2,
+      manual: true,
+      manualTurnFingerprint: fp2
+    }
+    assert.equal(titleNeedsAiUpgrade('排查显示器黑屏故障', manualRec, { isHomeChat: false, turnFingerprint: fp2 }), false)
+    assert.equal(titleNeedsAiUpgrade('排查显示器黑屏故障', manualRec, { isHomeChat: true, turnFingerprint: fp2 }), false)
+    assert.equal(titleNeedsAiUpgrade('排查显示器黑屏故障', manualRec, { isHomeChat: false, turnFingerprint: fp3 }), true)
+    assert.equal(titleNeedsAiUpgrade('排查显示器黑屏故障', manualRec, { isHomeChat: true, turnFingerprint: fp3 }), true)
+
+    // 5. normalizeTitleLedger preserves manual & manualTurnFingerprint cleanly.
+    const normalized = normalizeTitleLedger({ version: 1, records: { 'sess-m': manualRec } })
+    assert.equal(normalized.records['sess-m']?.manual, true)
+    assert.equal(normalized.records['sess-m']?.manualTurnFingerprint, fp2)
+
+    // 6. Multi-turn tail-window context scans from latest concrete owner turn and injects previousTitle into prompt.
+    const ctx = buildTitleContextFromTranscript(
+      [
+        { role: 'user', text: '分析 newsiteradar 数据来源并评估复刻方案' },
+        { role: 'assistant', text: '已完成数据来源拆解。' },
+        { role: 'user', text: '现在键盘亮了，显示器还是不亮怎么排查' },
+        { role: 'assistant', text: '建议先检查内存条金手指和独立显卡供电接口。' }
+      ],
+      {
+        isHomeChat: false,
+        preferLatestTurn: true,
+        currentPrompt: '现在键盘亮了，显示器还是不亮怎么排查',
+        previousTitle: 'newsiteradar数据来源与复刻'
+      }
+    )
+    assert.equal(ctx.ready, true)
+    assert.equal(ctx.richEnough, true)
+    assert.equal(ctx.userSamples.some((u) => u.includes('显示器还是不亮')), true)
+    assert.equal(ctx.userSamples.some((u) => u.includes('newsiteradar')), false)
+    assert.equal(ctx.previousTitle, 'newsiteradar数据来源与复刻')
+    const prompt = buildTitlePrompt(ctx)
+    assert.ok(prompt.includes('newsiteradar数据来源与复刻'))
+    assert.ok(prompt.includes('彻底重写'))
+
+    // Generic placeholder previousTitle must NOT pollute the prompt.
+    const ctxPlaceholder = buildTitleContextFromTranscript(
+      [{ role: 'user', text: '帮我写一份 Nginx 反向代理 HTTPS 证书续期配置' }],
+      { isHomeChat: true, preferLatestTurn: true, previousTitle: '主聊天' }
+    )
+    assert.equal(ctxPlaceholder.previousTitle, undefined)
+  })
+
+  test('qoder and other third-party CLIs resolve to null followRoute, filter cross-platform models, and degrade cleanly through claude -> agy -> codex -> openai-compatible', async () => {
+    for (const provider of ['qoder', 'qoder-cn', 'qodercli', 'omp', 'dsh', 'opencode', 'pi', 'kimi', 'hermes']) {
+      assert.equal(
+        resolveSessionTitleRoute({ provider, model: `${provider}-pro-v2` }),
+        null,
+        `provider ${provider} must not build a broken followRoute`
+      )
+    }
+
+    // Cross-provider model filtering prevents forwarding foreign model names to fallback CLIs.
+    assert.equal(resolveModelForDefaultProvider('claude', 'qoder-pro'), '')
+    assert.equal(resolveModelForDefaultProvider('claude', 'deepseek4.1'), '')
+    assert.equal(resolveModelForDefaultProvider('claude', 'gpt-5-mini'), '')
+    assert.equal(resolveModelForDefaultProvider('claude', 'haiku'), 'haiku')
+    assert.equal(resolveModelForDefaultProvider('claude', 'claude-sonnet-4-5'), 'claude-sonnet-4-5')
+    assert.equal(resolveModelForDefaultProvider('antigravity', 'qoder-pro'), '')
+    assert.equal(resolveModelForDefaultProvider('antigravity', 'gpt-5'), '')
+    assert.equal(resolveModelForDefaultProvider('antigravity', 'gemini-4-neon'), 'gemini-4-neon')
+    assert.equal(resolveModelForDefaultProvider('codex', 'qoder-pro'), '')
+    assert.equal(resolveModelForDefaultProvider('codex', 'claude-opus-4'), '')
+    assert.equal(resolveModelForDefaultProvider('codex', 'gpt-5-codex'), 'gpt-5-codex')
+
+    // buildAgyCliArgs omits --model cleanly when model is blank (used by auto fallback chain).
+    assert.deepEqual(buildAgyCliArgs('', '请起标题'), ['--output-format', 'json', '--mode', 'plan', '-p=请起标题'])
+
+    // auto fallback chain: claude fails -> antigravity (agy) succeeds without receiving foreign model name.
+    const seen: Array<{ provider: string; model: string }> = []
+    const logs: string[] = []
+    const fallbackCtx = buildTitleContextFromTranscript([], {
+      preferLatestTurn: false,
+      currentPrompt: '排查 qoder cli 会话自动标题 loading 后未变化的原因',
+      currentAssistantMessage: '已定位到终端写回失败和回退链缺失。'
+    })
+    assert.equal(fallbackCtx.ready, true)
+    assert.equal(fallbackCtx.richEnough, true)
+    assert.ok(fallbackCtx.userSamples[0]?.includes('qoder cli'))
+    assert.ok(fallbackCtx.assistantSample.includes('终端写回失败'))
+
+    const agyFallbackTitle = await generateSemanticTitle(
+      fallbackCtx,
+      { enabled: true, provider: 'auto', model: 'qoder-pro', apiBaseUrl: '', apiKey: '', followRoute: null },
+      {
+        log: (m) => logs.push(m),
+        defaultProviders: {
+          claude: async (_p, model) => {
+            seen.push({ provider: 'claude', model })
+            return null
+          },
+          antigravity: async (_p, model) => {
+            seen.push({ provider: 'antigravity', model })
+            return '排查qoder标题未更新'
+          },
+          codex: async (_p, model) => {
+            seen.push({ provider: 'codex', model })
+            return '不应走到codex'
+          }
+        }
+      }
+    )
+    assert.equal(agyFallbackTitle, '排查qoder标题未更新')
+    assert.deepEqual(seen, [
+      { provider: 'claude', model: '' },
+      { provider: 'antigravity', model: '' }
+    ])
+    assert.ok(logs.some((l) => l.includes('antigravity (default chain)')))
+
+    // When both claude and antigravity are unavailable, auto chain continues to codex.
+    const codexTitle = await generateSemanticTitle(
+      fallbackCtx,
+      { enabled: true, provider: 'auto', model: 'qoder-max', apiBaseUrl: '', apiKey: '', followRoute: null },
+      {
+        defaultProviders: {
+          claude: async () => null,
+          antigravity: async () => null,
+          codex: async (_p, model) => {
+            assert.equal(model, '')
+            return '终端标题回退修复'
+          }
+        }
+      }
+    )
+    assert.equal(codexTitle, '终端标题回退修复')
+
+    // Local-only fallback ledger record (`nativeSynced: false`) is preserved and stops redundant re-titling.
+    assert.equal(titleNeedsAiUpgrade('qoder'), true)
+    assert.equal(titleNeedsAiUpgrade('qoder-cn'), true)
+    assert.equal(titleNeedsAiUpgrade('qoder 1a2b3c'), true)
+    const fp = computeHomeChatTurnFingerprint({ prompt: '排查 qoder cli 会话自动标题 loading 后未变化的原因' })!
+    const localLedger = normalizeTitleLedger({
+      version: 1,
+      records: {
+        'qoder-1': {
+          title: '排查qoder标题未更新',
+          turnCount: 1,
+          updatedAt: 1000,
+          settled: true,
+          turnFingerprint: fp,
+          nativeSynced: false,
+          nativeTitleAtWrite: 'qoder'
+        }
+      }
+    })
+    assert.equal(localLedger.records['qoder-1']?.nativeSynced, false)
+    assert.equal(localLedger.records['qoder-1']?.nativeTitleAtWrite, 'qoder')
+    assert.equal(
+      titleNeedsAiUpgrade('qoder', localLedger.records['qoder-1'], { isHomeChat: false, turnFingerprint: fp }),
+      false
+    )
+
+    // Failure retry cooldown backs off exponentially (45s -> 2m -> 10m -> 30m).
+    assert.equal(computeTitleRetryCooldownMs(0), 45_000)
+    assert.equal(computeTitleRetryCooldownMs(1), 120_000)
+    assert.equal(computeTitleRetryCooldownMs(2), 600_000)
+    assert.equal(computeTitleRetryCooldownMs(3), 1_800_000)
+    assert.equal(computeTitleRetryCooldownMs(8), 1_800_000)
   })
 })

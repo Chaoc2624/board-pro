@@ -12,20 +12,38 @@ export interface TitleLedgerRecord {
   title: string
   turnCount: number
   updatedAt: number
-  /** If true, the title was synthesized after enough clear context (no need to re-title unless forced). */
+  /** If true, the title was synthesized after enough clear context (no need to re-title unless turnFingerprint changes or forced). */
   settled: boolean
-  /** Stable fingerprint of the active task turn for multi-turn Home Chats; changing it invalidates the cached title. */
+  /** Stable fingerprint of the active task turn (for Home Chats and multi-turn regular chats); changing it invalidates the cached title. */
   turnFingerprint?: string
+  /** True when the user explicitly renamed this card/session via Board Pro inline rename. */
+  manual?: boolean
+  /** Turn fingerprint locked by a manual rename; AI never overwrites while the active turn matches, and unlocks on a new concrete turn. */
+  manualTurnFingerprint?: string
+  /** False when native `orca chat/terminal rename` was unavailable/failed so the title lives in local `title-ledger-v1`. */
+  nativeSynced?: boolean
+  /** Native Orca title observed when writing a local-only fallback title, so unchanged native titles are not mistaken for manual sidebar renames. */
+  nativeTitleAtWrite?: string
 }
 
 export interface TitleUpgradeOptions {
   isHomeChat?: boolean
   turnFingerprint?: string | null
+  /** True when a regular session's activeTurn.title has already diverged from the stale native session title (e.g. legacy ledger without turnFingerprint). */
+  turnTitleDiverged?: boolean
 }
 
 export interface BuildTitleContextOptions {
   isHomeChat?: boolean
+  /** Scan backwards from the latest concrete owner turn instead of taking the earliest 1-3 turns. */
+  preferLatestTurn?: boolean
   currentPrompt?: string | null
+  /** Fallback prompt snippet (e.g. `activeTurn.promptPreview`) used when CLI session transcripts are empty/unreadable. */
+  fallbackPrompt?: string | null
+  /** Live assistant reply preview used as fallback when CLI session transcripts are empty/unreadable. */
+  currentAssistantMessage?: string | null
+  /** Previous settled title provided as lightweight reference when retitling a newer turn. */
+  previousTitle?: string | null
   isAutomationRun?: boolean
   promptMailType?: string
   isDispatchedWorkerPrompt?: boolean
@@ -87,6 +105,8 @@ export interface TitleContext {
   turnCount: number
   userSamples: string[]
   assistantSample: string
+  /** Optional previous title for topic-continuity reference when retitling a later turn. */
+  previousTitle?: string
 }
 
 const LEGACY_STAMP_RE = /^(?:\d{4}\s*[|｜]\s*)?(?:探索|优化|修复|新建|文档|重构|调研|测试|部署|排查|设计|开发|配置|讨论|咨询|分析|总结)\s*[|｜]\s*/
@@ -289,6 +309,14 @@ export function normalizeTitleLedger(raw: unknown): PersistedTitleLedger {
       settled: Boolean(r.settled),
       ...(typeof r.turnFingerprint === 'string' && r.turnFingerprint.trim()
         ? { turnFingerprint: r.turnFingerprint.trim() }
+        : {}),
+      ...(r.manual ? { manual: true } : {}),
+      ...(typeof r.manualTurnFingerprint === 'string' && r.manualTurnFingerprint.trim()
+        ? { manualTurnFingerprint: r.manualTurnFingerprint.trim() }
+        : {}),
+      ...(r.nativeSynced === false ? { nativeSynced: false } : {}),
+      ...(typeof r.nativeTitleAtWrite === 'string' && r.nativeTitleAtWrite.trim()
+        ? { nativeTitleAtWrite: r.nativeTitleAtWrite.trim() }
         : {})
     }
   }
@@ -411,8 +439,9 @@ export function resolveHomeChatDisplayTitle(
   const cachedTitle = (ledgerRec?.title || '').trim()
   const isPlaceholder = !cachedTitle || /^(?:主聊天|Home|Home Chat)$/i.test(cachedTitle)
   if (!isPlaceholder) {
+    const lockedFp = ledgerRec?.manual ? (ledgerRec.manualTurnFingerprint || ledgerRec.turnFingerprint) : ledgerRec?.turnFingerprint
     const fpMatches =
-      !turnFingerprint || !ledgerRec?.turnFingerprint || ledgerRec.turnFingerprint === turnFingerprint
+      !turnFingerprint || !lockedFp || lockedFp === turnFingerprint
     if (fpMatches) {
       return { title: cachedTitle, turnFingerprint, stale: false }
     }
@@ -440,8 +469,17 @@ export function titleNeedsAiUpgrade(
   opts?: TitleUpgradeOptions
 ): boolean {
   const trimmed = (currentTitle || '').trim()
+  const fp = (opts?.turnFingerprint || '').trim()
+
+  // Respect explicit Board Pro manual renames for the locked turn; unlock automatically on a new concrete turn.
+  if (ledgerRec?.manual && ledgerRec.title) {
+    const lockedFp = (ledgerRec.manualTurnFingerprint || ledgerRec.turnFingerprint || '').trim()
+    if (!lockedFp || !fp || lockedFp === fp) {
+      return false
+    }
+  }
+
   if (opts?.isHomeChat) {
-    const fp = (opts.turnFingerprint || '').trim()
     if (fp) {
       if (!ledgerRec) return true
       if (ledgerRec.turnFingerprint !== fp) return true
@@ -459,7 +497,26 @@ export function titleNeedsAiUpgrade(
   if (/^(?:任务[:：]|跟进(?:优化)?任务[:：]|You are working inside Orca)/i.test(trimmed)) return false
   if (/^(?:主聊天|Home|Home Chat)$/i.test(trimmed)) return true
 
-  // Respect user's manual rename if they changed it away from our last written title.
+  // Multi-turn regular chat: when a brand-new substantive turn starts (new fingerprint or diverged activeTurn),
+  // unlock AI retitling so the card & sidebar follow the latest topic instead of staying frozen on turn 1.
+  const turnChanged =
+    Boolean(fp && ledgerRec?.turnFingerprint && ledgerRec.turnFingerprint !== fp) ||
+    Boolean(opts?.turnTitleDiverged)
+  if (turnChanged) {
+    return true
+  }
+
+  // Local-only fallback title already settled for this turn (e.g. CLI/terminal session whose native rename failed):
+  // do not re-trigger AI titling while the turn has not changed and the native title stayed untouched.
+  if (
+    ledgerRec?.settled &&
+    ledgerRec.nativeSynced === false &&
+    (!ledgerRec.nativeTitleAtWrite || trimmed === ledgerRec.nativeTitleAtWrite)
+  ) {
+    return false
+  }
+
+  // Respect user's native manual rename in Orca sidebar if they changed it away from our last written title within the same turn.
   if (ledgerRec && ledgerRec.title && trimmed !== ledgerRec.title && !LEGACY_STAMP_RE.test(trimmed)) {
     return false
   }
@@ -470,7 +527,13 @@ export function titleNeedsAiUpgrade(
   // Legacy stamped title or raw slash command / generic placeholder should be upgraded.
   if (LEGACY_STAMP_RE.test(trimmed) || LEGACY_DATE_ONLY_RE.test(trimmed)) return true
   if (/^\/[a-z0-9_-]+/i.test(trimmed)) return true
-  if (/^(?:claude|codex|antigravity|opencode|cursor)\s+[0-9a-f]{6,}$/i.test(trimmed)) return true
+  if (
+    /^(?:claude|codex|antigravity|opencode|cursor|qoder|qoder-cn|qodercli|qoderclicn|omp|dsh|pi|kimi|kiro|grok|minimax-code|hermes)(?:\s+[0-9a-f]{4,})?$/i.test(
+      trimmed
+    )
+  ) {
+    return true
+  }
   if (trimmed.length > 26 || isVagueOpeningMessage(trimmed)) return true
   return !ledgerRec
 }
@@ -517,7 +580,9 @@ function buildHomeChatTitleContextFromTranscript(
     promptMailType: opts?.promptMailType,
     isDispatchedWorkerPrompt: opts?.isDispatchedWorkerPrompt
   }
-  const cleanPrompt = extractOwnerPromptText(opts?.currentPrompt, nonOwnerMeta)
+  const cleanPrompt =
+    extractOwnerPromptText(opts?.currentPrompt, nonOwnerMeta) ||
+    extractOwnerPromptText(opts?.fallbackPrompt, nonOwnerMeta)
   const promptIsClear = Boolean(cleanPrompt && !isVagueOpeningMessage(cleanPrompt))
 
   // Scan backwards from the tail to locate the most recent concrete OWNER task turn
@@ -582,6 +647,16 @@ function buildHomeChatTitleContextFromTranscript(
   }
 
   if (users.length === 0 && !assistantSample) {
+    const fallbackAssistant = stripMailEnvelopeHeader(opts?.currentAssistantMessage || '')
+    if (fallbackAssistant && !NO_REPLY_RE.test(fallbackAssistant)) {
+      assistantSample = fallbackAssistant.slice(0, 420)
+    }
+    if (cleanPrompt && users.length === 0) {
+      users.push(cleanPrompt.slice(0, 320))
+    }
+  }
+
+  if (users.length === 0 && !assistantSample) {
     return { ready: false, richEnough: false, turnCount: 0, userSamples: [], assistantSample: '' }
   }
 
@@ -599,13 +674,23 @@ function buildHomeChatTitleContextFromTranscript(
   }
 }
 
-/** Collects the first 1-3 meaningful owner turns (or latest concrete owner turn for Home Chats) so AI summarizes the real goal. */
+const GENERIC_PREV_TITLE_RE = /^(?:主聊天|Home|Home Chat|New Chat|Antigravity Chat|Claude Chat|Codex Chat|未命名对话|Untitled Chat|未分组工作区)$/i
+
+function sanitizePreviousTitleRef(raw: string | null | undefined): string | undefined {
+  const cleaned = stripLegacyStampPrefix(raw || '').trim()
+  if (!cleaned || GENERIC_PREV_TITLE_RE.test(cleaned)) return undefined
+  return cleaned.slice(0, 40)
+}
+
+/** Collects the first 1-3 meaningful owner turns (or latest concrete owner turn for Home Chats / multi-turn updates) so AI summarizes the real goal. */
 export function buildTitleContextFromTranscript(
   messages: readonly TranscriptMessage[],
   opts?: BuildTitleContextOptions
 ): TitleContext {
-  if (opts?.isHomeChat) {
-    return buildHomeChatTitleContextFromTranscript(messages, opts)
+  const previousTitle = sanitizePreviousTitleRef(opts?.previousTitle)
+  if (opts?.isHomeChat || opts?.preferLatestTurn) {
+    const latestCtx = buildHomeChatTitleContextFromTranscript(messages, opts)
+    return previousTitle ? { ...latestCtx, previousTitle } : latestCtx
   }
 
   const ownerMessages = filterOwnerTranscriptMessages(messages)
@@ -621,6 +706,24 @@ export function buildTitleContextFromTranscript(
       assistantSample = clean.slice(0, 420)
     } else if (m.role === 'assistant' && users.length <= 2 && clean.length > assistantSample.length) {
       assistantSample = clean.slice(0, 420)
+    }
+  }
+
+  if (users.length === 0 && !assistantSample) {
+    const nonOwnerMeta: NonOwnerTurnMeta = {
+      isAutomationRun: opts?.isAutomationRun,
+      promptMailType: opts?.promptMailType,
+      isDispatchedWorkerPrompt: opts?.isDispatchedWorkerPrompt
+    }
+    const fallbackUser =
+      extractOwnerPromptText(opts?.currentPrompt, nonOwnerMeta) ||
+      extractOwnerPromptText(opts?.fallbackPrompt, nonOwnerMeta)
+    if (fallbackUser) {
+      users.push(fallbackUser.slice(0, 320))
+    }
+    const fallbackAssistant = stripMailEnvelopeHeader(opts?.currentAssistantMessage || '')
+    if (fallbackAssistant && !NO_REPLY_RE.test(fallbackAssistant)) {
+      assistantSample = fallbackAssistant.slice(0, 420)
     }
   }
 
@@ -749,13 +852,17 @@ export function sanitizeGeneratedTitle(raw: string): string {
 export function buildTitlePrompt(ctx: TitleContext): string {
   const userLines = ctx.userSamples.map((u, i) => `用户第 ${i + 1} 轮：${u}`).join('\n')
   const assistantLine = ctx.assistantSample ? `\n助手核心回应：${ctx.assistantSample}` : ''
+  const prevLine = ctx.previousTitle
+    ? `5. 上一轮参考标题为「${ctx.previousTitle}」（仅供参考）：若最新一轮已切换为全新话题或不同问题，请彻底重写为最新话题标题；若明显仍是同一任务的细节追问，请保留核心主题并按最新进展微调；`
+    : ''
   return [
     '你是一个对话标题提炼器。请根据下面的对话内容，输出一个精准、自然的中文标题。',
     '严格要求：',
     '1. 长度控制在 8 到 18 个汉字（含英文项目名不超过 22 个字符）；',
     '2. 直接概括用户真正要完成的目标或问题，不要照抄斜杠命令词（如 "/plan"）、"你看这个"、"继续" 等口头禅；',
     '3. 不要包含任何日期、时间、星期，也不要加「探索 |」「优化 |」「修复 |」这类前缀；',
-    '4. 只输出最终标题这一行纯文本，不要加引号、书名号、解释或句号。',
+    '4. 只输出最终标题这一行纯文本，不要加引号、书名号、解释或句号；',
+    prevLine,
     '',
     userLines,
     assistantLine
@@ -887,7 +994,36 @@ async function generateViaCodexCli(
 
 export function buildAgyCliArgs(model: string, prompt: string): string[] {
   // `-p` must be attached with `=`: a bare `-p` swallows the next flag (`--model`) as its prompt.
-  return ['--model', model.trim(), '--output-format', 'json', '--mode', 'plan', `-p=${prompt}`]
+  const effModel = (model || '').trim()
+  return effModel
+    ? ['--model', effModel, '--output-format', 'json', '--mode', 'plan', `-p=${prompt}`]
+    : ['--output-format', 'json', '--mode', 'plan', `-p=${prompt}`]
+}
+
+/**
+ * Filters a configured model ID when running the multi-provider `auto` fallback chain so a model belonging
+ * to another CLI/agent (e.g. `qoder-*`, `deepseek*`, `claude-*` -> codex, `gpt-*` -> claude/agy) is never
+ * forwarded to an incompatible CLI where it would cause a hard flag/model error.
+ */
+export function resolveModelForDefaultProvider(target: SessionTitleAgent, rawModel: string): string {
+  const clean = (rawModel || '').trim()
+  if (!clean) return ''
+  const lower = clean.toLowerCase()
+  if (target === 'claude') {
+    return /^(?:haiku|sonnet|opus|claude[-/._]|anthropic\/)/i.test(lower) ? clean : ''
+  }
+  if (target === 'codex') {
+    return /^(?:gpt[-/._]|o[134](?:[-/._]|$)|codex|openai\/)/i.test(lower) ? clean : ''
+  }
+  return /^(?:gemini[-/._]|claude[-/._]|antigravity[-/._]|google\/)/i.test(lower) ? clean : ''
+}
+
+/** Exponential backoff for background auto-titling failures so broken sessions never flash loading every 45s. */
+export function computeTitleRetryCooldownMs(failCount: number): number {
+  if (failCount <= 0) return 45_000
+  if (failCount === 1) return 2 * 60_000
+  if (failCount === 2) return 10 * 60_000
+  return 30 * 60_000
 }
 
 /** Parses `agy --output-format json` output; failures (quota / 429 / empty) come back as `title: null`. */
@@ -915,16 +1051,20 @@ function accountEnvOf(route: SessionTitleRoute): Record<string, string> | undefi
     : undefined
 }
 
-async function generateViaAgyCli(prompt: string, route: SessionTitleRoute): Promise<string | null> {
+async function generateViaAgyCli(
+  prompt: string,
+  model: string,
+  extraEnv?: Record<string, string>
+): Promise<string | null> {
   const home = process.env.HOME || ''
   const bin = findBinaryOnPath('agy', [path.join(home, '.local/bin/agy'), '/opt/homebrew/bin/agy', '/usr/local/bin/agy'])
   if (!bin) return null
-  const res = await execText(bin, buildAgyCliArgs(route.model, prompt), undefined, 30_000, tmpdir(), accountEnvOf(route))
+  const res = await execText(bin, buildAgyCliArgs(model, prompt), undefined, 30_000, tmpdir(), extraEnv)
   const parsed = parseAgyPrintJson(res.stdout)
   // `agy -p` persists a conversation per call (even on failure); remove exactly the one we created so a background
   // titler never fills the user's agy conversation list.
   if (parsed.conversationId && /^[A-Za-z0-9-]{8,64}$/.test(parsed.conversationId)) {
-    await execText(bin, ['conversations', 'clean', '--yes', parsed.conversationId], undefined, 10_000, tmpdir(), accountEnvOf(route))
+    await execText(bin, ['conversations', 'clean', '--yes', parsed.conversationId], undefined, 10_000, tmpdir(), extraEnv)
   }
   return parsed.title
 }
@@ -934,7 +1074,7 @@ export async function generateViaSessionRoute(prompt: string, route: SessionTitl
   try {
     if (route.agent === 'claude') return await generateViaClaudeCli(prompt, route.model, accountEnvOf(route))
     if (route.agent === 'codex') return await generateViaCodexCli(prompt, route.model, accountEnvOf(route))
-    return await generateViaAgyCli(prompt, route)
+    return await generateViaAgyCli(prompt, route.model, accountEnvOf(route))
   } catch {
     return null
   }
@@ -983,6 +1123,13 @@ export function shouldFollowSessionModel(cfg: Pick<TitleConfig, 'provider' | 'mo
   return cfg.provider === 'auto' && !(cfg.model || '').trim()
 }
 
+export interface DefaultChainProviders {
+  claude?: (prompt: string, model: string) => Promise<string | null>
+  antigravity?: (prompt: string, model: string) => Promise<string | null>
+  codex?: (prompt: string, model: string) => Promise<string | null>
+  openaiCompatible?: (prompt: string, cfg: TitleConfig) => Promise<string | null>
+}
+
 export async function generateSemanticTitle(
   ctx: TitleContext,
   cfg: TitleConfig,
@@ -992,6 +1139,8 @@ export async function generateSemanticTitle(
     viaRoute?: typeof generateViaSessionRoute
     /** Test seam: replaces the legacy default chain used for explicit providers and for degrading. */
     defaultChain?: (prompt: string, cfg: TitleConfig) => Promise<string | null>
+    /** Test seam: replaces individual CLI providers inside the default fallback chain. */
+    defaultProviders?: DefaultChainProviders
   }
 ): Promise<string | null> {
   const prompt = buildTitlePrompt(ctx)
@@ -1004,28 +1153,58 @@ export async function generateSemanticTitle(
     }
     hooks?.log?.(`title route: ${describeSessionTitleRoute(cfg.followRoute)} unavailable → fallback to default chain`)
   }
-  return (hooks?.defaultChain ?? generateViaDefaultChain)(prompt, cfg)
+  if (hooks?.defaultChain) {
+    return hooks.defaultChain(prompt, cfg)
+  }
+  return generateViaDefaultChain(prompt, cfg, hooks?.log, hooks?.defaultProviders)
 }
 
-/** Legacy path: explicit provider as configured, else `auto` = claude haiku → codex → custom API. */
-async function generateViaDefaultChain(prompt: string, cfg: TitleConfig): Promise<string | null> {
+/** Default fallback chain: explicit provider as configured, else `auto` = claude -> antigravity (agy) -> codex -> custom API. */
+async function generateViaDefaultChain(
+  prompt: string,
+  cfg: TitleConfig,
+  log?: (message: string) => void,
+  providers?: DefaultChainProviders
+): Promise<string | null> {
+  const runClaude = providers?.claude ?? ((p: string, m: string) => generateViaClaudeCli(p, m))
+  const runAgy = providers?.antigravity ?? ((p: string, m: string) => generateViaAgyCli(p, m))
+  const runCodex = providers?.codex ?? ((p: string, m: string) => generateViaCodexCli(p, m))
+  const runOpenAi = providers?.openaiCompatible ?? generateViaOpenAiCompatible
+
   if (cfg.provider === 'openai-compatible') {
-    return generateViaOpenAiCompatible(prompt, cfg)
+    return runOpenAi(prompt, cfg)
   }
   if (cfg.provider === 'claude') {
-    return generateViaClaudeCli(prompt, cfg.model)
+    return runClaude(prompt, cfg.model)
   }
   if (cfg.provider === 'codex') {
-    return generateViaCodexCli(prompt, cfg.model)
+    return runCodex(prompt, cfg.model)
   }
-  // auto: prefer fast local claude haiku -> codex -> configured openai-compatible API.
-  const viaClaude = await generateViaClaudeCli(prompt, cfg.model)
-  if (viaClaude) return viaClaude
-  const viaCodex = await generateViaCodexCli(prompt, cfg.model)
-  if (viaCodex) return viaCodex
+  // auto: prefer fast local claude haiku -> antigravity (agy) -> codex -> configured openai-compatible API.
+  // Filter incompatible cross-provider models so foreign agent models (e.g. qoder / deepseek) never break a fallback CLI.
+  const viaClaude = await runClaude(prompt, resolveModelForDefaultProvider('claude', cfg.model))
+  if (viaClaude) {
+    log?.('title route: claude (default chain)')
+    return viaClaude
+  }
+  const viaAgy = await runAgy(prompt, resolveModelForDefaultProvider('antigravity', cfg.model))
+  if (viaAgy) {
+    log?.('title route: antigravity (default chain)')
+    return viaAgy
+  }
+  const viaCodex = await runCodex(prompt, resolveModelForDefaultProvider('codex', cfg.model))
+  if (viaCodex) {
+    log?.('title route: codex (default chain)')
+    return viaCodex
+  }
   if (cfg.apiBaseUrl && cfg.apiKey) {
-    return generateViaOpenAiCompatible(prompt, cfg)
+    const viaApi = await runOpenAi(prompt, cfg)
+    if (viaApi) {
+      log?.('title route: openai-compatible (default chain)')
+      return viaApi
+    }
   }
+  log?.('title route: all default chain providers unavailable')
   return null
 }
 

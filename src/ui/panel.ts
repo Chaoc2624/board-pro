@@ -45,6 +45,7 @@ import {
   resolveReviewStrobeLevel,
   resolveWorkingAnimationPeriodMs,
   resolveWorkingDurationTier,
+  shouldShowRetitleSkeleton,
   stripLegacyTitlePrefix,
   summarizeTaskSteps,
   syncUnreadReviewState,
@@ -78,6 +79,7 @@ import {
   type CardRectLike
 } from './scrollAnchor'
 import {
+  canRenameCardTitle,
   createCardPointerGestureTracker,
   renderCardQuoteButton,
   renderDoneCardFooter,
@@ -282,6 +284,10 @@ let showingArchivedDone = false
 let optimisticFocus: OptimisticFocusState | null = null
 let optimisticFocusTimer: number | null = null
 let openCardRequestSeq = 0
+let editingTitleCardId: string | null = null
+let editingTitleDraft = ''
+let editingTitleInitial = ''
+let editingTitleSaving = false
 
 let baseBoard: BoardSnapshot | null = null
 let board: BoardSnapshot | null = null
@@ -1281,12 +1287,13 @@ function buildCardListFingerprint(
     ? `${quotaSwitch.cardId}:${quotaSwitch.phase}:${quotaSwitch.selectedKey || ''}:${quotaSwitch.targets.length}:${quotaSwitch.error || ''}`
     : ''
   const titlingSig = board?.titlingSessionIds?.length ? board.titlingSessionIds.join(',') : ''
+  const renameSig = editingTitleCardId ? `${editingTitleCardId}:${editingTitleSaving ? 1 : 0}` : ''
   const optSig = `${boardOverlay.size()}:${cardExitController.activeCount()}`
   const searchSig = searchQuery.trim()
   let h = 0x811c9dc5
   h = hashFingerprintStep(
     h,
-    `${listKey}|${density}|${locale}|${showLastReply}|${currentId || ''}|${minuteBucket}|${detailCacheVersion}|${optSig}|${switcherSig}|${quotaSig}|${titlingSig}|${searchSig}|${subbarHtml}|${extra}|`
+    `${listKey}|${density}|${locale}|${showLastReply}|${currentId || ''}|${minuteBucket}|${detailCacheVersion}|${optSig}|${switcherSig}|${quotaSig}|${titlingSig}|${renameSig}|${searchSig}|${subbarHtml}|${extra}|`
   )
   for (let i = 0; i < cards.length; i += 1) {
     const c = cards[i]
@@ -2328,20 +2335,98 @@ function renderCardMetaTimeEl(timestampMs: number): string {
   return `<span class="card-time card-meta-time"${titleAttr}>${esc(label)}</span>`
 }
 
+function startCardTitleRename(cardId: string): void {
+  const card = board?.cards.find((c) => c.id === cardId)
+  if (!card || !canRenameCardTitle(card)) return
+  const prevId = editingTitleCardId
+  const initial = resolvePanelDisplayTitle(card)
+  editingTitleCardId = cardId
+  editingTitleInitial = initial
+  editingTitleDraft = initial
+  editingTitleSaving = false
+  hideTitleTooltip()
+  if (prevId && prevId !== cardId) {
+    renderReviewView({ forceCardId: prevId })
+  }
+  renderReviewView({ forceCardId: cardId })
+  const input = reviewListEl.querySelector<HTMLInputElement>(`input[data-rename-input="${CSS.escape(cardId)}"]`)
+  if (input) {
+    input.focus()
+    input.select()
+  }
+}
+
+function cancelCardTitleRename(cardId?: string): void {
+  if (!editingTitleCardId) return
+  if (cardId && editingTitleCardId !== cardId) return
+  const prevId = editingTitleCardId
+  editingTitleCardId = null
+  editingTitleDraft = ''
+  editingTitleInitial = ''
+  editingTitleSaving = false
+  renderReviewView({ forceCardId: prevId })
+}
+
+async function commitCardTitleRename(cardId: string): Promise<void> {
+  if (editingTitleCardId !== cardId || editingTitleSaving) return
+  const nextTitle = editingTitleDraft.replace(/\s+/g, ' ').trim().slice(0, 80)
+  if (!nextTitle || nextTitle === editingTitleInitial.trim()) {
+    cancelCardTitleRename(cardId)
+    return
+  }
+  editingTitleSaving = true
+  renderReviewView({ forceCardId: cardId })
+  try {
+    const res = await orca.plugin.request('title.rename', { cardId, title: nextTitle })
+    if (res.ok) {
+      editingTitleCardId = null
+      editingTitleDraft = ''
+      editingTitleInitial = ''
+      editingTitleSaving = false
+      if (res.snapshot) {
+        setBaseBoard(res.snapshot)
+      } else {
+        renderReviewView({ forceCardId: cardId })
+      }
+      return
+    }
+    editingTitleSaving = false
+    pushToast(res.message || t('toast.renameFailed'), { tone: 'danger' })
+    renderReviewView({ forceCardId: cardId })
+    const input = reviewListEl.querySelector<HTMLInputElement>(`input[data-rename-input="${CSS.escape(cardId)}"]`)
+    input?.focus()
+  } catch (err) {
+    editingTitleSaving = false
+    pushToast((err as Error).message || t('toast.renameFailed'), { tone: 'danger' })
+    renderReviewView({ forceCardId: cardId })
+    const input = reviewListEl.querySelector<HTMLInputElement>(`input[data-rename-input="${CSS.escape(cardId)}"]`)
+    input?.focus()
+  }
+}
+
 function renderCardTitleEl(
   card: ReviewCard,
   timestampMs = 0,
   opts: { skipTime?: boolean } = { skipTime: true }
 ): string {
+  if (editingTitleCardId === card.id) {
+    return `<div class="card-title is-editing" data-card-rename-wrap="${esc(card.id)}"><input class="card-title-input" type="text" data-rename-input="${esc(card.id)}" value="${esc(editingTitleDraft)}" maxlength="80" placeholder="${esc(t('card.renamePlaceholder'))}" aria-label="${esc(t('card.renameInputAria'))}" ${editingTitleSaving ? 'disabled' : ''} /></div>`
+  }
   const cliBadgeHtml = renderCliSessionBadge(card, { variant: 'card' })
   const titleOpts = { ...opts, skipTime: opts.skipTime ?? true, cliBadgeHtml }
-  if (isCardRetitling(card.id)) {
+  if (isCardRetitling(card.id) && shouldShowRetitleSkeleton(card.title)) {
     return `<div class="card-title is-retitling" aria-label="${esc(t('card.retitlingAria'))}">${renderRetitlingTitleHtml(card.title, timestampMs, titleOpts)}</div>`
   }
   const fullTitle = resolvePanelDisplayTitle(card)
   const hit = getActiveSearchHit(card.id)
   const titleHtml = searchQuery.trim() ? renderHighlightedTitleText(fullTitle, searchQuery, hit) : undefined
-  return `<div class="card-title" data-full-title="${esc(fullTitle)}" aria-label="${esc(fullTitle)}">${renderSmartTitleHtml(card.title, timestampMs, { ...titleOpts, titleHtml })}</div>`
+  const renameAllowed = canRenameCardTitle(card)
+  const renameLbl = esc(t('card.renameTitle'))
+  const renameBtnHtml = renameAllowed
+    ? `<button class="card-title-edit-btn" type="button" data-action="start-rename" data-id="${esc(card.id)}" title="${renameLbl}" aria-label="${renameLbl}" ${busyIds.has(card.id) ? 'disabled' : ''}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11.6 2.4a1.4 1.4 0 0 1 2 2l-7.2 7.2-2.6.6.6-2.6 7.2-7.2Z" /><path d="M9.9 4.1 11.9 6.1" /></svg></button>`
+    : ''
+  const cls = renameAllowed ? 'card-title has-rename-affordance' : 'card-title'
+  return `<div class="${cls}" data-full-title="${esc(fullTitle)}" aria-label="${esc(fullTitle)}">${renderSmartTitleHtml(card.title, timestampMs, { ...titleOpts, titleHtml })}${renameBtnHtml}</div>`
 }
 
 function renderPendingQuestionsBlock(card: ReviewCard, compact: boolean, _isCurrent: boolean): string {
@@ -4393,12 +4478,44 @@ reviewListEl.addEventListener('input', (ev) => {
   if (ta?.dataset.replyInput) {
     replyDrafts.set(ta.dataset.replyInput, ta.value)
     clearReplyFieldErrorInDom(ta.dataset.replyInput, ta)
+    return
+  }
+  const renameInput = (ev.target as HTMLElement).closest<HTMLInputElement>('[data-rename-input]')
+  if (renameInput?.dataset.renameInput && editingTitleCardId === renameInput.dataset.renameInput) {
+    editingTitleDraft = renameInput.value
+  }
+})
+
+reviewListEl.addEventListener('focusout', (ev) => {
+  const renameInput = (ev.target as HTMLElement | null)?.closest<HTMLInputElement>('[data-rename-input]')
+  if (!renameInput?.dataset.renameInput) return
+  if (editingTitleSaving || isImeComposing) return
+  if (editingTitleCardId === renameInput.dataset.renameInput) {
+    cancelCardTitleRename(renameInput.dataset.renameInput)
   }
 })
 
 reviewListEl.addEventListener('keydown', (ev) => {
   pointerFocusScrollGuard.disarm()
   if (ev.isComposing || isImeComposing || ev.keyCode === 229) return
+
+  const renameInput = (ev.target as HTMLElement | null)?.closest<HTMLInputElement>('[data-rename-input]')
+  if (renameInput?.dataset.renameInput) {
+    if (ev.key === 'Enter') {
+      ev.preventDefault()
+      ev.stopPropagation()
+      editingTitleDraft = renameInput.value
+      void commitCardTitleRename(renameInput.dataset.renameInput)
+      return
+    }
+    if (ev.key === 'Escape') {
+      ev.preventDefault()
+      ev.stopPropagation()
+      cancelCardTitleRename(renameInput.dataset.renameInput)
+      return
+    }
+    return
+  }
 
   const sliderEl = (ev.target as HTMLElement).closest<HTMLElement>('[data-rs-slider]')
   if (sliderEl && switcher && switcher.cardId === sliderEl.dataset.rsSlider && switcher.phase === 'ready') {
@@ -4546,6 +4663,11 @@ reviewListEl.addEventListener('click', (ev) => {
 
   const btn = (ev.target as HTMLElement).closest<HTMLElement>('[data-action]')
   if (!btn) {
+    if ((ev.target as HTMLElement).closest('[data-card-rename-wrap], [data-rename-input]')) {
+      cardPointerTracker.onPointerCancel()
+      ev.stopPropagation()
+      return
+    }
     // Clicking the padding/blank area of the in-place "其他" input row focuses its textarea.
     const otherRow = (ev.target as HTMLElement).closest<HTMLElement>('[data-other-row]')
     if (otherRow) {
@@ -4577,6 +4699,12 @@ reviewListEl.addEventListener('click', (ev) => {
   const action = btn.dataset.action
   const id = btn.dataset.id || ''
 
+  if (action === 'start-rename') {
+    ev.preventDefault()
+    ev.stopPropagation()
+    startCardTitleRename(id)
+    return
+  }
   if (action === 'scroll-review-top') {
     activateNewAboveBanner(ev)
     return
@@ -4922,7 +5050,7 @@ function isTitleElementTruncated(el: HTMLElement): boolean {
 
 function showTitleTooltipFor(el: HTMLElement, instant = false): void {
   const full = (el.dataset.fullTitle || '').trim()
-  if (!full || el.classList.contains('is-retitling')) return
+  if (!full || el.classList.contains('is-retitling') || el.classList.contains('is-editing')) return
   if (!isTitleElementTruncated(el)) return
 
   tooltipAnchorEl = el
@@ -4951,8 +5079,13 @@ function showTitleTooltipFor(el: HTMLElement, instant = false): void {
 }
 
 document.addEventListener('pointerover', (ev) => {
-  const target = (ev.target as HTMLElement | null)?.closest<HTMLElement>('[data-full-title]')
-  if (!target || target.classList.contains('is-retitling')) {
+  const rawEl = ev.target as HTMLElement | null
+  if (rawEl?.closest('.card-title-edit-btn, [data-rename-input]')) {
+    if (tooltipAnchorEl) hideTitleTooltip()
+    return
+  }
+  const target = rawEl?.closest<HTMLElement>('[data-full-title]')
+  if (!target || target.classList.contains('is-retitling') || target.classList.contains('is-editing')) {
     if (tooltipAnchorEl) hideTitleTooltip()
     return
   }
@@ -4966,7 +5099,7 @@ document.addEventListener('pointerover', (ev) => {
   }
   tooltipTimer = window.setTimeout(() => {
     tooltipTimer = null
-    if (!document.contains(target) || target.classList.contains('is-retitling')) return
+    if (!document.contains(target) || target.classList.contains('is-retitling') || target.classList.contains('is-editing')) return
     showTitleTooltipFor(target, false)
   }, delayMs)
 })

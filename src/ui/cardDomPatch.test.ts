@@ -808,4 +808,34 @@ describe('ui/cardDomPatch — 流光 CSS 0% 零瞬闪与 panel.ts 接入不变�
     assert.ok(cardEl.querySelector('[data-subtask-detail="sub-detail"]'))
     assert.ok(cardEl.querySelector('[data-subtask-detail="sub-new"]'), '新出现的进行中子任务自动默认展开')
   })
+
+  test('in-place patch preserves focused inline title rename input node and typed draft across background polls', () => {
+    const doc = { activeElement: null as MiniElement | null }
+    const listEl = new MiniElement('div', doc)
+    const cache = new WeakMap<HTMLElement, string>()
+    const parse = (h: string) => parseMiniHtml(h, doc) as unknown as HTMLElement
+
+    const html1 = `<article class="card is-clickable" data-card-id="chat:e1"><div class="card-meta"><span class="card-time">1m</span></div><div class="card-title is-editing" data-card-rename-wrap="chat:e1"><input class="card-title-input" type="text" data-rename-input="chat:e1" value="旧标题" /></div></article>`
+    const html2 = `<article class="card is-clickable" data-card-id="chat:e1"><div class="card-meta"><span class="card-time">2m</span></div><div class="card-title is-editing" data-card-rename-wrap="chat:e1"><input class="card-title-input" type="text" data-rename-input="chat:e1" value="旧标题" /></div></article>`
+
+    const mounted = reconcileCardNodeInPlace(listEl as unknown as HTMLElement, undefined, html1, {
+      cache,
+      parseHtml: parse,
+      replaceInPlace: (p, f, e) => p.replaceChild(f, e)
+    })
+    listEl.appendChild(mounted.el as unknown as MiniNode)
+    const cardEl = mounted.el as unknown as MiniElement
+    const inputEl = cardEl.querySelector('[data-rename-input="chat:e1"]')!
+    doc.activeElement = inputEl
+    ;(inputEl as unknown as { value: string }).value = '用户正在输入的新标题'
+
+    const patched = reconcileCardNodeInPlace(listEl as unknown as HTMLElement, cardEl as unknown as HTMLElement, html2, {
+      cache,
+      parseHtml: parse,
+      replaceInPlace: (p, f, e) => p.replaceChild(f, e)
+    })
+    assert.equal(patched.el, cardEl as unknown as HTMLElement)
+    assert.equal(cardEl.querySelector('[data-rename-input="chat:e1"]'), inputEl, 'focused rename input node must stay strictly ===')
+    assert.equal((inputEl as unknown as { value: string }).value, '用户正在输入的新标题', 'focused rename input draft must never be overwritten by poll patch')
+  })
 })

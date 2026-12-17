@@ -25,6 +25,8 @@ export const CARD_OPEN_INTERACTIVE_SELECTOR = [
   '[data-other-row]',
   '[data-other-input]',
   '[data-reply-input]',
+  '[data-rename-input]',
+  '[data-card-rename-wrap]',
   '[data-rs-card]',
   '[data-rs-search]',
   '[data-rs-slider]',
@@ -35,6 +37,8 @@ export const CARD_OPEN_INTERACTIVE_SELECTOR = [
   '.btn-nav-chip',
   '.btn-nav-chip-hit',
   '.card-head-actions',
+  '.card-title-edit-btn',
+  '.card-title-input',
   '.card-quote-btn',
   '.subtask-drawer',
   '.subtask-tree-row',
@@ -89,6 +93,10 @@ function asClosestElement(target: unknown): ClosestCapableElement | null {
     return parent
   }
   return null
+}
+
+export function canRenameCardTitle(card: Pick<ReviewCard, 'kind'>): boolean {
+  return card.kind !== 'item'
 }
 
 export function isCardOpenInteractiveTarget(target: unknown): boolean {

@@ -335,6 +335,42 @@ export function isCliTerminalPaneKey(paneKey: string | null | undefined): boolea
   return CLI_TERMINAL_PANE_PREFIX_RE.test(clean) || CLI_TERMINAL_LEAF_PAIR_RE.test(clean)
 }
 
+/** Resolves the Orca terminal handle matching a session `paneKey` across `<tabId>:<leafId>`, prefixed `terminal:`/`pty:`/`shell:`, direct `term_*` handles, or unique tab/leaf IDs. */
+export function matchTerminalHandleForSession(
+  terminals: readonly { handle?: string; tabId?: string; leafId?: string }[],
+  paneKey: string | null | undefined
+): string | null {
+  const raw = (paneKey || '').trim()
+  if (!raw) return null
+  const stripped = raw.replace(CLI_TERMINAL_PANE_PREFIX_RE, '').trim()
+  const lowerRaw = raw.toLowerCase()
+  const lowerStripped = stripped.toLowerCase()
+
+  const exactPair = terminals.find(
+    (t) =>
+      t.handle &&
+      t.tabId &&
+      t.leafId &&
+      (`${t.tabId}:${t.leafId}`.toLowerCase() === lowerRaw || `${t.tabId}:${t.leafId}`.toLowerCase() === lowerStripped)
+  )
+  if (exactPair?.handle) return exactPair.handle
+
+  const directHandle = terminals.find(
+    (t) => t.handle && (t.handle.toLowerCase() === lowerRaw || t.handle.toLowerCase() === lowerStripped)
+  )
+  if (directHandle?.handle) return directHandle.handle
+
+  const byId = terminals.filter(
+    (t) =>
+      t.handle &&
+      ((t.tabId && (t.tabId.toLowerCase() === lowerRaw || t.tabId.toLowerCase() === lowerStripped)) ||
+        (t.leafId && (t.leafId.toLowerCase() === lowerRaw || t.leafId.toLowerCase() === lowerStripped)))
+  )
+  if (byId.length === 1 && byId[0].handle) return byId[0].handle
+
+  return null
+}
+
 export function isCliTerminalRawKind(rawKind: string | null | undefined): boolean {
   const clean = (rawKind || '').trim().toLowerCase()
   return Boolean(clean && CLI_TERMINAL_RAW_KINDS.has(clean))
@@ -6180,19 +6216,27 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
       const chatRes = await runOrcaJson(['chat', 'rename', '--session', bare, '--name', clean, '--json'], 8000)
       if (chatRes.ok) ok = true
 
-      if (session.kind === 'terminal' && session.paneKey) {
-        const termsRes = await runOrcaJson(['terminal', 'list', '--json'], 6000)
+      if ((session.kind === 'terminal' || (!ok && isCliTerminalPaneKey(session.paneKey))) && session.paneKey) {
+        const termsRes = await runJson(['terminal', 'list', '--json'], 6000)
         if (termsRes.ok) {
           const terms =
             ((termsRes.result as { terminals?: { handle?: string; tabId?: string; leafId?: string }[] } | null)
               ?.terminals ?? [])
-          const matched = terms.find((t) => t.tabId && t.leafId && `${t.tabId}:${t.leafId}` === session.paneKey && t.handle)
-          if (matched?.handle) {
-            const termRename = await runOrcaJson(
-              ['terminal', 'rename', '--terminal', matched.handle, '--title', clean, '--json'],
+          const handle = matchTerminalHandleForSession(terms, session.paneKey)
+          if (handle) {
+            const termRename = await runJson(
+              ['terminal', 'rename', '--terminal', handle, '--title', clean, '--json'],
               8000
             )
-            if (termRename.ok) ok = true
+            if (termRename.ok) {
+              ok = true
+            } else {
+              const paneRename = await runJson(
+                ['terminal', 'set-pane-title', '--terminal', handle, '--title', clean, '--json'],
+                8000
+              )
+              if (paneRename.ok) ok = true
+            }
           }
         }
       }

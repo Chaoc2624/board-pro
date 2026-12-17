@@ -68,6 +68,7 @@ import { buildQuotaSwitchTargets } from './quotaSwitch'
 import {
   buildTitleContextFromTranscript,
   computeHomeChatTurnFingerprint,
+  computeTitleRetryCooldownMs,
   emptyTitleLedger,
   fitTitleLedgerForStorage,
   generateSemanticTitle,
@@ -76,9 +77,11 @@ import {
   resolveHomeChatDisplayTitle,
   resolveSessionTitleRoute,
   shouldFollowSessionModel,
+  stripLegacyStampPrefix,
   titleNeedsAiUpgrade,
   type PersistedTitleLedger,
   type TitleConfig,
+  type TitleLedgerRecord,
   type TranscriptMessage
 } from './titler'
 import { formatTurnLocateFallback, pickTurnSearchSnippet } from './turnLocate'
@@ -104,6 +107,7 @@ import {
   emptyStore,
   fitReviewStoreForStorage,
   hasRawTidyUpRecords,
+  isTurnSnapshotId,
   isWorkspaceHidden,
   markCardDone,
   markCardWorking,
@@ -115,6 +119,7 @@ import {
   purgeNonOwnerTurnSnapshots,
   reconcileNeedsYouItems,
   reconcileSessions,
+  renameTurnSnapshot,
   reopenCardToReview,
   reopenNeedsYouItem,
   snoozeCard,
@@ -480,6 +485,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   const activeTitlingSessionIds = new Set<string>()
   let titleWorkerRunning = false
   const titleAttemptedAt = new Map<string, number>()
+  const titleFailures = new Map<string, { count: number; nextRetryAt: number }>()
   let liveSessions: LiveSession[] = []
   let liveNeedsYouItems: NeedsYouItem[] = []
   let knownNeedsYouIds = new Set<string>()
@@ -883,6 +889,37 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   }
 
+  function computeSessionTurnFingerprint(
+    session: LiveSession,
+    ledgerRec?: TitleLedgerRecord,
+    storedRec?: StoredSessionRecord
+  ): string | null {
+    return computeHomeChatTurnFingerprint({
+      prompt: session.prompt,
+      lastAssistantMessage: session.lastAssistantMessage,
+      existingFingerprint: storedRec?.activeTurn?.fingerprint ?? ledgerRec?.turnFingerprint,
+      isAutomationRun: session.isAutomationRun,
+      promptMailType: session.promptMailType,
+      isDispatchedWorkerPrompt: session.isDispatchedWorkerPrompt
+    })
+  }
+
+  function hasSessionTurnTitleDiverged(
+    session: LiveSession,
+    ledgerRec: TitleLedgerRecord | undefined,
+    storedRec: StoredSessionRecord | undefined
+  ): boolean {
+    if (session.isHomeChat) return false
+    if (ledgerRec?.turnFingerprint) return false
+    const activeTitle = (storedRec?.activeTurn?.title || '').trim()
+    if (!activeTitle) return false
+    const cleanNative = stripLegacyStampPrefix(session.title).trim() || (session.title || '').trim()
+    if (!cleanNative || activeTitle === cleanNative) return false
+    if (/^(?:主聊天|Home|Home Chat|未命名对话|未分组工作区)$/i.test(activeTitle)) return false
+    if (session.botName && activeTitle.toLowerCase() === session.botName.trim().toLowerCase()) return false
+    return true
+  }
+
   async function retitleSessionById(
     sessionId: string,
     force = false
@@ -900,43 +937,40 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     await ensureTitleLedgerLoaded()
     const ledgerRec = cachedTitleLedger.records[bare]
-    const homeTurnFingerprint = session.isHomeChat
-      ? computeHomeChatTurnFingerprint({
-          prompt: session.prompt,
-          lastAssistantMessage: session.lastAssistantMessage,
-          existingFingerprint: ledgerRec?.turnFingerprint,
-          isAutomationRun: session.isAutomationRun,
-          promptMailType: session.promptMailType,
-          isDispatchedWorkerPrompt: session.isDispatchedWorkerPrompt
-        })
-      : null
-    const upgradeOpts = session.isHomeChat
-      ? { isHomeChat: true, turnFingerprint: homeTurnFingerprint }
-      : undefined
+    const storedRec = cachedStore.records[session.id]
+    const sessionTurnFingerprint = computeSessionTurnFingerprint(session, ledgerRec, storedRec)
+    const turnTitleDiverged = hasSessionTurnTitleDiverged(session, ledgerRec, storedRec)
+    const upgradeOpts = {
+      isHomeChat: Boolean(session.isHomeChat),
+      turnFingerprint: sessionTurnFingerprint,
+      turnTitleDiverged
+    }
     if (!force && !titleNeedsAiUpgrade(session.title, ledgerRec, upgradeOpts)) {
       return { ok: false, message: t('worker.err.titleUpToDate') }
     }
 
-    if (!cli.readSessionTranscript || (!session.isHomeChat && !cli.renameSessionTitle)) {
+    if (!cli.readSessionTranscript) {
       return { ok: false, message: t('worker.err.renameUnsupported') }
     }
-    const messages = await cli.readSessionTranscript(session.id)
-    const ctx = buildTitleContextFromTranscript(
-      messages,
-      session.isHomeChat
-        ? {
-            isHomeChat: true,
-            currentPrompt: session.prompt,
-            isAutomationRun: session.isAutomationRun,
-            promptMailType: session.promptMailType,
-            isDispatchedWorkerPrompt: session.isDispatchedWorkerPrompt
-          }
-        : {
-            isAutomationRun: session.isAutomationRun,
-            promptMailType: session.promptMailType,
-            isDispatchedWorkerPrompt: session.isDispatchedWorkerPrompt
-          }
+    const preferLatestTurn = Boolean(
+      session.isHomeChat ||
+        force ||
+        turnTitleDiverged ||
+        (ledgerRec && sessionTurnFingerprint && ledgerRec.turnFingerprint && ledgerRec.turnFingerprint !== sessionTurnFingerprint)
     )
+    const previousTitleRef = preferLatestTurn ? (ledgerRec?.title || session.title) : undefined
+    const messages = await cli.readSessionTranscript(session.id)
+    const ctx = buildTitleContextFromTranscript(messages, {
+      isHomeChat: Boolean(session.isHomeChat),
+      preferLatestTurn,
+      currentPrompt: session.prompt,
+      fallbackPrompt: storedRec?.activeTurn?.promptPreview,
+      currentAssistantMessage: session.lastAssistantMessage,
+      previousTitle: previousTitleRef,
+      isAutomationRun: session.isAutomationRun,
+      promptMailType: session.promptMailType,
+      isDispatchedWorkerPrompt: session.isDispatchedWorkerPrompt
+    })
     if (!ctx.ready && !force) {
       return { ok: false, message: t('worker.err.titleNeedMoreContext') }
     }
@@ -965,21 +999,39 @@ export default function activate(orca: OrcaWorkerApi): void {
         return { ok: false, message: t('worker.err.titleGenFailed') }
       }
 
-      // Never call `orca chat rename` on Bot Home Chats so Orca's native Home Chat identity stays untouched.
-      if (!session.isHomeChat) {
-        const renamed = await cli.renameSessionTitle!(session, nextTitle)
-        if (!renamed) {
-          return { ok: false, message: t('worker.err.titleWriteFailed') }
-        }
+      const effectiveTurnFingerprint =
+        sessionTurnFingerprint ??
+        computeHomeChatTurnFingerprint({
+          prompt: ctx.userSamples[0] ?? session.prompt,
+          lastAssistantMessage: ctx.assistantSample || session.lastAssistantMessage
+        })
+
+      // Race guard: if the user manually renamed this exact turn while AI generation was in flight, never overwrite it.
+      const latestLedger = cachedTitleLedger.records[bare]
+      if (
+        !force &&
+        latestLedger?.manual &&
+        (!latestLedger.manualTurnFingerprint ||
+          !effectiveTurnFingerprint ||
+          latestLedger.manualTurnFingerprint === effectiveTurnFingerprint)
+      ) {
+        return { ok: false, message: t('worker.err.titleUpToDate') }
       }
 
-      const effectiveTurnFingerprint = session.isHomeChat
-        ? homeTurnFingerprint ??
-          computeHomeChatTurnFingerprint({
-            prompt: ctx.userSamples[0] ?? session.prompt,
-            lastAssistantMessage: ctx.assistantSample || session.lastAssistantMessage
-          })
-        : null
+      // Never call `orca chat rename` on Bot Home Chats so Orca's native Home Chat identity stays untouched.
+      // For regular/CLI sessions whose native rename fails or is unavailable (e.g. qoder CLI terminal), degrade gracefully
+      // to local `title-ledger-v1` so the generated title still takes effect on Board Pro cards instead of vanishing.
+      let nativeSynced = true
+      const cleanNativeBeforeWrite = stripLegacyStampPrefix(session.title).trim() || (session.title || '').trim()
+      if (!session.isHomeChat) {
+        const renamed = cli.renameSessionTitle ? await cli.renameSessionTitle(session, nextTitle) : false
+        if (!renamed) {
+          nativeSynced = false
+          orca.log(
+            `title native rename unavailable for ${bare} (${session.agent}/${session.kind}); persisted to local title-ledger-v1`
+          )
+        }
+      }
 
       const now = Date.now()
       const nextLedger = rememberTitle(cachedTitleLedger, bare, {
@@ -987,20 +1039,30 @@ export default function activate(orca: OrcaWorkerApi): void {
         turnCount: ctx.turnCount,
         updatedAt: now,
         settled: ctx.richEnough || force,
-        ...(effectiveTurnFingerprint ? { turnFingerprint: effectiveTurnFingerprint } : {})
+        ...(effectiveTurnFingerprint ? { turnFingerprint: effectiveTurnFingerprint } : {}),
+        ...(!nativeSynced
+          ? {
+              nativeSynced: false,
+              ...(cleanNativeBeforeWrite ? { nativeTitleAtWrite: cleanNativeBeforeWrite } : {})
+            }
+          : {})
       })
       await persistTitleLedger(nextLedger)
 
-      // Synchronize in-memory live session, persisted store record title (without altering bucket/cursor), and board snapshot immediately.
-      liveSessions = liveSessions.map((s) =>
-        bareSessionId(s.id) === bare
-          ? {
-              ...s,
-              title: nextTitle,
-              ...(!s.isHomeChat && (s.activityTitle !== undefined || s.isBotChat) ? { activityTitle: nextTitle } : {})
-            }
-          : s
-      )
+      // Synchronize in-memory live session (only when Orca's native title actually changed, so `focusNativeChatTab`
+      // stays anchored to Orca's real tab title when degraded to local-only ledger), persisted store activeTurn.title
+      // (never touching historical turnSnapshots), and board snapshot immediately.
+      if (nativeSynced) {
+        liveSessions = liveSessions.map((s) =>
+          bareSessionId(s.id) === bare
+            ? {
+                ...s,
+                title: nextTitle,
+                ...(!s.isHomeChat && (s.activityTitle !== undefined || s.isBotChat) ? { activityTitle: nextTitle } : {})
+              }
+            : s
+        )
+      }
       const existingRec = cachedStore.records[session.id]
       const nextStore: PersistedReviewStore = existingRec
         ? {
@@ -1009,7 +1071,10 @@ export default function activate(orca: OrcaWorkerApi): void {
               ...cachedStore.records,
               [session.id]: {
                 ...existingRec,
-                title: nextTitle
+                ...(nativeSynced ? { title: nextTitle } : {}),
+                ...(existingRec.activeTurn
+                  ? { activeTurn: { ...existingRec.activeTurn, title: nextTitle } }
+                  : {})
               }
             }
           }
@@ -1024,6 +1089,99 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  async function renameCardTitleById(
+    cardId: string,
+    rawTitle: string
+  ): Promise<{ ok: boolean; title?: string; message?: string; snapshot?: BoardSnapshot }> {
+    const cleanTitle = (rawTitle || '').replace(/\s+/g, ' ').trim().slice(0, 80)
+    if (!cardId) return { ok: false, message: t('worker.title.missingSessionId') }
+    if (!cleanTitle) return { ok: false, message: t('worker.err.titleEmpty') }
+
+    await ensureStoreLoaded()
+    await ensureTitleLedgerLoaded()
+
+    if (cardId.startsWith('item:')) {
+      return { ok: false, message: t('worker.err.itemRenameUnsupported') }
+    }
+
+    if (isTurnSnapshotId(cardId)) {
+      const existingSnap = cachedStore.turnSnapshots?.[cardId]
+      if (!existingSnap) return { ok: false, message: t('worker.err.cardMissing') }
+      const nextStore = renameTurnSnapshot(cachedStore, cardId, cleanTitle)
+      const snapshot = await commitUserMutation(nextStore)
+      return { ok: true, title: cleanTitle, message: t('worker.ok.titleUpdated', { title: cleanTitle }), snapshot }
+    }
+
+    if (refreshedAt === 0 && liveSessions.length === 0) {
+      await refreshInternal({ track: 'slow', push: false })
+    }
+    const bare = bareSessionId(cardId)
+    const session = liveSessions.find((s) => bareSessionId(s.id) === bare)
+    if (!session) return { ok: false, message: t('worker.err.sessionNotFound') }
+
+    let nativeSynced = true
+    const cleanNativeBeforeWrite = stripLegacyStampPrefix(session.title).trim() || (session.title || '').trim()
+    if (!session.isHomeChat) {
+      const renamed = cli.renameSessionTitle ? await cli.renameSessionTitle(session, cleanTitle) : false
+      if (!renamed) {
+        nativeSynced = false
+        orca.log(
+          `manual title native rename unavailable for ${bare} (${session.agent}/${session.kind}); persisted to local title-ledger-v1`
+        )
+      }
+    }
+
+    const existingRec = cachedStore.records[session.id]
+    const prevLedger = cachedTitleLedger.records[bare]
+    const curFp = computeSessionTurnFingerprint(session, prevLedger, existingRec)
+    const now = Date.now()
+    const nextLedger = rememberTitle(cachedTitleLedger, bare, {
+      title: cleanTitle,
+      turnCount: prevLedger?.turnCount ?? 1,
+      updatedAt: now,
+      settled: true,
+      manual: true,
+      ...(curFp ? { turnFingerprint: curFp, manualTurnFingerprint: curFp } : {}),
+      ...(!nativeSynced
+        ? {
+            nativeSynced: false,
+            ...(cleanNativeBeforeWrite ? { nativeTitleAtWrite: cleanNativeBeforeWrite } : {})
+          }
+        : {})
+    })
+    await persistTitleLedger(nextLedger)
+
+    if (nativeSynced) {
+      liveSessions = liveSessions.map((s) =>
+        bareSessionId(s.id) === bare
+          ? {
+              ...s,
+              title: cleanTitle,
+              ...(!s.isHomeChat && (s.activityTitle !== undefined || s.isBotChat) ? { activityTitle: cleanTitle } : {})
+            }
+          : s
+      )
+    }
+    const nextStore: PersistedReviewStore = existingRec
+      ? {
+          ...cachedStore,
+          records: {
+            ...cachedStore.records,
+            [session.id]: {
+              ...existingRec,
+              ...(nativeSynced ? { title: cleanTitle } : {}),
+              ...(existingRec.activeTurn
+                ? { activeTurn: { ...existingRec.activeTurn, title: cleanTitle } }
+                : {})
+            }
+          }
+        }
+      : cachedStore
+    activeTitlingSessionIds.delete(session.id)
+    const snapshot = await commitUserMutation(nextStore)
+    return { ok: true, title: cleanTitle, message: t('worker.ok.titleUpdated', { title: cleanTitle }), snapshot }
+  }
+
   function enqueueAutoTitle(session: LiveSession, turnFingerprint?: string | null): void {
     if ((isTestAdapter && !autoTitleEnabledInTests) || disposed) return
     if (!session.isHomeChat && (session.hasLiveParent || session.isDispatchedWorkerPrompt || session.isSupervisedWorker)) {
@@ -1034,6 +1192,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (activeTitlingSessionIds.has(session.id)) return
     const attemptKey = turnFingerprint ? `${bare}:${turnFingerprint}` : bare
     const now = Date.now()
+    const failState = titleFailures.get(attemptKey)
+    if (failState && now < failState.nextRetryAt) return
     const lastTry = titleAttemptedAt.get(attemptKey) ?? 0
     if (now - lastTry < 45_000) return
     if (titleQueue.some((item) => item.bare === bare)) return
@@ -1055,9 +1215,27 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (!cfg.enabled) break
         titleAttemptedAt.set(attemptKey, Date.now())
         try {
-          await retitleSessionById(bare, false)
+          const res = await retitleSessionById(bare, false)
+          if (res.ok) {
+            titleFailures.delete(attemptKey)
+          } else if (res.message !== t('worker.err.titleUpToDate')) {
+            const prevCount = titleFailures.get(attemptKey)?.count ?? 0
+            const nextCount = prevCount + 1
+            const cooldownMs = computeTitleRetryCooldownMs(nextCount)
+            titleFailures.set(attemptKey, { count: nextCount, nextRetryAt: Date.now() + cooldownMs })
+            orca.log(
+              `auto-title deferred for ${bare} (attempt #${nextCount}, retry in ${Math.round(cooldownMs / 1000)}s): ${res.message || 'unknown'}`
+            )
+          }
         } catch (err) {
+          const prevCount = titleFailures.get(attemptKey)?.count ?? 0
+          const nextCount = prevCount + 1
+          const cooldownMs = computeTitleRetryCooldownMs(nextCount)
+          titleFailures.set(attemptKey, { count: nextCount, nextRetryAt: Date.now() + cooldownMs })
           orca.log(`auto-title skipped for ${bare}: ${(err as Error).message}`)
+        } finally {
+          // Stamp attempt time AFTER completion so slow timeouts (>45s) never immediately re-enqueue on the next poll.
+          titleAttemptedAt.set(attemptKey, Date.now())
         }
       }
     } finally {
@@ -1769,13 +1947,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   ): Promise<BoardSnapshot> {
     const fullSettings = prebuilt?.fullSettings ?? (await readSettings())
+    if (!titleLedgerLoaded) await ensureTitleLedgerLoaded()
     const built =
       prebuilt?.built ??
       buildCards(
         store,
         liveSessions,
         fullSettings.hiddenWorkspaces,
-        getActiveNeedsYouItems()
+        getActiveNeedsYouItems(),
+        cachedTitleLedger.records
       )
     const { archivedCards, workspaces, counts } = built
     const handoffs = cachedResume.handoffs
@@ -2365,17 +2545,14 @@ export default function activate(orca: OrcaWorkerApi): void {
         const bare = bareSessionId(s.id)
         if (!bare) return
         const ledgerRec = cachedTitleLedger.records[bare]
-        const turnFingerprint = s.isHomeChat
-          ? computeHomeChatTurnFingerprint({
-              prompt: s.prompt,
-              lastAssistantMessage: s.lastAssistantMessage,
-              existingFingerprint: ledgerRec?.turnFingerprint,
-              isAutomationRun: s.isAutomationRun,
-              promptMailType: s.promptMailType,
-              isDispatchedWorkerPrompt: s.isDispatchedWorkerPrompt
-            })
-          : null
-        const upgradeOpts = s.isHomeChat ? { isHomeChat: true, turnFingerprint } : undefined
+        const storedRec = cachedStore.records[s.id]
+        const turnFingerprint = computeSessionTurnFingerprint(s, ledgerRec, storedRec)
+        const turnTitleDiverged = hasSessionTurnTitleDiverged(s, ledgerRec, storedRec)
+        const upgradeOpts = {
+          isHomeChat: Boolean(s.isHomeChat),
+          turnFingerprint,
+          turnTitleDiverged
+        }
         if (titleNeedsAiUpgrade(s.title, ledgerRec, upgradeOpts)) {
           autoTitleCandidates.set(s.id, { session: s, turnFingerprint })
         }
@@ -2415,7 +2592,13 @@ export default function activate(orca: OrcaWorkerApi): void {
         })
     }
 
-    const nextBuild = buildCards(cachedStore, liveSessions, fullSettings.hiddenWorkspaces, activeNeedsYou)
+    const nextBuild = buildCards(
+      cachedStore,
+      liveSessions,
+      fullSettings.hiddenWorkspaces,
+      activeNeedsYou,
+      cachedTitleLedger.records
+    )
     trackBucketArrivals(nextBuild.cards, now)
 
     const snapshot = await buildSnapshot(cachedStore, { built: nextBuild, fullSettings })
@@ -4257,6 +4440,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('title.retitle', async (input) => {
     if (!input?.sessionId) return { ok: false, message: t('worker.title.missingSessionId') }
     return retitleSessionById(input.sessionId, input.force !== false)
+  })
+
+  orca.panels.handle('title.rename', async (input) => {
+    if (!input?.cardId) return { ok: false, message: t('worker.title.missingSessionId') }
+    return renameCardTitleById(input.cardId, input.title ?? '')
   })
 
   async function applyLanguageChange(nextLanguage: LanguageSetting): Promise<BoardSnapshot> {

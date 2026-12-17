@@ -1565,7 +1565,10 @@ test('home chat auto-generates AI title with skeleton, never calls renameSession
     const midSnap1 = await worker.request('board.get', { refresh: false })
     assert.deepEqual(midSnap1.titlingSessionIds, [homeId])
     const midHome1 = midSnap1.cards.find((c) => c.id === homeId)
-    assert.equal(midHome1?.title, '主聊天')
+    assert.ok(
+      midHome1?.title.includes('队列消费超时告警'),
+      `expected 0ms instant activeTurn title while AI polishes, got: ${midHome1?.title}`
+    )
     assert.equal(midHome1?.workingSinceAt, now - 16_000)
     assert.equal(midHome1?.updatedAt, now - 16_000)
     // Must extract latest concrete task turn, NEVER old earlier turn from head!
@@ -1622,8 +1625,10 @@ test('home chat auto-generates AI title with skeleton, never calls renameSession
     ]
 
     const snapNewTaskStart = await worker.request('board.get', { refresh: true, track: 'fast' })
-    // Old title MUST NOT leak onto the new task turn!
-    assert.equal(snapNewTaskStart.cards.find((c) => c.id === homeId)?.title, '主聊天')
+    // Old title MUST NOT leak onto the new task turn; 0ms instant activeTurn.title takes over immediately!
+    const newTaskTitle = snapNewTaskStart.cards.find((c) => c.id === homeId)?.title ?? ''
+    assert.notEqual(newTaskTitle, '修复队列消费超时告警')
+    assert.ok(newTaskTitle.includes('网关限流拦截规则'), `expected 0ms instant new-turn title, got: ${newTaskTitle}`)
     await genStartedPromise
     const midSnap2 = await worker.request('board.get', { refresh: false })
     assert.deepEqual(midSnap2.titlingSessionIds, [homeId])
@@ -4265,4 +4270,546 @@ test('Done card.open ALWAYS performs authoritative session focus for workspace c
   assert.deepEqual(cli.focusedBots[3], { botName: 'OtherBot', sessionId: 'bot-other' })
 
   await worker.deactivate()
+})
+
+test('regular multi-turn chat switches card title in 0ms on new turn, polishes via tail-window AI once per turn, syncs sidebar rename, and protects past turn snapshots', async () => {
+  const now = 1_820_000_000_000
+  const sid = 'ca923152-regular-multi'
+  const turn1Prompt = '帮我拆解一下 newsiteradar 的数据来源和复刻成本'
+  const turn2Prompt = '现在键盘亮了，显示器还是不亮，帮我排查硬件原因'
+
+  let sessionsRef: LiveSession[] = [
+    {
+      id: sid,
+      kind: 'chat',
+      agent: 'antigravity',
+      rawState: 'working',
+      worktreeId: 'wt-1',
+      workspace: '研究工作区',
+      repo: 'demo-repo',
+      paneKey: 'pane-ca92',
+      title: '1211 | 探索 | newsiteradar 数据来源与复刻成本拆解',
+      activityTitle: '1211 | 探索 | newsiteradar 数据来源与复刻成本拆解',
+      prompt: turn1Prompt,
+      lastAssistantMessage: '正在梳理 newsiteradar 的采集渠道与架构。',
+      updatedAt: now - 30_000,
+      stateStartedAt: now - 30_000
+    }
+  ]
+  let transcriptRef = [
+    { role: 'user' as const, text: turn1Prompt },
+    { role: 'assistant' as const, text: '已完成 newsiteradar 数据源与技术栈拆解，共梳理 4 个采集渠道。' }
+  ]
+  const renameCalls: Array<{ id: string; title: string }> = []
+  const focusedTabTitles: string[] = []
+  const seenContexts: Array<{ users: string[]; previousTitle?: string }> = []
+  let generatorCount = 0
+  let resolveGen: ((val: string | null) => void) | null = null
+  let waitGenStarted!: () => void
+  let genStartedPromise = new Promise<void>((r) => {
+    waitGenStarted = r
+  })
+  const resetGate = () => {
+    resolveGen = null
+    genStartedPromise = new Promise<void>((r) => {
+      waitGenStarted = r
+    })
+  }
+
+  workerModule.__setCliAdapterForTests({
+    async listSessions() {
+      return sessionsRef
+    },
+    async listNeedsYouItems() {
+      return []
+    },
+    async focusSession() {
+      return { ok: true }
+    },
+    async focusNativeChatTab(title) {
+      focusedTabTitles.push(title)
+      return { ok: true }
+    },
+    async focusBotChat() {
+      return { ok: true }
+    },
+    async answerNeedsYouItem() {
+      return { ok: true }
+    },
+    async readLatestReply() {
+      return { ok: true, text: '' }
+    },
+    async sendReply() {
+      return { ok: true }
+    },
+    async readSessionTranscript() {
+      return transcriptRef
+    },
+    async renameSessionTitle(session, nextTitle) {
+      renameCalls.push({ id: session.id, title: nextTitle })
+      sessionsRef = sessionsRef.map((s) =>
+        s.id === session.id ? { ...s, title: nextTitle, activityTitle: nextTitle } : s
+      )
+      return true
+    }
+  })
+
+  workerModule.__setAutoTitleInTestsForTests(true)
+  workerModule.__setTitleGeneratorForTests((ctx) => {
+    generatorCount += 1
+    seenContexts.push({ users: [...ctx.userSamples], previousTitle: ctx.previousTitle })
+    return new Promise<string | null>((resolve) => {
+      resolveGen = resolve
+      waitGenStarted()
+    })
+  })
+
+  const host = mockHost({ settings: { seedExistingDoneOnFirstRun: false, autoTitleEnabled: true } })
+  const worker = await mountWorker(workerModule, { host })
+
+  try {
+    // 1. Turn 1 in working -> auto AI titles once and syncs Orca sidebar via renameSessionTitle.
+    await worker.request('board.get', { refresh: true })
+    await genStartedPromise
+    resolveGen!('newsiteradar数据来源与复刻')
+    await new Promise((r) => setTimeout(r, 30))
+
+    const snap1 = await worker.request('board.get', { refresh: false })
+    assert.equal(snap1.cards.find((c) => c.id === sid)?.title, 'newsiteradar数据来源与复刻')
+    assert.deepEqual(renameCalls, [{ id: sid, title: 'newsiteradar数据来源与复刻' }])
+    assert.equal(generatorCount, 1)
+
+    // 2. Turn 1 finishes into review + vague follow-up "继续" -> ZERO extra AI calls (once-per-turn throttling).
+    sessionsRef = [
+      {
+        ...sessionsRef[0],
+        rawState: 'done',
+        prompt: turn1Prompt,
+        lastAssistantMessage: '已完成 newsiteradar 数据源与技术栈拆解，共梳理 4 个采集渠道。',
+        updatedAt: now - 10_000
+      }
+    ]
+    await worker.request('board.get', { refresh: true, track: 'fast' })
+    await new Promise((r) => setTimeout(r, 30))
+    assert.equal(generatorCount, 1, 'settling turn 1 into review must NOT run AI a second time')
+
+    sessionsRef = [
+      {
+        ...sessionsRef[0],
+        rawState: 'working',
+        prompt: '继续',
+        updatedAt: now - 5_000
+      }
+    ]
+    await worker.request('board.get', { refresh: true, track: 'fast' })
+    await new Promise((r) => setTimeout(r, 30))
+    assert.equal(generatorCount, 1, 'vague follow-up must NOT trigger AI retitling')
+
+    // Complete turn 1 cleanly so it becomes a historical snapshot when turn 2 starts.
+    sessionsRef = [
+      {
+        ...sessionsRef[0],
+        rawState: 'done',
+        prompt: turn1Prompt,
+        lastAssistantMessage: '已完成 newsiteradar 数据源与技术栈拆解，共梳理 4 个采集渠道。',
+        updatedAt: now
+      }
+    ]
+    await worker.request('board.get', { refresh: true, track: 'fast' })
+
+    // 3. Turn 2 starts on a completely different topic while Orca native title is still turn 1's old title.
+    resetGate()
+    transcriptRef = [
+      ...transcriptRef,
+      { role: 'user' as const, text: turn2Prompt },
+      { role: 'assistant' as const, text: '建议先排查内存条金手指、独显供电和视频线。' }
+    ]
+    sessionsRef = [
+      {
+        ...sessionsRef[0],
+        rawState: 'working',
+        title: 'newsiteradar数据来源与复刻',
+        activityTitle: 'newsiteradar数据来源与复刻',
+        prompt: turn2Prompt,
+        lastAssistantMessage: '',
+        updatedAt: now + 10_000,
+        stateStartedAt: now + 10_000
+      }
+    ]
+    const snapTurn2Instant = await worker.request('board.get', { refresh: true, track: 'fast' })
+    // 0ms instant switch: card title immediately shows turn 2 activeTurn.title!
+    const liveCardInstant = snapTurn2Instant.cards.find((c) => c.id === sid)
+    assert.equal(liveCardInstant?.title, '现在键盘亮了，显示器还是不亮，帮我排查硬件原因')
+    // Historical turn 1 snapshot preserves turn 1's title independently!
+    const turn1Snap = snapTurn2Instant.cards.find((c) => c.isTurnSnapshot && c.sourceSessionId === sid)
+    assert.ok(turn1Snap, 'turn 1 must be archived as past turn snapshot')
+    assert.equal(turn1Snap?.title, 'newsiteradar数据来源与复刻')
+    // LiveSession native title stays intact before AI rename completes so card.open tab matching works!
+    assert.equal(sessionsRef[0].title, 'newsiteradar数据来源与复刻')
+
+    // Background tail-window AI receives turn 2 prompt (NOT turn 1) + previousTitle reference.
+    await genStartedPromise
+    assert.equal(seenContexts[1]?.users.some((u) => u.includes('显示器还是不亮')), true)
+    assert.equal(seenContexts[1]?.users.some((u) => u.includes('newsiteradar')), false)
+    assert.equal(seenContexts[1]?.previousTitle, 'newsiteradar数据来源与复刻')
+
+    resolveGen!('键盘亮但显示器无信号排查')
+    await new Promise((r) => setTimeout(r, 30))
+
+    const snapTurn2Polished = await worker.request('board.get', { refresh: false })
+    assert.equal(snapTurn2Polished.cards.find((c) => c.id === sid)?.title, '键盘亮但显示器无信号排查')
+    // Past turn 1 snapshot MUST remain untouched after turn 2's AI rename!
+    assert.equal(
+      snapTurn2Polished.cards.find((c) => c.id === turn1Snap!.id)?.title,
+      'newsiteradar数据来源与复刻'
+    )
+    assert.deepEqual(renameCalls[1], { id: sid, title: '键盘亮但显示器无信号排查' })
+    assert.equal(generatorCount, 2)
+    assert.deepEqual(focusedTabTitles, [])
+  } finally {
+    workerModule.__setAutoTitleInTestsForTests(false)
+    workerModule.__setTitleGeneratorForTests(null)
+    await worker.deactivate()
+  }
+})
+
+test('title.rename supports regular chats (syncs sidebar + locks current turn + unlocks next turn), Home Chats (never calls renameSessionTitle), past turn snapshots, and rejects items/empty', async () => {
+  const now = 1_830_000_000_000
+  const regId = 'reg-rename-1'
+  const homeId = 'bot-home-rename-1'
+  const turn1Prompt = '整理季度性能基准测试数据并生成报告'
+  const turn2Prompt = '帮我排查线上 Redis 连接池偶发超时问题'
+  const turn3Prompt = '设计灰度发布回滚演练清单与监控告警阈值'
+
+  let sessionsRef: LiveSession[] = [
+    {
+      id: regId,
+      kind: 'chat',
+      agent: 'claude',
+      rawState: 'done',
+      worktreeId: 'wt-r',
+      workspace: '核心服务',
+      repo: 'demo-repo',
+      paneKey: 'pane-reg',
+      title: '季度性能基准报告',
+      activityTitle: '季度性能基准报告',
+      prompt: turn1Prompt,
+      lastAssistantMessage: '基准测试报告已整理完毕，包含 6 项核心延迟指标。',
+      updatedAt: now - 40_000
+    },
+    {
+      id: homeId,
+      kind: 'chat',
+      agent: 'antigravity',
+      rawState: 'done',
+      worktreeId: 'bot:Atlas',
+      workspace: 'Atlas',
+      repo: 'Bots',
+      paneKey: 'pane-home',
+      title: '主聊天',
+      isBotChat: true,
+      isHomeChat: true,
+      botName: 'Atlas',
+      prompt: turn1Prompt,
+      lastAssistantMessage: '已收到，基准测试数据已完成汇总。',
+      updatedAt: now - 35_000
+    }
+  ]
+  let transcriptRef = [
+    { role: 'user' as const, text: turn1Prompt },
+    { role: 'assistant' as const, text: '基准测试报告已整理完毕。' }
+  ]
+  const renameCalls: Array<{ id: string; title: string }> = []
+  let aiCallCount = 0
+
+  workerModule.__setCliAdapterForTests({
+    async listSessions() {
+      return sessionsRef
+    },
+    async listNeedsYouItems() {
+      return [
+        {
+          id: 'item:99',
+          number: 99,
+          uid: 'uid-99',
+          botName: 'Atlas',
+          title: '发布窗口拍板',
+          status: 'needs_you',
+          questions: [],
+          updatedAt: now,
+          version: 1
+        }
+      ]
+    },
+    async focusSession() {
+      return { ok: true }
+    },
+    async focusNativeChatTab() {
+      return { ok: true }
+    },
+    async focusBotChat() {
+      return { ok: true }
+    },
+    async answerNeedsYouItem() {
+      return { ok: true }
+    },
+    async readLatestReply() {
+      return { ok: true, text: '' }
+    },
+    async sendReply() {
+      return { ok: true }
+    },
+    async readSessionTranscript() {
+      return transcriptRef
+    },
+    async renameSessionTitle(session, nextTitle) {
+      renameCalls.push({ id: session.id, title: nextTitle })
+      sessionsRef = sessionsRef.map((s) =>
+        s.id === session.id ? { ...s, title: nextTitle, activityTitle: nextTitle } : s
+      )
+      return true
+    }
+  })
+
+  workerModule.__setAutoTitleInTestsForTests(true)
+  workerModule.__setTitleGeneratorForTests(async () => {
+    aiCallCount += 1
+    return `AI自动标题-${aiCallCount}`
+  })
+
+  const host = mockHost({ settings: { seedExistingDoneOnFirstRun: false, autoTitleEnabled: true } })
+  const worker = await mountWorker(workerModule, { host })
+
+  try {
+    // Turn 1 initial load + settle
+    await worker.request('board.get', { refresh: true })
+    await new Promise((r) => setTimeout(r, 40))
+
+    // Start turn 2 on regId so turn 1 becomes a past turn snapshot
+    transcriptRef = [
+      ...transcriptRef,
+      { role: 'user' as const, text: turn2Prompt },
+      { role: 'assistant' as const, text: '已定位到连接池空闲回收参数配置不当。' }
+    ]
+    sessionsRef = sessionsRef.map((s) =>
+      s.id === regId
+        ? {
+            ...s,
+            rawState: 'done',
+            prompt: turn2Prompt,
+            lastAssistantMessage: '已定位到连接池空闲回收参数配置不当。',
+            updatedAt: now
+          }
+        : s
+    )
+    const snapT2 = await worker.request('board.get', { refresh: true, track: 'fast' })
+    await new Promise((r) => setTimeout(r, 40))
+    const pastSnap = snapT2.cards.find((c) => c.isTurnSnapshot && c.sourceSessionId === regId)
+    assert.ok(pastSnap, 'expected turn 1 snapshot card for regular chat')
+
+    const aiCountBeforeManual = aiCallCount
+    const renameCountBeforeManual = renameCalls.length
+
+    // 1. Rename regular chat card -> syncs sidebar via renameSessionTitle + locks current turn against AI!
+    const regRes = await worker.request('title.rename', { cardId: regId, title: '  手动：Redis连接池排查  ' })
+    assert.equal(regRes.ok, true)
+    assert.equal(regRes.title, '手动：Redis连接池排查')
+    assert.equal(regRes.snapshot?.cards.find((c) => c.id === regId)?.title, '手动：Redis连接池排查')
+    assert.deepEqual(renameCalls[renameCountBeforeManual], { id: regId, title: '手动：Redis连接池排查' })
+
+    // Subsequent poll in the SAME turn must NOT trigger AI overwrite.
+    await worker.request('board.get', { refresh: true, track: 'fast' })
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(aiCallCount, aiCountBeforeManual, 'manual rename must lock current turn against AI overwrite')
+
+    // 2. Rename Bot Home Chat card -> updates title-ledger-v1, NEVER calls renameSessionTitle!
+    const renameCountBeforeHome = renameCalls.length
+    const homeRes = await worker.request('title.rename', { cardId: homeId, title: '主聊天手动名' })
+    assert.equal(homeRes.ok, true)
+    assert.equal(homeRes.title, '主聊天手动名')
+    assert.equal(homeRes.snapshot?.cards.find((c) => c.id === homeId)?.title, '主聊天手动名')
+    assert.equal(renameCalls.length, renameCountBeforeHome, 'Home Chat manual rename must NEVER call renameSessionTitle')
+
+    // 3. Rename historical turn snapshot card -> updates ONLY snapshot, never calls renameSessionTitle or mutates live card.
+    const snapRes = await worker.request('title.rename', { cardId: pastSnap!.id, title: '历史基准报告归档' })
+    assert.equal(snapRes.ok, true)
+    assert.equal(snapRes.snapshot?.cards.find((c) => c.id === pastSnap!.id)?.title, '历史基准报告归档')
+    assert.equal(snapRes.snapshot?.cards.find((c) => c.id === regId)?.title, '手动：Redis连接池排查')
+    assert.equal(renameCalls.length, renameCountBeforeHome, 'snapshot rename must NEVER call renameSessionTitle')
+
+    // 4. Needs-you item & empty title are rejected cleanly.
+    const itemRes = await worker.request('title.rename', { cardId: 'item:99', title: '强行改事项名' })
+    assert.equal(itemRes.ok, false)
+    const emptyRes = await worker.request('title.rename', { cardId: regId, title: '   ' })
+    assert.equal(emptyRes.ok, false)
+
+    // 5. Starting a brand-new concrete Turn 3 on regId unlocks the Turn 2 manual lock automatically!
+    transcriptRef = [
+      ...transcriptRef,
+      { role: 'user' as const, text: turn3Prompt },
+      { role: 'assistant' as const, text: '已生成灰度回滚演练清单与告警阈值配置。' }
+    ]
+    sessionsRef = sessionsRef.map((s) =>
+      s.id === regId
+        ? {
+            ...s,
+            rawState: 'working',
+            prompt: turn3Prompt,
+            lastAssistantMessage: '',
+            updatedAt: now + 60_000,
+            stateStartedAt: now + 60_000
+          }
+        : s
+    )
+    const snapT3 = await worker.request('board.get', { refresh: true, track: 'fast' })
+    assert.ok(
+      snapT3.cards.find((c) => c.id === regId)?.title.includes('灰度发布回滚演练'),
+      'new concrete turn 3 must unlock manual lock and project 0ms activeTurn title'
+    )
+    await new Promise((r) => setTimeout(r, 50))
+    assert.ok(aiCallCount > aiCountBeforeManual, 'new concrete turn 3 must unlock background AI retitling')
+    const snapT3AfterAi = await worker.request('board.get', { refresh: false })
+    assert.ok(snapT3AfterAi.cards.find((c) => c.id === regId)?.title.startsWith('AI自动标题-'))
+    // And Turn 2's manually named snapshot was preserved in Done!
+    const turn2Snap = snapT3AfterAi.cards.find((c) => c.isTurnSnapshot && c.title === '手动：Redis连接池排查')
+    assert.ok(turn2Snap, 'turn 2 manual title must be preserved when archived into past turn snapshots')
+  } finally {
+    workerModule.__setAutoTitleInTestsForTests(false)
+    workerModule.__setTitleGeneratorForTests(null)
+    await worker.deactivate()
+  }
+})
+
+test('qoder CLI terminal session falls back cleanly when transcript is empty and renameSessionTitle fails, persists title-ledger-v1, and backs off on AI failure without infinite loading', async () => {
+  const now = Date.now()
+  const qoderId = 'qoder-cli-sess-1'
+  const qoderFailId = 'qoder-cli-sess-fail'
+  const sessionsRef: LiveSession[] = [
+    {
+      id: qoderId,
+      kind: 'terminal',
+      agent: 'qoder',
+      rawState: 'done',
+      worktreeId: 'wt-qoder',
+      workspace: 'qoder-app',
+      repo: 'qoder-app',
+      paneKey: '11111111-1111-1111-1111-111111111111:22222222-2222-2222-2222-222222222222',
+      title: 'qoder',
+      prompt: '排查 qoder CLI 终端会话自动改标题 loading 后未更新的问题',
+      lastAssistantMessage: '已完成排查并定位到终端写回降级问题。',
+      updatedAt: now,
+      activeChildCount: 0,
+      hasLiveParent: false
+    },
+    {
+      id: qoderFailId,
+      kind: 'terminal',
+      agent: 'qoder-cn',
+      rawState: 'done',
+      worktreeId: 'wt-qoder',
+      workspace: 'qoder-app',
+      repo: 'qoder-app',
+      paneKey: '33333333-3333-3333-3333-333333333333:44444444-4444-4444-4444-444444444444',
+      title: 'qoder-cn',
+      prompt: '重构订单超时自动取消的定时任务与幂等锁',
+      lastAssistantMessage: '正在分析分布式锁实现。',
+      updatedAt: now - 1000,
+      activeChildCount: 0,
+      hasLiveParent: false
+    }
+  ]
+
+  const seenCalls: Array<{ promptSample: string; followRoute: unknown }> = []
+  let failGenCalls = 0
+  let renameAttempts = 0
+
+  const cli: OrcaCliAdapter = {
+    async listSessions() {
+      return sessionsRef.map((s) => ({ ...s }))
+    },
+    async listNeedsYouItems() {
+      return []
+    },
+    async answerNeedsYouItem() {
+      return { ok: true }
+    },
+    async focusSession() {
+      return { ok: true }
+    },
+    async focusBotChat() {
+      return { ok: true }
+    },
+    async focusNativeChatTab() {
+      return { ok: true }
+    },
+    async sendReply() {
+      return { ok: true }
+    },
+    async readLatestReply() {
+      return { ok: true, text: '' }
+    },
+    async readSessionLaunchInfo(sid) {
+      return {
+        provider: sid === qoderId ? 'qoder' : 'qoder-cn',
+        model: 'qoder-max-v1'
+      }
+    },
+    async readSessionTranscript() {
+      // Simulate CLI terminal whose transcript is unreadable via DB / `orca agent read`.
+      return []
+    },
+    async renameSessionTitle() {
+      renameAttempts += 1
+      // Simulate native chat/terminal rename failing on qoder CLI terminal.
+      return false
+    }
+  }
+
+  workerModule.__setCliAdapterForTests(cli)
+  workerModule.__setAutoTitleInTestsForTests(true)
+  workerModule.__setTitleGeneratorForTests(async (ctx, cfg) => {
+    const promptSample = ctx.userSamples[0] || ''
+    seenCalls.push({ promptSample, followRoute: cfg.followRoute })
+    if (promptSample.includes('订单超时')) {
+      failGenCalls += 1
+      return null
+    }
+    return '修复qoder自动改标题'
+  })
+
+  const host = mockHost({ settings: { seedExistingDoneOnFirstRun: false, autoTitleEnabled: true, titleProvider: 'auto' } })
+  const worker = await mountWorker(workerModule, { host })
+  try {
+    await worker.request('board.get', { refresh: true, track: 'slow' })
+    await new Promise((r) => setTimeout(r, 80))
+
+    // 1. qoder session never forwards a broken followRoute and succeeds via local title-ledger-v1 even though renameSessionTitle returned false.
+    assert.ok(seenCalls.length >= 2)
+    for (const c of seenCalls) {
+      assert.equal(c.followRoute, null, 'qoder / qoder-cn must resolve followRoute to null (safe fallback chain)')
+    }
+    assert.ok(renameAttempts >= 1)
+
+    const snap1 = await worker.request('board.get', { refresh: false })
+    assert.equal(snap1.cards.find((c) => c.id === qoderId)?.title, '修复qoder自动改标题')
+    assert.equal(snap1.titlingSessionIds, undefined)
+
+    // 2. Subsequent polls keep displaying the local ledger title and do NOT re-enqueue either the settled session or the backed-off failed session!
+    const callsBeforePoll2 = seenCalls.length
+    const failCallsBeforePoll2 = failGenCalls
+    const snap2 = await worker.request('board.get', { refresh: true, track: 'fast' })
+    await new Promise((r) => setTimeout(r, 60))
+    assert.equal(snap2.cards.find((c) => c.id === qoderId)?.title, '修复qoder自动改标题')
+    assert.equal(seenCalls.length, callsBeforePoll2, 'settled local-ledger session and backed-off failed session must not immediately re-enqueue')
+    assert.equal(failGenCalls, failCallsBeforePoll2, 'failed session must stay in exponential backoff without looping loading')
+
+    // 3. Manual inline rename on qoder CLI terminal also succeeds gracefully even when native rename returns false.
+    const manualRes = await worker.request('title.rename', { cardId: qoderFailId, title: '订单超时取消幂等锁重构' })
+    assert.equal(manualRes.ok, true)
+    assert.equal(manualRes.snapshot?.cards.find((c) => c.id === qoderFailId)?.title, '订单超时取消幂等锁重构')
+  } finally {
+    workerModule.__setAutoTitleInTestsForTests(false)
+    workerModule.__setTitleGeneratorForTests(null)
+    await worker.deactivate()
+  }
 })

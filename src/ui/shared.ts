@@ -303,6 +303,22 @@ export function renderSmartTitleHtml(
   return `<span class="title-time">${esc(prefix)}</span><span class="title-text">${badgeHtml}${bodyHtml}</span>`
 }
 
+const PLACEHOLDER_RETITLE_TITLE_RE =
+  /^(?:主聊天|Home|Home Chat|未命名对话|Untitled Chat|New Chat|Antigravity Chat|Claude Chat|Codex Chat|未分组工作区|(?:claude|codex|antigravity|opencode|cursor|qoder|qoder-cn|qodercli|qoderclicn|omp|dsh|pi|kimi|kiro|grok|minimax-code|hermes)(?:\s+[0-9a-f]{4,})?)$/i
+
+/**
+ * True only when the card currently displays an unreadable placeholder / legacy stamp / bare slash command,
+ * so background AI polishing on a readable instant `activeTurn.title` never wipes the title into a blank skeleton.
+ */
+export function shouldShowRetitleSkeleton(title: string | null | undefined): boolean {
+  const trimmed = (title || '').trim()
+  if (!trimmed) return true
+  if (PLACEHOLDER_RETITLE_TITLE_RE.test(trimmed)) return true
+  if (LEGACY_TITLE_PREFIX_RE.test(trimmed) || LEGACY_DATE_PREFIX_RE.test(trimmed)) return true
+  if (/^\/[a-z0-9_-]+(?:\s|$)/i.test(trimmed)) return true
+  return false
+}
+
 /** Renders the retitling skeleton state while preserving the left dynamic time prefix unchanged. */
 export function renderRetitlingTitleHtml(
   title: string,
