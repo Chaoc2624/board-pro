@@ -33,7 +33,6 @@ const SLOT_CLASSES = [
   'subtask-parent-eyebrow',
   'card-footer-actions',
   'btn-row',
-  'rs-panel',
   'reply-box',
   'option-list',
   'multi-submit-row',

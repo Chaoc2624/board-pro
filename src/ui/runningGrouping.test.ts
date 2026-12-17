@@ -14,10 +14,13 @@ import {
   buildActiveChildHighlightByParentId,
   buildRunningHierarchy,
   collectActiveWorkingProgressIds,
+  computeRunningTreeHealth,
   formatRunningSubbarStats,
+  formatTreeHealthSummary,
   formatWaitingChildrenDurationTitle,
   formatWaitingExternalDurationTitle,
   isDirtyPromptTitle,
+  isFailedSubtaskCard,
   isWorkingGroupExpanded,
   isWorkingSubtaskDetailExpanded,
   MAX_PERSISTED_COLLAPSED_PARENTS,
@@ -31,9 +34,13 @@ import {
   renderFlatSubtaskEyebrow,
   renderRunningSubbar,
   renderSubtaskQuoteButton,
+  renderSubtaskResumeControls,
   renderSubtaskTreeDrawer,
+  renderTreeHealthChipInner,
   resolveActiveChildHighlight,
   resolveParentShortTitle,
+  resolveRunningNodeHealth,
+  resolveRunningNodeRole,
   resolveSubtaskDisplayName,
   resolveSubtaskSecondaryLabel,
   resolveWorkingCardTopState,
@@ -500,7 +507,7 @@ describe('ui/runningGrouping — 子行工作区名优先提取、树形抽屉�
     assert.ok(htmlZh.includes('class="subtask-quote-btn is-quoting"'))
     assert.ok(htmlZh.includes('aria-busy="true"'))
     // c2 is current conversation -> highlighted as is-current and its `[❝]` quote button is automatically hidden!
-    assert.ok(htmlZh.includes('class="subtask-tree-row is-last is-current"'))
+    assert.ok(htmlZh.includes('class="subtask-tree-row is-depth-1 is-last is-current is-running"'))
     assert.ok(htmlZh.includes('>halo-ios-native</span>'))
     assert.ok(htmlZh.includes('>同步推送通知模块</div>'))
     assert.equal(htmlZh.includes('data-action="quote" data-quote-btn="1" data-id="chat:sub-2"'), false)
@@ -1179,11 +1186,13 @@ describe('ui/runningGrouping — 跨 Bot Handoff 两层嵌套归组、抽屉二�
       isCurrentConversation: () => false
     })
     assert.equal(RAW_KEY_PATTERN.test(drawerHtml), false)
-    assert.ok(drawerHtml.includes('class="subtask-tree-row is-bot-subtask is-waiting" data-subtask-row="1" data-subtask-depth="1"'))
+    assert.ok(drawerHtml.includes('class="subtask-tree-row is-depth-1 is-bot-subtask is-waiting" data-subtask-row="1" data-subtask-depth="1"'))
+    assert.ok(drawerHtml.includes('<span class="subtask-role-badge is-bot">Bot</span>'))
+    assert.ok(drawerHtml.includes('<span class="subtask-state-tag is-waiting">等下级</span>'))
     assert.ok(drawerHtml.includes('<span class="subtask-name">ShipBot</span>'))
     assert.ok(drawerHtml.includes('<div class="subtask-sub">批量迁移 6 个核心老站至无头内核</div>'))
-    assert.ok(drawerHtml.includes('class="subtask-tree-row is-nested has-outer-trunk" data-subtask-row="1" data-subtask-depth="2"'))
-    assert.ok(drawerHtml.includes('class="subtask-tree-row is-nested has-outer-trunk is-last" data-subtask-row="1" data-subtask-depth="2"'))
+    assert.ok(drawerHtml.includes('class="subtask-tree-row is-depth-2 is-nested has-outer-trunk is-running" data-subtask-row="1" data-subtask-depth="2"'))
+    assert.ok(drawerHtml.includes('class="subtask-tree-row is-depth-2 is-nested has-outer-trunk is-last is-running" data-subtask-row="1" data-subtask-depth="2"'))
     assert.ok(drawerHtml.includes('<span class="subtask-outer-trunk" aria-hidden="true"></span>'))
     assert.ok(drawerHtml.includes('data-subtask-open="chat:bot-b"'))
     assert.ok(drawerHtml.includes('data-subtask-open="chat:worker-1"'))
@@ -1381,7 +1390,7 @@ describe('ui/runningGrouping — 跨 Bot Handoff 两层嵌套归组、抽屉二�
       assert.ok(html.includes('subtask-tree-row is-failed') || html.includes('is-failed'))
       assert.ok(html.includes('subtask-dot is-failed'))
       assert.ok(html.includes('subtask-failed-badge'))
-      assert.ok(html.includes(loc === 'zh' ? '>失败<' : '>Failed<'))
+      assert.ok(html.includes(loc === 'zh' ? '>⚠ 执行失败<' : '>⚠ Failed<'))
       assert.ok(html.includes('data-action="resume" data-id="chat:worker-failed"'))
       assert.ok(html.includes('data-action="rs-toggle" data-id="chat:worker-failed"'))
       assert.ok(html.includes('subtask-detail-error'))
@@ -1509,7 +1518,8 @@ describe('ui/runningGrouping — 跨 Bot Handoff 两层嵌套归组、抽屉二�
       resolveQuoteState: () => 'idle',
       isCurrentConversation: () => false
     })
-    assert.ok(nestedDrawerHtml.includes('data-subtask-depth="2" data-subtask-failed="1"'))
+    assert.ok(nestedDrawerHtml.includes('data-subtask-depth="2"'))
+    assert.ok(nestedDrawerHtml.includes('data-subtask-failed="1"'))
     assert.ok(nestedDrawerHtml.includes('data-action="resume" data-id="chat:grandson-failed"'))
   })
 })
@@ -1778,5 +1788,385 @@ describe('ui/runningGrouping — 打开子任务时父级浅高亮、提示徽�
     )
     assert.equal(mixedWait.waitingChildrenCount, 2)
     assert.ok(mixedWait.statusTagHtml.includes('data-waiting-children="2"'))
+  })
+})
+
+describe('ui/runningGrouping — 多层任务树健康态模型、3 层异常中间层场景与无内联浮层门禁', () => {
+  test('纯领域健康态、角色模型、isFailedSubtaskCard 与树级汇总文案覆盖所有状态组合且双语零裸 key', () => {
+    const runningWorker = makeWorkingCard({
+      id: 'chat:w-run',
+      parentSessionId: 'chat:bot-mid',
+      rawState: 'working',
+      bucket: 'working'
+    })
+    const waitingBot = makeWorkingCard({
+      id: 'chat:bot-wait',
+      isBotChat: true,
+      rawState: 'done',
+      bucket: 'working',
+      workingPhase: 'waiting_children',
+      waitingForChildren: true
+    })
+    const externalWaitBot = makeWorkingCard({
+      id: 'chat:bot-ext',
+      isBotChat: true,
+      rawState: 'done',
+      bucket: 'working',
+      waitingForExternal: true
+    })
+    const interruptedInWorkingBot = makeWorkingCard({
+      id: 'chat:bot-broken-working',
+      isBotChat: true,
+      resumeSwitch: 'native',
+      rawState: 'done',
+      bucket: 'working',
+      waitingForChildren: true,
+      workingPhase: 'waiting_children',
+      interruption: { kind: 'network', label: '网络中断', detail: 'Network issue connecting to server' }
+    })
+    const doneInterrupted = makeWorkingCard({
+      id: 'chat:done-err',
+      bucket: 'done',
+      rawState: 'done',
+      interruption: { kind: 'failed', label: '执行失败' }
+    })
+    const plainChat = makeWorkingCard({
+      id: 'chat:plain',
+      rawState: 'working',
+      bucket: 'working'
+    })
+
+    // 1. resolveRunningNodeHealth
+    assert.equal(resolveRunningNodeHealth(runningWorker), 'running')
+    assert.equal(resolveRunningNodeHealth(waitingBot), 'waiting')
+    assert.equal(resolveRunningNodeHealth(externalWaitBot), 'waiting')
+    assert.equal(
+      resolveRunningNodeHealth(interruptedInWorkingBot),
+      'interrupted',
+      'working-bucket intermediate node with interruption MUST resolve as interrupted'
+    )
+
+    // 2. resolveRunningNodeRole
+    assert.equal(resolveRunningNodeRole(interruptedInWorkingBot), 'bot')
+    assert.equal(resolveRunningNodeRole(runningWorker), 'worker')
+    assert.equal(resolveRunningNodeRole(plainChat), 'chat')
+
+    // 3. isFailedSubtaskCard covers working-bucket interrupted nodes while excluding done/snoozed & actively working cards
+    assert.equal(isFailedSubtaskCard(interruptedInWorkingBot), true)
+    assert.equal(isFailedSubtaskCard(doneInterrupted), false)
+    assert.equal(
+      isFailedSubtaskCard({
+        bucket: 'working',
+        rawState: 'working',
+        interruption: { kind: 'network', label: 'Network error' }
+      }),
+      false
+    )
+
+    // 4. renderSubtaskResumeControls enables rs-toggle caret for native Bot cards too
+    const nativeControls = renderSubtaskResumeControls(
+      { id: 'chat:bot-broken-working', resumeSwitch: 'native' },
+      { busy: false, resuming: false, switcherOpen: true, locale: 'zh' }
+    )
+    assert.ok(nativeControls.includes('data-action="resume" data-id="chat:bot-broken-working"'))
+    assert.ok(nativeControls.includes('data-action="rs-toggle" data-id="chat:bot-broken-working"'))
+    assert.ok(nativeControls.includes('aria-expanded="true"'))
+    assert.ok(nativeControls.includes('has-caret is-open'))
+
+    // 5. formatTreeHealthSummary & renderTreeHealthChipInner across healthy / waiting / degraded / failed-only trees
+    const degradedHealth = computeRunningTreeHealth(waitingBot, [
+      { health: 'interrupted', depth: 1 },
+      { health: 'running', depth: 2 }
+    ])
+    assert.equal(degradedHealth.status, 'degraded')
+    assert.equal(degradedHealth.rootInterrupted, false)
+    assert.equal(degradedHealth.activeRunningCount, 1)
+    assert.equal(degradedHealth.waitingCount, 0)
+    assert.equal(degradedHealth.interruptedCount, 1)
+    assert.equal(degradedHealth.maxDepth, 3)
+
+    assert.equal(formatTreeHealthSummary(degradedHealth, 'zh'), '1 运行中 · ⚠ 1 异常')
+    assert.equal(formatTreeHealthSummary(degradedHealth, 'zh', { includePrefix: true }), '子任务 · 1 运行中 · ⚠ 1 异常')
+    assert.equal(formatTreeHealthSummary(degradedHealth, 'en'), '1 running · ⚠ 1 failed')
+    assert.equal(formatTreeHealthSummary(degradedHealth, 'en', { includePrefix: true }), 'Subtasks · 1 running · ⚠ 1 failed')
+
+    const healthyMixed = computeRunningTreeHealth(waitingBot, [
+      { health: 'waiting', depth: 1 },
+      { health: 'running', depth: 2 }
+    ])
+    assert.equal(healthyMixed.status, 'healthy')
+    assert.equal(formatTreeHealthSummary(healthyMixed, 'zh'), '1 运行中 · 1 等下级')
+    assert.equal(formatTreeHealthSummary(healthyMixed, 'en'), '1 running · 1 waiting')
+
+    const onlyFailed = computeRunningTreeHealth(waitingBot, [{ health: 'interrupted', depth: 1 }])
+    assert.equal(formatTreeHealthSummary(onlyFailed, 'zh'), '⚠ 1 异常')
+    assert.equal(formatTreeHealthSummary(onlyFailed, 'en'), '⚠ 1 failed')
+
+    for (const loc of ['zh', 'en'] as const) {
+      const chipHtml = renderTreeHealthChipInner(degradedHealth, { hasCurrentChild: true, locale: loc })
+      assert.equal(RAW_KEY_PATTERN.test(chipHtml), false)
+      assert.ok(chipHtml.includes('subtasks-current-dot'))
+      assert.ok(chipHtml.includes('subtasks-failed-pill'))
+    }
+  })
+
+  test('3 层真实场景回归：增长老师 (L1) -> working 桶 network 异常的 🇺🇸美国大豆包 (L2 Bot) -> 3/5 执行中的 design-panorama-jragent (L3 Worker)', () => {
+    const now = 1_797_500_000_000
+    const l1Growth = makeWorkingCard({
+      id: 'chat:ea8a164e',
+      bucket: 'working',
+      rawState: 'done',
+      isBotChat: true,
+      botName: '增长老师',
+      workspace: '增长老师',
+      repo: 'Bots',
+      title: '全站视觉与增长改版总控',
+      waitingForChildren: true,
+      waitingForExternal: true,
+      workingPhase: 'waiting_children',
+      activeChildCount: 2,
+      childSessionIds: ['chat:dc01118b', 'chat:080a2b6b'],
+      workingSinceAt: now - 415 * 60_000,
+      updatedAt: now - 5 * 60_000
+    })
+    const l2Soybean = makeWorkingCard({
+      id: 'chat:080a2b6b',
+      bucket: 'working',
+      rawState: 'done',
+      isBotChat: true,
+      botName: '🇺🇸美国大豆包',
+      workspace: '🇺🇸美国大豆包',
+      repo: 'Bots',
+      title: '增长老师: 推进 halo-board 视觉改版',
+      parentSessionId: 'chat:ea8a164e',
+      parentSessionTitle: '增长老师',
+      childSessionIds: ['chat:dc01118b'],
+      activeChildCount: 1,
+      waitingForChildren: true,
+      workingPhase: 'waiting_children',
+      promptPreview: 'Worker stopped on an error without reporting Worker s',
+      interruption: {
+        kind: 'network',
+        label: '网络中断',
+        detail: '⚠ There was a network issue connecting to the server, please try again.'
+      },
+      resumeSwitch: 'native',
+      workingSinceAt: now - 375 * 60_000,
+      updatedAt: now - 4 * 60_000
+    })
+    const l3Worker = makeWorkingCard({
+      id: 'chat:dc01118b',
+      bucket: 'working',
+      rawState: 'working',
+      workspace: 'design-panorama-jragent',
+      repo: 'halo-board',
+      title: '复检部署与视觉回归',
+      parentSessionId: 'chat:080a2b6b',
+      parentSessionTitle: '🇺🇸美国大豆包',
+      workingPhase: 'executing',
+      activeToolName: 'schedule',
+      taskSteps: [
+        { title: '生成静态构建', status: 'done' },
+        { title: '推送预览环境', status: 'done' },
+        { title: '首屏像素核验', status: 'done' },
+        { title: '定时复检部署', status: 'in_progress' },
+        { title: '汇报总控结单', status: 'pending' }
+      ],
+      workingSinceAt: now - 5 * 60_000,
+      updatedAt: now - 30_000
+    })
+
+    const summary = buildRunningHierarchy([l1Growth, l2Soybean, l3Worker], { locale: 'zh' })
+
+    // 1. Tree health & top-level counters
+    assert.equal(summary.mainCount, 1)
+    assert.equal(summary.subtaskCount, 1, 'interrupted intermediate Bot must NOT be counted as running')
+    assert.equal(summary.failedSubtaskCount, 1, 'working-bucket interrupted Bot MUST surface in top failedSubtaskCount')
+    assert.equal(summary.groups.length, 1)
+
+    const group = summary.groups[0]
+    assert.equal(group.card.id, 'chat:ea8a164e')
+    assert.equal(group.treeHealth.status, 'degraded')
+    assert.equal(group.treeHealth.rootInterrupted, false)
+    assert.equal(group.treeHealth.activeRunningCount, 1)
+    assert.equal(group.treeHealth.waitingCount, 0)
+    assert.equal(group.treeHealth.interruptedCount, 1)
+    assert.equal(group.treeHealth.maxDepth, 3)
+
+    const zhTreeSummary = formatTreeHealthSummary(group.treeHealth, 'zh', { includePrefix: true })
+    assert.ok(zhTreeSummary.includes('1 运行中'))
+    assert.ok(zhTreeSummary.includes('1 异常'))
+    assert.equal(zhTreeSummary, '子任务 · 1 运行中 · ⚠ 1 异常')
+
+    const enTreeSummary = formatTreeHealthSummary(group.treeHealth, 'en', { includePrefix: true })
+    assert.equal(enTreeSummary, 'Subtasks · 1 running · ⚠ 1 failed')
+
+    // 2. Child node metadata (L2 depth=1 interrupted Bot, L3 depth=2 running Worker)
+    assert.equal(group.childNodes?.length, 2)
+    const nodeL2 = group.childNodes![0]
+    const nodeL3 = group.childNodes![1]
+    assert.equal(nodeL2.card.id, 'chat:080a2b6b')
+    assert.equal(nodeL2.depth, 1)
+    assert.equal(nodeL2.health, 'interrupted')
+    assert.equal(nodeL2.role, 'bot')
+    assert.equal(nodeL2.isFailed, true)
+    assert.equal(nodeL2.parentDisplayName, '增长老师')
+
+    assert.equal(nodeL3.card.id, 'chat:dc01118b')
+    assert.equal(nodeL3.depth, 2)
+    assert.equal(nodeL3.health, 'running')
+    assert.equal(nodeL3.role, 'worker')
+    assert.equal(nodeL3.isFailed, undefined)
+    assert.equal(nodeL3.parentDisplayName, '🇺🇸美国大豆包')
+
+    // 3. Drawer rendering: Bot badge + Network error badge + real error detail + rs-toggle caret + zero inline .rs-panel
+    const drawerHtml = renderSubtaskTreeDrawer(l1Growth.id, group.children, {
+      currentId: null,
+      compact: false,
+      now,
+      locale: 'zh',
+      childNodes: group.childNodes,
+      parentBotName: l1Growth.botName,
+      activeSwitcherCardId: l2Soybean.id,
+      // Even if a legacy caller passes renderSwitcherHtml, no inline `.rs-panel` / `.subtask-switcher-wrap` may be rendered.
+      renderSwitcherHtml: () => '<div class="rs-panel">SHOULD NOT RENDER INLINE</div>',
+      isBusy: () => false,
+      isResuming: () => false,
+      resolveQuoteState: () => 'idle',
+      isCurrentConversation: () => false
+    })
+    assert.equal(RAW_KEY_PATTERN.test(drawerHtml), false)
+    assert.equal(drawerHtml.includes('subtask-switcher-wrap'), false, 'must NEVER render inline .subtask-switcher-wrap')
+    assert.equal(drawerHtml.includes('rs-panel'), false, 'must NEVER render inline .rs-panel inside tree rows')
+
+    const rows = drawerHtml.split('<div class="subtask-tree-row')
+    assert.equal(rows.length, 3)
+    const rowL2 = rows[1]
+    const rowL3 = rows[2]
+
+    // L2 Bot row assertions
+    assert.ok(rowL2.includes('is-depth-1'))
+    assert.ok(rowL2.includes('is-failed'))
+    assert.ok(rowL2.includes('data-subtask-health="interrupted"'))
+    assert.ok(rowL2.includes('data-subtask-role="bot"'))
+    assert.ok(rowL2.includes('<span class="subtask-role-badge is-bot">Bot</span>'))
+    assert.ok(rowL2.includes('🇺🇸美国大豆包'))
+    assert.ok(rowL2.includes('subtask-failed-badge is-network'))
+    assert.ok(rowL2.includes('⚠ 网络中断'))
+    assert.ok(rowL2.includes('There was a network issue connecting to the server, please try again.'))
+    assert.equal(
+      rowL2.includes('Worker stopped on an error without reporting'),
+      false,
+      'noisy escalation envelope header must not drown out real interruption detail'
+    )
+    assert.ok(rowL2.includes('data-action="resume" data-id="chat:080a2b6b"'))
+    assert.ok(rowL2.includes('data-action="rs-toggle" data-id="chat:080a2b6b"'))
+    assert.ok(rowL2.includes('aria-expanded="true"'))
+    assert.equal(rowL2.includes('data-subtask-sheen="1"'), false)
+
+    // L3 Worker row assertions
+    assert.ok(rowL3.includes('is-depth-2'))
+    assert.ok(rowL3.includes('is-nested'))
+    assert.ok(rowL3.includes('is-running'))
+    assert.ok(rowL3.includes('data-subtask-depth="2"'))
+    assert.ok(rowL3.includes('data-subtask-health="running"'))
+    assert.ok(rowL3.includes('data-subtask-role="worker"'))
+    assert.ok(rowL3.includes('<span class="subtask-role-badge is-worker">Worker</span>'))
+    assert.ok(rowL3.includes('design-panorama-jragent'))
+    assert.ok(rowL3.includes('>3/5</span>'))
+    assert.ok(rowL3.includes('data-subtask-sheen="1"'))
+  })
+
+  test('4 层嵌套树保留真实深度、3 级缩进封顶加 L4 紧凑角标、双外层树干线并向祖先冒泡 hasInterruptedDescendant', () => {
+    const now = 1_797_510_000_000
+    const l1 = makeWorkingCard({
+      id: 'chat:l1',
+      isBotChat: true,
+      botName: 'RootBot',
+      rawState: 'done',
+      waitingForChildren: true,
+      workingPhase: 'waiting_children'
+    })
+    const l2a = makeWorkingCard({
+      id: 'chat:l2a',
+      isBotChat: true,
+      botName: 'MidBot',
+      parentSessionId: 'chat:l1',
+      rawState: 'done',
+      waitingForChildren: true,
+      workingPhase: 'waiting_children'
+    })
+    const l3a = makeWorkingCard({
+      id: 'chat:l3a',
+      workspace: 'sub-coord',
+      parentSessionId: 'chat:l2a',
+      rawState: 'done',
+      waitingForChildren: true,
+      workingPhase: 'waiting_children'
+    })
+    const l4Failed = makeWorkingCard({
+      id: 'chat:l4-leaf',
+      bucket: 'review',
+      rawState: 'done',
+      workspace: 'deep-leaf-worker',
+      parentSessionId: 'chat:l3a',
+      interruption: { kind: 'quota', label: 'Quota limit', detail: 'Quota exhausted for provider' },
+      resumeSwitch: 'worker',
+      updatedAt: now - 60_000
+    })
+    const l3Sibling = makeWorkingCard({
+      id: 'chat:l3b',
+      workspace: 'l3-sibling-worker',
+      parentSessionId: 'chat:l2a',
+      rawState: 'working'
+    })
+    const l2Sibling = makeWorkingCard({
+      id: 'chat:l2b',
+      isBotChat: true,
+      botName: 'PeerBot',
+      parentSessionId: 'chat:l1',
+      rawState: 'done',
+      waitingForExternal: true,
+      activeChildCount: 0
+    })
+
+    const summary = buildRunningHierarchy([l1, l2a, l3a, l3Sibling, l2Sibling], {
+      failedSubtaskCards: [l4Failed],
+      locale: 'zh'
+    })
+
+    const g = summary.groups[0]
+    assert.equal(g.treeHealth.status, 'degraded')
+    assert.equal(g.treeHealth.maxDepth, 4)
+    assert.equal(g.treeHealth.interruptedCount, 1)
+    assert.equal(g.treeHealth.activeRunningCount, 1)
+    assert.equal(g.treeHealth.waitingCount, 3)
+
+    const nodeL2a = g.childNodes!.find((n) => n.card.id === 'chat:l2a')!
+    const nodeL3a = g.childNodes!.find((n) => n.card.id === 'chat:l3a')!
+    const nodeL4 = g.childNodes!.find((n) => n.card.id === 'chat:l4-leaf')!
+    assert.equal(nodeL2a.hasInterruptedDescendant, true)
+    assert.equal(nodeL3a.hasInterruptedDescendant, true)
+    assert.equal(nodeL4.depth, 3)
+
+    const html = renderSubtaskTreeDrawer(l1.id, g.children, {
+      currentId: null,
+      compact: false,
+      now,
+      locale: 'zh',
+      childNodes: g.childNodes,
+      isBusy: () => false,
+      resolveQuoteState: () => 'idle',
+      isCurrentConversation: () => false
+    })
+    assert.equal(RAW_KEY_PATTERN.test(html), false)
+    assert.ok(html.includes('is-depth-3'))
+    assert.ok(html.includes('data-subtask-real-depth="3"'))
+    assert.ok(html.includes('<span class="subtask-depth-badge">L4</span>'))
+    assert.ok(html.includes('has-outer-trunk-2'))
+    assert.ok(html.includes('<span class="subtask-outer-trunk is-depth-2" aria-hidden="true"></span>'))
+    assert.ok(html.includes('has-interrupted-descendant'))
+    assert.ok(html.includes('<span class="subtask-state-tag is-waiting">等协同</span>'))
+    assert.ok(html.includes('⚠ 配额不足'))
   })
 })

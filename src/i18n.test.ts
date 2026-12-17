@@ -175,6 +175,49 @@ describe('i18n dictionary integrity & strict key parity gate', () => {
     assert.equal(t('resume.batch.excludeAlreadyHandedOff', undefined, 'zh'), '已交接')
   })
 
+  test('multi-level task tree health, role badges, and model switcher modal keys are symmetric across en and zh', () => {
+    const samples: Array<[MessageKey, Record<string, string | number> | undefined]> = [
+      ['card.subtaskRole.bot', undefined],
+      ['card.subtaskRole.worker', undefined],
+      ['card.subtaskRole.chat', undefined],
+      ['card.subtaskHealth.running', undefined],
+      ['card.subtaskHealth.waiting', undefined],
+      ['card.subtaskHealth.waitingExternal', undefined],
+      ['card.subtaskHealth.interrupted', undefined],
+      ['card.subtaskDepthBadge', { level: 4 }],
+      ['card.subtaskOpenWithParentTitle', { name: 'design-panorama', parent: '美国大豆包' }],
+      ['card.treeHealth.running', { count: 2 }],
+      ['card.treeHealth.waiting', { count: 1 }],
+      ['card.treeHealth.failed', { count: 1 }],
+      ['card.treeHealth.degradedTitle', { count: 2 }],
+      ['resume.modalTitle', undefined],
+      ['resume.modalCloseAria', undefined]
+    ]
+
+    for (const [key, params] of samples) {
+      for (const locale of ['en', 'zh'] as const) {
+        const rendered = t(key, params, locale)
+        assert.ok(rendered.trim().length > 0, `${locale}.${key} rendered empty`)
+        assert.equal(rendered.includes('{'), false, `${locale}.${key} left unresolved placeholder: ${rendered}`)
+        assertNoRawKeyLeak(rendered, `${locale}.${key}`)
+      }
+    }
+
+    assert.equal(t('card.subtaskRole.bot', undefined, 'zh'), 'Bot')
+    assert.equal(t('card.subtaskRole.worker', undefined, 'zh'), 'Worker')
+    assert.equal(t('card.subtaskHealth.running', undefined, 'zh'), '运行中')
+    assert.equal(t('card.subtaskHealth.waiting', undefined, 'zh'), '等下级')
+    assert.equal(t('card.subtaskHealth.waitingExternal', undefined, 'zh'), '等协同')
+    assert.equal(t('card.subtaskHealth.running', undefined, 'en'), 'Running')
+    assert.equal(t('card.subtaskHealth.waiting', undefined, 'en'), 'Waiting')
+    assert.equal(t('card.subtaskHealth.waitingExternal', undefined, 'en'), 'Wait collab')
+    assert.equal(t('card.treeHealth.running', { count: 1 }, 'zh'), '1 运行中')
+    assert.equal(t('card.treeHealth.waiting', { count: 1 }, 'zh'), '1 等下级')
+    assert.equal(t('card.treeHealth.failed', { count: 1 }, 'zh'), '1 异常')
+    assert.equal(t('resume.modalTitle', undefined, 'zh'), '切换模型继续')
+    assert.equal(t('resume.modalTitle', undefined, 'en'), 'Switch model & continue')
+  })
+
   test('defaults to English (en), normalizes variants, interpolates params, and localizes legacy sentinels', () => {
     assert.equal(DEFAULT_LOCALE, 'en')
     assert.deepEqual(SUPPORTED_LOCALES, ['en', 'zh'])

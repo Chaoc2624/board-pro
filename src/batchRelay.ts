@@ -39,12 +39,15 @@ export function isSystemNoticeSession(
   return Boolean(session.isHomeChat && SIDE_CHAT_FAILED_ANY_RE.test(rawPrompt))
 }
 
-/** Batch relay only targets quota-exhausted or hard-failed cards (plus legacy failed/stalled cards whose detail matches quota). */
+const ELIGIBLE_INTERRUPTION_KINDS = new Set<string>(['quota', 'failed', 'network', 'cancelled', 'stalled'])
+
+/** Batch relay covers all 5 abnormal interruption kinds (plus legacy detail matching quota patterns). */
 export function isBatchRelayEligibleInterruption(
   interruption: { kind?: string; detail?: string | null } | null | undefined
 ): boolean {
   if (!interruption) return false
-  return isQuotaFailure(interruption) || interruption.kind === 'failed'
+  if (isQuotaFailure(interruption)) return true
+  return typeof interruption.kind === 'string' && ELIGIBLE_INTERRUPTION_KINDS.has(interruption.kind)
 }
 
 function cardRole(card: ReviewCard): 'worker' | 'bot_chat' | 'chat' {
@@ -127,7 +130,7 @@ function collectDescendantMatches(
 
 /**
  * Builds the batch-relay selection plan from current review cards:
- * - Filters to unread (`bucket === 'review'`) non-item, non-decision cards with quota/failed interruptions.
+ * - Filters to unread (`bucket === 'review'`) non-item, non-decision cards with any abnormal interruption.
  * - Excludes already handed-off cards and `isSystemNotice` status cards by default.
  * - Deduplicates interrupted coordinator cards whenever one or more active leaf worker cards under them are present.
  */

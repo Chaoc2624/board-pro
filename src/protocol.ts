@@ -432,6 +432,20 @@ export interface ResumeSwitchPrefs {
   byAgent: Record<string, ResumeSwitchPref>
 }
 
+export interface PersistedResumeCatalogAgent {
+  id: string
+  name: string
+  models: ResumeModelOption[]
+  modelsError?: string
+}
+
+/** Disk-persisted global model catalog cache (never stores credentials or volatile quota percentages). */
+export interface PersistedResumeCatalogCache {
+  version: 1
+  updatedAt: number
+  agents: PersistedResumeCatalogAgent[]
+}
+
 export interface ResumeOptionsResult {
   ok: boolean
   message?: string
@@ -451,6 +465,8 @@ export interface ResumeOptionsResult {
   fallbackReasonCode?: RelayFallbackReasonCode
   /** True when a Bot chat (`native`) card is switching via cross-Agent relay in the Bot workspace. */
   isBotRelay?: boolean
+  /** True when served from cached catalog/quota while a background refresh is in flight. */
+  stale?: boolean
 }
 
 export interface ResumeWithResult extends ActionResult {
@@ -519,6 +535,8 @@ export interface BatchRelayOptionsResult {
   agents: ResumeAgentOption[]
   recommendedAgent: string | null
   prefs: ResumeSwitchPrefs
+  /** True when served from cached catalog/quota while a background refresh is in flight. */
+  stale?: boolean
 }
 
 export interface BatchRelayInput {
@@ -1052,5 +1070,6 @@ declare module 'orca' {
     'todo.changed': TodoSnapshot
     'room.changed': CommandRoomSnapshot
     'language.changed': { language: LanguageSetting }
+    'resume.catalogUpdated': { agents: ResumeAgentOption[]; updatedAt: number }
   }
 }

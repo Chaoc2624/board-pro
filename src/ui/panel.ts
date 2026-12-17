@@ -8,6 +8,8 @@ import type {
   DensityMode,
   NeedsYouReplyDelivery,
   NeedsYouReplyRoute,
+  ResumeAgentOption,
+  ResumeSwitchPrefs,
   ReviewBucket,
   ReviewCard,
   TodoItem,
@@ -17,6 +19,8 @@ import type {
   WorklogSnapshot
 } from '../protocol'
 import { buildBatchRelayPlan, isBatchRelayEligibleInterruption } from '../batchRelay'
+import { isQuotaFailure } from '../quotaErrors'
+import { pickRecommendedAgent } from '../resumeSwitch'
 
 declare const orca: OrcaFrameApi
 import {
@@ -129,18 +133,23 @@ import {
   draftToRequest as switcherDraftToRequest,
   effortIndexFromRatio,
   mergeGhostCards,
+  mergeRefreshedOptions as mergeSwitcherRefreshedOptions,
+  openSwitcherWithCache,
   pruneExpiredSuccess,
   renderHandoffLine,
   renderNativeSwitchHint,
   renderSplitResume,
   renderSwitchSuccessStrip,
-  renderSwitcher,
   renderSwitcherLists,
+  renderSwitcherModal,
   selectedEffortIndex,
   selectedModel as selectedSwitcherModel,
   setQuery as setSwitcherQuery,
   stepEffort,
   SUCCESS_STRIP_TTL_MS,
+  type CachedResumeCatalog,
+  type SwitcherCardHints,
+  type SwitcherCardMeta,
   type SwitchSuccess,
   type SwitcherState
 } from './resumeSwitcher'
@@ -162,6 +171,7 @@ import {
 import {
   applyBatchRelayOptions,
   applyBatchRelayResult,
+  applyCachedBatchRelayOptions,
   beginBatchRelaySubmit,
   chooseBatchRelayAgent,
   chooseBatchRelayEffort,
@@ -171,6 +181,7 @@ import {
   createBatchRelayDrawerState,
   failBatchRelayOptions,
   failBatchRelaySubmit,
+  mergeBatchRelayOptions,
   openBatchRelayDrawer,
   renderBatchRelayDrawer,
   renderBatchRelaySubbarButton,
@@ -220,6 +231,7 @@ import {
   renderFlatSubtaskEyebrow,
   renderRunningSubbar,
   renderSubtaskTreeDrawer,
+  renderTreeHealthChipInner,
   resolveActiveChildHighlight,
   resolveWorkingCardTopState,
   RUNNING_VIEW_MODE_PREF_KEY,
@@ -233,6 +245,7 @@ import {
   type RunningFlatItem,
   type RunningHierarchySummary,
   type RunningSubtaskNode,
+  type RunningTreeHealth,
   type RunningViewMode
 } from './runningGrouping'
 import {
@@ -429,8 +442,10 @@ let busyIds = new Set<string>()
 let resumingIds = new Set<string>()
 const quotingCardIds = new Set<string>()
 const quoteFeedback = new Map<string, { state: 'inserted' | 'copied'; timer: number }>()
-// 「继续 ▾」switcher: at most one open at a time (like the reply composer); successes stay visible in place briefly.
+// 「继续 ▾」switcher: rendered in top-level #resume-switcher-root (0px card height shift).
 let switcher: SwitcherState | null = null
+let cachedResumeCatalog: (CachedResumeCatalog & { fetchedAt: number }) | null = null
+const needsYouRelayFreshIds = new Set<string>()
 const switchSuccess = new Map<string, SwitchSuccess>()
 // 「切换额度并继续」: at most one active; shares `switchSuccess` + `busyIds` with the switcher above.
 let quotaSwitch: QuotaSwitchState | null = null
@@ -559,6 +574,7 @@ const todoQuickForm = document.getElementById('todo-quick-form') as HTMLFormElem
 const todoQuickInput = document.getElementById('todo-quick-input') as HTMLInputElement
 const todoQuickErrorEl = document.getElementById('todo-quick-error') as HTMLElement | null
 const batchRelayRootEl = document.getElementById('batch-relay-root') as HTMLElement | null
+const resumeSwitcherRootEl = document.getElementById('resume-switcher-root') as HTMLElement | null
 const toastDockEl = document.getElementById('toast-dock') as HTMLElement
 
 function setTodoQuickError(message: string | null): void {
@@ -1333,9 +1349,7 @@ function buildCardListFingerprint(
   const locale = getLocale()
   const showLastReply = board?.settings?.showLastReply !== false ? '1' : '0'
   const minuteBucket = Math.floor(Date.now() / 60_000)
-  const switcherSig = switcher
-    ? `${switcher.cardId}:${switcher.phase}:${switcher.draft.agent}:${switcher.draft.model || ''}:${switcher.draft.effort || ''}:${switcher.query}:${switcher.error || ''}`
-    : ''
+  const switcherSig = switcher ? switcher.cardId : ''
   const quotaSig = quotaSwitch
     ? `${quotaSwitch.cardId}:${quotaSwitch.phase}:${quotaSwitch.selectedKey || ''}:${quotaSwitch.targets.length}:${quotaSwitch.error || ''}`
     : ''
@@ -1856,7 +1870,10 @@ function syncNeedsYouRoutesFromBoard(snap: BoardSnapshot | null): void {
     }
   }
   for (const id of [...needsYouRouteDrafts.keys()]) {
-    if (!activeItemIds.has(id)) needsYouRouteDrafts.delete(id)
+    if (!activeItemIds.has(id)) {
+      needsYouRouteDrafts.delete(id)
+      needsYouRelayFreshIds.delete(id)
+    }
   }
   for (const id of [...needsYouRouteOverrides.keys()]) {
     if (!activeItemIds.has(id)) needsYouRouteOverrides.delete(id)
@@ -1883,9 +1900,36 @@ async function ensureNeedsYouRelayOptionsLoaded(
 ): Promise<void> {
   if (route.kind !== 'reroute_required') return
   const current = getSyncedNeedsYouRouteDraft(cardId, route)
-  if (current.mode !== 'relay' || current.optionsLoading || current.options) return
-  needsYouRouteDrafts.set(cardId, beginNeedsYouRelayOptionsLoad(current))
-  renderReviewView({ forceCardId: cardId })
+  if (current.mode !== 'relay' || current.optionsLoading) return
+  if (current.options && needsYouRelayFreshIds.has(cardId)) return
+
+  const warm = cachedResumeCatalog
+  const hadWarm = Boolean(warm && warm.agents.length > 0 && !current.options)
+  if (hadWarm && warm) {
+    needsYouRouteDrafts.set(
+      cardId,
+      applyNeedsYouRelayOptions(
+        current,
+        {
+          ok: true,
+          agents: warm.agents,
+          recommendedAgent: pickRecommendedAgent({
+            currentAgent: '',
+            interruptionKind: 'quota',
+            agents: warm.agents,
+            prefs: warm.prefs
+          }),
+          prefs: warm.prefs
+        },
+        t
+      )
+    )
+    renderReviewView({ forceCardId: cardId })
+  } else if (!current.options) {
+    needsYouRouteDrafts.set(cardId, beginNeedsYouRelayOptionsLoad(current))
+    renderReviewView({ forceCardId: cardId })
+  }
+
   const req = latestRequests.next(`ny-relay-opts:${cardId}`)
   const probeIds = [route.originChatId, route.liveCandidates[0]?.sessionId].filter(
     (v): v is string => Boolean(v && v.trim())
@@ -1893,11 +1937,19 @@ async function ensureNeedsYouRelayOptionsLoaded(
   try {
     const res = await orca.plugin.request('board.batchRelayOptions', { cardIds: probeIds })
     if (!req.isCurrent()) return
+    if (res.ok) {
+      updateCachedResumeCatalog(res.agents, res.prefs)
+      needsYouRelayFreshIds.add(cardId)
+    }
     const latest = needsYouRouteDrafts.get(cardId) ?? current
+    if (!res.ok && latest.options?.ok) {
+      return
+    }
     needsYouRouteDrafts.set(cardId, applyNeedsYouRelayOptions(latest, res, t))
   } catch (err) {
     if (!req.isCurrent()) return
     const latest = needsYouRouteDrafts.get(cardId) ?? current
+    if (latest.options?.ok) return
     needsYouRouteDrafts.set(cardId, failNeedsYouRelayOptions(latest, (err as Error).message || t('resume.loadFailed')))
   }
   renderReviewView({ forceCardId: cardId })
@@ -2692,7 +2744,7 @@ function isDangerInterruption(kind: ReviewCard['interruption'] extends infer T ?
 
 function renderInterruptionBadge(card: ReviewCard): string {
   const info = card.interruption
-  if (!info || card.bucket === 'working') return ''
+  if (!info || (card.bucket === 'working' && card.rawState === 'working')) return ''
   const toneClass = isDangerInterruption(info.kind) ? 'badge-danger' : 'badge-warning'
   const tipAttr = info.detail ? ` title="${esc(info.detail)}"` : ''
   const label = interruptionLabel(info.kind) || info.label
@@ -2701,7 +2753,7 @@ function renderInterruptionBadge(card: ReviewCard): string {
 
 function renderInterruptionDetailBanner(card: ReviewCard, isExpanded = false): string {
   const info = card.interruption
-  if (!info || card.bucket === 'working') return ''
+  if (!info || (card.bucket === 'working' && card.rawState === 'working')) return ''
   const detail = (info.detail || '').trim()
   if (!detail) return ''
   const replyNorm = (card.replyPreview || '').replace(/\s+/g, ' ').trim().toLowerCase()
@@ -2727,9 +2779,8 @@ function renderQuotaButton(card: ReviewCard, busy: boolean): string {
   return renderQuotaSwitchButton(card, quotaSwitch?.cardId === card.id ? quotaSwitch : null, { busy })
 }
 
-/** Replaces a card's button row with the Agent / model switcher while it is open; otherwise the row + the quota menu / error. */
+/** Keeps the card's button row in place (model switcher renders in top-level #resume-switcher-root for 0px shift). */
 function withResumeSwitcher(card: ReviewCard, rowHtml: string): string {
-  if (switcher?.cardId === card.id) return renderSwitcher(switcher, Date.now())
   return quotaSwitch?.cardId === card.id ? `${rowHtml}${renderQuotaSwitchPanel(quotaSwitch)}` : rowHtml
 }
 
@@ -2822,6 +2873,7 @@ interface RenderWorkingCardOptions {
   childNodes?: readonly RunningSubtaskNode[]
   runningChildCount?: number
   failedChildCount?: number
+  treeHealth?: RunningTreeHealth
   isExpanded?: boolean
   autoExpandForFilter?: boolean
   animatingDrawer?: boolean
@@ -2844,11 +2896,17 @@ function renderWorkingCard(
   const flatItem = opts.flatItem
   const isSubtask = Boolean(flatItem?.isSubtask)
   const isFailedFlatSubtask = Boolean(flatItem?.isFailedSubtask)
+  const isSelfInterruptedWorking = !isFailedFlatSubtask && card.rawState !== 'working' && Boolean(card.interruption)
   const isStandaloneSubtask = Boolean(opts.isOrphanSubtask)
   const children = opts.children ?? []
   const workingChildCount = isFailedFlatSubtask ? 0 : children.length
-  const failedChildCount = opts.failedChildCount ?? children.filter((ch) => ch.bucket !== 'working' && Boolean(ch.interruption)).length
+  const treeHealth = opts.treeHealth
+  const failedChildCount =
+    opts.failedChildCount ??
+    treeHealth?.interruptedCount ??
+    children.filter((ch) => ch.rawState !== 'working' && Boolean(ch.interruption)).length
   const runningChildCount = opts.runningChildCount ?? Math.max(0, workingChildCount - failedChildCount)
+  const hasTreeAlert = Boolean(treeHealth?.status === 'degraded' || failedChildCount > 0 || isSelfInterruptedWorking)
   const isExpanded = Boolean(opts.isExpanded && workingChildCount > 0)
   const promptText = cleanCardPrompt(card.promptPreview)
   const sinceMs = isFailedFlatSubtask ? (card.reviewSinceAt || card.updatedAt) : (card.workingSinceAt || card.updatedAt)
@@ -2865,17 +2923,18 @@ function renderWorkingCard(
   if (isSubtask) classes.push('is-subtask', 'is-flat-subtask')
   else if (isStandaloneSubtask) classes.push('is-orphan-subtask')
   if (isFailedFlatSubtask) classes.push('is-failed-subtask')
+  if (!isFailedFlatSubtask && hasTreeAlert) classes.push('has-tree-alert')
   if (isCurrent) classes.push('is-current')
   else if (hasCurrentChild) classes.push('has-current-child')
   else if (isFailedFlatSubtask) {
     classes.push(card.interruption && isDangerInterruption(card.interruption.kind) ? 'is-danger' : 'is-interrupted')
   } else if (isNew) classes.push('is-new')
-  if (!isFailedFlatSubtask && topState.hasRunningBeam) {
+  if (!isFailedFlatSubtask && !isSelfInterruptedWorking && topState.hasRunningBeam) {
     classes.push('is-running-beam')
   }
   if (busy) classes.push('is-busy')
 
-  const statusTag = isFailedFlatSubtask ? renderInterruptionBadge(card) : topState.statusTagHtml
+  const statusTag = isFailedFlatSubtask || isSelfInterruptedWorking ? renderInterruptionBadge(card) : topState.statusTagHtml
   const activeChildBadgeHtml = renderActiveChildBadge(activeChildHighlight)
 
   let navBtnHtml = ''
@@ -2891,12 +2950,17 @@ function renderWorkingCard(
     const childCurCls = hasCurrentChild ? ' has-current-child' : ''
     const chipTitleAttr = activeChildHighlight ? ` title="${esc(activeChildHighlight.tooltip)}"` : ''
     const currentDotHtml = hasCurrentChild ? '<i class="subtasks-current-dot" aria-hidden="true"></i>' : ''
-    const failedPillHtml =
-      failedChildCount > 0
-        ? `<span class="subtasks-failed-pill">· ${esc(t('card.subtasksFailedTag', { count: failedChildCount }))}</span>`
-        : ''
-    const baseChipText = runningChildCount > 0 ? `${chipLabel} (${runningChildCount})` : chipLabel
-    const chipInnerHtml = `${currentDotHtml}<span>${baseChipText}</span>${failedPillHtml}${chevron}`
+    const chipBodyHtml = treeHealth
+      ? renderTreeHealthChipInner(treeHealth)
+      : (() => {
+          const failedPillHtml =
+            failedChildCount > 0
+              ? `<span class="subtasks-failed-pill">· ${esc(t('card.subtasksFailedTag', { count: failedChildCount }))}</span>`
+              : ''
+          const baseChipText = runningChildCount > 0 ? `${chipLabel} (${runningChildCount})` : chipLabel
+          return `<span>${baseChipText}</span>${failedPillHtml}`
+        })()
+    const chipInnerHtml = `${currentDotHtml}${chipBodyHtml}${chevron}`
     navBtnHtml = `<button class="btn-nav-chip-hit${expCls}${failCls}${childCurCls}" type="button" data-action="toggle-working-children" data-id="${esc(card.id)}" data-auto-expand="${autoAttr}" aria-expanded="${isExpanded}" aria-label="${label}"${chipTitleAttr}><span class="btn btn-xs btn-nav-chip${expCls}${failCls}${childCurCls}">${chipInnerHtml}</span></button>`
     navInlineSpacerHtml = `<span class="preview-inline-spacer" aria-hidden="true">${chipInnerHtml}</span>`
     navInlineHitBtnHtml = `<button class="btn-nav-chip-hit preview-inline-hit${expCls}${failCls}${childCurCls}" type="button" data-action="toggle-working-children" data-id="${esc(card.id)}" data-auto-expand="${autoAttr}" aria-expanded="${isExpanded}" aria-label="${label}"${chipTitleAttr}><span class="btn btn-xs btn-nav-chip preview-inline-btn${expCls}${failCls}${childCurCls}">${chipInnerHtml}</span></button>`
@@ -2957,6 +3021,17 @@ function renderWorkingCard(
       promptAndNavHtml = `<div class="btn-row nav-chip-bar">${navBtnHtml}</div>`
     }
 
+    const selfInterruptionHtml = isSelfInterruptedWorking
+      ? (() => {
+          const detailBanner = renderInterruptionDetailBanner(card, expandedDetailIds.has(card.id))
+          const rescueButtons = `${renderResumeButton(card, busy)}${renderQuotaButton(card, busy)}`
+          const rescueBar = rescueButtons
+            ? withResumeSwitcher(card, `<div class="btn-row working-self-rescue-row">${rescueButtons}</div>`)
+            : ''
+          return `${detailBanner}${rescueBar}`
+        })()
+      : ''
+
     const drawerHtml = isExpanded
       ? renderSubtaskTreeDrawer(card.id, children, {
           currentId,
@@ -2967,12 +3042,12 @@ function renderWorkingCard(
           parentBotName: card.botName,
           isBusy: (cid) => busyIds.has(cid),
           isResuming: (cid) => resumingIds.has(cid),
-          renderSwitcherHtml: (ch) => (switcher?.cardId === ch.id ? renderSwitcher(switcher, Date.now()) : ''),
+          activeSwitcherCardId: switcher?.cardId ?? null,
           resolveQuoteState: (cid) => resolveCardQuoteState(cid),
           isCurrentConversation: (ch) => isCardCurrentConversation(ch, board, optimisticFocus)
         })
       : ''
-    bodyAndDrawerHtml = `${promptAndNavHtml}${drawerHtml}`
+    bodyAndDrawerHtml = `${promptAndNavHtml}${selfInterruptionHtml}${drawerHtml}`
   }
 
   const flatEyebrowHtml = flatItem ? renderFlatSubtaskEyebrow(flatItem) : ''
@@ -3285,6 +3360,7 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
     syncNewAboveBannerDom()
     transitionReviewListToEmpty(emptyHtml, allowExitAnimation)
     renderBatchRelayDrawerRoot()
+    renderResumeSwitcherRoot()
     return
   }
 
@@ -3297,7 +3373,12 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
     const clearAllTitle = esc(t('panel.review.subbar.clearNonBlockingTitle'))
     const batchPlan = buildBatchRelayPlan(bucketCards)
     const batchEligibleCount = bucketCards.filter(
-      (c) => c.kind !== 'item' && !c.needsDecision && !c.handoff && isBatchRelayEligibleInterruption(c.interruption)
+      (c) =>
+        c.bucket === 'review' &&
+        c.kind !== 'item' &&
+        !c.needsDecision &&
+        !c.handoff &&
+        isBatchRelayEligibleInterruption(c.interruption)
     ).length
     const batchBtnHtml = renderBatchRelaySubbarButton(batchPlan, batchEligibleCount, t, {
       disabled: batchRelayState.submitting
@@ -3320,9 +3401,11 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
       syncNewAboveBannerDom()
     }
     renderBatchRelayDrawerRoot()
+    renderResumeSwitcherRoot()
     return
   }
   renderBatchRelayDrawerRoot()
+  renderResumeSwitcherRoot()
 
   if (newPendingAboveCount > 0 || (newAboveDockEl && !newAboveDockEl.hidden)) {
     newPendingAboveCount = 0
@@ -3358,6 +3441,7 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
             childNodes: g?.childNodes,
             runningChildCount: g?.runningChildCount,
             failedChildCount: g?.failedChildCount,
+            treeHealth: g?.treeHealth,
             isExpanded,
             autoExpandForFilter: autoExpand,
             animatingDrawer: isExpanded && animateParentId === card.id,
@@ -4066,11 +4150,121 @@ function applySwitcherSliderPointer(sliderEl: HTMLElement, clientX: number): voi
   paintSwitcherEffort(sliderEl, switcher)
 }
 
+function updateCachedResumeCatalog(
+  agents: ResumeAgentOption[],
+  prefs?: ResumeSwitchPrefs | null
+): void {
+  if (!Array.isArray(agents) || agents.length === 0) return
+  const effectivePrefs: ResumeSwitchPrefs = prefs ?? cachedResumeCatalog?.prefs ?? { byAgent: {} }
+  cachedResumeCatalog = {
+    agents: agents.map((a) => ({ ...a, isCurrent: false })),
+    prefs: effectivePrefs,
+    fetchedAt: Date.now()
+  }
+}
+
+function buildSwitcherCardMeta(cardId: string): SwitcherCardMeta {
+  const card = board?.cards.find((c) => c.id === cardId)
+  if (!card) return { title: t('resume.modalTitle') }
+  const title = resolvePanelDisplayTitle(card) || card.workspace || t('resume.modalTitle')
+  const workspace = cardSourceLabel(card)
+  const intr = card.interruption
+  const interruptionLabelText = intr ? interruptionLabel(intr.kind) || intr.label : undefined
+  return {
+    title,
+    ...(workspace ? { workspace } : {}),
+    ...(interruptionLabelText ? { interruptionLabel: interruptionLabelText } : {})
+  }
+}
+
+function renderResumeSwitcherRoot(): void {
+  if (!resumeSwitcherRootEl) return
+  if (!switcher) {
+    if (resumeSwitcherRootEl.innerHTML !== '') resumeSwitcherRootEl.innerHTML = ''
+    return
+  }
+  const meta = buildSwitcherCardMeta(switcher.cardId)
+  resumeSwitcherRootEl.innerHTML = renderSwitcherModal(switcher, meta, Date.now(), getLocale())
+}
+
+function applyPushedResumeCatalog(agents: ResumeAgentOption[]): void {
+  if (!Array.isArray(agents) || agents.length === 0) return
+  updateCachedResumeCatalog(agents)
+  const prefs = cachedResumeCatalog?.prefs ?? { byAgent: {} }
+
+  if (switcher && switcher.options?.ok) {
+    const prev = switcher.options
+    const anchored = agents.map((a) => ({ ...a, isCurrent: Boolean(prev.currentAgent && a.id === prev.currentAgent) }))
+    const recommendedAgent = pickRecommendedAgent({
+      currentAgent: prev.currentAgent,
+      interruptionKind: prev.interruptionKind,
+      agents: anchored,
+      prefs
+    })
+    switcher = mergeSwitcherRefreshedOptions(
+      switcher,
+      {
+        ...prev,
+        agents: anchored,
+        recommendedAgent,
+        prefs,
+        stale: false
+      },
+      getLocale()
+    )
+    renderResumeSwitcherRoot()
+  }
+
+  if (batchRelayState.open && !batchRelayState.submitting && !batchRelayState.result && batchRelayState.options?.ok) {
+    const prev = batchRelayState.options
+    const recommendedAgent = pickRecommendedAgent({
+      currentAgent: '',
+      interruptionKind: 'quota',
+      agents,
+      prefs
+    })
+    batchRelayState = mergeBatchRelayOptions(
+      batchRelayState,
+      {
+        ...prev,
+        agents,
+        recommendedAgent,
+        prefs,
+        stale: false
+      },
+      t
+    )
+    renderBatchRelayDrawerRoot()
+  }
+
+  for (const [cardId, draft] of needsYouRouteDrafts.entries()) {
+    if (draft.mode !== 'relay' || !draft.options?.ok) continue
+    const nextDraft = applyNeedsYouRelayOptions(
+      draft,
+      {
+        ok: true,
+        agents,
+        recommendedAgent: pickRecommendedAgent({
+          currentAgent: '',
+          interruptionKind: 'quota',
+          agents,
+          prefs
+        }),
+        prefs
+      },
+      t
+    )
+    needsYouRouteDrafts.set(cardId, nextDraft)
+    renderReviewView({ forceCardId: cardId })
+  }
+}
+
 function closeSwitcher(): void {
   if (!switcher) return
   const id = switcher.cardId
   latestRequests.invalidate(`switcher:${id}`)
   switcher = null
+  renderResumeSwitcherRoot()
   renderReviewView({ forceCardId: id })
 }
 
@@ -4082,29 +4276,56 @@ async function toggleSwitcher(cardId: string): Promise<void> {
   }
   if (busyIds.has(cardId) || resumingIds.has(cardId)) return
   if (quotaSwitch && !isQuotaSwitchBusy(quotaSwitch)) closeQuotaSwitch()
+  if (batchRelayState.open && !batchRelayState.submitting) {
+    latestRequests.invalidate('batch-relay-opts')
+    batchRelayState = closeBatchRelayDrawer(batchRelayState)
+    renderBatchRelayDrawerRoot()
+  }
   const prevId = switcher?.cardId
   if (prevId) latestRequests.invalidate(`switcher:${prevId}`)
   if (openReplyCardId === cardId) openReplyCardId = null
-  switcher = createSwitcherState(cardId)
+
+  const card = board?.cards.find((c) => c.id === cardId)
+  const cardHints: SwitcherCardHints = card
+    ? {
+        currentAgent: card.agent,
+        ...(card.interruption
+          ? { interruptionKind: isQuotaFailure(card.interruption) ? 'quota' : card.interruption.kind }
+          : {}),
+        route: card.resumeSwitch === 'worker' ? 'handoff' : 'relay',
+        ...(card.resumeSwitch === 'native' ? { isBotRelay: true } : {})
+      }
+    : {}
+  const openedFromWarmCache = Boolean(cachedResumeCatalog && cachedResumeCatalog.agents.length > 0)
+  switcher = openedFromWarmCache
+    ? openSwitcherWithCache(cardId, cachedResumeCatalog, cardHints)
+    : createSwitcherState(cardId)
+  renderResumeSwitcherRoot()
   renderReviewView({ forceCardId: cardId })
   if (prevId) renderReviewView({ forceCardId: prevId })
+
   const req = latestRequests.next(`switcher:${cardId}`)
-  let opened: SwitcherState
   try {
     const res = await orca.plugin.request('card.resumeOptions', { id: cardId })
     if (!req.isCurrent() || !switcher || switcher.cardId !== cardId) return
-    opened = applySwitcherOptions(switcher, res)
+    if (res.ok) updateCachedResumeCatalog(res.agents, res.prefs)
+    switcher = openedFromWarmCache || switcher.options?.ok
+      ? mergeSwitcherRefreshedOptions(switcher, res, getLocale())
+      : applySwitcherOptions(switcher, res, getLocale())
   } catch (err) {
     if (!req.isCurrent() || !switcher || switcher.cardId !== cardId) return
-    opened = { ...switcher, phase: 'ready', error: (err as Error).message || t('resume.loadFailed') }
+    if (switcher.options?.ok) {
+      switcher = { ...switcher, refreshing: false }
+    } else {
+      switcher = { ...switcher, phase: 'ready', refreshing: false, error: (err as Error).message || t('resume.loadFailed') }
+    }
   }
-  switcher = opened
-  renderReviewView({ forceCardId: cardId })
+  renderResumeSwitcherRoot()
 }
 
 function updateSwitcher(next: SwitcherState): void {
   switcher = next
-  renderReviewView({ forceCardId: next.cardId })
+  renderResumeSwitcherRoot()
 }
 
 /** Keeps the switched card visible in place for a moment (review tab); toasts when that strip cannot show (or `alwaysToast`). */
@@ -4206,6 +4427,7 @@ async function confirmSwitcher(cardId: string): Promise<void> {
     const reviewIndex = getOrderedReviewCards(getFilteredCards()).findIndex((c) => c.id === cardId)
     switcher = { ...state, phase: 'submitting', error: null }
     busyIds.add(cardId)
+    renderResumeSwitcherRoot()
     renderReviewView({ forceCardId: cardId })
     try {
       const res = await orca.plugin.request('card.resumeWith', { id: cardId, ...switcherDraftToRequest(state) })
@@ -4221,6 +4443,7 @@ async function confirmSwitcher(cardId: string): Promise<void> {
       switcher = { ...(switcher ?? state), phase: 'ready', error: (err as Error).message || t('common.requestFailed') }
     } finally {
       busyIds.delete(cardId)
+      renderResumeSwitcherRoot()
       renderReviewView({ forceCardId: cardId })
     }
   })
@@ -4232,7 +4455,11 @@ async function openBatchRelayModal(): Promise<void> {
   if (plan.candidates.length === 0) return
   if (switcher && switcher.phase !== 'submitting') closeSwitcher()
   if (quotaSwitch && !isQuotaSwitchBusy(quotaSwitch)) closeQuotaSwitch()
+  const openedFromWarmCache = Boolean(cachedResumeCatalog && cachedResumeCatalog.agents.length > 0)
   batchRelayState = openBatchRelayDrawer(plan)
+  if (openedFromWarmCache && cachedResumeCatalog) {
+    batchRelayState = applyCachedBatchRelayOptions(batchRelayState, cachedResumeCatalog)
+  }
   renderBatchRelayDrawerRoot()
   const req = latestRequests.next('batch-relay-opts')
   try {
@@ -4240,10 +4467,17 @@ async function openBatchRelayModal(): Promise<void> {
       cardIds: plan.candidates.map((c) => c.cardId)
     })
     if (!req.isCurrent() || !batchRelayState.open) return
-    batchRelayState = applyBatchRelayOptions(batchRelayState, res, t)
+    if (res.ok) updateCachedResumeCatalog(res.agents, res.prefs)
+    batchRelayState = openedFromWarmCache || batchRelayState.options?.ok
+      ? mergeBatchRelayOptions(batchRelayState, res, t)
+      : applyBatchRelayOptions(batchRelayState, res, t)
   } catch (err) {
     if (!req.isCurrent() || !batchRelayState.open) return
-    batchRelayState = failBatchRelayOptions(batchRelayState, (err as Error).message || t('resume.loadFailed'))
+    if (batchRelayState.options?.ok) {
+      batchRelayState = { ...batchRelayState, optionsLoading: false, optionsRefreshing: false }
+    } else {
+      batchRelayState = failBatchRelayOptions(batchRelayState, (err as Error).message || t('resume.loadFailed'))
+    }
   }
   renderBatchRelayDrawerRoot()
 }
@@ -4701,26 +4935,6 @@ reviewListEl.addEventListener('compositionend', (ev) => {
 })
 
 reviewListEl.addEventListener('input', (ev) => {
-  const rsInput = (ev.target as HTMLElement).closest<HTMLInputElement>('[data-rs-search]')
-  if (rsInput?.dataset.rsSearch) {
-    if (switcher && switcher.cardId === rsInput.dataset.rsSearch) {
-      switcher = setSwitcherQuery(switcher, rsInput.value)
-      // Re-render only the list area so the search box keeps focus and its caret while typing.
-      const listsEl = rsInput.closest('.rs-panel')?.querySelector<HTMLElement>('[data-rs-lists]')
-      if (listsEl) listsEl.innerHTML = renderSwitcherLists(switcher, Date.now())
-      if (activeVirtualSession) {
-        const headerOffsetPx =
-          activeVirtualSession.subbarNode.offsetHeight > 0 ? activeVirtualSession.subbarNode.offsetHeight + 8 : 26
-        const range = virtualListEngine.computeRange(
-          reviewListEl.scrollTop,
-          reviewListEl.clientHeight > 0 ? reviewListEl.clientHeight : 640,
-          headerOffsetPx
-        )
-        measureAndSyncVirtualHeights(activeVirtualSession, range.start, range.end, headerOffsetPx)
-      }
-    }
-    return
-  }
   const otherTa = (ev.target as HTMLElement).closest<HTMLTextAreaElement>('[data-other-input]')
   if (otherTa?.dataset.otherInput) {
     const cardId = otherTa.dataset.otherInput
@@ -4778,29 +4992,6 @@ reviewListEl.addEventListener('keydown', (ev) => {
     return
   }
 
-  const sliderEl = (ev.target as HTMLElement).closest<HTMLElement>('[data-rs-slider]')
-  if (sliderEl && switcher && switcher.cardId === sliderEl.dataset.rsSlider && switcher.phase === 'ready') {
-    const step: Record<string, number> = { ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1 }
-    if (ev.key in step) {
-      ev.preventDefault()
-      switcher = stepEffort(switcher, step[ev.key])
-      paintSwitcherEffort(sliderEl, switcher)
-      return
-    }
-    if (ev.key === 'Home' || ev.key === 'End') {
-      ev.preventDefault()
-      const count = selectedSwitcherModel(switcher)?.efforts.length ?? 0
-      switcher = stepEffort(switcher, ev.key === 'Home' ? 0 : count - 1, true)
-      paintSwitcherEffort(sliderEl, switcher)
-      return
-    }
-  }
-
-  if (ev.key === 'Escape' && switcher && switcher.phase !== 'submitting') {
-    ev.preventDefault()
-    closeSwitcher()
-    return
-  }
   const subtaskOpenEl = (ev.target as HTMLElement | null)?.closest<HTMLElement>('[data-subtask-open]')
   if (
     subtaskOpenEl &&
@@ -4849,17 +5040,6 @@ reviewListEl.addEventListener('pointerdown', (ev) => {
   }
   pointerFocusScrollGuard.arm(reviewListEl.scrollTop, ev.target as HTMLElement | null, Date.now())
   cardPointerTracker.onPointerDown(ev)
-  const sliderEl = (ev.target as HTMLElement).closest<HTMLElement>('[data-rs-slider]')
-  if (!sliderEl || ev.button !== 0) return
-  ev.preventDefault()
-  sliderEl.focus({ preventScroll: true })
-  try {
-    sliderEl.setPointerCapture(ev.pointerId)
-  } catch {
-    // Pointer capture is best-effort; click-to-set still works.
-  }
-  sliderEl.classList.add('is-dragging')
-  applySwitcherSliderPointer(sliderEl, ev.clientX)
 })
 
 reviewListEl.addEventListener('mousedown', (ev) => {
@@ -4872,8 +5052,6 @@ reviewListEl.addEventListener('mousedown', (ev) => {
 
 reviewListEl.addEventListener('pointermove', (ev) => {
   cardPointerTracker.onPointerMove(ev)
-  const sliderEl = (ev.target as HTMLElement).closest<HTMLElement>('[data-rs-slider]')
-  if (sliderEl?.hasPointerCapture?.(ev.pointerId)) applySwitcherSliderPointer(sliderEl, ev.clientX)
 })
 
 const endSwitcherSliderDrag = (ev: PointerEvent): void => {
@@ -4886,10 +5064,8 @@ const endSwitcherSliderDrag = (ev: PointerEvent): void => {
     // Already released.
   }
 }
-reviewListEl.addEventListener('pointerup', endSwitcherSliderDrag)
-reviewListEl.addEventListener('pointercancel', (ev) => {
+reviewListEl.addEventListener('pointercancel', () => {
   cardPointerTracker.onPointerCancel()
-  endSwitcherSliderDrag(ev)
 })
 
 reviewListEl.addEventListener('click', (ev) => {
@@ -5076,26 +5252,6 @@ reviewListEl.addEventListener('click', (ev) => {
   if (action === 'rs-toggle') {
     ev.stopPropagation()
     void toggleSwitcher(id)
-    return
-  }
-  if (action === 'rs-cancel') {
-    ev.stopPropagation()
-    if (switcher?.phase !== 'submitting') closeSwitcher()
-    return
-  }
-  if (action === 'rs-confirm') {
-    ev.stopPropagation()
-    void confirmSwitcher(id)
-    return
-  }
-  if (action === 'rs-agent' || action === 'rs-model' || action === 'rs-effort') {
-    ev.stopPropagation()
-    if (!switcher || switcher.cardId !== id || switcher.phase !== 'ready') return
-    if (btn.getAttribute('aria-disabled') === 'true') return
-    if (action === 'rs-agent') updateSwitcher(chooseSwitcherAgent(switcher, btn.dataset.agent || ''))
-    else if (action === 'rs-model') {
-      updateSwitcher(chooseSwitcherModel({ ...switcher, query: '' }, btn.dataset.agent || '', btn.dataset.model || ''))
-    } else updateSwitcher(chooseSwitcherEffort(switcher, btn.dataset.effort || ''))
     return
   }
   if (action === 'quote') {
@@ -5308,7 +5464,89 @@ batchRelayRootEl?.addEventListener('change', (ev) => {
   }
 })
 
+resumeSwitcherRootEl?.addEventListener('click', (ev) => {
+  const target = (ev.target as HTMLElement).closest<HTMLElement>('[data-action]')
+  if (!target) return
+  const action = target.dataset.action
+  const id = target.dataset.id || switcher?.cardId || ''
+  if (action === 'rs-cancel') {
+    ev.stopPropagation()
+    if (switcher && switcher.phase !== 'submitting') closeSwitcher()
+    return
+  }
+  if (action === 'rs-confirm') {
+    ev.stopPropagation()
+    if (id) void confirmSwitcher(id)
+    return
+  }
+  if (action === 'rs-agent' || action === 'rs-model' || action === 'rs-effort') {
+    ev.stopPropagation()
+    if (!switcher || switcher.cardId !== id || switcher.phase !== 'ready') return
+    if (target.getAttribute('aria-disabled') === 'true') return
+    if (action === 'rs-agent') updateSwitcher(chooseSwitcherAgent(switcher, target.dataset.agent || ''))
+    else if (action === 'rs-model') {
+      updateSwitcher(chooseSwitcherModel({ ...switcher, query: '' }, target.dataset.agent || '', target.dataset.model || ''))
+    } else updateSwitcher(chooseSwitcherEffort(switcher, target.dataset.effort || ''))
+  }
+})
+
+resumeSwitcherRootEl?.addEventListener('input', (ev) => {
+  const rsInput = (ev.target as HTMLElement).closest<HTMLInputElement>('[data-rs-search]')
+  if (!rsInput?.dataset.rsSearch) return
+  if (switcher && switcher.cardId === rsInput.dataset.rsSearch) {
+    switcher = setSwitcherQuery(switcher, rsInput.value)
+    // Patch only the lists subtree so the search input keeps focus and caret position.
+    const listsEl = rsInput.closest('.rs-panel')?.querySelector<HTMLElement>('[data-rs-lists]')
+    if (listsEl) listsEl.innerHTML = renderSwitcherLists(switcher, Date.now())
+  }
+})
+
+resumeSwitcherRootEl?.addEventListener('keydown', (ev) => {
+  const sliderEl = (ev.target as HTMLElement).closest<HTMLElement>('[data-rs-slider]')
+  if (sliderEl && switcher && switcher.cardId === sliderEl.dataset.rsSlider && switcher.phase === 'ready') {
+    const step: Record<string, number> = { ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1 }
+    if (ev.key in step) {
+      ev.preventDefault()
+      switcher = stepEffort(switcher, step[ev.key])
+      paintSwitcherEffort(sliderEl, switcher)
+      return
+    }
+    if (ev.key === 'Home' || ev.key === 'End') {
+      ev.preventDefault()
+      const count = selectedSwitcherModel(switcher)?.efforts.length ?? 0
+      switcher = stepEffort(switcher, ev.key === 'Home' ? 0 : count - 1, true)
+      paintSwitcherEffort(sliderEl, switcher)
+    }
+  }
+})
+
+resumeSwitcherRootEl?.addEventListener('pointerdown', (ev) => {
+  const sliderEl = (ev.target as HTMLElement).closest<HTMLElement>('[data-rs-slider]')
+  if (!sliderEl || ev.button !== 0) return
+  ev.preventDefault()
+  sliderEl.focus({ preventScroll: true })
+  try {
+    sliderEl.setPointerCapture(ev.pointerId)
+  } catch {
+    // Pointer capture is best-effort; click-to-set still works.
+  }
+  sliderEl.classList.add('is-dragging')
+  applySwitcherSliderPointer(sliderEl, ev.clientX)
+})
+
+resumeSwitcherRootEl?.addEventListener('pointermove', (ev) => {
+  const sliderEl = (ev.target as HTMLElement).closest<HTMLElement>('[data-rs-slider]')
+  if (sliderEl?.hasPointerCapture?.(ev.pointerId)) applySwitcherSliderPointer(sliderEl, ev.clientX)
+})
+resumeSwitcherRootEl?.addEventListener('pointerup', endSwitcherSliderDrag)
+resumeSwitcherRootEl?.addEventListener('pointercancel', endSwitcherSliderDrag)
+
 window.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape' && switcher && switcher.phase !== 'submitting') {
+    ev.preventDefault()
+    closeSwitcher()
+    return
+  }
   if (ev.key === 'Escape' && batchRelayState.open && !batchRelayState.submitting) {
     latestRequests.invalidate('batch-relay-opts')
     batchRelayState = closeBatchRelayDrawer(batchRelayState)
@@ -5632,6 +5870,10 @@ async function boot(): Promise<void> {
     latestRequests.invalidate('todos.load')
     setBaseTodos(next)
     if (activeMode === 'todos') renderTodoView()
+  })
+
+  orca.plugin.on('resume.catalogUpdated', ({ agents }) => {
+    applyPushedResumeCatalog(agents)
   })
 
   // Keep inline `... 展开全部` truncation pixel-accurate when sidebar width or viewport height changes

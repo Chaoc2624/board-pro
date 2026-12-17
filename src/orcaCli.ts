@@ -27,7 +27,12 @@ import {
   type RawRateLimit,
   type WorkerListRow
 } from './resumeSwitch'
-import type { ResumeAgentOption } from './protocol'
+import type {
+  PersistedResumeCatalogAgent,
+  PersistedResumeCatalogCache,
+  ResumeAgentOption,
+  ResumeModelOption
+} from './protocol'
 import { isQuotaErrorText, isStrongQuotaErrorText } from './quotaErrors'
 import { parseAgentAccounts, type AgentAccountInfo } from './quotaSwitch'
 import type { SessionLaunchInfo, TranscriptMessage } from './titler'
@@ -135,12 +140,17 @@ export interface OrcaCliAdapter {
   locateTurnInActiveChat?(options: LocateTurnInChatOptions): Promise<LocateTurnInChatResult>
   sendReply(session: LiveSession, text: string): Promise<{ ok: boolean; message?: string }>
   resumeSession?(session: LiveSession): Promise<{ ok: boolean; via?: 'dispatch' | 'agent_send'; message?: string }>
-  /** Installed agents + their model catalogs + quota for the「继续 ▾」switcher (cached; per-agent failures stay local). */
-  listResumeAgents?(worktreeId: string, options?: { refresh?: boolean }): Promise<{
-    ok: boolean
-    agents: ResumeAgentOption[]
-    message?: string
-  }>
+  /** Installed agents + their global model catalogs + quota for the「继续 ▾」switcher (global cache + SWR + singleflight). */
+  listResumeAgents?(
+    worktreeId: string,
+    options?: ListResumeAgentsOptions
+  ): Promise<ListResumeAgentsResult>
+  /** Hydrates the in-memory global model catalog from persisted disk cache (never stores or hydrates quota). */
+  hydrateResumeCatalogCache?(persisted: PersistedResumeCatalogCache | null | undefined): boolean
+  /** Serializes the current in-memory global model catalog for disk persistence (without credentials or quota). */
+  exportResumeCatalogCache?(): PersistedResumeCatalogCache | null
+  /** Background pre-warmer for global model catalog + quota (singleflight, never throws). */
+  warmupResumeCatalog?(onUpdated?: (agents: ResumeAgentOption[]) => void): Promise<ResumeAgentOption[]>
   /** Managed accounts per provider via `orca account list` (for「切换额度并继续」). Never throws; failure → []. */
   listAgentAccounts?(): Promise<AgentAccountInfo[]>
   /** `orca bot set --bot <name> --model <id>` — persistently changes the Bot's default model (idempotent). */
@@ -170,6 +180,20 @@ export interface OrcaCliAdapter {
   probeActiveChatTab?(): Promise<ActiveChatTabProbeResult>
 }
 
+export interface ListResumeAgentsOptions {
+  refresh?: boolean
+  allowStale?: boolean
+  refreshQuotaOnly?: boolean
+  onBackgroundRefreshed?: (agents: ResumeAgentOption[]) => void
+}
+
+export interface ListResumeAgentsResult {
+  ok: boolean
+  agents: ResumeAgentOption[]
+  stale?: boolean
+  message?: string
+}
+
 export interface BotChatsMeta {
   homeChatId: string | null
   titlesById: ReadonlyMap<string, string>
@@ -182,8 +206,11 @@ const BOT_META_TTL_MS = 10 * 60 * 1000
 export const BOT_CHATS_BACKFILL_TTL_MS = 2 * 60 * 1000
 export const BOT_BACKFILL_WINDOW_MS = 14 * 24 * 60 * 60 * 1000
 const BOT_LIST_TTL_MS = 5 * 60 * 1000
-const RESUME_CATALOG_TTL_MS = 10 * 60 * 1000
-const RESUME_QUOTA_TTL_MS = 60 * 1000
+export const RESUME_CATALOG_STORE_KEY = 'resume-catalog-cache-v1'
+export const RESUME_CATALOG_TTL_MS = 30 * 60 * 1000
+export const RESUME_AGENT_ERROR_TTL_MS = 10 * 60 * 1000
+export const RESUME_QUOTA_TTL_MS = 60 * 1000
+const RESUME_MODELS_TIMEOUT_MS = 15 * 1000
 const ITEM_DETAIL_CACHE_MAX = 64
 const LAUNCH_PROBE_RECENT_WINDOW_MS = 15 * 60 * 1000
 const MAX_LAUNCH_PROBES_PER_POLL = 2
@@ -1367,6 +1394,7 @@ export const STALLED_GRACE_WINDOW_MS = 45 * 1000
 
 export const INTERRUPTION_RECENCY_WINDOW_MS = 12 * 60 * 60 * 1000
 export const OPEN_DISPATCH_INTERRUPTION_WINDOW_MS = 24 * 60 * 60 * 1000
+export const HARD_FAILURE_INTERRUPTION_WINDOW_MS = 72 * 60 * 60 * 1000
 
 const FAILED_WORKER_STATES = new Set(['failed', 'error', 'lost', 'exited', 'process_exited', 'crashed'])
 const FAILED_OUTCOME_STATES = new Set(['failure', 'failed', 'error', 'lost', 'exited', 'process_exited', 'crashed'])
@@ -1482,20 +1510,15 @@ function looksLikeErrorReply(msg: string): boolean {
 
 /**
  * Pure detector for abnormal session interruptions (quota/network/cancelled/failed/stalled steps).
- * Never flags actively working sessions, sessions waiting on active children, or normal human-decision waits (`blocked`/`waiting`).
+ * Never flags actively working sessions or normal human-decision waits (`blocked`/`waiting`).
+ * Active children / external waits suppress heuristic `stalled` and ambiguous signals, while still preserving explicit hard failures on the parent node itself.
  */
 export function detectSessionInterruption(input: DetectSessionInterruptionInput): SessionInterruption | undefined {
   if (input.rawState !== 'done') return undefined
-  if ((input.activeChildCount ?? 0) > 0) return undefined
-  if (input.waitingForExternal) return undefined
 
+  const waitingOnOthers = (input.activeChildCount ?? 0) > 0 || Boolean(input.waitingForExternal)
   const now = typeof input.now === 'number' && Number.isFinite(input.now) ? input.now : Date.now()
   const updatedAt = typeof input.updatedAt === 'number' && Number.isFinite(input.updatedAt) ? input.updatedAt : 0
-  const hasOpenDispatch = Boolean(input.openDispatchId && input.openDispatchId.trim())
-  const recencyCapMs = hasOpenDispatch ? OPEN_DISPATCH_INTERRUPTION_WINDOW_MS : INTERRUPTION_RECENCY_WINDOW_MS
-  if (updatedAt > 0 && now - updatedAt > recencyCapMs) {
-    return undefined
-  }
 
   const msg = (input.lastAssistantMessage || '').trim()
   const statusErr = (input.statusErrorText || '').trim()
@@ -1510,6 +1533,7 @@ export function detectSessionInterruption(input: DetectSessionInterruptionInput)
     .filter(Boolean)
   const activityStatus = (input.activityStatus || '').trim().toLowerCase()
   const workerState = (input.workerState || '').trim().toLowerCase()
+  const dbTurnOutcomeNorm = (input.dbTurnOutcome || '').trim().toLowerCase()
 
   const isFailedSignal =
     outcomes.some((o) => FAILED_OUTCOME_STATES.has(o)) ||
@@ -1526,6 +1550,18 @@ export function detectSessionInterruption(input: DetectSessionInterruptionInput)
     isInterruptedSignal
   const hasHardSignal = isFailedSignal || isCancelledSignal
   const isExplicitSuccess = !hasHardSignal && outcomes.some((o) => o === 'success' || o === 'succeeded')
+
+  const hasOpenDispatch = Boolean(input.openDispatchId && input.openDispatchId.trim())
+  // Explicit hard failures (DB failure outcome or persisted status error) survive overnight unread checks longer than heuristic/cancelled signals.
+  const hasExplicitHardFailure = FAILED_OUTCOME_STATES.has(dbTurnOutcomeNorm) || Boolean(statusErr)
+  const recencyCapMs = hasExplicitHardFailure
+    ? HARD_FAILURE_INTERRUPTION_WINDOW_MS
+    : hasOpenDispatch
+      ? OPEN_DISPATCH_INTERRUPTION_WINDOW_MS
+      : INTERRUPTION_RECENCY_WINDOW_MS
+  if (updatedAt > 0 && now - updatedAt > recencyCapMs) {
+    return undefined
+  }
 
   if (hasHardSignal) {
     const quotaText = [statusErr, workerErr, msg].find((t) => isQuotaErrorText(t))
@@ -1544,6 +1580,13 @@ export function detectSessionInterruption(input: DetectSessionInterruptionInput)
       }
     }
     if (isCancelledSignal) {
+      if (waitingOnOthers) {
+        const crashedText = [statusErr, workerErr, msg].find((t) => Boolean(t && STOPPED_OR_CRASHED_ERROR_RE.test(t)))
+        if (crashedText) {
+          return { kind: 'failed', label: interruptionLabel('failed'), detail: compactInterruptionDetail(crashedText) }
+        }
+        return undefined
+      }
       return {
         kind: 'cancelled',
         label: interruptionLabel('cancelled'),
@@ -1566,13 +1609,16 @@ export function detectSessionInterruption(input: DetectSessionInterruptionInput)
     if (STOPPED_OR_CRASHED_ERROR_RE.test(cand)) {
       return { kind: 'failed', label: interruptionLabel('failed'), detail: compactInterruptionDetail(cand) }
     }
-    if (!isExplicitSuccess && CANCELLED_ERROR_RE.test(cand)) {
+    if (!waitingOnOthers && !isExplicitSuccess && CANCELLED_ERROR_RE.test(cand)) {
       return { kind: 'cancelled', label: interruptionLabel('cancelled'), detail: compactInterruptionDetail(cand) }
     }
-    if (!isExplicitSuccess && GENERIC_FAILURE_ERROR_RE.test(cand)) {
+    if (!waitingOnOthers && !isExplicitSuccess && GENERIC_FAILURE_ERROR_RE.test(cand)) {
       return { kind: 'failed', label: interruptionLabel('failed'), detail: compactInterruptionDetail(cand) }
     }
   }
+
+  // Active child work or external waits naturally pause a coordinator mid-checklist; never trigger heuristic `stalled`.
+  if (waitingOnOthers) return undefined
 
   // Fallback to checklist steps: ONLY when there is no explicit `success` outcome,
   // the session has stayed in `done` past the transient flicker grace window,
@@ -4923,6 +4969,43 @@ export async function resolveBoardProPluginKey(options: ResolvePluginKeyOptions 
   return null
 }
 
+function cloneResumeModelOption(m: ResumeModelOption): ResumeModelOption {
+  return {
+    id: String(m.id || '').trim(),
+    label: String(m.label || m.id || '').trim(),
+    isDefault: Boolean(m.isDefault),
+    efforts: Array.isArray(m.efforts)
+      ? m.efforts
+          .filter((e) => e && typeof e.value === 'string' && e.value.trim())
+          .map((e) => ({ value: e.value.trim(), label: String(e.label || e.value).trim() }))
+      : [],
+    ...(typeof m.defaultEffort === 'string' && m.defaultEffort.trim() ? { defaultEffort: m.defaultEffort.trim() } : {}),
+    ...(m.supportsFastMode ? { supportsFastMode: true } : {}),
+    ...(m.supportsUltracode ? { supportsUltracode: true } : {})
+  }
+}
+
+/**
+ * Deterministic content fingerprint of a persisted model catalog cache.
+ * Excludes `updatedAt` so callers only write to disk when catalog content actually changes.
+ */
+export function resumeCatalogFingerprint(cache: PersistedResumeCatalogCache | null | undefined): string {
+  if (!cache || cache.version !== 1 || !Array.isArray(cache.agents)) return ''
+  const normalized: PersistedResumeCatalogAgent[] = cache.agents
+    .filter((a) => a && typeof a.id === 'string' && a.id.trim())
+    .map((a) => ({
+      id: a.id.trim(),
+      name: String(a.name || a.id).trim(),
+      models: Array.isArray(a.models)
+        ? a.models
+            .filter((m) => m && typeof m.id === 'string' && m.id.trim())
+            .map((m) => cloneResumeModelOption(m))
+        : [],
+      ...(typeof a.modelsError === 'string' && a.modelsError.trim() ? { modelsError: a.modelsError.trim() } : {})
+    }))
+  return JSON.stringify({ version: 1, agents: normalized })
+}
+
 export interface CreateOrcaCliAdapterDeps {
   runOrcaJson?: (
     args: string[],
@@ -4930,6 +5013,7 @@ export interface CreateOrcaCliAdapterDeps {
     cwd?: string
   ) => Promise<{ ok: boolean; result?: unknown; error?: string }>
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>
+  now?: () => number
   platform?: string
   /** Optional native macOS single-process AX turn-locate runner (defaults to `runNativeMacTurnLocate` in production). */
   runNativeTurnLocate?: (options: NativeTurnLocateOptions) => Promise<NativeTurnLocateOutcome>
@@ -4940,6 +5024,7 @@ export interface CreateOrcaCliAdapterDeps {
 export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAdapter {
   const runJson = deps?.runOrcaJson ?? runOrcaJson
   const wait = deps?.sleep ?? abortableSleep
+  const getNow = deps?.now ?? Date.now
   const runtimePlatform = deps?.platform ?? process.platform
   const hasCustomRunJson = Boolean(deps?.runOrcaJson)
   const nativeTurnLocate =
@@ -4963,7 +5048,19 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
   let cachedBotCatalog: BotCatalogRow[] = []
   let resumeInstalledCache: { at: number; agents: { id: string; name: string }[] } | null = null
   let resumeQuotaCache: { at: number; limits: Record<string, RawRateLimit | null> } | null = null
-  const resumeModelsCache = new Map<string, { at: number; models: ResumeAgentOption['models']; error?: string }>()
+  const resumeModelsCache = new Map<
+    string,
+    { at: number; models: ResumeModelOption[]; error?: string; isNegative: boolean }
+  >()
+  let resumeCatalogUpdatedAt = 0
+  let resumeQuotaGeneration = 0
+  let inflightCatalogPromise: Promise<{ ok: boolean; message?: string }> | null = null
+  let inflightCatalogForce = false
+  let inflightQuotaPromise: Promise<Record<string, RawRateLimit | null>> | null = null
+  const inflightModelPromises = new Map<
+    string,
+    Promise<{ at: number; models: ResumeModelOption[]; error?: string; isNegative: boolean }>
+  >()
   let botListFetchedAt = 0
   let cachedNeedsYouItems: NeedsYouItem[] = []
   let cachedWorktrees: RawPsWorktree[] = []
@@ -6630,52 +6727,175 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
     },
 
 
+    hydrateResumeCatalogCache(persisted: PersistedResumeCatalogCache | null | undefined): boolean {
+      if (!persisted || persisted.version !== 1 || !Array.isArray(persisted.agents)) return false
+      const cleaned = persisted.agents
+        .filter((a) => a && typeof a.id === 'string' && a.id.trim())
+        .map((a) => {
+          const id = a.id.trim()
+          const name = String(a.name || id).trim()
+          const models = Array.isArray(a.models)
+            ? a.models
+                .filter((m) => m && typeof m.id === 'string' && m.id.trim())
+                .map((m) => cloneResumeModelOption(m))
+            : []
+          const modelsError =
+            typeof a.modelsError === 'string' && a.modelsError.trim() ? a.modelsError.trim() : undefined
+          return { id, name, models, modelsError }
+        })
+      if (cleaned.length === 0) return false
+      const at =
+        typeof persisted.updatedAt === 'number' && Number.isFinite(persisted.updatedAt) && persisted.updatedAt > 0
+          ? persisted.updatedAt
+          : 0
+      if (resumeInstalledCache && resumeInstalledCache.at >= at) {
+        return false
+      }
+      resumeInstalledCache = {
+        at,
+        agents: cleaned.map((a) => ({ id: a.id, name: a.name }))
+      }
+      resumeModelsCache.clear()
+      for (const a of cleaned) {
+        resumeModelsCache.set(a.id, {
+          at,
+          models: a.models,
+          ...(a.modelsError ? { error: a.modelsError } : {}),
+          isNegative: Boolean(a.modelsError || a.models.length === 0)
+        })
+      }
+      resumeCatalogUpdatedAt = at
+      return true
+    },
+
+    exportResumeCatalogCache(): PersistedResumeCatalogCache | null {
+      if (!resumeInstalledCache || resumeInstalledCache.agents.length === 0) return null
+      return {
+        version: 1,
+        updatedAt: resumeCatalogUpdatedAt || resumeInstalledCache.at,
+        agents: resumeInstalledCache.agents.map((a) => {
+          const entry = resumeModelsCache.get(a.id)
+          const models = (entry?.models ?? []).map((m) => cloneResumeModelOption(m))
+          return {
+            id: a.id,
+            name: a.name,
+            models,
+            ...(entry?.error ? { modelsError: entry.error } : {})
+          }
+        })
+      }
+    },
+
+    async warmupResumeCatalog(onUpdated?: (agents: ResumeAgentOption[]) => void): Promise<ResumeAgentOption[]> {
+      try {
+        const listed = await this.listResumeAgents?.('', { allowStale: false })
+        if (listed?.ok && listed.agents.length > 0) {
+          try {
+            onUpdated?.(listed.agents)
+          } catch {
+            // Never let observer callback failure break background warmup.
+          }
+          return listed.agents
+        }
+      } catch {
+        // Warmup is best-effort and must never throw.
+      }
+      if (!resumeInstalledCache || resumeInstalledCache.agents.length === 0) return []
+      const nowMs = getNow()
+      const limits = resumeQuotaCache?.limits ?? {}
+      return resumeInstalledCache.agents.map((a) => {
+        const entry = resumeModelsCache.get(a.id)
+        const models = (entry?.models ?? []).map((m) => cloneResumeModelOption(m))
+        const quota = quotaForAgent(a.id, limits, nowMs)
+        const bucketKey = AGENT_RATE_LIMIT_KEY[a.id]
+        const exhaustedModels = exhaustedModelsFromBuckets(
+          a.id,
+          bucketKey ? limits[bucketKey] : null,
+          models.map((m) => m.id),
+          nowMs
+        )
+        return {
+          id: a.id,
+          name: a.name,
+          isCurrent: false,
+          quota,
+          models,
+          ...(exhaustedModels ? { exhaustedModels } : {}),
+          ...(entry?.error ? { modelsError: entry.error } : {})
+        }
+      })
+    },
+
     async listResumeAgents(
-      worktreeId: string,
-      options?: { refresh?: boolean }
-    ): Promise<{ ok: boolean; agents: ResumeAgentOption[]; message?: string }> {
-      const nowMs = Date.now()
-      const refresh = options?.refresh === true
-      if (refresh || !resumeInstalledCache || nowMs - resumeInstalledCache.at >= RESUME_CATALOG_TTL_MS) {
-        const res = await runOrcaJson(['agent', 'installed', '--json'], 10000)
-        if (!res.ok) return { ok: false, agents: [], message: res.error || t('cli.listInstalledFailed') }
-        const rawAgents = ((res.result as { agents?: { id?: string; name?: string }[] } | null)?.agents ?? [])
-        resumeInstalledCache = {
-          at: nowMs,
-          agents: rawAgents
-            .filter((a) => typeof a.id === 'string' && a.id.trim())
-            .map((a) => ({ id: (a.id as string).trim(), name: (a.name || a.id || '').trim() }))
-        }
+      _worktreeId = '',
+      options?: ListResumeAgentsOptions
+    ): Promise<ListResumeAgentsResult> {
+      const hasUsableCatalogCache = (): boolean =>
+        Boolean(resumeInstalledCache && resumeInstalledCache.agents.length > 0)
+
+      const isModelEntryFresh = (
+        entry: { at: number; isNegative: boolean } | undefined,
+        nowMs: number
+      ): boolean => {
+        if (!entry) return false
+        const ttl = entry.isNegative ? RESUME_AGENT_ERROR_TTL_MS : RESUME_CATALOG_TTL_MS
+        return nowMs - entry.at < ttl
       }
-      if (refresh || !resumeQuotaCache || nowMs - resumeQuotaCache.at >= RESUME_QUOTA_TTL_MS) {
-        const res = await runOrcaJson(['account', 'list', '--json'], 12000)
-        resumeQuotaCache = {
-          at: nowMs,
-          limits: res.ok
-            ? (((res.result as { rateLimits?: Record<string, RawRateLimit | null> } | null)?.rateLimits ?? {}) as Record<
-                string,
-                RawRateLimit | null
-              >)
-            : (resumeQuotaCache?.limits ?? {})
+
+      const isCatalogStale = (nowMs: number): boolean => {
+        if (!resumeInstalledCache || resumeInstalledCache.agents.length === 0) return true
+        if (nowMs - resumeInstalledCache.at >= RESUME_CATALOG_TTL_MS) return true
+        for (const a of resumeInstalledCache.agents) {
+          if (!isModelEntryFresh(resumeModelsCache.get(a.id), nowMs)) return true
         }
+        return false
       }
-      const selector = /^(?:folder:|id:|identity:|name:|path:)/.test(worktreeId) ? worktreeId : `id:${worktreeId}`
-      const limits = resumeQuotaCache.limits
-      const agents = await Promise.all(
-        resumeInstalledCache.agents.map(async (a): Promise<ResumeAgentOption> => {
+
+      const isQuotaStale = (nowMs: number): boolean =>
+        !resumeQuotaCache || nowMs - resumeQuotaCache.at >= RESUME_QUOTA_TTL_MS
+
+      const buildSnapshot = (nowMs: number): ResumeAgentOption[] => {
+        if (!resumeInstalledCache) return []
+        const limits = resumeQuotaCache?.limits ?? {}
+        return resumeInstalledCache.agents.map((a): ResumeAgentOption => {
           const quota = quotaForAgent(a.id, limits, nowMs)
-          const cacheKey = `${a.id}|${selector}`
-          const cached = resumeModelsCache.get(cacheKey)
+          const entry = resumeModelsCache.get(a.id)
+          const models = (entry?.models ?? []).map((m) => cloneResumeModelOption(m))
           const bucketKey = AGENT_RATE_LIMIT_KEY[a.id]
-          const withBuckets = (models: ResumeAgentOption['models']): { exhaustedModels?: string[] } => {
-            const ex = exhaustedModelsFromBuckets(a.id, bucketKey ? limits[bucketKey] : null, models.map((m) => m.id), nowMs)
-            return ex ? { exhaustedModels: ex } : {}
+          const ex = exhaustedModelsFromBuckets(
+            a.id,
+            bucketKey ? limits[bucketKey] : null,
+            models.map((m) => m.id),
+            nowMs
+          )
+          return {
+            id: a.id,
+            name: a.name,
+            isCurrent: false,
+            quota,
+            models,
+            ...(ex ? { exhaustedModels: ex } : {}),
+            ...(entry?.error ? { modelsError: entry.error } : {})
           }
-          if (!refresh && cached && nowMs - cached.at < RESUME_CATALOG_TTL_MS) {
-            return { id: a.id, name: a.name, isCurrent: false, quota, models: cached.models, ...withBuckets(cached.models), ...(cached.error ? { modelsError: cached.error } : {}) }
-          }
-          const res = await runOrcaJson(['agent', 'models', '--agent', a.id, '--worktree', selector, '--json'], 25000)
-          let models: ResumeAgentOption['models'] = []
+        })
+      }
+
+      const fetchAgentModels = (
+        agentId: string,
+        force: boolean
+      ): Promise<{ at: number; models: ResumeModelOption[]; error?: string; isNegative: boolean }> => {
+        const nowMs = getNow()
+        const cached = resumeModelsCache.get(agentId)
+        if (!force && isModelEntryFresh(cached, nowMs)) {
+          return Promise.resolve(cached!)
+        }
+        const existing = inflightModelPromises.get(agentId)
+        if (existing) return existing
+        // Omit `--worktree`: real CLI probes confirmed identical catalogs across worktrees while avoiding `omp`'s 1.25s per-worktree re-probe.
+        const promise = (async () => {
+          const res = await runJson(['agent', 'models', '--agent', agentId, '--json'], RESUME_MODELS_TIMEOUT_MS)
+          const doneAt = getNow()
+          let models: ResumeModelOption[] = []
           let error: string | undefined
           if (res.ok) {
             models = parseModelCatalog((res.result as { models?: unknown } | null)?.models)
@@ -6683,11 +6903,131 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
           } else {
             error = res.error || t('cli.listModelsFailed')
           }
-          resumeModelsCache.set(cacheKey, { at: nowMs, models, ...(error ? { error } : {}) })
-          return { id: a.id, name: a.name, isCurrent: false, quota, models, ...withBuckets(models), ...(error ? { modelsError: error } : {}) }
+          const entry = {
+            at: doneAt,
+            models,
+            ...(error ? { error } : {}),
+            isNegative: Boolean(error || models.length === 0)
+          }
+          resumeModelsCache.set(agentId, entry)
+          return entry
+        })().finally(() => {
+          inflightModelPromises.delete(agentId)
         })
-      )
-      return { ok: true, agents }
+        inflightModelPromises.set(agentId, promise)
+        return promise
+      }
+
+      const ensureQuotaFresh = (force: boolean): Promise<Record<string, RawRateLimit | null>> => {
+        const nowMs = getNow()
+        if (!force && resumeQuotaCache && nowMs - resumeQuotaCache.at < RESUME_QUOTA_TTL_MS) {
+          return Promise.resolve(resumeQuotaCache.limits)
+        }
+        if (inflightQuotaPromise) return inflightQuotaPromise
+        const gen = resumeQuotaGeneration
+        const promise = (async () => {
+          const res = await runJson(['account', 'list', '--json'], 12000)
+          const doneAt = getNow()
+          const limits = res.ok
+            ? (((res.result as { rateLimits?: Record<string, RawRateLimit | null> } | null)?.rateLimits ?? {}) as Record<
+                string,
+                RawRateLimit | null
+              >)
+            : (resumeQuotaCache?.limits ?? {})
+          if (gen === resumeQuotaGeneration) {
+            resumeQuotaCache = { at: doneAt, limits }
+          }
+          return limits
+        })().finally(() => {
+          if (inflightQuotaPromise === promise) inflightQuotaPromise = null
+        })
+        inflightQuotaPromise = promise
+        return promise
+      }
+
+      const ensureCatalogFresh = (force: boolean): Promise<{ ok: boolean; message?: string }> => {
+        const nowMs = getNow()
+        if (!force && !isCatalogStale(nowMs)) {
+          return Promise.resolve({ ok: true })
+        }
+        if (inflightCatalogPromise) {
+          if (!force || inflightCatalogForce) return inflightCatalogPromise
+          return inflightCatalogPromise.then(() => ensureCatalogFresh(true))
+        }
+        inflightCatalogForce = force
+        const promise = (async () => {
+          const startNow = getNow()
+          if (force || !resumeInstalledCache || startNow - resumeInstalledCache.at >= RESUME_CATALOG_TTL_MS) {
+            const res = await runJson(['agent', 'installed', '--json'], 10000)
+            if (!res.ok) {
+              return { ok: false, message: res.error || t('cli.listInstalledFailed') }
+            }
+            const rawAgents = ((res.result as { agents?: { id?: string; name?: string }[] } | null)?.agents ?? [])
+            const installedAt = getNow()
+            resumeInstalledCache = {
+              at: installedAt,
+              agents: rawAgents
+                .filter((a) => typeof a.id === 'string' && a.id.trim())
+                .map((a) => ({ id: (a.id as string).trim(), name: (a.name || a.id || '').trim() }))
+            }
+          }
+          const agentsToLoad = resumeInstalledCache?.agents ?? []
+          await Promise.all(agentsToLoad.map((a) => fetchAgentModels(a.id, force)))
+          resumeCatalogUpdatedAt = getNow()
+          return { ok: true }
+        })().finally(() => {
+          if (inflightCatalogPromise === promise) {
+            inflightCatalogPromise = null
+            inflightCatalogForce = false
+          }
+        })
+        inflightCatalogPromise = promise
+        return promise
+      }
+
+      const nowMs = getNow()
+      const refresh = options?.refresh === true
+      const allowStale = options?.allowStale === true && !refresh
+      const refreshQuotaOnly = options?.refreshQuotaOnly === true && !refresh
+
+      if (refreshQuotaOnly && hasUsableCatalogCache()) {
+        await ensureQuotaFresh(true)
+        return { ok: true, agents: buildSnapshot(getNow()), stale: false }
+      }
+
+      if (allowStale && hasUsableCatalogCache()) {
+        const needCatalog = isCatalogStale(nowMs)
+        const needQuota = isQuotaStale(nowMs)
+        const stale = needCatalog || needQuota
+        const snapshot = buildSnapshot(nowMs)
+        if (stale) {
+          const bgCatalog = needCatalog ? ensureCatalogFresh(false) : Promise.resolve({ ok: true })
+          const bgQuota = needQuota ? ensureQuotaFresh(false) : Promise.resolve(resumeQuotaCache?.limits ?? {})
+          void Promise.all([bgCatalog, bgQuota])
+            .then(() => {
+              if (!hasUsableCatalogCache()) return
+              try {
+                options?.onBackgroundRefreshed?.(buildSnapshot(getNow()))
+              } catch {
+                // Never propagate observer callback errors from detached background refresh.
+              }
+            })
+            .catch(() => {
+              // Background refresh failures stay silent and keep serving cached entries.
+            })
+        }
+        return { ok: true, agents: snapshot, stale }
+      }
+
+      // Run installed+models and account-list concurrently instead of serial waterfall.
+      const [catalogRes] = await Promise.all([
+        ensureCatalogFresh(refresh),
+        ensureQuotaFresh(refresh || refreshQuotaOnly)
+      ])
+      if (!catalogRes.ok && !hasUsableCatalogCache()) {
+        return { ok: false, agents: [], message: catalogRes.message || t('cli.listInstalledFailed') }
+      }
+      return { ok: true, agents: buildSnapshot(getNow()), stale: false }
     },
 
     async listAgentAccounts(): Promise<AgentAccountInfo[]> {
@@ -6701,10 +7041,12 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
     },
 
     async selectAgentAccount(agent: string, accountId: string): Promise<{ ok: boolean; message?: string }> {
-      const res = await runOrcaJson(['account', 'select', '--agent', agent, '--account', accountId, '--json'], 20000)
+      const res = await runJson(['account', 'select', '--agent', agent, '--account', accountId, '--json'], 20000)
       if (!res.ok) return { ok: false, message: res.error || t('cli.accountSelectFailed') }
-      // Quota windows belong to the account that was active: drop the cache so the next listing reads the new one.
+      // Quota windows belong to the account that was active: drop the cache and invalidate in-flight reads so the next listing reads the new one.
+      resumeQuotaGeneration += 1
       resumeQuotaCache = null
+      inflightQuotaPromise = null
       return { ok: true }
     },
 

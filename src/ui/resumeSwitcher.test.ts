@@ -21,10 +21,13 @@ import {
   formatResetTime,
   isCoordinatorFallbackWarning,
   mergeGhostCards,
+  mergeRefreshedOptions,
   modelRowText,
+  openSwitcherWithCache,
   pickDefaultDraftFromCatalog,
   pruneExpiredSuccess,
   quotaLabel,
+  reconcileCatalogDraft,
   renderCompactModelPicker,
   renderHandoffLine,
   renderNativeSwitchHint,
@@ -32,6 +35,7 @@ import {
   renderSwitchSuccessStrip,
   renderSwitcher,
   renderSwitcherLists,
+  renderSwitcherModal,
   routeNote,
   searchModels,
   selectCatalogAgent,
@@ -160,15 +164,11 @@ describe('split「继续 ▾」button', () => {
     assert.ok(resumingZh.includes('继续中…'))
   })
 
-  test('native Bot quota stop (including legacy 403+pricingUrl failed card) points to Continue dropdown relay; non-quota stops stay empty', () => {
-    const hint = renderNativeSwitchHint(makeCard({ resumeSwitch: 'native' }))
-    assert.ok(hint.includes('Continue dropdown'))
-    assert.equal(hint.includes('native picker'), false)
-    const hintZh = renderNativeSwitchHint(makeCard({ resumeSwitch: 'native' }), 'zh')
-    assert.ok(hintZh.includes('继续 ▾'))
-    assert.ok(hintZh.includes('新开会话接力'))
-    assert.equal(hintZh.includes('原生模型选择器'), false)
-
+  test('native Bot cards stay concise without redundant card-body hints across all interruption kinds', () => {
+    for (const kind of ['quota', 'network', 'cancelled', 'failed', 'stalled'] as const) {
+      assert.equal(renderNativeSwitchHint(makeCard({ resumeSwitch: 'native', interruption: { kind, label: kind } }), 'en'), '')
+      assert.equal(renderNativeSwitchHint(makeCard({ resumeSwitch: 'native', interruption: { kind, label: kind } }), 'zh'), '')
+    }
     const legacy403 = makeCard({
       resumeSwitch: 'native',
       interruption: {
@@ -177,8 +177,7 @@ describe('split「继续 ▾」button', () => {
         detail: 'inference.remoteChat.stream failed (403): {"pricingUrl":"https://qoder.com/pricing?client=qoder"}'
       }
     })
-    assert.ok(renderNativeSwitchHint(legacy403, 'zh').includes('继续 ▾'))
-    assert.equal(renderNativeSwitchHint(makeCard({ resumeSwitch: 'native', interruption: { kind: 'network', label: 'x' } })), '')
+    assert.equal(renderNativeSwitchHint(legacy403, 'zh'), '')
     assert.equal(renderNativeSwitchHint(makeCard({ resumeSwitch: 'relay' })), '')
   })
 })
@@ -491,6 +490,211 @@ describe('switcher markup (native model picker structure)', () => {
     const html = renderSwitcher(evil, NOW)
     assert.equal(html.includes('<img onerror=1>'), false)
     assert.ok(html.includes('&lt;img onerror=1&gt;'))
+  })
+})
+
+describe('standalone switcher modal + 0ms warm cache + SWR refresh', () => {
+  test('renderSwitcherModal renders overlay, backdrop, fixed header with escaped meta, close button, and inner .rs-panel', () => {
+    assert.equal(renderSwitcherModal(null, { title: 'x' }, NOW), '')
+    assert.equal(renderSwitcherModal(undefined, undefined, NOW), '')
+
+    const st = readyState()
+    const html = renderSwitcherModal(
+      st,
+      {
+        title: 'Fix <script>alert(1)</script> quota',
+        workspace: 'repo/<b>app</b>',
+        interruptionLabel: '配额不足'
+      },
+      NOW,
+      'zh'
+    )
+    assert.ok(html.includes('<div class="rs-overlay" role="dialog" aria-modal="true"'))
+    assert.ok(html.includes('data-card-id="chat:s-1"'))
+    assert.ok(html.includes('<div class="rs-backdrop" data-action="rs-cancel" data-id="chat:s-1"></div>'))
+    assert.ok(html.includes('<div class="rs-modal">'))
+    assert.ok(html.includes('<header class="rs-modal-head">'))
+    assert.ok(html.includes('class="rs-modal-title"'))
+    assert.ok(html.includes('Fix &lt;script&gt;alert(1)&lt;/script&gt; quota'))
+    assert.equal(html.includes('<script>alert(1)</script>'), false)
+    assert.ok(html.includes('class="rs-modal-sub"'))
+    assert.ok(html.includes('repo/&lt;b&gt;app&lt;/b&gt;'))
+    assert.ok(html.includes('<span class="rs-modal-intr">配额不足</span>'))
+    assert.ok(html.includes('class="icon-btn rs-modal-close"'))
+    assert.ok(html.includes('aria-label="关闭"'))
+    assert.ok(html.includes('<div class="rs-panel" data-rs-card="chat:s-1">'))
+    assert.ok(html.includes('data-rs-search="chat:s-1"'))
+    assert.ok(html.includes('class="rs-foot"'))
+
+    // Fallback title when meta is empty uses existing i18n key cleanly
+    const fallbackEn = renderSwitcherModal(st, { title: '   ' }, NOW, 'en')
+    assert.ok(fallbackEn.includes('Switch Agent / model and continue'))
+    assert.ok(fallbackEn.includes('aria-label="Close"'))
+    assert.equal(fallbackEn.includes('rs-modal-sub'), false)
+    assert.equal(fallbackEn.includes('rs-modal-intr'), false)
+  })
+
+  test('renderSwitcherModal disables backdrop dismiss and close button while submitting', () => {
+    const submittingState = { ...readyState(), phase: 'submitting' as const }
+    const html = renderSwitcherModal(submittingState, { title: 'Submitting card', workspace: 'app' }, NOW, 'zh')
+    assert.ok(html.includes('<div class="rs-backdrop is-disabled" aria-disabled="true"></div>'))
+    assert.equal(/class="rs-backdrop[^"]*"[^>]*data-action="rs-cancel"/.test(html), false)
+    assert.ok(/class="icon-btn rs-modal-close"[^>]*disabled>✕<\/button>/.test(html))
+    assert.ok(html.includes('切换中…'))
+  })
+
+  test('openSwitcherWithCache enters ready phase immediately (0ms skip loading) and re-anchors currentAgent', () => {
+    // Cold cache falls back to loading
+    assert.equal(openSwitcherWithCache('chat:cold', null).phase, 'loading')
+    assert.equal(openSwitcherWithCache('chat:cold', { agents: [], prefs: { byAgent: {} } }).phase, 'loading')
+    assert.equal(openSwitcherWithCache('chat:cold', { ...options(), ok: false }).phase, 'loading')
+
+    // Warm catalog (previously opened for antigravity) reused for a network-interrupted codex card
+    const warmCatalog = { agents: options().agents, prefs: { byAgent: { codex: { model: 'codex-b', effort: 'medium' } } } }
+    const st = openSwitcherWithCache('chat:s-2', warmCatalog, {
+      currentAgent: 'codex',
+      interruptionKind: 'network',
+      route: 'handoff',
+      coordinator: 'Atlas'
+    })
+    assert.equal(st.phase, 'ready')
+    assert.equal(st.refreshing, true)
+    assert.equal(st.userTouchedDraft, false)
+    assert.equal(st.options?.currentAgent, 'codex')
+    assert.equal(st.options?.agents.find((a) => a.id === 'codex')?.isCurrent, true)
+    assert.equal(st.options?.agents.find((a) => a.id === 'antigravity')?.isCurrent, false)
+    // Non-quota interruption stays on current selectable agent with remembered model/effort
+    assert.deepEqual(st.draft, { agent: 'codex', model: 'codex-b', effort: 'medium' })
+    assert.equal(canConfirm(st), true)
+
+    const html = renderSwitcherModal(st, { title: 'Network retry', workspace: 'ws' }, NOW, 'zh')
+    assert.equal(html.includes('正在读取 Agent、模型与额度'), false)
+    assert.ok(html.includes('将请 Atlas 用 CODEX-B 续跑'))
+  })
+
+  test('mergeRefreshedOptions updates quota, fallbackReasonCode, and new models while 100% preserving user query and draft', () => {
+    const warm = openSwitcherWithCache('chat:s-1', { agents: options().agents, prefs: { byAgent: {} } }, {
+      currentAgent: 'antigravity',
+      interruptionKind: 'quota'
+    })
+    assert.equal(warm.draft.agent, 'claude')
+
+    // User manually switches to Codex / codex-b / low and types a search query before SWR resolves
+    let edited = chooseAgent(warm, 'codex')
+    edited = chooseModel(edited, 'codex', 'codex-b')
+    edited = chooseEffort(edited, 'low')
+    edited = setQuery(edited, 'codex')
+    assert.equal(edited.userTouchedDraft, true)
+
+    const fresh = options({
+      recommendedAgent: 'claude',
+      route: 'relay',
+      fallbackReasonCode: 'coordinator_interrupted',
+      fallbackReason: '原协调者「Atlas」已中断，将改由新模型在原 worktree 直接接力',
+      isBotRelay: false,
+      agents: [
+        agent('antigravity', 'Antigravity', {
+          isCurrent: true,
+          quota: { status: 'ok', usedPercent: 100, sessionPercent: 100, weeklyPercent: 26, resetsAt: NOW + HOUR, exhausted: true }
+        }),
+        agent('claude', 'Claude', {
+          quota: { status: 'ok', usedPercent: 62, sessionPercent: 62, weeklyPercent: 10, resetsAt: null, exhausted: false },
+          models: [
+            model('claude-sonnet', { label: 'Sonnet 5.5', isDefault: true }),
+            model('claude-opus', { label: 'Opus 5.5' }),
+            model('claude-haiku', { label: 'Haiku 5.5' })
+          ]
+        }),
+        agent('codex', 'Codex', {
+          quota: { status: 'ok', usedPercent: 45, sessionPercent: 45, weeklyPercent: null, resetsAt: null, exhausted: false }
+        })
+      ]
+    })
+
+    const merged = mergeRefreshedOptions(edited, fresh, 'zh')
+    assert.equal(merged.phase, 'ready')
+    assert.equal(merged.refreshing, false)
+    assert.equal(merged.query, 'codex')
+    assert.deepEqual(merged.draft, { agent: 'codex', model: 'codex-b', effort: 'low' })
+    assert.equal(merged.options?.fallbackReasonCode, 'coordinator_interrupted')
+    assert.equal(merged.options?.agents.find((a) => a.id === 'claude')?.quota.usedPercent, 62)
+    assert.equal(merged.options?.agents.find((a) => a.id === 'claude')?.models.length, 3)
+
+    const html = renderSwitcherModal(merged, { title: 'Worker task', workspace: 'app' }, NOW, 'zh')
+    assert.ok(html.includes('class="rs-note is-warn"'))
+    assert.ok(html.includes('原协调者「Atlas」已中断'))
+    assert.ok(html.includes('value="codex"'))
+  })
+
+  test('mergeRefreshedOptions adopts fresh recommendation when old draft was empty/invalid or vanished, and tolerates failed SWR when cached', () => {
+    // 1. Cold loading state (empty draft) receives fresh options → picks recommended draft
+    const fromCold = mergeRefreshedOptions(createSwitcherState('chat:c1'), options(), 'zh')
+    assert.equal(fromCold.phase, 'ready')
+    assert.equal(fromCold.refreshing, false)
+    assert.deepEqual(fromCold.draft, { agent: 'claude', model: 'claude-sonnet', effort: 'high' })
+
+    // 2. Selected agent becomes exhausted in fresh quota → falls back to still-usable recommendation
+    const warm = openSwitcherWithCache('chat:c2', { agents: options().agents, prefs: { byAgent: {} } }, {
+      currentAgent: 'antigravity',
+      interruptionKind: 'quota'
+    })
+    const claudeExhausted = options({
+      recommendedAgent: 'codex',
+      agents: [
+        agent('antigravity', 'Antigravity', {
+          isCurrent: true,
+          quota: { status: 'ok', usedPercent: 100, sessionPercent: 100, weeklyPercent: null, resetsAt: null, exhausted: true }
+        }),
+        agent('claude', 'Claude', {
+          quota: { status: 'ok', usedPercent: 100, sessionPercent: 100, weeklyPercent: null, resetsAt: null, exhausted: true }
+        }),
+        agent('codex', 'Codex')
+      ]
+    })
+    const switched = mergeRefreshedOptions(warm, claudeExhausted)
+    assert.equal(switched.draft.agent, 'codex')
+    assert.equal(switched.draft.model, 'codex-a')
+
+    // 3. User chose a specific model that disappeared, while same agent remains usable → stays on same agent's default model
+    const pickedGone = chooseModel(chooseAgent(warm, 'codex'), 'codex', 'codex-b')
+    const codexTrimmed = options({
+      recommendedAgent: 'claude',
+      agents: [
+        agent('claude', 'Claude'),
+        agent('codex', 'Codex', { models: [model('codex-a', { isDefault: true })] })
+      ]
+    })
+    const keptAgent = mergeRefreshedOptions(pickedGone, codexTrimmed)
+    assert.equal(keptAgent.draft.agent, 'codex')
+    assert.equal(keptAgent.draft.model, 'codex-a')
+
+    // 4. Failed SWR when warm cache exists preserves usable options & user draft
+    const failedRefresh = mergeRefreshedOptions(setQuery(pickedGone, 'foo'), { ...options(), ok: false, message: 'timeout', agents: [] })
+    assert.equal(failedRefresh.refreshing, false)
+    assert.equal(failedRefresh.options?.ok, true)
+    assert.equal(failedRefresh.draft.agent, 'codex')
+    assert.equal(failedRefresh.query, 'foo')
+
+    // 5. Failed refresh on cold loading state surfaces error
+    const coldFail = mergeRefreshedOptions(createSwitcherState('chat:c3'), { ...options(), ok: false, message: 'boom', agents: [] })
+    assert.equal(coldFail.phase, 'ready')
+    assert.equal(coldFail.error, 'boom')
+
+    // 6. Submitting state is preserved across late SWR arrival
+    const submitting = { ...pickedGone, phase: 'submitting' as const }
+    const late = mergeRefreshedOptions(submitting, options())
+    assert.equal(late.phase, 'submitting')
+    assert.equal(late.draft.agent, 'codex')
+
+    // 7. reconcileCatalogDraft drops invalid effort on a model that removed efforts
+    const noEffortCatalog = options({
+      agents: [agent('codex', 'Codex', { models: [model('codex-b', { efforts: [], defaultEffort: undefined })] })]
+    })
+    assert.deepEqual(reconcileCatalogDraft(noEffortCatalog, { agent: 'codex', model: 'codex-b', effort: 'high' }, true), {
+      agent: 'codex',
+      model: 'codex-b',
+      effort: null
+    })
   })
 })
 

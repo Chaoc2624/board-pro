@@ -11,6 +11,9 @@ import {
 import {
   LOCATE_CLOSE_VERIFY_DELAY_MS,
   LOCATE_MATCH_SETTLE_DELAY_MS,
+  RESUME_AGENT_ERROR_TTL_MS,
+  RESUME_CATALOG_TTL_MS,
+  RESUME_QUOTA_TTL_MS,
   STALLED_GRACE_WINDOW_MS,
   applyWorktreeHierarchy,
   createOrcaCliAdapter,
@@ -27,12 +30,13 @@ import {
   readOrchestrationCrossBotSignals,
   readOwnerUtterancesFromDbFile,
   resolveAgentSessionKind,
+  resumeCatalogFingerprint,
   type BotChatsMeta,
   type RawBotItemChatState,
   type RawDockDelegation,
   type RawPendingBotAsk
 } from './orcaCli'
-import type { LiveSession, ReviewCard } from './protocol'
+import type { LiveSession, PersistedResumeCatalogCache, ResumeAgentOption, ReviewCard } from './protocol'
 import { buildRunningHierarchy } from './ui/runningGrouping'
 
 const LONG_TIDY_UP_PROMPT =
@@ -3044,5 +3048,455 @@ describe('quota 403 detection and Needs you reroute CLI delivery', () => {
     assert.equal(directCalls.length, 2)
     assert.equal(directCalls[1][0], 'agent')
     assert.equal(directCalls[1][1], 'send')
+  })
+
+  test('detectSessionInterruption preserves explicit hard failures on parents waiting on active children or external waits, suppresses stalled heuristics, and extends overnight hard-failure window', () => {
+    const now = 1_800_000_000_000
+    const netErr = '⚠ There was a network issue connecting to the server, please try again.'
+
+    // Exact 3-layer scene (L2 mid-tier Bot stopped with network failure while L3 Worker is still active)
+    const midTierNetFail = detectSessionInterruption({
+      rawState: 'done',
+      activeChildCount: 1,
+      dbTurnOutcome: 'failure',
+      statusErrorText: netErr,
+      updatedAt: now - 5 * 60 * 1000,
+      now
+    })
+    assert.equal(midTierNetFail?.kind, 'network')
+    assert.equal(midTierNetFail?.detail, netErr)
+
+    // External wait + hard quota failure still surfaces
+    const extQuotaFail = detectSessionInterruption({
+      rawState: 'done',
+      waitingForExternal: true,
+      dbTurnOutcome: 'failure',
+      statusErrorText: 'Individual quota reached. Please try again later.',
+      updatedAt: now - 5 * 60 * 1000,
+      now
+    })
+    assert.equal(extQuotaFail?.kind, 'quota')
+
+    // Active children / external wait still suppress heuristic `stalled` and ambiguous text
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        activeChildCount: 1,
+        taskSteps: [{ title: '等待子任务完成', status: 'in_progress' }],
+        updatedAt: now - 5 * 60 * 1000,
+        now
+      }),
+      undefined
+    )
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        waitingForExternal: true,
+        taskSteps: [{ title: '等待跨 Bot 回传', status: 'in_progress' }],
+        updatedAt: now - 5 * 60 * 1000,
+        now
+      }),
+      undefined
+    )
+
+    // Overnight explicit hard failure (> 12h, <= 72h) retains interruption; > 72h expires; heuristic stalled still expires > 12h
+    const overnightHardFail = detectSessionInterruption({
+      rawState: 'done',
+      dbTurnOutcome: 'failure',
+      statusErrorText: netErr,
+      updatedAt: now - 20 * 60 * 60 * 1000,
+      now
+    })
+    assert.equal(overnightHardFail?.kind, 'network')
+    assert.equal(overnightHardFail?.detail, netErr)
+
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        dbTurnOutcome: 'failure',
+        statusErrorText: netErr,
+        updatedAt: now - 73 * 60 * 60 * 1000,
+        now
+      }),
+      undefined
+    )
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        taskSteps: [{ title: '过夜未完成步骤', status: 'in_progress' }],
+        updatedAt: now - 13 * 60 * 60 * 1000,
+        now
+      }),
+      undefined
+    )
+  })
+})
+
+describe('resume model catalog global cache, concurrency, singleflight, SWR, and disk hydration', () => {
+  function makeDeferred<T>() {
+    let resolve!: (value: T) => void
+    let reject!: (reason?: unknown) => void
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res
+      reject = rej
+    })
+    return { promise, resolve, reject }
+  }
+
+  test('caches globally across worktrees with zero --worktree flags, runs installed+account concurrently, and hits warm cache in < 5ms', async () => {
+    let clock = 1_800_000_000_000
+    const calls: string[][] = []
+    const installedGate = makeDeferred<{ ok: boolean; result?: unknown }>()
+    const accountGate = makeDeferred<{ ok: boolean; result?: unknown }>()
+    let startedInstalled = false
+    let startedAccount = false
+    let accountStartedBeforeInstalledResolved = false
+
+    const cli = createOrcaCliAdapter({
+      now: () => clock,
+      runOrcaJson: async (args) => {
+        calls.push(args)
+        if (args[0] === 'agent' && args[1] === 'installed') {
+          startedInstalled = true
+          return installedGate.promise
+        }
+        if (args[0] === 'account' && args[1] === 'list') {
+          startedAccount = true
+          if (startedInstalled) accountStartedBeforeInstalledResolved = true
+          return accountGate.promise
+        }
+        if (args[0] === 'agent' && args[1] === 'models') {
+          const agent = args[args.indexOf('--agent') + 1]
+          assert.equal(args.includes('--worktree'), false, 'global catalog query must omit --worktree')
+          if (agent === 'dsh') return { ok: false, error: 'Command failed: dsh unavailable' }
+          return {
+            ok: true,
+            result: {
+              models: [{ id: `${agent}-pro`, label: `${agent.toUpperCase()} Pro`, isDefault: true }]
+            }
+          }
+        }
+        return { ok: false, error: 'unexpected command' }
+      }
+    })
+
+    // Fire two concurrent cold callers across different worktrees (Singleflight + concurrency verification)
+    const p1 = cli.listResumeAgents!('repo-a::/tmp/wt-a')
+    const p2 = cli.listResumeAgents!('repo-b::/tmp/wt-b')
+    await Promise.resolve()
+
+    assert.equal(startedInstalled, true)
+    assert.equal(startedAccount, true)
+    assert.equal(accountStartedBeforeInstalledResolved, true, 'account list must start concurrently with agent installed')
+
+    installedGate.resolve({
+      ok: true,
+      result: {
+        agents: [
+          { id: 'claude', name: 'Claude' },
+          { id: 'omp', name: 'OMP' },
+          { id: 'dsh', name: 'DSH' }
+        ]
+      }
+    })
+    accountGate.resolve({
+      ok: true,
+      result: {
+        rateLimits: {
+          claude: { status: 'ok', session: { usedPercent: 25 } }
+        }
+      }
+    })
+
+    const [r1, r2] = await Promise.all([p1, p2])
+    assert.equal(r1.ok, true)
+    assert.equal(r2.ok, true)
+    assert.equal(r1.stale, false)
+    assert.equal(r1.agents.length, 3)
+    assert.equal(r1.agents.find((a) => a.id === 'claude')?.quota.usedPercent, 25)
+    assert.ok(r1.agents.find((a) => a.id === 'dsh')?.modelsError)
+    // Singleflight: 1 installed + 1 account list + 3 models = 5 total spawns for 2 concurrent callers
+    assert.equal(calls.length, 5)
+
+    // Subsequent queries across totally different worktrees hit warm cache with 0 spawns and < 5ms
+    const tStart = performance.now()
+    const r3 = await cli.listResumeAgents!('folder:bot-growth')
+    const r4 = await cli.listResumeAgents!('repo-c::/tmp/wt-c')
+    const elapsedMs = performance.now() - tStart
+    assert.equal(r3.ok, true)
+    assert.equal(r4.ok, true)
+    assert.equal(r3.stale, false)
+    assert.equal(calls.length, 5, 'cross-worktree cache hits must trigger 0 extra CLI spawns')
+    assert.ok(elapsedMs < 5, `warm cache hit should return in < 5ms, got ${elapsedMs.toFixed(2)}ms`)
+  })
+
+  test('applies 10m negative cache for failed agents while keeping 30m cache for healthy agents, and refreshQuotaOnly never refetches models', async () => {
+    let clock = 1_800_000_000_000
+    let claudeUsed = 15
+    let dshFails = true
+    const calls: string[][] = []
+
+    const cli = createOrcaCliAdapter({
+      now: () => clock,
+      runOrcaJson: async (args) => {
+        calls.push(args)
+        if (args[0] === 'agent' && args[1] === 'installed') {
+          return {
+            ok: true,
+            result: {
+              agents: [
+                { id: 'claude', name: 'Claude' },
+                { id: 'dsh', name: 'DSH' }
+              ]
+            }
+          }
+        }
+        if (args[0] === 'account' && args[1] === 'list') {
+          return {
+            ok: true,
+            result: {
+              rateLimits: {
+                claude: { status: 'ok', session: { usedPercent: claudeUsed } }
+              }
+            }
+          }
+        }
+        if (args[0] === 'agent' && args[1] === 'models') {
+          const agent = args[args.indexOf('--agent') + 1]
+          if (agent === 'dsh') {
+            return dshFails
+              ? { ok: false, error: 'dsh broken' }
+              : { ok: true, result: { models: [{ id: 'dsh-1', label: 'DSH 1', isDefault: true }] } }
+          }
+          return { ok: true, result: { models: [{ id: 'claude-sonnet', label: 'Sonnet', isDefault: true }] } }
+        }
+        return { ok: false, error: 'unexpected' }
+      }
+    })
+
+    // Initial cold fetch: 1 installed + 1 account + 2 models = 4 calls
+    const first = await cli.listResumeAgents!('wt-1')
+    assert.equal(first.ok, true)
+    assert.equal(first.agents.find((a) => a.id === 'claude')?.quota.usedPercent, 15)
+    assert.equal(first.agents.find((a) => a.id === 'dsh')?.modelsError, 'dsh broken')
+    assert.equal(calls.length, 4)
+
+    // Advance 5 minutes (> 60s quota TTL, < 10m negative TTL, < 30m catalog TTL): only account list runs, dsh negative cache skips spawn
+    clock += 5 * 60 * 1000
+    claudeUsed = 42
+    const after5m = await cli.listResumeAgents!('wt-2')
+    assert.equal(after5m.agents.find((a) => a.id === 'claude')?.quota.usedPercent, 42)
+    assert.equal(calls.length, 5)
+    assert.deepEqual(calls[4], ['account', 'list', '--json'])
+
+    // refreshQuotaOnly forces account list even inside 60s window and NEVER touches installed or models
+    claudeUsed = 88
+    const quotaOnly = await cli.listResumeAgents!('wt-3', { refreshQuotaOnly: true })
+    assert.equal(quotaOnly.ok, true)
+    assert.equal(quotaOnly.stale, false)
+    assert.equal(quotaOnly.agents.find((a) => a.id === 'claude')?.quota.usedPercent, 88)
+    assert.equal(calls.length, 6)
+    assert.deepEqual(calls[5], ['account', 'list', '--json'])
+
+    // Advance past 10m negative cache TTL (total 11m < 30m catalog TTL): ONLY dsh is retried + quota refreshed; claude models stay cached
+    clock += RESUME_AGENT_ERROR_TTL_MS + 1000
+    dshFails = false
+    const afterNegExpiry = await cli.listResumeAgents!('wt-4')
+    assert.equal(afterNegExpiry.agents.find((a) => a.id === 'dsh')?.models.length, 1)
+    assert.equal(afterNegExpiry.agents.find((a) => a.id === 'dsh')?.modelsError, undefined)
+    const newCalls = calls.slice(6)
+    assert.equal(newCalls.some((c) => c[0] === 'agent' && c[1] === 'models' && c.includes('dsh')), true)
+    assert.equal(newCalls.some((c) => c[0] === 'agent' && c[1] === 'models' && c.includes('claude')), false)
+    assert.equal(newCalls.some((c) => c[0] === 'agent' && c[1] === 'installed'), false)
+  })
+
+  test('allowStale returns immediately (< 5ms) with stale: true and fires onBackgroundRefreshed once singleflight refresh finishes', async () => {
+    let clock = 1_800_000_000_000
+    let claudeUsed = 20
+    const accountGate = makeDeferred<{ ok: boolean; result?: unknown }>()
+    let accountCalls = 0
+    let modelCalls = 0
+
+    const cli = createOrcaCliAdapter({
+      now: () => clock,
+      runOrcaJson: async (args) => {
+        if (args[0] === 'agent' && args[1] === 'installed') {
+          return { ok: true, result: { agents: [{ id: 'claude', name: 'Claude' }] } }
+        }
+        if (args[0] === 'account' && args[1] === 'list') {
+          accountCalls += 1
+          if (accountCalls === 1) {
+            return { ok: true, result: { rateLimits: { claude: { status: 'ok', session: { usedPercent: claudeUsed } } } } }
+          }
+          return accountGate.promise
+        }
+        if (args[0] === 'agent' && args[1] === 'models') {
+          modelCalls += 1
+          return { ok: true, result: { models: [{ id: 'claude-opus', label: 'Opus', isDefault: true }] } }
+        }
+        return { ok: false, error: 'unexpected' }
+      }
+    })
+
+    await cli.listResumeAgents!('wt-1')
+    assert.equal(accountCalls, 1)
+    assert.equal(modelCalls, 1)
+
+    // Advance past quota TTL (60s) but stay inside catalog TTL (30m)
+    clock += RESUME_QUOTA_TTL_MS + 5_000
+    claudeUsed = 77
+
+    const bgCallbacks: ResumeAgentOption[][] = []
+    const tStart = performance.now()
+    const [staleA, staleB] = await Promise.all([
+      cli.listResumeAgents!('wt-a', {
+        allowStale: true,
+        onBackgroundRefreshed: (agents) => bgCallbacks.push(agents)
+      }),
+      cli.listResumeAgents!('wt-b', {
+        allowStale: true,
+        onBackgroundRefreshed: (agents) => bgCallbacks.push(agents)
+      })
+    ])
+    const elapsedMs = performance.now() - tStart
+
+    assert.equal(staleA.ok, true)
+    assert.equal(staleA.stale, true)
+    assert.equal(staleB.stale, true)
+    assert.equal(staleA.agents[0]?.quota.usedPercent, 20, 'immediate SWR response returns previous cached quota')
+    assert.ok(elapsedMs < 5, `allowStale must return immediately without awaiting background RPC, got ${elapsedMs.toFixed(2)}ms`)
+    assert.equal(accountCalls, 2, 'concurrent allowStale calls share one singleflight background quota refresh')
+    assert.equal(modelCalls, 1, 'non-expired model catalog must not be refetched when only quota is stale')
+
+    accountGate.resolve({
+      ok: true,
+      result: { rateLimits: { claude: { status: 'ok', session: { usedPercent: claudeUsed } } } }
+    })
+    await new Promise((r) => setTimeout(r, 10))
+
+    assert.equal(bgCallbacks.length, 2)
+    assert.equal(bgCallbacks[0][0]?.quota.usedPercent, 77)
+    assert.equal(bgCallbacks[1][0]?.quota.usedPercent, 77)
+  })
+
+  test('hydrateResumeCatalogCache / exportResumeCatalogCache / resumeCatalogFingerprint round-trip cleanly without quota and exclude updatedAt', async () => {
+    let clock = 1_800_000_000_000
+    const calls: string[][] = []
+    const persisted: PersistedResumeCatalogCache = {
+      version: 1,
+      updatedAt: clock - 2 * 60 * 1000,
+      agents: [
+        {
+          id: 'antigravity',
+          name: 'Antigravity',
+          models: [
+            {
+              id: 'gemini-4-neon',
+              label: 'Gemini 4 Neon',
+              isDefault: true,
+              efforts: [{ value: 'high', label: 'High' }],
+              defaultEffort: 'high'
+            }
+          ]
+        },
+        {
+          id: 'dsh',
+          name: 'DSH',
+          models: [],
+          modelsError: 'Command failed'
+        }
+      ]
+    }
+
+    const cli = createOrcaCliAdapter({
+      now: () => clock,
+      runOrcaJson: async (args) => {
+        calls.push(args)
+        if (args[0] === 'account' && args[1] === 'list') {
+          return {
+            ok: true,
+            result: { rateLimits: { antigravity: { status: 'ok', session: { usedPercent: 30 } } } }
+          }
+        }
+        return { ok: false, error: 'should not refetch fresh hydrated models' }
+      }
+    })
+
+    // Invalid payloads are safely rejected
+    assert.equal(cli.hydrateResumeCatalogCache!(null), false)
+    assert.equal(cli.hydrateResumeCatalogCache!(undefined), false)
+    assert.equal(cli.exportResumeCatalogCache!(), null)
+
+    // Hydrate from disk cache
+    assert.equal(cli.hydrateResumeCatalogCache!(persisted), true)
+    const exported = cli.exportResumeCatalogCache!()
+    assert.ok(exported)
+    assert.equal(exported.version, 1)
+    assert.equal(exported.updatedAt, persisted.updatedAt)
+    assert.equal(exported.agents.length, 2)
+    assert.equal('quota' in (exported.agents[0] as unknown as Record<string, unknown>), false)
+
+    // Fingerprint ignores updatedAt and changes when catalog content changes
+    const fp1 = resumeCatalogFingerprint(exported)
+    const fpSame = resumeCatalogFingerprint({ ...exported, updatedAt: clock + 999_999 })
+    const fpDiff = resumeCatalogFingerprint({
+      ...exported,
+      agents: [
+        ...exported.agents,
+        { id: 'codex', name: 'Codex', models: [{ id: 'gpt-5', label: 'GPT-5', isDefault: true, efforts: [] }] }
+      ]
+    })
+    assert.ok(fp1.length > 0)
+    assert.equal(fp1, fpSame, 'fingerprint must ignore updatedAt to guarantee zero idle disk writes')
+    assert.notEqual(fp1, fpDiff)
+
+    // First click right after boot with allowStale returns hydrated models in < 5ms while only fetching quota in background
+    let refreshedAgents: ResumeAgentOption[] | null = null
+    const tStart = performance.now()
+    const instant = await cli.listResumeAgents!('wt-boot', {
+      allowStale: true,
+      onBackgroundRefreshed: (agents) => {
+        refreshedAgents = agents
+      }
+    })
+    const elapsedMs = performance.now() - tStart
+    assert.equal(instant.ok, true)
+    assert.equal(instant.stale, true, 'hydrated cache lacks quota so background quota refresh is triggered')
+    assert.equal(instant.agents[0]?.models[0]?.id, 'gemini-4-neon')
+    assert.equal(instant.agents[0]?.quota.status, 'unknown')
+    assert.ok(elapsedMs < 5)
+
+    await new Promise((r) => setTimeout(r, 15))
+    assert.equal(calls.length, 1, 'background refresh after fresh hydration must only fetch account list')
+    assert.deepEqual(calls[0], ['account', 'list', '--json'])
+    assert.equal((refreshedAgents as ResumeAgentOption[] | null)?.[0]?.quota.usedPercent, 30)
+
+    // Older persisted cache never overwrites fresher in-memory cache
+    assert.equal(cli.hydrateResumeCatalogCache!({ ...persisted, updatedAt: persisted.updatedAt - 10_000 }), false)
+
+    // warmupResumeCatalog pre-warms cleanly and invokes onUpdated without throwing
+    clock += RESUME_CATALOG_TTL_MS + 1000
+    let warmed: ResumeAgentOption[] | null = null
+    const warmCli = createOrcaCliAdapter({
+      now: () => clock,
+      runOrcaJson: async (args) => {
+        if (args[0] === 'agent' && args[1] === 'installed') {
+          return { ok: true, result: { agents: [{ id: 'claude', name: 'Claude' }] } }
+        }
+        if (args[0] === 'account' && args[1] === 'list') {
+          return { ok: true, result: { rateLimits: { claude: { status: 'ok', session: { usedPercent: 12 } } } } }
+        }
+        if (args[0] === 'agent' && args[1] === 'models') {
+          return { ok: true, result: { models: [{ id: 'claude-sonnet', label: 'Sonnet', isDefault: true }] } }
+        }
+        return { ok: false, error: 'unexpected' }
+      }
+    })
+    const warmRes = await warmCli.warmupResumeCatalog!((agents) => {
+      warmed = agents
+    })
+    assert.equal(warmRes.length, 1)
+    assert.equal(warmRes[0]?.quota.usedPercent, 12)
+    assert.equal((warmed as ResumeAgentOption[] | null)?.length, 1)
   })
 })

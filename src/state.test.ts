@@ -5450,4 +5450,144 @@ describe('review state machine', () => {
     const itemCard = built.cards.find((c) => c.id === 'item:76')
     assert.deepEqual(itemCard?.itemReplyRoute, route)
   })
+
+  test('3-tier tree preserves mid-tier Bot own network interruption and native resumeSwitch while waiting on live child, transitions cleanly to review when child finishes, and respects done/snoozed non-resurrection', () => {
+    const t0 = 1_800_000_000_000
+    const netErr = '⚠ There was a network issue connecting to the server, please try again.'
+    const detected = detectSessionInterruption({
+      rawState: 'done',
+      activeChildCount: 1,
+      dbTurnOutcome: 'failure',
+      statusErrorText: netErr,
+      updatedAt: t0 - 60_000,
+      now: t0
+    })
+    assert.equal(detected?.kind, 'network')
+    assert.equal(detected?.detail, netErr)
+
+    const rootBot = session({
+      id: 'chat:ea8a164e',
+      agent: 'claude',
+      isBotChat: true,
+      isHomeChat: true,
+      botName: '增长老师',
+      workspace: '增长老师',
+      repo: 'Bots',
+      rawState: 'done',
+      activeChildCount: 2,
+      activeChildSessionIds: ['chat:080a2b6b', 'chat:dc01118b'],
+      waitingForExternal: true,
+      lastAssistantMessage: '已转发给美国大豆包处理',
+      updatedAt: t0 - 120_000
+    })
+    const midBot = session({
+      id: 'chat:080a2b6b',
+      agent: 'antigravity',
+      isBotChat: true,
+      isHomeChat: true,
+      botName: '🇺🇸美国大豆包',
+      workspace: '🇺🇸美国大豆包',
+      repo: 'Bots',
+      rawState: 'done',
+      parentSessionId: 'chat:ea8a164e',
+      activeChildCount: 1,
+      activeChildSessionIds: ['chat:dc01118b'],
+      lastAssistantMessage: '',
+      interruption: detected,
+      updatedAt: t0 - 60_000
+    })
+    const leafWorker = session({
+      id: 'chat:dc01118b',
+      agent: 'antigravity',
+      rawState: 'working',
+      parentSessionId: 'chat:080a2b6b',
+      isSupervisedWorker: true,
+      hasLiveParent: true,
+      workspace: 'design-panorama-jragent',
+      repo: 'halo-board',
+      activeToolName: 'schedule',
+      updatedAt: t0 - 5_000
+    })
+
+    // 1) While L3 Worker is running, L2 mid-tier Bot stays in `working` tree WITH its own interruption & native resumeSwitch
+    const r1 = reconcileSessions(emptyStore(), [rootBot, midBot, leafWorker], {
+      now: t0,
+      seedExistingDoneOnFirstRun: false
+    })
+    assert.equal(r1.store.records['chat:080a2b6b']?.bucket, 'working')
+    assert.equal(r1.store.records['chat:080a2b6b']?.waitingForChildren, true)
+
+    const b1 = buildCards(r1.store, [rootBot, midBot, leafWorker], [], [], undefined, { locale: 'zh' })
+    const midCard1 = b1.cards.find((c) => c.id === 'chat:080a2b6b')
+    assert.equal(midCard1?.bucket, 'working')
+    assert.equal(midCard1?.waitingForChildren, true)
+    assert.equal(midCard1?.interruption?.kind, 'network')
+    assert.equal(midCard1?.interruption?.detail, netErr)
+    assert.equal(midCard1?.resumeSwitch, 'native')
+    assert.equal(midCard1?.parentSessionId, 'chat:ea8a164e')
+
+    // If the mid-tier node itself resumes actively running (`rawState: 'working'`), its interruption is cleared
+    const bRunningSelf = buildCards(r1.store, [rootBot, { ...midBot, rawState: 'working' }, leafWorker], [], [], undefined, {
+      locale: 'zh'
+    })
+    const midSelfRunning = bRunningSelf.cards.find((c) => c.id === 'chat:080a2b6b')
+    assert.equal(midSelfRunning?.interruption, undefined)
+    assert.equal(midSelfRunning?.resumeSwitch, undefined)
+
+    // 2) Once L3 finishes, L2 seamlessly transitions from `working` into `review` presenting its unacked interruption
+    const midBotNoChild: LiveSession = {
+      ...midBot,
+      activeChildCount: 0,
+      activeChildSessionIds: undefined
+    }
+    const leafDone: LiveSession = {
+      ...leafWorker,
+      rawState: 'done',
+      activeToolName: undefined,
+      lastAssistantMessage: 'Deployment verified.'
+    }
+    const r2 = reconcileSessions(r1.store, [{ ...rootBot, activeChildCount: 0, activeChildSessionIds: undefined, waitingForExternal: false }, midBotNoChild, leafDone], {
+      now: t0 + 30_000,
+      seedExistingDoneOnFirstRun: false
+    })
+    assert.equal(r2.store.records['chat:080a2b6b']?.bucket, 'review')
+    assert.ok(r2.newlyInReview.some((s) => s.id === 'chat:080a2b6b'))
+
+    // 3) Marking L2 done records ackCursor + ackedInterruptionSig; even if a child briefly flickers and clears, it MUST NOT resurrect
+    const doneStore = markCardDone(r2.store, midBotNoChild, t0 + 40_000)
+    const ackTurnBefore = doneStore.records['chat:080a2b6b']?.ackCursor?.turnAt ?? 0
+    const r3 = reconcileSessions(doneStore, [rootBot, midBot, leafWorker], {
+      now: t0 + 50_000,
+      seedExistingDoneOnFirstRun: false
+    })
+    assert.equal(r3.store.records['chat:080a2b6b']?.bucket, 'working')
+    assert.equal(r3.store.records['chat:080a2b6b']?.ackCursor?.turnAt, ackTurnBefore, 'ackCursor must remain monotonic')
+
+    // After child clears and child handoff grace passes without a new reply or new interruption, returns to `done` (never resurrects)
+    const r4a = reconcileSessions(r3.store, [midBotNoChild], {
+      now: t0 + 60_000,
+      seedExistingDoneOnFirstRun: false
+    })
+    const r4b = reconcileSessions(r4a.store, [midBotNoChild], {
+      now: t0 + 120_000,
+      seedExistingDoneOnFirstRun: false
+    })
+    assert.equal(r4b.store.records['chat:080a2b6b']?.bucket, 'done')
+
+    // 4) Snoozed L2 with acknowledged interruption also stays snoozed after transient child wait clears
+    const snoozedStore = snoozeCard(r2.store, midBotNoChild, 'until_new_reply', t0 + 40_000)
+    const rS1 = reconcileSessions(snoozedStore, [rootBot, midBot, leafWorker], {
+      now: t0 + 50_000,
+      seedExistingDoneOnFirstRun: false
+    })
+    const rS2a = reconcileSessions(rS1.store, [midBotNoChild], {
+      now: t0 + 60_000,
+      seedExistingDoneOnFirstRun: false
+    })
+    const rS2b = reconcileSessions(rS2a.store, [midBotNoChild], {
+      now: t0 + 120_000,
+      seedExistingDoneOnFirstRun: false
+    })
+    assert.equal(rS2b.store.records['chat:080a2b6b']?.bucket, 'snoozed')
+  })
 })

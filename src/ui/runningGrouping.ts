@@ -18,6 +18,8 @@ import {
 } from './shared'
 
 export type RunningViewMode = 'grouped' | 'flat'
+export type RunningNodeHealth = 'running' | 'waiting' | 'interrupted'
+export type RunningNodeRole = 'bot' | 'worker' | 'chat'
 
 export const RUNNING_VIEW_MODE_PREF_KEY = 'running-view-mode-v1'
 export const WORKING_COLLAPSED_PARENTS_PREF_KEY = 'working-collapsed-parents-v1'
@@ -25,16 +27,39 @@ export const MAX_PERSISTED_COLLAPSED_PARENTS = 64
 export const WORKING_COLLAPSED_PROGRESS_PREF_KEY = 'working-collapsed-progress-v1'
 export const MAX_PERSISTED_COLLAPSED_PROGRESS = 128
 
+export interface RunningTreeHealth {
+  /** 'healthy' = no interrupted nodes anywhere in the tree; 'degraded' = root or at least one descendant is interrupted. */
+  status: 'healthy' | 'degraded'
+  /** True when the top-level root card itself is abnormally interrupted while waiting on children. */
+  rootInterrupted: boolean
+  /** Count of descendants actively executing (`health === 'running'`). */
+  activeRunningCount: number
+  /** Count of descendants healthily waiting on children or cross-Bot collaboration (`health === 'waiting'`). */
+  waitingCount: number
+  /** Count of interrupted descendants (covers both `review`-bucket failed children and `working`-bucket interrupted intermediate nodes). */
+  interruptedCount: number
+  /** Maximum depth of the tree including root (1 = root only, 2 = 2 levels, 3 = 3 levels...). */
+  maxDepth: number
+}
+
 export interface RunningSubtaskNode {
   card: ReviewCard
-  /** Nesting depth inside the parent's drawer: 1 = direct child (e.g. cross-Bot handoff or direct worker), 2+ = nested descendant (e.g. Bot B's workers). */
+  /** Nesting depth inside the parent's drawer: 1 = direct child (L2), 2 = grandchild (L3), 3+ = deeper descendants (L4+). */
   depth: number
   /** Direct parent card ID within the group (root ID for depth=1, intermediate child ID for depth>=2). */
   parentId: string
   /** True when at least one visible nested descendant follows immediately under this node. */
   hasNestedChildren: boolean
-  /** True when this child is a recently failed / abnormally interrupted subtask (NOT counted as running). */
+  /** True when this child is abnormally interrupted / failed (NOT counted as running). */
   isFailed?: boolean
+  /** Fine-grained self health state of this node. */
+  health: RunningNodeHealth
+  /** Semantic role of this node within the hierarchy. */
+  role: RunningNodeRole
+  /** Direct parent's concise display name for hover tooltips / lineage attribution. */
+  parentDisplayName?: string
+  /** True when at least one descendant strictly beneath this node is interrupted. */
+  hasInterruptedDescendant?: boolean
 }
 
 export interface RunningGroup {
@@ -44,9 +69,11 @@ export interface RunningGroup {
   children: ReviewCard[]
   /** Tree metadata aligned 1:1 with `children` for multi-level drawer indentation. */
   childNodes?: RunningSubtaskNode[]
-  /** Count of actively running child subtasks in this group (excludes failed/interrupted subtasks). */
+  /** Tree-level health summary across root + all visible descendants. */
+  treeHealth: RunningTreeHealth
+  /** Count of non-interrupted child subtasks in this group (excludes interrupted/failed subtasks). */
   runningChildCount?: number
-  /** Count of recently failed/interrupted child subtasks attached to this group. */
+  /** Count of interrupted/failed child subtasks attached to this group (includes interrupted intermediate nodes in `working`). */
   failedChildCount?: number
   /** True when `card` carries parent metadata whose parent session is not currently in `working`. */
   isOrphanSubtask: boolean
@@ -95,8 +122,119 @@ export interface BuildRunningHierarchyOptions {
   locale?: Locale
 }
 
-export function isFailedSubtaskCard(card: Pick<ReviewCard, 'bucket' | 'interruption'>): boolean {
-  return card.bucket === 'review' && Boolean(card.interruption)
+/**
+ * Resolves a node's own health state regardless of whether it currently sits in `review` or `working`
+ * (an intermediate Bot held in `working` by active grandchildren can still be interrupted itself).
+ */
+export function resolveRunningNodeHealth(
+  card: Pick<ReviewCard, 'rawState' | 'interruption' | 'workingPhase' | 'waitingForExternal' | 'waitingForChildren'>
+): RunningNodeHealth {
+  if (card.rawState !== 'working' && Boolean(card.interruption)) {
+    return 'interrupted'
+  }
+  if (
+    card.workingPhase === 'waiting_children' ||
+    card.waitingForExternal ||
+    (card.waitingForChildren && card.rawState !== 'working')
+  ) {
+    return 'waiting'
+  }
+  return 'running'
+}
+
+export function resolveRunningNodeRole(
+  card: Pick<ReviewCard, 'isBotChat' | 'resumeSwitch' | 'parentSessionId'>
+): RunningNodeRole {
+  if (card.isBotChat || card.resumeSwitch === 'native') {
+    return 'bot'
+  }
+  if (card.resumeSwitch === 'worker' || Boolean(card.parentSessionId && !card.isBotChat)) {
+    return 'worker'
+  }
+  return 'chat'
+}
+
+export function isFailedSubtaskCard(
+  card: Pick<ReviewCard, 'bucket' | 'interruption'> & Partial<Pick<ReviewCard, 'rawState'>>
+): boolean {
+  if (!card.interruption) return false
+  // Done / snoozed cards were already acknowledged by the user and must stay out of the live Working tree.
+  if (card.bucket !== 'review' && card.bucket !== 'working') return false
+  return card.rawState !== 'working'
+}
+
+export function computeRunningTreeHealth(
+  rootCard: Pick<ReviewCard, 'rawState' | 'interruption' | 'workingPhase' | 'waitingForExternal' | 'waitingForChildren'>,
+  childNodes: readonly Pick<RunningSubtaskNode, 'health' | 'depth'>[]
+): RunningTreeHealth {
+  const rootInterrupted = resolveRunningNodeHealth(rootCard) === 'interrupted'
+  let activeRunningCount = 0
+  let waitingCount = 0
+  let interruptedCount = 0
+  let maxDepth = 1
+  for (const node of childNodes) {
+    if (node.health === 'interrupted') interruptedCount += 1
+    else if (node.health === 'waiting') waitingCount += 1
+    else activeRunningCount += 1
+    if (1 + node.depth > maxDepth) {
+      maxDepth = 1 + node.depth
+    }
+  }
+  return {
+    status: rootInterrupted || interruptedCount > 0 ? 'degraded' : 'healthy',
+    rootInterrupted,
+    activeRunningCount,
+    waitingCount,
+    interruptedCount,
+    maxDepth
+  }
+}
+
+export function formatTreeHealthSummary(
+  treeHealth: RunningTreeHealth,
+  locale: Locale = getLocale(),
+  opts?: { includePrefix?: boolean }
+): string {
+  const parts: string[] = []
+  if (treeHealth.activeRunningCount > 0) {
+    parts.push(t('card.treeHealth.running', { count: treeHealth.activeRunningCount }, locale))
+  }
+  if (treeHealth.waitingCount > 0) {
+    parts.push(t('card.treeHealth.waiting', { count: treeHealth.waitingCount }, locale))
+  }
+  if (treeHealth.interruptedCount > 0) {
+    parts.push(`⚠ ${t('card.treeHealth.failed', { count: treeHealth.interruptedCount }, locale)}`)
+  }
+  if (opts?.includePrefix) {
+    const prefix = t('card.subtasksChip', undefined, locale)
+    return parts.length > 0 ? `${prefix} · ${parts.join(' · ')}` : prefix
+  }
+  return parts.join(' · ')
+}
+
+export function renderTreeHealthChipInner(
+  treeHealth: RunningTreeHealth,
+  opts?: { hasCurrentChild?: boolean; locale?: Locale }
+): string {
+  const locale = opts?.locale ?? getLocale()
+  const currentDotHtml = opts?.hasCurrentChild ? '<i class="subtasks-current-dot" aria-hidden="true"></i>' : ''
+  const prefix = esc(t('card.subtasksChip', undefined, locale))
+  const normalParts: string[] = []
+  if (treeHealth.activeRunningCount > 0) {
+    normalParts.push(t('card.treeHealth.running', { count: treeHealth.activeRunningCount }, locale))
+  }
+  if (treeHealth.waitingCount > 0) {
+    normalParts.push(t('card.treeHealth.waiting', { count: treeHealth.waitingCount }, locale))
+  }
+  const normalHtml =
+    normalParts.length > 0
+      ? `<span class="subtasks-health-label">${prefix} · ${esc(normalParts.join(' · '))}</span>`
+      : `<span class="subtasks-health-label">${prefix}</span>`
+  const failedHtml =
+    treeHealth.interruptedCount > 0
+      ? `<span class="subtasks-failed-pill">· ⚠ ${esc(t('card.treeHealth.failed', { count: treeHealth.interruptedCount }, locale))}</span>`
+      : ''
+  return `${currentDotHtml}${normalHtml}${failedHtml}`
 }
 
 export function shortSubtaskInterruptionLabel(kind: InterruptionKind, locale: Locale = getLocale()): string {
@@ -138,7 +276,8 @@ const SENTINEL_WORKSPACES = new Set([
 
 const GENERIC_WORKSPACE_RE = /^(?:main|master|dev|develop|trunk|default|workspace|root)$/i
 const DIRTY_PROMPT_LEAD_RE =
-  /^(?:you are working inside orca|[-─—–━\s]*from:|(?:read|open|check|inspect|run|edit|update|view|review|load|parse|execute|follow|please read)\s+(?:\/|~\/|\.\.?\/|[a-z]:\\|[\w.-]+\/[\w.-]+))/i
+  /^(?:you are working inside orca|worker stopped on an error\b|[-─—–━\s]*from:|(?:read|open|check|inspect|run|edit|update|view|review|load|parse|execute|follow|please read)\s+(?:\/|~\/|\.\.?\/|[a-z]:\\|[\w.-]+\/[\w.-]+))/i
+const NOISY_WORKER_ERROR_PROMPT_RE = /^(?:worker stopped on an error\b|[-─—–━\s]*from:)/i
 const ABS_OR_HOME_PATH_RE =
   /(?:^|\s)(?:\/(?:Users|home|var|tmp|opt|etc|Volumes|Applications|Library)\/|~\/|[A-Za-z]:\\)/
 const SKILL_OR_SYSTEM_PATH_RE = /(?:SKILL\.md|AGENTS\.md|\.gemini\/|orca-sessions\/|worktrees?\/)/i
@@ -732,6 +871,41 @@ export function buildRunningHierarchy(
     }
   }
 
+  const resolveNodeParentName = (parentId: string, childCard: ReviewCard): string | undefined => {
+    const parentCard = byId.get(parentId)
+    if (parentCard) {
+      if (parentCard.isBotChat && parentCard.botName?.trim()) {
+        return compactSnippet(parentCard.botName.trim(), 28)
+      }
+      const { shortTitle } = resolveParentShortTitle(parentCard, childCard.parentSessionTitle, locale)
+      if (shortTitle) return shortTitle
+      const fallbackName = resolveSubtaskDisplayName(parentCard, locale)
+      if (fallbackName) return fallbackName
+    }
+    const { shortTitle } = resolveParentShortTitle(null, childCard.parentSessionTitle, locale)
+    return shortTitle ?? undefined
+  }
+
+  const annotateInterruptedDescendants = (nodes: RunningSubtaskNode[]): void => {
+    if (nodes.length === 0) return
+    const nodeById = new Map<string, RunningSubtaskNode>()
+    for (const node of nodes) {
+      nodeById.set(node.card.id, node)
+    }
+    for (const node of nodes) {
+      if (node.health !== 'interrupted') continue
+      const visited = new Set<string>([node.card.id])
+      let curParentId = node.parentId
+      while (curParentId && !visited.has(curParentId)) {
+        visited.add(curParentId)
+        const ancestor = nodeById.get(curParentId)
+        if (!ancestor) break
+        ancestor.hasInterruptedDescendant = true
+        curParentId = ancestor.parentId
+      }
+    }
+  }
+
   const collectDfsChildren = (rootId: string): { children: ReviewCard[]; childNodes: RunningSubtaskNode[] } => {
     const children: ReviewCard[] = []
     const childNodes: RunningSubtaskNode[] = []
@@ -742,13 +916,19 @@ export function buildRunningHierarchy(
         if (visited.has(ch.id)) continue
         visited.add(ch.id)
         const nested = (directChildrenByParentId.get(ch.id) ?? []).filter((gc) => !visited.has(gc.id))
-        const isFailed = isFailedSubtaskCard(ch)
+        const health = resolveRunningNodeHealth(ch)
+        const isFailed = health === 'interrupted' || isFailedSubtaskCard(ch)
+        const role = resolveRunningNodeRole(ch)
+        const parentDisplayName = resolveNodeParentName(parentId, ch)
         children.push(ch)
         childNodes.push({
           card: ch,
           depth,
           parentId,
           hasNestedChildren: nested.length > 0,
+          health,
+          role,
+          ...(parentDisplayName ? { parentDisplayName } : {}),
           ...(isFailed ? { isFailed: true } : {})
         })
         if (nested.length > 0) {
@@ -757,6 +937,7 @@ export function buildRunningHierarchy(
       }
     }
     visit(rootId, 1)
+    annotateInterruptedDescendants(childNodes)
     return { children, childNodes }
   }
 
@@ -782,16 +963,25 @@ export function buildRunningHierarchy(
       }
     }
 
-    return visibleCards.map((card) => {
-      const isFailed = isFailedSubtaskCard(card)
+    const nodes: RunningSubtaskNode[] = visibleCards.map((card) => {
+      const parentId = parentByVisibleId.get(card.id) ?? rootId
+      const health = resolveRunningNodeHealth(card)
+      const isFailed = health === 'interrupted' || isFailedSubtaskCard(card)
+      const role = resolveRunningNodeRole(card)
+      const parentDisplayName = resolveNodeParentName(parentId, card)
       return {
         card,
         depth: depthById.get(card.id) ?? 1,
-        parentId: parentByVisibleId.get(card.id) ?? rootId,
+        parentId,
         hasNestedChildren: hasNestedSet.has(card.id),
+        health,
+        role,
+        ...(parentDisplayName ? { parentDisplayName } : {}),
         ...(isFailed ? { isFailed: true } : {})
       }
     })
+    annotateInterruptedDescendants(nodes)
+    return nodes
   }
 
   const baseGroups: Array<{
@@ -845,15 +1035,14 @@ export function buildRunningHierarchy(
     isOrphanSubtask: boolean,
     autoExpandForFilter: boolean
   ): RunningGroup => {
-    let failedChildCount = 0
-    for (const ch of children) {
-      if (isFailedSubtaskCard(ch)) failedChildCount += 1
-    }
+    const treeHealth = computeRunningTreeHealth(card, childNodes)
+    const failedChildCount = treeHealth.interruptedCount
     const runningChildCount = children.length - failedChildCount
     return {
       card,
       children,
       childNodes,
+      treeHealth,
       runningChildCount,
       failedChildCount,
       isOrphanSubtask,
@@ -1063,10 +1252,15 @@ export interface SubtaskTreeDrawerOptions {
   childNodes?: readonly RunningSubtaskNode[]
   /** Optional parent Bot name used to strip redundant `<parentBotName>: ` prefix on cross-Bot subtask subtitles. */
   parentBotName?: string
+  /** Optional card ID whose standalone model-switcher modal is currently open (highlights the row's `rs-toggle` caret). */
+  activeSwitcherCardId?: string | null
   isBusy: (cardId: string) => boolean
   /** True while a quick-resume request is in flight for this subtask row. */
   isResuming?: (cardId: string) => boolean
-  /** Optional inline Agent/model switcher HTML rendered directly under a failed subtask row when toggled open. */
+  /**
+   * @deprecated Inline switcher rendering is superseded by the standalone `#resume-switcher-root` overlay.
+   * Kept optional for call-site backward compatibility; only used to infer `switcherOpen` caret state when `activeSwitcherCardId` is absent.
+   */
   renderSwitcherHtml?: (card: ReviewCard) => string
   resolveQuoteState: (cardId: string) => CardQuoteButtonState
   isCurrentConversation: (card: ReviewCard) => boolean
@@ -1089,7 +1283,7 @@ export function renderSubtaskResumeControls(
       : `<svg class="subtask-resume-ico" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 2.2 9.6 6 3 9.8Z" /></svg><span>${esc(resumeLbl)}</span>`
   }</button>`
 
-  if (card.resumeSwitch !== 'relay' && card.resumeSwitch !== 'worker') {
+  if (card.resumeSwitch !== 'relay' && card.resumeSwitch !== 'worker' && card.resumeSwitch !== 'native') {
     return `<span class="subtask-resume-split">${mainBtn}</span>`
   }
 
@@ -1225,7 +1419,8 @@ export function resolveWorkingCardTopState(
 
 function deriveFallbackDrawerNodes(
   parentId: string,
-  children: readonly ReviewCard[]
+  children: readonly ReviewCard[],
+  locale: Locale
 ): RunningSubtaskNode[] {
   const byId = new Map<string, ReviewCard>()
   const byNorm = new Map<string, ReviewCard>()
@@ -1271,12 +1466,24 @@ function deriveFallbackDrawerNodes(
     if (visited.has(card.id)) return
     visited.add(card.id)
     const kids = (nestedByParent.get(card.id) ?? []).filter((k) => !visited.has(k.id))
-    const isFailed = isFailedSubtaskCard(card)
+    const health = resolveRunningNodeHealth(card)
+    const isFailed = health === 'interrupted' || isFailedSubtaskCard(card)
+    const role = resolveRunningNodeRole(card)
+    const parentCard = byId.get(pId)
+    const parentDisplayName = parentCard
+      ? parentCard.isBotChat && parentCard.botName?.trim()
+        ? compactSnippet(parentCard.botName.trim(), 28)
+        : resolveParentShortTitle(parentCard, card.parentSessionTitle, locale).shortTitle ??
+          resolveSubtaskDisplayName(parentCard, locale)
+      : resolveParentShortTitle(null, card.parentSessionTitle, locale).shortTitle ?? undefined
     out.push({
       card,
       depth,
       parentId: pId,
       hasNestedChildren: kids.length > 0,
+      health,
+      role,
+      ...(parentDisplayName ? { parentDisplayName } : {}),
       ...(isFailed ? { isFailed: true } : {})
     })
     for (const k of kids) {
@@ -1287,7 +1494,33 @@ function deriveFallbackDrawerNodes(
   for (const ch of children) {
     if (!visited.has(ch.id)) visit(ch, 1, parentId)
   }
+
+  const nodeById = new Map<string, RunningSubtaskNode>()
+  for (const node of out) nodeById.set(node.card.id, node)
+  for (const node of out) {
+    if (node.health !== 'interrupted') continue
+    const seen = new Set<string>([node.card.id])
+    let cur = node.parentId
+    while (cur && !seen.has(cur)) {
+      seen.add(cur)
+      const anc = nodeById.get(cur)
+      if (!anc) break
+      anc.hasInterruptedDescendant = true
+      cur = anc.parentId
+    }
+  }
+
   return out
+}
+
+function renderSubtaskRoleBadge(role: RunningNodeRole, locale: Locale): string {
+  if (role === 'bot') {
+    return `<span class="subtask-role-badge is-bot">${esc(t('card.subtaskRole.bot', undefined, locale))}</span>`
+  }
+  if (role === 'worker') {
+    return `<span class="subtask-role-badge is-worker">${esc(t('card.subtaskRole.worker', undefined, locale))}</span>`
+  }
+  return ''
 }
 
 export function renderSubtaskTreeDrawer(
@@ -1302,8 +1535,9 @@ export function renderSubtaskTreeDrawer(
   const nodes: readonly RunningSubtaskNode[] =
     opts.childNodes && opts.childNodes.length === children.length
       ? opts.childNodes
-      : deriveFallbackDrawerNodes(parentId, children)
-  const visualDepths = nodes.map((n) => (n.depth >= 2 ? 2 : 1))
+      : deriveFallbackDrawerNodes(parentId, children, locale)
+  // Cap visual indentation at 3 levels (L2/L3/L4) so 360px narrow sidebars never overflow horizontally.
+  const visualDepths = nodes.map((n) => Math.min(3, Math.max(1, n.depth)))
   let runningSheenIndex = 0
 
   const rowsHtml = nodes
@@ -1311,6 +1545,17 @@ export function renderSubtaskTreeDrawer(
       const child = node.card
       const visualDepth = visualDepths[idx]
       const isNested = visualDepth >= 2
+
+      let hasLaterSameDepthSibling = false
+      for (let j = idx + 1; j < visualDepths.length; j += 1) {
+        if (visualDepths[j] < visualDepth) break
+        if (visualDepths[j] === visualDepth) {
+          hasLaterSameDepthSibling = true
+          break
+        }
+      }
+      const isLast = !hasLaterSameDepthSibling
+
       let hasLaterDepth1 = false
       for (let j = idx + 1; j < visualDepths.length; j += 1) {
         if (visualDepths[j] === 1) {
@@ -1318,19 +1563,32 @@ export function renderSubtaskTreeDrawer(
           break
         }
       }
-      const isLast = isNested
-        ? idx + 1 >= visualDepths.length || visualDepths[idx + 1] === 1
-        : !hasLaterDepth1
+      let hasLaterDepth2BeforeDepth1 = false
+      if (visualDepth >= 3) {
+        for (let j = idx + 1; j < visualDepths.length; j += 1) {
+          if (visualDepths[j] === 1) break
+          if (visualDepths[j] === 2) {
+            hasLaterDepth2BeforeDepth1 = true
+            break
+          }
+        }
+      }
+
       const hasOuterTrunk = isNested && hasLaterDepth1
+      const hasOuterTrunk2 = visualDepth >= 3 && hasLaterDepth2BeforeDepth1
       const isCurrent = opts.currentId === child.id
       const busy = opts.isBusy(child.id)
-      const isFailed = Boolean(node.isFailed ?? isFailedSubtaskCard(child))
+      const health: RunningNodeHealth = node.health ?? resolveRunningNodeHealth(child)
+      const role: RunningNodeRole = node.role ?? resolveRunningNodeRole(child)
+      const isFailed = health === 'interrupted' || Boolean(node.isFailed ?? isFailedSubtaskCard(child))
+      const isWaiting = !isFailed && health === 'waiting'
       const resuming = isFailed && Boolean(opts.isResuming?.(child.id))
-      const switcherHtml = isFailed && opts.renderSwitcherHtml ? opts.renderSwitcherHtml(child) : ''
+      const isSwitcherOpen =
+        isFailed &&
+        (opts.activeSwitcherCardId !== undefined
+          ? opts.activeSwitcherCardId === child.id
+          : Boolean(opts.renderSwitcherHtml?.(child)))
       const sinceMs = child.workingSinceAt || child.updatedAt || 0
-      const isWaiting =
-        !isFailed &&
-        (child.workingPhase === 'waiting_children' || (child.waitingForChildren && child.rawState !== 'working'))
       const elapsedMs = sinceMs > 0 ? Math.max(0, now - sinceMs) : 0
       const durationTier = !isFailed && !isWaiting && sinceMs > 0 ? resolveWorkingDurationTier(elapsedMs) : 'normal'
       const durText = isFailed
@@ -1347,19 +1605,27 @@ export function renderSubtaskTreeDrawer(
           ? compactSnippet(`${baseDisplayName} · ${rawSecondary}`, 46)
           : baseDisplayName
       const secondaryLabel = opts.compact ? '' : rawSecondary
-      const openTitle = t('card.subtaskOpenTitle', { name: displayName }, locale)
+      const openTitle = node.parentDisplayName
+        ? t('card.subtaskOpenWithParentTitle', { name: displayName, parent: node.parentDisplayName }, locale)
+        : t('card.subtaskOpenTitle', { name: displayName }, locale)
       const stepsSummary = summarizeTaskSteps(child.taskSteps)
-      const detailPrompt = cleanCardPrompt(child.promptPreview)
+      const rawDetailPrompt = cleanCardPrompt(child.promptPreview)
       const interruptionDetail = (child.interruption?.detail || '').trim()
+      // Suppress noisy escalation envelope headers when a real error detail is already surfaced.
+      const detailPrompt =
+        isFailed && interruptionDetail && NOISY_WORKER_ERROR_PROMPT_RE.test(rawDetailPrompt) ? '' : rawDetailPrompt
+      const interruptionKind: InterruptionKind = child.interruption?.kind ?? 'failed'
       const interruptionFullLabel = child.interruption
         ? interruptionLabel(child.interruption.kind, locale) || child.interruption.label
         : ''
       const failedShortLabel = child.interruption
         ? shortSubtaskInterruptionLabel(child.interruption.kind, locale)
         : t('card.subtaskBadge.failed', undefined, locale)
-      const failedTooltip = interruptionDetail || interruptionFullLabel
+      const failedBadgeText = interruptionFullLabel || failedShortLabel
+      const failedTooltip = interruptionDetail || failedBadgeText
       const hasSteps = Boolean(stepsSummary && child.taskSteps && child.taskSteps.length > 0)
-      const hasDetailContent = hasSteps || Boolean(detailPrompt) || Boolean(isFailed && (interruptionDetail || interruptionFullLabel))
+      const hasDetailContent =
+        hasSteps || Boolean(detailPrompt) || Boolean(isFailed && (interruptionDetail || failedBadgeText))
       const isDetailExpanded = hasDetailContent && isWorkingSubtaskDetailExpanded(child.id, opts.collapsedDetailIds)
 
       const detailToggleAria = t(
@@ -1377,9 +1643,21 @@ export function renderSubtaskTreeDrawer(
         stepsHtml = `<button class="subtask-steps-hit is-info-only${isDetailExpanded ? ' is-expanded' : ''}" type="button" data-action="toggle-subtask-detail" data-id="${esc(child.id)}" aria-expanded="${isDetailExpanded}" aria-label="${esc(detailToggleAria)}" title="${esc(detailToggleAria)}"><span class="subtask-steps subtask-steps-btn is-info-only${isDetailExpanded ? ' is-expanded' : ''}"><span>${esc(t('card.subtaskDetailBtn', undefined, locale))}</span>${renderSubtaskDetailChevron(isDetailExpanded)}</span></button>`
       }
 
-      const failedBadgeHtml = isFailed
-        ? `<span class="subtask-failed-badge" title="${esc(failedTooltip)}">${esc(failedShortLabel)}</span>`
-        : ''
+      const roleBadgeHtml = renderSubtaskRoleBadge(role, locale)
+      const depthBadgeHtml =
+        node.depth >= 3
+          ? `<span class="subtask-depth-badge">${esc(t('card.subtaskDepthBadge', { level: node.depth + 1 }, locale))}</span>`
+          : ''
+
+      const waitStateLabel =
+        child.waitingForExternal && child.activeChildCount === 0
+          ? t('card.subtaskHealth.waitingExternal', undefined, locale)
+          : t('card.subtaskHealth.waiting', undefined, locale)
+      const stateTagHtml = isFailed
+        ? `<span class="subtask-failed-badge is-${esc(interruptionKind)}" title="${esc(failedTooltip)}">⚠ ${esc(failedBadgeText)}</span>`
+        : isWaiting
+          ? `<span class="subtask-state-tag is-waiting">${esc(waitStateLabel)}</span>`
+          : ''
 
       const durHtml = isFailed
         ? durText
@@ -1393,7 +1671,7 @@ export function renderSubtaskTreeDrawer(
         ? renderSubtaskResumeControls(child, {
             busy,
             resuming,
-            switcherOpen: Boolean(switcherHtml),
+            switcherOpen: isSwitcherOpen,
             locale
           })
         : ''
@@ -1411,7 +1689,7 @@ export function renderSubtaskTreeDrawer(
       let detailPanelHtml = ''
       if (isDetailExpanded) {
         const errorBannerHtml = isFailed
-          ? `<div class="subtask-detail-error" title="${esc(failedTooltip)}"><svg class="subtask-err-ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.2" /><path d="M8 4.8v3.8M8 11.2h.01" /></svg><span>${esc(interruptionDetail || interruptionFullLabel)}</span></div>`
+          ? `<div class="subtask-detail-error" title="${esc(failedTooltip)}"><svg class="subtask-err-ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.2" /><path d="M8 4.8v3.8M8 11.2h.01" /></svg><span>${esc(interruptionDetail || failedBadgeText)}</span></div>`
           : ''
         const stepsListHtml =
           hasSteps && stepsSummary && child.taskSteps
@@ -1439,17 +1717,18 @@ export function renderSubtaskTreeDrawer(
         detailPanelHtml = `<div class="subtask-detail-panel${isFailed ? ' is-failed' : ''}" data-subtask-detail="${esc(child.id)}">${errorBannerHtml}${stepsListHtml}${promptHtml}${detailActionsHtml}</div>`
       }
 
-      const switcherWrapHtml = switcherHtml ? `<div class="subtask-switcher-wrap">${switcherHtml}</div>` : ''
-
-      const rowClasses = ['subtask-tree-row']
+      const rowClasses = ['subtask-tree-row', `is-depth-${visualDepth}`]
       if (isNested) rowClasses.push('is-nested')
       if (hasOuterTrunk) rowClasses.push('has-outer-trunk')
-      if (child.isBotChat) rowClasses.push('is-bot-subtask')
+      if (hasOuterTrunk2) rowClasses.push('has-outer-trunk-2')
+      if (role === 'bot' || child.isBotChat) rowClasses.push('is-bot-subtask')
       if (isLast) rowClasses.push('is-last')
       if (isCurrent) rowClasses.push('is-current')
       if (busy) rowClasses.push('is-busy')
       if (isFailed) rowClasses.push('is-failed')
       else if (isWaiting) rowClasses.push('is-waiting')
+      else rowClasses.push('is-running')
+      if (!isFailed && node.hasInterruptedDescendant) rowClasses.push('has-interrupted-descendant')
       if (isDetailExpanded) rowClasses.push('is-detail-expanded')
 
       const dotClass = isFailed
@@ -1462,11 +1741,13 @@ export function renderSubtaskTreeDrawer(
       const sheenAttrs = hasRunningSheen
         ? ` data-subtask-sheen="1" style="--beam-delay: ${resolveGroupedSubtaskSheenDelayMs(runningSheenIndex++)}ms;"`
         : ''
-      const outerTrunkHtml = hasOuterTrunk ? '<span class="subtask-outer-trunk" aria-hidden="true"></span>' : ''
+      const outerTrunkHtml =
+        (hasOuterTrunk ? '<span class="subtask-outer-trunk" aria-hidden="true"></span>' : '') +
+        (hasOuterTrunk2 ? '<span class="subtask-outer-trunk is-depth-2" aria-hidden="true"></span>' : '')
 
       const hasStepsHit = Boolean(stepsHtml)
       return `
-        <div class="${rowClasses.join(' ')}" data-subtask-row="1" data-subtask-depth="${visualDepth}"${isFailed ? ' data-subtask-failed="1"' : ''} data-duration-tier="${durationTier}"${sheenAttrs}>
+        <div class="${rowClasses.join(' ')}" data-subtask-row="1" data-subtask-depth="${visualDepth}" data-subtask-real-depth="${node.depth}" data-subtask-health="${health}" data-subtask-role="${role}"${isFailed ? ' data-subtask-failed="1"' : ''} data-duration-tier="${durationTier}"${sheenAttrs}>
           ${outerTrunkHtml}
           <div class="subtask-tree-top">
             <div class="subtask-tree-main${hasStepsHit ? ' has-steps-hit' : ''}" role="button" tabindex="0" data-action="open" data-id="${esc(child.id)}" data-subtask-open="${esc(child.id)}" title="${esc(openTitle)}" aria-label="${esc(openTitle)}">
@@ -1474,8 +1755,10 @@ export function renderSubtaskTreeDrawer(
                 <span class="subtask-open-head">
                   <i class="${dotClass}" aria-hidden="true"></i>
                   ${cliBadgeHtml}
+                  ${roleBadgeHtml}
+                  ${depthBadgeHtml}
                   <span class="subtask-name">${esc(displayName)}</span>
-                  ${failedBadgeHtml}
+                  ${stateTagHtml}
                 </span>
                 ${stepsHtml}
                 ${durHtml}
@@ -1485,7 +1768,6 @@ export function renderSubtaskTreeDrawer(
             ${isFailed ? `<div class="subtask-actions">${resumeControlsHtml}</div>` : quoteBtnHtml}
           </div>
           ${detailPanelHtml}
-          ${switcherWrapHtml}
         </div>`
     })
     .join('')

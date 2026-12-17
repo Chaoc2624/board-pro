@@ -79,9 +79,12 @@ describe('isSystemNoticeSession', () => {
 })
 
 describe('isBatchRelayEligibleInterruption', () => {
-  test('accepts quota, failed, and legacy stalled cards whose detail matches quota patterns', () => {
+  test('accepts all 5 interruption kinds plus legacy quota details, and rejects missing/unknown kinds', () => {
     assert.equal(isBatchRelayEligibleInterruption({ kind: 'quota' }), true)
     assert.equal(isBatchRelayEligibleInterruption({ kind: 'failed', detail: 'process exited 1' }), true)
+    assert.equal(isBatchRelayEligibleInterruption({ kind: 'network', detail: 'ECONNRESET' }), true)
+    assert.equal(isBatchRelayEligibleInterruption({ kind: 'cancelled', detail: 'cancelled by user' }), true)
+    assert.equal(isBatchRelayEligibleInterruption({ kind: 'stalled', detail: 'steps still pending' }), true)
     assert.equal(
       isBatchRelayEligibleInterruption({
         kind: 'stalled',
@@ -89,28 +92,55 @@ describe('isBatchRelayEligibleInterruption', () => {
       }),
       true
     )
-    assert.equal(isBatchRelayEligibleInterruption({ kind: 'network', detail: 'ECONNRESET' }), false)
-    assert.equal(isBatchRelayEligibleInterruption({ kind: 'cancelled', detail: 'cancelled by user' }), false)
-    assert.equal(isBatchRelayEligibleInterruption({ kind: 'stalled', detail: 'steps still pending' }), false)
+    assert.equal(isBatchRelayEligibleInterruption({ kind: 'unknown' }), false)
+    assert.equal(isBatchRelayEligibleInterruption({}), false)
     assert.equal(isBatchRelayEligibleInterruption(undefined), false)
+    assert.equal(isBatchRelayEligibleInterruption(null), false)
   })
 })
 
 describe('buildBatchRelayPlan', () => {
-  test('excludes non-review, normal unread, Needs you items, and non-eligible interruptions', () => {
+  test('includes all 5 interruption kinds by default while excluding non-review, normal unread, and Needs you cards', () => {
     const plan = buildBatchRelayPlan([
-      makeCard({ id: 'chat:ok-1' }),
+      makeCard({ id: 'chat:quota' }),
+      makeCard({ id: 'chat:failed', interruption: { kind: 'failed', label: '执行失败', detail: 'exit 1' } }),
+      makeCard({ id: 'chat:network', interruption: { kind: 'network', label: '网络中断', detail: 'ECONNRESET' } }),
+      makeCard({ id: 'chat:cancelled', interruption: { kind: 'cancelled', label: '意外中止' } }),
+      makeCard({ id: 'chat:stalled', interruption: { kind: 'stalled', label: '疑似卡住', detail: 'step pending' } }),
+      makeCard({
+        id: 'chat:legacy-quota',
+        interruption: {
+          kind: 'stalled',
+          label: '疑似卡住',
+          detail: 'inference.remoteChat.stream failed (403): {"pricingUrl":"https://qoder.com/pricing"}'
+        }
+      }),
       makeCard({ id: 'chat:normal', interruption: undefined }),
-      makeCard({ id: 'chat:network', interruption: { kind: 'network', label: '网络中断' } }),
       makeCard({ id: 'chat:done', bucket: 'done' }),
+      makeCard({ id: 'chat:working', bucket: 'working' }),
+      makeCard({ id: 'chat:snoozed', bucket: 'snoozed' }),
       makeCard({ id: 'chat:decision', needsDecision: true }),
       makeCard({ id: 'item:76', kind: 'item', needsDecision: true })
     ])
     assert.deepEqual(
-      plan.candidates.map((c) => c.cardId),
-      ['chat:ok-1']
+      plan.candidates.map((c) => ({ id: c.cardId, kind: c.interruptionKind, selected: c.defaultSelected })),
+      [
+        { id: 'chat:quota', kind: 'quota', selected: true },
+        { id: 'chat:failed', kind: 'failed', selected: true },
+        { id: 'chat:network', kind: 'network', selected: true },
+        { id: 'chat:cancelled', kind: 'cancelled', selected: true },
+        { id: 'chat:stalled', kind: 'stalled', selected: true },
+        { id: 'chat:legacy-quota', kind: 'quota', selected: true }
+      ]
     )
-    assert.deepEqual(plan.defaultSelectedIds, ['chat:ok-1'])
+    assert.deepEqual(plan.defaultSelectedIds, [
+      'chat:quota',
+      'chat:failed',
+      'chat:network',
+      'chat:cancelled',
+      'chat:stalled',
+      'chat:legacy-quota'
+    ])
     assert.equal(plan.skippedSystemNoticeCount, 0)
     assert.equal(plan.dedupedCoordinatorCount, 0)
   })

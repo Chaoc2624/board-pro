@@ -3848,12 +3848,15 @@ export function buildCards(
         : undefined
 
     const isArchivedDone = bucket === 'done' && Boolean(rec?.archivedAt && rec.archivedAt > 0)
+    // Keep own interruption & switcher info on stopped parents waiting on live children; only hide while the node itself is running or in optimistic quick-reply grace.
+    const canShowInterruption = s.rawState !== 'working' && !(bucket === 'working' && rec?.pendingReplyAt != null)
     const normalizedInterruption =
-      bucket !== 'working' && s.interruption
+      canShowInterruption && s.interruption
         ? normalizeQuotaInterruption(s.interruption, options?.locale)
         : undefined
     const isSystemNotice = isSystemNoticeSession(s)
-    const resumeSwitchInfo = bucket !== 'working' && normalizedInterruption ? classifyResumeSwitch(s, sessionByBareId) : null
+    const resumeSwitchInfo =
+      canShowInterruption && normalizedInterruption ? classifyResumeSwitch(s, sessionByBareId) : null
     const card: ReviewCard = {
       id: s.id,
       kind: s.kind,

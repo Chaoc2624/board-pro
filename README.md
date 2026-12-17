@@ -14,7 +14,8 @@
    - **Anti-bounce monotonic state machine**: persistent `ackCursor` + fencing token prevents completed or snoozed cards from falsely resurrecting on transient `working` flickers, subtask timeouts, `NO_REPLY`, or restarts.
    - **Four triage buckets**: **Review / Working / Snoozed / Done** with workspace filtering, keyword search, Compact/Standard density switch, and one-click batch clear (auto-skipping decision items) with 60-second Undo.
    - **Inline `Needs You` decisions**: answer structured Bot questions directly from the sidebar (including custom free-text replies) without switching tabs. When the originating chat is dead or quota-exhausted, Board Pro blocks blind sends to the dead chat and lets you reroute the decision to a live chat of the same Bot or open a fresh relay chat with an available model.
-   - **Interrupted session model-switch & batch relay**: resume interrupted or quota-exhausted chats (including `403 + pricingUrl` quota errors and Bot chats) by switching Agent, model, or reasoning effort from the split **Continue ▾** control. Supervised Workers automatically degrade to a direct workspace relay when their coordinator Bot is also interrupted or on the same exhausted Agent. Quota-failed cards also get a one-click **Switch quota & continue** button (same-Agent model bucket → spare account → cross-Agent relay fork), and the Unread subbar offers **Batch relay** to switch multiple interrupted cards at once while skipping system-notice cards and deduplicating coordinators covered by child workers.
+   - **Interrupted session model-switch & batch relay**: resume any interrupted unread chat (`quota`, `failed`, `network`, `cancelled`, `stalled`, including `403 + pricingUrl` quota errors and Bot chats) by switching Agent, model, or reasoning effort from a standalone top-level picker modal (0px card/list height shift) backed by global model catalog caching, disk hydration (`resume-catalog-cache-v1`), startup pre-warming, and stale-while-revalidate instant open. Supervised Workers automatically degrade to a direct workspace relay when their coordinator Bot is also interrupted or on the same exhausted Agent. Quota-failed cards also get a one-click **Switch quota & continue** button (quota-only refresh without busting model cache), and the Unread subbar offers **Batch relay** for all 5 interruption kinds while skipping system-notice cards and deduplicating coordinators covered by child workers.
+   - **Multi-level running task tree & health visibility**: aggregates nested Bot → Worker hierarchies up to 4 levels with clear indentation trunks, compact `Bot`/`Worker` role badges, distinct Running / Waiting / Interrupted states, parent-card tree health summaries (highlighting degraded trees with a subtle alert edge), and direct one-click model-switch rescue on interrupted intermediate Bot nodes.
    - **AI semantic titles (on by default, one switch to turn off)**: new conversations are retitled automatically (and `retitle-active` retitles on demand) using that conversation's own Agent and model; extracts crisp, date-free topic titles from early conversation turns and renders relative timestamps dynamically in the UI.
 2. **Command Room (Full-Width Hub)**
    - Live **Bot Topology Overview** showing each Bot, its supervised child workers, active progress, and pending decisions.
@@ -51,7 +52,7 @@ Board Pro runs as a `trusted-worker` plugin and requests the following capabilit
 
 | Capability | Purpose |
 | --- | --- |
-| `storage:own` | Persist triage state (`triage-store-v2`), daily worklogs, todos, title ledger, and view caches strictly inside the plugin's own storage directory (guarded under Orca's 256 KiB per-key limit). |
+| `storage:own` | Persist triage state (`triage-store-v2`), daily worklogs, todos, title ledger, view caches, and non-sensitive model catalog cache (`resume-catalog-cache-v1`) strictly inside the plugin's own storage directory (guarded under Orca's 256 KiB per-key limit). |
 | `settings:own` | Read and update Board Pro's own settings (density, snooze default, workspace scope, optional AI titler config). |
 | `agent:read` | Observe agent session status updates (`agent.status.changed`) to keep cards and status bar badges synchronized. |
 | `agent:launch` | Dispatch todo items to an agent and resume interrupted sessions with a chosen Agent/model. |
@@ -105,7 +106,8 @@ Licensed under the [MIT License](./LICENSE).
    - **防回弹单调状态机**：持久化 `ackCursor` + Fencing Token，彻底避免已完成或已暂缓卡片在 `working` 闪断、子任务超时、`NO_REPLY` 或重启恢复时误复活。
    - **四栏高效分流**：**待审 / 进行中 / 暂缓 / 已完成**，支持工作区筛选、关键词检索、标准/紧凑密度一键切换，以及「清空非阻塞」（自动跳过需拍板项）与 60 秒无损撤销。
    - **Needs You 原地拍板与防撞死会话**：直接在右侧栏回答 Bot 提问（含选项与「其他」自定义输入），无需跳出当前代码视图；当原会话已中断或配额耗尽时，自动拦截盲发死会话，支持改投同 Bot 存活会话或换可用模型新开接力会话处理。
-   - **中断换模型接力与一键批量续跑**：精准识别配额耗尽（含 `403 + pricingUrl`），为普通会话、Worker 与 Bot 聊天卡提供「继续 ▾」换模型接力；当 Worker 的协调者 Bot 同时中断或同在欠费 Agent 时，自动降级在原 worktree 直接启动新模型接力，不再撞死协调者；未读顶栏在存在多张中断卡时提供「批量换模型继续」抽屉，自动跳过 `Side chat failed` 系统通知卡并对已被子任务覆盖的协调者卡去重。
+   - **全量中断换模型独立浮层与批量续跑**：覆盖全部 5 类未读异常（配额不足 / 执行失败 / 网络中断 / 已取消 / 已停滞，含 `403 + pricingUrl` 与 Bot 会话），点击「继续 ▾」弹出顶层独立选模型浮层（卡片列表零高度挤压），配合全局模型目录缓存、磁盘预热（`resume-catalog-cache-v1`）与前端 SWR 无感补刷实现瞬开；协调者 Bot 同死时自动降级原 worktree 直接接力；未读顶栏支持对全部 5 类异常卡一键批量换模型接力，自动跳过系统通知卡并对已被子任务覆盖的协调者去重。
+   - **多层进行中任务树健康可视化**：支持最多 4 层嵌套 Bot → Worker 任务树缩进与树干线、紧凑 `Bot` / `Worker` 角色微标、运行中 / 等下级 / 自身异常三态区分、父卡左缘温和告警边与树级健康汇总，并允许在异常中间层 Bot 节点直接一键换模型救援。
    - **AI 语义改标题（默认开启，设置里一键可关）**：新对话会自动改标题（也可通过命令面板手动执行 `retitle-active`），默认使用该对话自身的 Agent 与模型，根据前几轮对话提炼 8–18 字纯净主题并动态渲染相对时间，不写死日期前缀。
 2. **指挥室（全屏大看板）**
    - **Bot 拓扑总览**：实时展示每个 Bot 及其子 Worker 的执行状态、进度与待拍板队列。
@@ -132,7 +134,7 @@ Board Pro 运行在 `trusted-worker` 模式，申请的最小必要权限如下�
 
 | 权限 | 用途说明 |
 | --- | --- |
-| `storage:own` | 在插件专属存储目录中持久化审查看板状态、工作日志、待办、标题台账与视图缓存（内置 200 KiB 单键安全预算守卫）。 |
+| `storage:own` | 在插件专属存储目录中持久化审查看板状态、工作日志、待办、标题台账、视图缓存与非敏感模型目录缓存（`resume-catalog-cache-v1`，内置 200 KiB 单键安全预算守卫）。 |
 | `settings:own` | 读取与保存插件自身配置项（密度、默认暂缓时长、工作区范围、可选 AI 标题通道等）。 |
 | `agent:read` | 订阅 Agent 状态变化事件（`agent.status.changed`），保持卡片与底栏计数实时同步。 |
 | `agent:launch` | 从待办看板一键派单启动 Agent，或在中断卡片换模型续跑。 |

@@ -2,15 +2,16 @@
 // search box → Agent groups on the left → that agent's models on the right → effort scale at the bottom.
 // Fast mode / Ultracode have no CLI surface, so they are never toggles — only a one-line hint when the model has them.
 import type {
+  InterruptionKind,
   ResumeAgentOption,
   ResumeModelOption,
   ResumeOptionsResult,
   ResumeSwitchPrefs,
+  ResumeSwitchRoute,
   ReviewCard
 } from '../protocol'
 import { getLocale, t as i18nT, type Locale, type MessageKey, type MessageParams } from '../i18n/index'
-import { isQuotaFailure } from '../quotaErrors'
-import { pickDefaultEffort, pickDefaultModel } from '../resumeSwitch'
+import { pickDefaultEffort, pickDefaultModel, pickRecommendedAgent } from '../resumeSwitch'
 import { esc } from './shared'
 
 export type TranslatorFn = (key: MessageKey, params?: MessageParams) => string
@@ -51,6 +52,27 @@ export interface SwitcherDraft {
 
 export type SwitcherPhase = 'loading' | 'ready' | 'submitting'
 
+export interface SwitcherCardMeta {
+  title: string
+  workspace?: string
+  interruptionLabel?: string
+}
+
+export interface CachedResumeCatalog {
+  agents: ResumeAgentOption[]
+  prefs: ResumeSwitchPrefs
+}
+
+export type SwitcherCacheSource = CachedResumeCatalog | ResumeOptionsResult
+
+export interface SwitcherCardHints {
+  currentAgent?: string
+  interruptionKind?: InterruptionKind
+  route?: ResumeSwitchRoute
+  coordinator?: string
+  isBotRelay?: boolean
+}
+
 export interface SwitcherState {
   cardId: string
   phase: SwitcherPhase
@@ -59,6 +81,10 @@ export interface SwitcherState {
   query: string
   /** Last failure, shown inside the panel until the next attempt. */
   error: string | null
+  /** True while a background SWR refresh is updating cached options in place. */
+  refreshing?: boolean
+  /** Set once the user explicitly edits agent/model/effort so SWR updates never override their pick. */
+  userTouchedDraft?: boolean
 }
 
 export interface SwitchSuccess {
@@ -72,7 +98,65 @@ export interface SwitchSuccess {
 // ───────────────────────────── state transitions ─────────────────────────────
 
 export function createSwitcherState(cardId: string): SwitcherState {
-  return { cardId, phase: 'loading', options: null, draft: { agent: '', model: null, effort: null }, query: '', error: null }
+  return {
+    cardId,
+    phase: 'loading',
+    options: null,
+    draft: { agent: '', model: null, effort: null },
+    query: '',
+    error: null,
+    refreshing: false,
+    userTouchedDraft: false
+  }
+}
+
+/** Opens directly in `ready` when a warm catalog exists (0ms paint); falls back to `loading` on cold cache. */
+export function openSwitcherWithCache(
+  cardId: string,
+  cachedOptions: SwitcherCacheSource | null | undefined,
+  cardHints: SwitcherCardHints = {}
+): SwitcherState {
+  if (!cachedOptions || ('ok' in cachedOptions && !cachedOptions.ok) || cachedOptions.agents.length === 0) {
+    return createSwitcherState(cardId)
+  }
+  const cachedResult = 'route' in cachedOptions ? cachedOptions : null
+  const currentAgent = cardHints.currentAgent ?? cachedResult?.currentAgent ?? ''
+  const interruptionKind = cardHints.interruptionKind ?? cachedResult?.interruptionKind
+  // Re-anchor isCurrent to the opened card because a global catalog may carry another card's marker.
+  const agents = cachedOptions.agents.map((a) => ({
+    ...a,
+    isCurrent: currentAgent ? a.id === currentAgent : false
+  }))
+  const recommendedAgent = pickRecommendedAgent({
+    currentAgent,
+    interruptionKind,
+    agents,
+    prefs: cachedOptions.prefs
+  })
+  const route = cardHints.route ?? cachedResult?.route ?? 'relay'
+  const coordinator = cardHints.coordinator ?? (route === 'handoff' ? cachedResult?.coordinator : undefined)
+  const isBotRelay = cardHints.isBotRelay ?? cachedResult?.isBotRelay
+  const options: ResumeOptionsResult = {
+    ok: true,
+    agents,
+    currentAgent,
+    recommendedAgent,
+    prefs: cachedOptions.prefs,
+    ...(interruptionKind ? { interruptionKind } : {}),
+    route,
+    ...(coordinator ? { coordinator } : {}),
+    ...(isBotRelay ? { isBotRelay: true } : {})
+  }
+  return {
+    cardId,
+    phase: 'ready',
+    options,
+    draft: pickDefaultDraftFromCatalog(options),
+    query: '',
+    error: null,
+    refreshing: true,
+    userTouchedDraft: false
+  }
 }
 
 export function isSelectableResumeAgent(a: ResumeAgentOption): boolean {
@@ -175,6 +259,33 @@ export function draftForAgent(options: ResumeOptionsResult, agentId: string): Sw
   return draftForCatalogAgent(options, agentId)
 }
 
+/**
+ * Reconciles a draft against a refreshed catalog without overriding a still-valid selection.
+ * Falls back to the same agent's default (when user-picked) or the catalog recommendation only if the target vanished.
+ */
+export function reconcileCatalogDraft(
+  catalog: ModelCatalogSource,
+  currentDraft: SwitcherDraft,
+  userTouched = false
+): SwitcherDraft {
+  const resolved = resolveCatalogSelection(catalog, currentDraft)
+  if (resolved.valid && resolved.model) {
+    const efforts = resolved.model.efforts
+    const effort =
+      efforts.length === 0
+        ? null
+        : currentDraft.effort && efforts.some((e) => e.value === currentDraft.effort)
+          ? currentDraft.effort
+          : pickDefaultEffort(resolved.model, catalog.prefs.byAgent[currentDraft.agent]?.effort)
+    return { agent: currentDraft.agent, model: resolved.model.id, effort }
+  }
+  if (userTouched && currentDraft.agent) {
+    const sameAgent = catalog.agents.find((a) => a.id === currentDraft.agent && selectableAgent(a))
+    if (sameAgent) return draftForCatalogAgent(catalog, sameAgent.id)
+  }
+  return pickDefaultDraftFromCatalog(catalog)
+}
+
 /** First open: preselect the worker-recommended agent (quota aware), else the card's own agent, else any usable. */
 export function applyOptions(
   state: SwitcherState,
@@ -182,14 +293,51 @@ export function applyOptions(
   locale: Locale = getLocale()
 ): SwitcherState {
   if (!options.ok) {
-    return { ...state, phase: 'ready', options, error: options.message || i18nT('resume.loadFailed', undefined, locale) }
+    return {
+      ...state,
+      phase: 'ready',
+      options,
+      refreshing: false,
+      error: options.message || i18nT('resume.loadFailed', undefined, locale)
+    }
   }
   return {
     ...state,
     phase: 'ready',
     options,
+    refreshing: false,
+    userTouchedDraft: false,
     error: null,
     draft: pickDefaultDraftFromCatalog(options)
+  }
+}
+
+/** Merges fresh SWR options into an open switcher while preserving user-selected draft and search query. */
+export function mergeRefreshedOptions(
+  state: SwitcherState,
+  freshOptions: ResumeOptionsResult,
+  locale: Locale = getLocale()
+): SwitcherState {
+  if (!freshOptions.ok) {
+    if (state.options?.ok) {
+      return { ...state, refreshing: false }
+    }
+    return {
+      ...state,
+      phase: state.phase === 'submitting' ? 'submitting' : 'ready',
+      options: freshOptions,
+      refreshing: false,
+      error: freshOptions.message || i18nT('resume.loadFailed', undefined, locale)
+    }
+  }
+  const nextDraft = reconcileCatalogDraft(freshOptions, state.draft, Boolean(state.userTouchedDraft))
+  return {
+    ...state,
+    phase: state.phase === 'submitting' ? 'submitting' : 'ready',
+    options: freshOptions,
+    draft: nextDraft,
+    refreshing: false,
+    error: null
   }
 }
 
@@ -197,21 +345,21 @@ export function chooseAgent(state: SwitcherState, agentId: string): SwitcherStat
   if (!state.options) return state
   const next = selectCatalogAgent(state.options, state.draft, agentId)
   if (next === state.draft) return state
-  return { ...state, draft: next, error: null }
+  return { ...state, draft: next, error: null, userTouchedDraft: true }
 }
 
 export function chooseModel(state: SwitcherState, agentId: string, modelId: string): SwitcherState {
   if (!state.options) return state
   const next = selectCatalogModel(state.options, state.draft, modelId, agentId)
   if (next === state.draft) return state
-  return { ...state, draft: next, error: null }
+  return { ...state, draft: next, error: null, userTouchedDraft: true }
 }
 
 export function chooseEffort(state: SwitcherState, effort: string): SwitcherState {
   if (!state.options) return state
   const next = selectCatalogEffort(state.options, state.draft, effort)
   if (next === state.draft) return state
-  return { ...state, draft: next, error: null }
+  return { ...state, draft: next, error: null, userTouchedDraft: true }
 }
 
 export function setQuery(state: SwitcherState, query: string): SwitcherState {
@@ -534,6 +682,44 @@ export function renderSwitcher(state: SwitcherState, now: number, locale: Locale
   </div>`
 }
 
+/** Top-level modal wrapper for the model picker so opening it never shifts card-list height. */
+export function renderSwitcherModal(
+  state: SwitcherState | null | undefined,
+  meta: SwitcherCardMeta | null | undefined,
+  now: number,
+  locale: Locale = getLocale()
+): string {
+  if (!state) return ''
+  const id = esc(state.cardId)
+  const submitting = state.phase === 'submitting'
+  const modalAria = i18nT('resume.caretLabel', undefined, locale)
+  const closeLabel = i18nT('common.close', undefined, locale)
+  const title = meta?.title?.trim() || modalAria
+  const workspace = meta?.workspace?.trim() || ''
+  const interruptionLabel = meta?.interruptionLabel?.trim() || ''
+  const backdropAttrs = submitting
+    ? 'class="rs-backdrop is-disabled" aria-disabled="true"'
+    : `class="rs-backdrop" data-action="rs-cancel" data-id="${id}"`
+  const intrHtml = interruptionLabel ? `<span class="rs-modal-intr">${esc(interruptionLabel)}</span>` : ''
+  const workspaceHtml = workspace ? `<div class="rs-modal-sub" title="${esc(workspace)}">${esc(workspace)}</div>` : ''
+  return `<div class="rs-overlay" role="dialog" aria-modal="true" aria-label="${esc(modalAria)}" data-card-id="${id}" data-rs-overlay="1">
+    <div ${backdropAttrs}></div>
+    <div class="rs-modal">
+      <header class="rs-modal-head">
+        <div class="rs-modal-head-text">
+          <div class="rs-modal-title-row">
+            <span class="rs-modal-title" title="${esc(title)}">${esc(title)}</span>
+            ${intrHtml}
+          </div>
+          ${workspaceHtml}
+        </div>
+        <button class="icon-btn rs-modal-close" type="button" data-action="rs-cancel" data-id="${id}" aria-label="${esc(closeLabel)}" title="${esc(closeLabel)}"${submitting ? ' disabled' : ''}>✕</button>
+      </header>
+      ${renderSwitcher(state, now, locale)}
+    </div>
+  </div>`
+}
+
 export interface CompactModelPickerConfig {
   agentAction: string
   modelAction: string
@@ -621,13 +807,15 @@ export function renderSwitchSuccessStrip(card: Pick<ReviewCard, 'id'>, success: 
   return `<div class="rs-done" role="status" data-rs-result="${esc(card.id)}"><span class="rs-done-ico">✓</span><span>${esc(success.message)}</span></div>`
 }
 
-/** Quota-stopped Bot chats can now open a relay chat via the Continue dropdown; re-check detail for legacy failed cards. */
+/**
+ * All interrupted Bot cards now share the split Continue dropdown and render the Bot-workspace relay note
+ * inside the switcher modal footer (`routeNote`), so card bodies no longer repeat quota-only copy.
+ */
 export function renderNativeSwitchHint(
-  card: Pick<ReviewCard, 'resumeSwitch' | 'interruption'>,
-  locale: Locale = getLocale()
+  _card: Pick<ReviewCard, 'resumeSwitch' | 'interruption'>,
+  _locale: Locale = getLocale()
 ): string {
-  if (card.resumeSwitch !== 'native' || !isQuotaFailure(card.interruption)) return ''
-  return `<div class="rs-native-hint">${esc(i18nT('resume.botRelayHint', undefined, locale))}</div>`
+  return ''
 }
 
 /** Persisted handoff line shown on the card after the switch (e.g. in Done). */

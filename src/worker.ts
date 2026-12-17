@@ -27,6 +27,7 @@ import type {
   LiveSession,
   NeedsYouItem,
   NeedsYouReplyRoute,
+  PersistedResumeCatalogCache,
   QuotaSwitchOptionsResult,
   QuotaSwitchTarget,
   RelayFallbackReasonCode,
@@ -107,8 +108,10 @@ import { formatTurnLocateFallback, pickTurnSearchSnippet } from './turnLocate'
 import { formatCardQuoteReference, writeTextToSystemClipboard } from './quoteReference'
 import { matchActiveSessionByTab, type SessionFallbackContent } from './activeChatProbe'
 import {
+  RESUME_CATALOG_STORE_KEY,
   bareSessionId,
   createOrcaCliAdapter,
+  resumeCatalogFingerprint,
   type FocusNativeChatOptions,
   type ListSessionsOptions,
   type OrcaCliAdapter
@@ -258,11 +261,13 @@ let injectedTitleGenerator: ((ctx: ReturnType<typeof buildTitleContextFromTransc
 let autoTitleEnabledInTests = false
 let startupBootEnabledInTests = false
 let sidebarRestoreDelayOverrideMs: number | null = null
+let catalogWarmupDelayOverrideMs: number | null = null
 let activeStop: (() => void) | null = null
 
 const BOARD_PRO_PANEL_ID = 'board-pro'
 const WORKSPACE_HUB_EDITOR_ID = 'workspace-hub'
 const SIDEBAR_RESTORE_DELAY_MS = 80
+const RESUME_CATALOG_WARMUP_DELAY_MS = 2500
 
 /** True only when the request comes from Board Pro's right-sidebar panel (not the full-screen Hub editor). */
 export function isSidebarPanelRequest(context?: Pick<PanelRequestContext, 'panel'> | null): boolean {
@@ -308,6 +313,11 @@ export function __setStartupBootInTestsForTests(enabled: boolean): void {
 /** Test hook: override the post-focus delay before restoring the Board Pro right-sidebar panel. */
 export function __setSidebarRestoreDelayForTests(delayMs: number | null): void {
   sidebarRestoreDelayOverrideMs = delayMs
+}
+
+/** Test hook: override the post-refresh delay before background resume catalog warmup runs. */
+export function __setCatalogWarmupDelayForTests(delayMs: number | null): void {
+  catalogWarmupDelayOverrideMs = delayMs
 }
 
 interface LegacyMigrationCandidate {
@@ -585,6 +595,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   let postAnswerRefreshTimer: ReturnType<typeof setTimeout> | null = null
   let needsYouFollowupTimer: ReturnType<typeof setTimeout> | null = null
   let sidebarRestoreTimer: ReturnType<typeof setTimeout> | null = null
+  let catalogWarmupTimer: ReturnType<typeof setTimeout> | null = null
+  let catalogWarmupScheduled = false
+  let lastCatalogFingerprint = ''
   let lastFocusRefreshAt = 0
   let refreshInFlight = false
   let refreshPendingOpts: ListSessionsOptions | null = null
@@ -644,7 +657,65 @@ export default function activate(orca: OrcaWorkerApi): void {
     } catch {
       cachedResume = emptyResumeSwitchStore()
     }
+    try {
+      const persistedCatalog = (await orca.storage.get(RESUME_CATALOG_STORE_KEY)) as
+        | PersistedResumeCatalogCache
+        | null
+        | undefined
+      if (persistedCatalog && persistedCatalog.version === 1 && Array.isArray(persistedCatalog.agents)) {
+        cli.hydrateResumeCatalogCache?.(persistedCatalog)
+        lastCatalogFingerprint = resumeCatalogFingerprint(persistedCatalog)
+      }
+    } catch {
+      // Missing or corrupted catalog cache is non-fatal; warmup or first RPC will rebuild it.
+    }
     return cachedStore
+  }
+
+  async function persistResumeCatalogIfChanged(): Promise<boolean> {
+    if (disposed || !cli.exportResumeCatalogCache) return false
+    const exported = cli.exportResumeCatalogCache()
+    if (!exported) return false
+    const fp = resumeCatalogFingerprint(exported)
+    if (!fp || fp === lastCatalogFingerprint) return false
+    let ok = false
+    await enqueuePersist(async () => {
+      if (disposed) return
+      if (fp === lastCatalogFingerprint) return
+      ok = await guardedStorageSet(RESUME_CATALOG_STORE_KEY, exported)
+      if (ok) lastCatalogFingerprint = fp
+    })
+    return ok
+  }
+
+  function broadcastResumeCatalogUpdated(agents: ResumeAgentOption[]): void {
+    if (disposed || agents.length === 0) return
+    recordAgentQuotas(agents)
+    orca.panels.post('resume.catalogUpdated', {
+      agents,
+      updatedAt: Date.now()
+    })
+    void persistResumeCatalogIfChanged().catch((err) => {
+      orca.log(`persistResumeCatalogIfChanged error: ${(err as Error)?.message ?? String(err)}`)
+    })
+  }
+
+  function scheduleResumeCatalogWarmup(): void {
+    if (disposed || catalogWarmupScheduled || !cli.warmupResumeCatalog) return
+    if (isTestAdapter && !startupBootEnabledInTests && catalogWarmupDelayOverrideMs === null) return
+    catalogWarmupScheduled = true
+    const delayMs = catalogWarmupDelayOverrideMs ?? RESUME_CATALOG_WARMUP_DELAY_MS
+    catalogWarmupTimer = setTimeout(() => {
+      catalogWarmupTimer = null
+      if (disposed || !cli.warmupResumeCatalog) return
+      void cli
+        .warmupResumeCatalog((agents) => {
+          broadcastResumeCatalogUpdated(agents)
+        })
+        .catch((err) => {
+          orca.log(`warmupResumeCatalog error: ${(err as Error)?.message ?? String(err)}`)
+        })
+    }, delayMs)
   }
 
   async function persistResumeStore(next: ResumeSwitchStore): Promise<boolean> {
@@ -2688,6 +2759,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       void syncActiveChatFromHost({ force: false, push: true, minIntervalMs: probeMinInterval })
     }
 
+    scheduleResumeCatalogWarmup()
+
     return snapshot
   }
 
@@ -3821,13 +3894,24 @@ export default function activate(orca: OrcaWorkerApi): void {
     const session = liveSessions.find((s) => s.id === id)
     if (!session) return fail(t('worker.err.chatMissing'))
     if (!cli.listResumeAgents) return fail(t('worker.resume.listUnsupported'))
-    const route = await resolveResumeRoute(session)
+    const [route, listed] = await Promise.all([
+      resolveResumeRoute(session),
+      cli.listResumeAgents(session.worktreeId, {
+        allowStale: !refresh,
+        refresh: refresh === true,
+        onBackgroundRefreshed: (freshAgents) => {
+          broadcastResumeCatalogUpdated(freshAgents)
+        }
+      })
+    ])
     if (route.support === 'native' && !session.worktreeId?.trim()) {
       return fail(t('worker.resume.botWorkspaceMissing'))
     }
-    const listed = await cli.listResumeAgents(session.worktreeId, { refresh: refresh === true })
     if (!listed.ok) return fail(listed.message || t('resume.loadFailed'))
     recordAgentQuotas(listed.agents)
+    if (!listed.stale) {
+      void persistResumeCatalogIfChanged().catch(() => undefined)
+    }
     const agents = listed.agents.map((a) => ({ ...a, isCurrent: a.id === session.agent }))
     const effectiveInterruptionKind = isQuotaFailure(session.interruption)
       ? 'quota'
@@ -3844,6 +3928,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       currentAgent: session.agent,
       recommendedAgent,
       prefs: cachedResume.prefs,
+      ...(listed.stale ? { stale: true } : {}),
       ...(effectiveInterruptionKind ? { interruptionKind: effectiveInterruptionKind } : {}),
       route: route.route,
       ...(route.coordinator ? { coordinator: route.coordinator } : {}),
@@ -4031,7 +4116,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (routeInfo.support === 'native' && !original.worktreeId?.trim()) {
       return { ok: false, message: t('worker.resume.botWorkspaceMissing') }
     }
-    const listed = await cli.listResumeAgents(original.worktreeId)
+    const listed = await cli.listResumeAgents(original.worktreeId, { allowStale: true })
     if (!listed.ok) return { ok: false, message: listed.message || t('resume.loadFailed') }
     recordAgentQuotas(listed.agents)
     const checked = validateSwitchChoice({ agent, model, effort }, listed.agents)
@@ -4043,19 +4128,28 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** Targets a quota-failed card can continue on (same-Agent model with quota → other account → other Agent). */
   async function loadQuotaSwitchTargets(
     original: LiveSession,
-    opts: { refresh?: boolean } = {}
+    opts: { refresh?: boolean; refreshQuotaOnly?: boolean } = {}
   ): Promise<
     | { ok: true; agents: ResumeAgentOption[]; targets: QuotaSwitchTarget[]; nativeBot: boolean }
     | { ok: false; message: string }
   > {
     if (!cli.listResumeAgents) return { ok: false, message: t('worker.resume.listUnsupported') }
-    const route = await resolveResumeRoute(original)
+    const [route, listed] = await Promise.all([
+      resolveResumeRoute(original),
+      cli.listResumeAgents(original.worktreeId, {
+        allowStale: !opts.refresh && !opts.refreshQuotaOnly,
+        refresh: opts.refresh === true,
+        refreshQuotaOnly: opts.refreshQuotaOnly === true
+      })
+    ])
     const nativeBot = route.support === 'native'
     const botName = (original.botName || '').trim()
     if (nativeBot && !botName) return { ok: false, message: t('worker.resume.nativeBotOnly') }
-    const listed = await cli.listResumeAgents(original.worktreeId, { refresh: opts.refresh === true })
     if (!listed.ok) return { ok: false, message: listed.message || t('resume.loadFailed') }
     recordAgentQuotas(listed.agents)
+    if (!listed.stale) {
+      void persistResumeCatalogIfChanged().catch(() => undefined)
+    }
     const accounts = cli.listAgentAccounts ? await cli.listAgentAccounts() : []
     return {
       ok: true,
@@ -4079,7 +4173,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     const original = liveSessions.find((s) => s.id === id)
     if (!original) return fail(t('worker.err.chatMissing'))
-    const loaded = await loadQuotaSwitchTargets(original, { refresh: true })
+    const loaded = await loadQuotaSwitchTargets(original, { refreshQuotaOnly: true })
     if (!loaded.ok) return fail(loaded.message)
     if (loaded.targets.length === 0) {
       return fail(loaded.nativeBot ? t('worker.quota.noTargetBot') : t('worker.quota.noTarget'))
@@ -4122,7 +4216,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
       }
       accountNote = t('worker.quota.accountSwitchedNote', { account: accountLabel })
-      const refreshed = await cli.listResumeAgents(original.worktreeId, { refresh: true })
+      const refreshed = await cli.listResumeAgents(original.worktreeId, { refreshQuotaOnly: true })
       if (refreshed.ok) {
         agents = refreshed.agents
         recordAgentQuotas(refreshed.agents)
@@ -4194,9 +4288,18 @@ export default function activate(orca: OrcaWorkerApi): void {
       liveSessions.find((s) => Boolean(s.worktreeId?.trim()))?.worktreeId ||
       focusedWorkspaceId ||
       ''
-    const listed = await cli.listResumeAgents(probeWorktreeId, { refresh: refresh === true })
+    const listed = await cli.listResumeAgents(probeWorktreeId, {
+      allowStale: !refresh,
+      refresh: refresh === true,
+      onBackgroundRefreshed: (freshAgents) => {
+        broadcastResumeCatalogUpdated(freshAgents)
+      }
+    })
     if (!listed.ok) return fail(listed.message || t('resume.loadFailed'))
     recordAgentQuotas(listed.agents)
+    if (!listed.stale) {
+      void persistResumeCatalogIfChanged().catch(() => undefined)
+    }
 
     const agentFreq = new Map<string, number>()
     for (const s of matchedSessions) {
@@ -4217,7 +4320,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       ok: true,
       agents: listed.agents,
       recommendedAgent,
-      prefs: cachedResume.prefs
+      prefs: cachedResume.prefs,
+      ...(listed.stale ? { stale: true } : {})
     }
   })
 
@@ -4251,7 +4355,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       uniqueIds.map((cid) => liveSessions.find((s) => s.id === cid)).find((s) => Boolean(s?.worktreeId?.trim())) ??
       liveSessions.find((s) => Boolean(s.worktreeId?.trim()))
     const probeWorktreeId = probeSession?.worktreeId || focusedWorkspaceId || ''
-    const listed = await cli.listResumeAgents(probeWorktreeId)
+    const listed = await cli.listResumeAgents(probeWorktreeId, { allowStale: true })
     if (!listed.ok) return emptyFail(listed.message || t('resume.loadFailed'))
     recordAgentQuotas(listed.agents)
 
@@ -4490,7 +4594,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!botWorktreeId) {
         return { ok: false, message: t('worker.item.botWorkspaceMissing'), route }
       }
-      const listed = await cli.listResumeAgents(botWorktreeId)
+      const listed = await cli.listResumeAgents(botWorktreeId, { allowStale: true })
       if (!listed.ok) {
         return { ok: false, message: listed.message || t('resume.loadFailed'), route }
       }
@@ -5157,6 +5261,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (pollTimer) clearTimeout(pollTimer)
     if (postAnswerRefreshTimer) clearTimeout(postAnswerRefreshTimer)
     if (needsYouFollowupTimer) clearTimeout(needsYouFollowupTimer)
+    if (catalogWarmupTimer) {
+      clearTimeout(catalogWarmupTimer)
+      catalogWarmupTimer = null
+    }
     cancelPendingSidebarRestore()
     cancelPendingTurnLocate()
     clearArrivalTimer()

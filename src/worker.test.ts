@@ -3,8 +3,14 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
-import type { LiveSession, NeedsYouItem } from './protocol'
-import type { FocusNativeChatOptions, ListSessionsOptions, OrcaCliAdapter } from './orcaCli'
+import type { LiveSession, NeedsYouItem, PersistedResumeCatalogCache, ResumeAgentOption } from './protocol'
+import {
+  RESUME_CATALOG_STORE_KEY,
+  type FocusNativeChatOptions,
+  type ListResumeAgentsOptions,
+  type ListSessionsOptions,
+  type OrcaCliAdapter
+} from './orcaCli'
 import * as workerModule from './worker'
 
 afterEach(() => {
@@ -14,6 +20,7 @@ afterEach(() => {
   workerModule.__setTitleGeneratorForTests(null)
   workerModule.__setStartupBootInTestsForTests(false)
   workerModule.__setSidebarRestoreDelayForTests(null)
+  workerModule.__setCatalogWarmupDelayForTests(null)
 })
 
 function makeMockCli(
@@ -5105,6 +5112,350 @@ test('Needs-you item injects itemReplyRoute, fails closed on dead origin chat, a
     assert.ok(launchCalls[0].find((a) => a.startsWith('--prompt='))?.includes('#77'))
     assert.ok(launchCalls[0].find((a) => a.startsWith('--prompt='))?.includes('灰度 10%'))
     assert.equal(relayed.snapshot?.cards.find((c) => c.id === 'item:77'), undefined)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('worker hydrates persisted resume catalog, runs card.resumeOptions concurrently with SWR broadcast, and writes catalog only on diff', async () => {
+  const now = Date.now()
+  const persistedCatalog: PersistedResumeCatalogCache = {
+    version: 1,
+    updatedAt: now - 60_000,
+    agents: [
+      {
+        id: 'claude',
+        name: 'Claude',
+        models: [{ id: 'claude-sonnet-4', label: 'Claude Sonnet 4', isDefault: true, efforts: [] }]
+      },
+      {
+        id: 'codex',
+        name: 'Codex',
+        models: [{ id: 'gpt-5-codex', label: 'GPT-5 Codex', isDefault: true, efforts: [] }]
+      }
+    ]
+  }
+  const hydratedAgents: ResumeAgentOption[] = persistedCatalog.agents.map((a) => ({
+    id: a.id,
+    name: a.name,
+    isCurrent: false,
+    quota: { status: 'unknown', usedPercent: null, sessionPercent: null, weeklyPercent: null, resetsAt: null, exhausted: false },
+    models: a.models
+  }))
+
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'chat:worker-swr',
+        kind: 'chat',
+        agent: 'claude',
+        rawState: 'done',
+        worktreeId: 'wt-swr',
+        workspace: 'swr-app',
+        repo: 'swr-app',
+        paneKey: 'p-swr',
+        title: 'SWR Worker Card',
+        parentSessionId: 'chat:coord-swr',
+        lastAssistantMessage: 'network error',
+        interruption: { kind: 'network', label: 'Network error', detail: 'connection reset' },
+        updatedAt: now - 5_000
+      }
+    ]
+  }
+
+  let hydratedCount = 0
+  let exportedCatalog: PersistedResumeCatalogCache = persistedCatalog
+  let capturedOptions: ListResumeAgentsOptions | undefined
+  let resolveWorkerRows!: () => void
+  const workerRowsGate = new Promise<void>((r) => {
+    resolveWorkerRows = r
+  })
+  let listResumeStartedBeforeWorkerRowsDone = false
+  let workerRowsDone = false
+
+  const cli = makeMockCli(sessionsRef)
+  cli.hydrateResumeCatalogCache = (p) => {
+    if (!p || p.version !== 1) return false
+    hydratedCount += 1
+    return true
+  }
+  cli.exportResumeCatalogCache = () => exportedCatalog
+  cli.listWorkerRows = async () => {
+    await workerRowsGate
+    workerRowsDone = true
+    return []
+  }
+  cli.listResumeAgents = async (_wt, opts) => {
+    capturedOptions = opts
+    if (!workerRowsDone) listResumeStartedBeforeWorkerRowsDone = true
+    resolveWorkerRows()
+    return { ok: true, agents: hydratedAgents, stale: true }
+  }
+
+  workerModule.__setCliAdapterForTests(cli)
+  const host = mockHost({
+    settings: { seedExistingDoneOnFirstRun: false },
+    storage: {
+      [RESUME_CATALOG_STORE_KEY]: JSON.parse(JSON.stringify(persistedCatalog))
+    }
+  })
+  const worker = await mountWorker(workerModule, { host })
+
+  try {
+    await worker.request('board.get', { refresh: true })
+    assert.equal(hydratedCount, 1, 'persisted resume catalog must hydrate on first store load')
+
+    const catalogWrites = () =>
+      (host.callsOf('storage.set') as { key: string; value: unknown }[]).filter(
+        (c) => c.key === RESUME_CATALOG_STORE_KEY
+      )
+    assert.equal(catalogWrites().length, 0, 'hydration must not trigger idle disk write')
+
+    const opts = await worker.request('card.resumeOptions', { id: 'chat:worker-swr' })
+    assert.equal(opts.ok, true)
+    assert.equal(opts.stale, true)
+    assert.equal(capturedOptions?.allowStale, true)
+    assert.equal(capturedOptions?.refresh, false)
+    assert.equal(listResumeStartedBeforeWorkerRowsDone, true, 'listResumeAgents must run concurrently with resolveResumeRoute')
+    assert.equal(catalogWrites().length, 0, 'unchanged catalog fingerprint writes 0 times')
+
+    // Simulate background refresh completing with identical catalog (only quota changed) -> broadcasts event, still 0 disk writes
+    const freshWithQuota: ResumeAgentOption[] = hydratedAgents.map((a) => ({
+      ...a,
+      quota: { status: 'ok', usedPercent: 18, sessionPercent: 18, weeklyPercent: null, resetsAt: null, exhausted: false }
+    }))
+    capturedOptions?.onBackgroundRefreshed?.(freshWithQuota)
+    await new Promise((r) => setTimeout(r, 10))
+
+    const postedEvents = worker.posts.filter((p) => p.event === 'resume.catalogUpdated')
+    assert.equal(postedEvents.length, 1, 'SWR refresh must broadcast resume.catalogUpdated')
+    assert.equal(catalogWrites().length, 0, 'quota-only refresh must not rewrite persisted catalog')
+
+    // Simulate a real model catalog change -> writes once, repeated identical callback writes 0 more times
+    exportedCatalog = {
+      version: 1,
+      updatedAt: now + 10_000,
+      agents: [
+        ...persistedCatalog.agents,
+        {
+          id: 'antigravity',
+          name: 'Antigravity',
+          models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', isDefault: true, efforts: [] }]
+        }
+      ]
+    }
+    capturedOptions?.onBackgroundRefreshed?.([
+      ...freshWithQuota,
+      {
+        id: 'antigravity',
+        name: 'Antigravity',
+        isCurrent: false,
+        quota: { status: 'ok', usedPercent: 5, sessionPercent: 5, weeklyPercent: null, resetsAt: null, exhausted: false },
+        models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', isDefault: true, efforts: [] }]
+      }
+    ])
+    await new Promise((r) => setTimeout(r, 15))
+    assert.equal(catalogWrites().length, 1, 'real model catalog change must persist once')
+
+    capturedOptions?.onBackgroundRefreshed?.(freshWithQuota)
+    await new Promise((r) => setTimeout(r, 15))
+    assert.equal(catalogWrites().length, 1, 'identical catalog fingerprint must not trigger second write')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('worker schedules post-refresh catalog warmup, cancels on deactivate, and keeps quotaSwitchOptions on refreshQuotaOnly', async () => {
+  const now = Date.now()
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'chat:quota-only',
+        kind: 'chat',
+        agent: 'claude',
+        rawState: 'done',
+        worktreeId: 'wt-q',
+        workspace: 'q-app',
+        repo: 'q-app',
+        paneKey: 'p-q',
+        title: 'Quota Card',
+        lastAssistantMessage: 'You have hit your usage limit',
+        interruption: { kind: 'quota', label: 'Quota limit', detail: 'usage limit' },
+        updatedAt: now - 3_000
+      }
+    ]
+  }
+  const agents: ResumeAgentOption[] = [
+    {
+      id: 'claude',
+      name: 'Claude',
+      isCurrent: false,
+      quota: { status: 'ok', usedPercent: 100, sessionPercent: 100, weeklyPercent: null, resetsAt: now + 3_600_000, exhausted: true },
+      models: [{ id: 'claude-sonnet-4', label: 'Claude Sonnet 4', isDefault: true, efforts: [] }]
+    },
+    {
+      id: 'codex',
+      name: 'Codex',
+      isCurrent: false,
+      quota: { status: 'ok', usedPercent: 12, sessionPercent: 12, weeklyPercent: null, resetsAt: null, exhausted: false },
+      models: [{ id: 'gpt-5-codex', label: 'GPT-5 Codex', isDefault: true, efforts: [] }]
+    }
+  ]
+
+  const listOptsSeen: (ListResumeAgentsOptions | undefined)[] = []
+  let warmupCalls = 0
+  const cli = makeMockCli(sessionsRef)
+  cli.listResumeAgents = async (_wt, opts) => {
+    listOptsSeen.push(opts)
+    return { ok: true, agents, stale: opts?.allowStale === true }
+  }
+  cli.listAgentAccounts = async () => []
+  cli.warmupResumeCatalog = async (onUpdated) => {
+    warmupCalls += 1
+    onUpdated?.(agents)
+    return agents
+  }
+
+  workerModule.__setCliAdapterForTests(cli)
+  workerModule.__setCatalogWarmupDelayForTests(15)
+  const host = mockHost({ settings: { seedExistingDoneOnFirstRun: false } })
+  const worker = await mountWorker(workerModule, { host })
+
+  try {
+    await worker.request('board.get', { refresh: true })
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(warmupCalls, 1, 'delayed warmup must fire once after first refresh')
+    const warmupPosts = worker.posts.filter((p) => p.event === 'resume.catalogUpdated')
+    assert.equal(warmupPosts.length, 1, 'warmup callback must broadcast resume.catalogUpdated')
+
+    const quotaRes = await worker.request('card.quotaSwitchOptions', { id: 'chat:quota-only' })
+    assert.equal(quotaRes.ok, true)
+    const quotaCallOpts = listOptsSeen[0]
+    assert.equal(quotaCallOpts?.refreshQuotaOnly, true, 'quotaSwitchOptions must use refreshQuotaOnly')
+    assert.equal(quotaCallOpts?.refresh, false, 'quotaSwitchOptions must not bust global model catalog cache')
+
+    const batchOpts = await worker.request('board.batchRelayOptions', { cardIds: ['chat:quota-only'] })
+    assert.equal(batchOpts.ok, true)
+    assert.equal(batchOpts.stale, true)
+    const batchCallOpts = listOptsSeen[1]
+    assert.equal(batchCallOpts?.allowStale, true)
+    assert.equal(batchCallOpts?.refresh, false)
+  } finally {
+    await worker.deactivate()
+  }
+
+  // Verify deactivate cancels pending warmup timer
+  let cancelledWarmupCalls = 0
+  const cli2 = makeMockCli(sessionsRef)
+  cli2.warmupResumeCatalog = async () => {
+    cancelledWarmupCalls += 1
+    return agents
+  }
+  workerModule.__setCliAdapterForTests(cli2)
+  workerModule.__setCatalogWarmupDelayForTests(80)
+  const worker2 = await mountWorker(workerModule, { host: mockHost({ settings: { seedExistingDoneOnFirstRun: false } }) })
+  await worker2.request('board.get', { refresh: true })
+  await worker2.deactivate()
+  await new Promise((r) => setTimeout(r, 110))
+  assert.equal(cancelledWarmupCalls, 0, 'deactivate must cancel pending catalog warmup timer')
+})
+
+test('worker board.batchRelay relays network, cancelled, and stalled unread cards while skipping normal done cards', async () => {
+  const now = Date.now()
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'chat:net-1',
+        kind: 'chat',
+        agent: 'claude',
+        rawState: 'done',
+        worktreeId: 'wt-1',
+        workspace: 'repo-a',
+        repo: 'repo-a',
+        paneKey: 'p1',
+        title: 'Network Failed Task',
+        lastAssistantMessage: 'network disconnected',
+        interruption: { kind: 'network', label: 'Network error', detail: 'socket hang up' },
+        updatedAt: now - 10_000
+      },
+      {
+        id: 'chat:cancel-1',
+        kind: 'chat',
+        agent: 'claude',
+        rawState: 'done',
+        worktreeId: 'wt-1',
+        workspace: 'repo-a',
+        repo: 'repo-a',
+        paneKey: 'p2',
+        title: 'Cancelled Task',
+        lastAssistantMessage: 'cancelled by host',
+        interruption: { kind: 'cancelled', label: 'Cancelled', detail: 'run aborted' },
+        updatedAt: now - 9_000
+      },
+      {
+        id: 'chat:stall-1',
+        kind: 'chat',
+        agent: 'claude',
+        rawState: 'done',
+        worktreeId: 'wt-1',
+        workspace: 'repo-a',
+        repo: 'repo-a',
+        paneKey: 'p3',
+        title: 'Stalled Task',
+        lastAssistantMessage: 'stuck waiting',
+        interruption: { kind: 'stalled', label: 'Stalled', detail: 'stopped mid-checklist' },
+        updatedAt: now - 8_000
+      },
+      {
+        id: 'chat:ok-1',
+        kind: 'chat',
+        agent: 'claude',
+        rawState: 'done',
+        worktreeId: 'wt-1',
+        workspace: 'repo-a',
+        repo: 'repo-a',
+        paneKey: 'p4',
+        title: 'Normal Done Task',
+        lastAssistantMessage: 'all done',
+        updatedAt: now - 7_000
+      }
+    ]
+  }
+  const launchedArgs: string[][] = []
+  const cli = makeMockCli(sessionsRef)
+  cli.listResumeAgents = async () => ({
+    ok: true,
+    agents: [
+      {
+        id: 'codex',
+        name: 'Codex',
+        isCurrent: false,
+        quota: { status: 'ok', usedPercent: 15, sessionPercent: 15, weeklyPercent: null, resetsAt: null, exhausted: false },
+        models: [{ id: 'gpt-5-codex', label: 'GPT-5 Codex', isDefault: true, efforts: [] }]
+      }
+    ]
+  })
+  cli.launchAgentChat = async (args) => {
+    launchedArgs.push(args)
+    return { ok: true, sessionId: `chat:relayed-${launchedArgs.length}` }
+  }
+
+  workerModule.__setCliAdapterForTests(cli)
+  const host = mockHost({ settings: { seedExistingDoneOnFirstRun: false } })
+  const worker = await mountWorker(workerModule, { host })
+
+  try {
+    await worker.request('board.get', { refresh: true })
+    const res = await worker.request('board.batchRelay', {
+      cardIds: ['chat:net-1', 'chat:cancel-1', 'chat:stall-1', 'chat:ok-1'],
+      agent: 'codex',
+      model: 'gpt-5-codex'
+    })
+    assert.equal(res.ok, true)
+    assert.equal(res.succeededCount, 3, 'network, cancelled, and stalled cards must all be relayed')
+    assert.equal(res.skippedCount, 1, 'normal done card must be skipped')
+    assert.equal(res.failedCount, 0)
+    assert.equal(launchedArgs.length, 3)
   } finally {
     await worker.deactivate()
   }

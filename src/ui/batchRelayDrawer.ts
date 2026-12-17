@@ -11,9 +11,10 @@ import type {
   BatchRelayResult,
   InterruptionKind
 } from '../protocol'
+import { pickRecommendedAgent } from '../resumeSwitch'
 import {
   catalogDraftToPayload,
-  pickDefaultDraftFromCatalog,
+  reconcileCatalogDraft,
   renderCompactModelPicker,
   resolveCatalogSelection,
   resolveLocaleHint,
@@ -21,21 +22,32 @@ import {
   selectCatalogAgent,
   selectCatalogEffort,
   selectCatalogModel,
+  type CachedResumeCatalog,
   type SwitcherDraft,
   type TranslateOrLocale,
   type TranslatorFn
 } from './resumeSwitcher'
 import { agentLabel, esc } from './shared'
 
+export type BatchRelayInterruptionTone = 'is-quota' | 'is-failed' | 'is-warn'
+
+export type CachedBatchRelayOptions =
+  | BatchRelayOptionsResult
+  | (CachedResumeCatalog & { recommendedAgent?: string | null })
+
 export interface BatchRelayDrawerState {
   open: boolean
   selectedIds: Set<string>
   optionsLoading: boolean
+  /** True while background SWR refresh is updating cached catalog data without blocking the drawer. */
+  optionsRefreshing?: boolean
   optionsError: string | null
   options?: BatchRelayOptionsResult
   agent: string
   model: string | null
   effort: string | null
+  /** True once the user explicitly picked an agent/model/effort in this drawer session. */
+  userTouchedModel?: boolean
   submitting: boolean
   result?: BatchRelayResult
   validationError: string | null
@@ -59,6 +71,19 @@ const INTERRUPTION_KEY: Record<InterruptionKind, MessageKey> = {
   cancelled: 'interruption.cancelled',
   failed: 'interruption.failed',
   stalled: 'interruption.stalled'
+}
+
+export function interruptionToneClass(kind: InterruptionKind): BatchRelayInterruptionTone {
+  switch (kind) {
+    case 'quota':
+      return 'is-quota'
+    case 'network':
+    case 'stalled':
+      return 'is-warn'
+    case 'failed':
+    case 'cancelled':
+      return 'is-failed'
+  }
 }
 
 // ───────────────────────────── subbar entry ─────────────────────────────
@@ -89,31 +114,39 @@ export function createBatchRelayDrawerState(): BatchRelayDrawerState {
     open: false,
     selectedIds: new Set<string>(),
     optionsLoading: false,
+    optionsRefreshing: false,
     optionsError: null,
     options: undefined,
     agent: '',
     model: null,
     effort: null,
+    userTouchedModel: false,
     submitting: false,
     result: undefined,
     validationError: null
   }
 }
 
-export function openBatchRelayDrawer(plan: BatchRelayPlan): BatchRelayDrawerState {
-  return {
+export function openBatchRelayDrawer(
+  plan: BatchRelayPlan,
+  cachedOptions?: CachedBatchRelayOptions | null
+): BatchRelayDrawerState {
+  const base: BatchRelayDrawerState = {
     open: true,
     selectedIds: new Set<string>(plan.defaultSelectedIds),
     optionsLoading: true,
+    optionsRefreshing: false,
     optionsError: null,
     options: undefined,
     agent: '',
     model: null,
     effort: null,
+    userTouchedModel: false,
     submitting: false,
     result: undefined,
     validationError: null
   }
+  return cachedOptions ? applyCachedBatchRelayOptions(base, cachedOptions) : base
 }
 
 export function closeBatchRelayDrawer(state: BatchRelayDrawerState): BatchRelayDrawerState {
@@ -170,6 +203,43 @@ export function beginBatchRelayOptionsLoad(state: BatchRelayDrawerState): BatchR
   return { ...state, optionsLoading: true, optionsError: null }
 }
 
+/** Hydrates the drawer from a warm in-memory catalog so model options paint in 0ms while SWR refreshes in background. */
+export function applyCachedBatchRelayOptions(
+  state: BatchRelayDrawerState,
+  cachedOptions: CachedBatchRelayOptions | null | undefined
+): BatchRelayDrawerState {
+  if (!cachedOptions || ('ok' in cachedOptions && !cachedOptions.ok) || cachedOptions.agents.length === 0) {
+    return state
+  }
+  const recommendedAgent =
+    cachedOptions.recommendedAgent ??
+    pickRecommendedAgent({
+      currentAgent: '',
+      interruptionKind: 'quota',
+      agents: cachedOptions.agents,
+      prefs: cachedOptions.prefs
+    })
+  const opts: BatchRelayOptionsResult = {
+    ok: true,
+    agents: cachedOptions.agents,
+    recommendedAgent,
+    prefs: cachedOptions.prefs
+  }
+  const currentDraft: SwitcherDraft = { agent: state.agent, model: state.model, effort: state.effort }
+  const nextDraft = reconcileCatalogDraft(opts, currentDraft, Boolean(state.userTouchedModel))
+  return {
+    ...state,
+    optionsLoading: false,
+    optionsRefreshing: true,
+    optionsError: null,
+    options: opts,
+    agent: nextDraft.agent,
+    model: nextDraft.model,
+    effort: nextDraft.effort,
+    validationError: null
+  }
+}
+
 export function applyBatchRelayOptions(
   state: BatchRelayDrawerState,
   options: BatchRelayOptionsResult,
@@ -180,17 +250,17 @@ export function applyBatchRelayOptions(
     return {
       ...state,
       optionsLoading: false,
+      optionsRefreshing: false,
       optionsError: options.message || tr('resume.loadFailed'),
       options
     }
   }
   const currentDraft: SwitcherDraft = { agent: state.agent, model: state.model, effort: state.effort }
-  const nextDraft = resolveCatalogSelection(options, currentDraft).valid
-    ? currentDraft
-    : pickDefaultDraftFromCatalog(options)
+  const nextDraft = reconcileCatalogDraft(options, currentDraft, Boolean(state.userTouchedModel))
   return {
     ...state,
     optionsLoading: false,
+    optionsRefreshing: false,
     optionsError: null,
     options,
     agent: nextDraft.agent,
@@ -200,26 +270,63 @@ export function applyBatchRelayOptions(
   }
 }
 
+/** Merges fresh SWR batch options without overriding checked items or a still-valid model selection. */
+export function mergeBatchRelayOptions(
+  state: BatchRelayDrawerState,
+  freshOptions: BatchRelayOptionsResult,
+  tOrLocale?: TranslateOrLocale
+): BatchRelayDrawerState {
+  if (!freshOptions.ok) {
+    // Keep usable warm-cached model controls intact instead of replacing the picker with an error banner.
+    if (state.options?.ok) {
+      return {
+        ...state,
+        optionsLoading: false,
+        optionsRefreshing: false
+      }
+    }
+    return applyBatchRelayOptions(state, freshOptions, tOrLocale)
+  }
+  const currentDraft: SwitcherDraft = { agent: state.agent, model: state.model, effort: state.effort }
+  const nextDraft = reconcileCatalogDraft(freshOptions, currentDraft, Boolean(state.userTouchedModel))
+  return {
+    ...state,
+    optionsLoading: false,
+    optionsRefreshing: false,
+    optionsError: null,
+    options: freshOptions,
+    agent: nextDraft.agent,
+    model: nextDraft.model,
+    effort: nextDraft.effort
+  }
+}
+
 export function failBatchRelayOptions(state: BatchRelayDrawerState, message: string): BatchRelayDrawerState {
-  return { ...state, optionsLoading: false, optionsError: message }
+  return { ...state, optionsLoading: false, optionsRefreshing: false, optionsError: message }
 }
 
 export function chooseBatchRelayAgent(state: BatchRelayDrawerState, agentId: string): BatchRelayDrawerState {
   if (state.submitting) return state
-  const next = selectCatalogAgent(state.options, { agent: state.agent, model: state.model, effort: state.effort }, agentId)
-  return { ...state, agent: next.agent, model: next.model, effort: next.effort, validationError: null }
+  const prev: SwitcherDraft = { agent: state.agent, model: state.model, effort: state.effort }
+  const next = selectCatalogAgent(state.options, prev, agentId)
+  if (next === prev) return state
+  return { ...state, agent: next.agent, model: next.model, effort: next.effort, userTouchedModel: true, validationError: null }
 }
 
 export function chooseBatchRelayModel(state: BatchRelayDrawerState, modelId: string): BatchRelayDrawerState {
   if (state.submitting) return state
-  const next = selectCatalogModel(state.options, { agent: state.agent, model: state.model, effort: state.effort }, modelId)
-  return { ...state, agent: next.agent, model: next.model, effort: next.effort, validationError: null }
+  const prev: SwitcherDraft = { agent: state.agent, model: state.model, effort: state.effort }
+  const next = selectCatalogModel(state.options, prev, modelId)
+  if (next === prev) return state
+  return { ...state, agent: next.agent, model: next.model, effort: next.effort, userTouchedModel: true, validationError: null }
 }
 
 export function chooseBatchRelayEffort(state: BatchRelayDrawerState, effort: string): BatchRelayDrawerState {
   if (state.submitting) return state
-  const next = selectCatalogEffort(state.options, { agent: state.agent, model: state.model, effort: state.effort }, effort)
-  return { ...state, effort: next.effort, validationError: null }
+  const prev: SwitcherDraft = { agent: state.agent, model: state.model, effort: state.effort }
+  const next = selectCatalogEffort(state.options, prev, effort)
+  if (next === prev) return state
+  return { ...state, effort: next.effort, userTouchedModel: true, validationError: null }
 }
 
 export function canSubmitBatchRelay(state: BatchRelayDrawerState): boolean {
@@ -338,7 +445,7 @@ function renderCandidateRow(
   const idAttr = esc(candidate.cardId)
   const localeHint = resolveLocaleHint(tOrLocale)
   const intrText = tr(INTERRUPTION_KEY[candidate.interruptionKind])
-  const intrTone = candidate.interruptionKind === 'quota' ? 'is-quota' : 'is-failed'
+  const intrTone = interruptionToneClass(candidate.interruptionKind)
   const excludeHtml = exclusionTag(candidate, tr)
   const dimClass = !selected && candidate.exclusionReason ? ' is-excluded' : ''
   return `<label class="br-item${selected ? ' is-selected' : ''}${dimClass}" data-br-card="${idAttr}">
@@ -346,7 +453,7 @@ function renderCandidateRow(
     <span class="br-item-body">
       <span class="br-item-top">
         <span class="br-item-title" title="${esc(candidate.title)}">${esc(candidate.title || tr('common.untitledChat'))}</span>
-        <span class="br-intr-tag ${intrTone}">${esc(intrText)}</span>
+        <span class="br-intr-tag ${intrTone}" data-interruption-kind="${esc(candidate.interruptionKind)}">${esc(intrText)}</span>
       </span>
       <span class="br-item-meta">
         <span class="br-role-tag">${esc(roleLabel(candidate.role, tr))}</span>
