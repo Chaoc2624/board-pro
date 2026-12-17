@@ -1529,6 +1529,8 @@ export function isAgentReviewedTurn(
 export interface ReconcileOptions {
   now: number
   seedExistingDoneOnFirstRun: boolean
+  /** Optional active Needs-you items so sessions blocked on owner decisions are never suppressed by external waiting. */
+  activeNeedsYouItems?: readonly NeedsYouItem[]
 }
 
 export interface ReconcileResult {
@@ -1623,7 +1625,8 @@ export function computeActiveDescendantsByBareId(
       s.rawState === 'working' ||
       s.rawState === 'blocked' ||
       s.rawState === 'waiting' ||
-      (s.activeChildCount ?? 0) > 0
+      (s.activeChildCount ?? 0) > 0 ||
+      Boolean(s.waitingForExternal)
     if (!isDirectlyActive) continue
 
     const visited = new Set<string>([sb])
@@ -1661,6 +1664,23 @@ export function reconcileSessions(
   const isFirstRun = !prev.bootstrapped
   let dirty = purgedRawTidyUp
   const activeDescendantsByBare = computeActiveDescendantsByBareId(sessions)
+  const activeNeedsYouChatBareIds = new Set<string>()
+  if (options.activeNeedsYouItems && options.activeNeedsYouItems.length > 0) {
+    const sessionByBare = new Map<string, LiveSession>()
+    for (const s of sessions) {
+      if (!s?.id || isTidyUpBotChat(s)) continue
+      const b = bareId(s.id)
+      if (b && !sessionByBare.has(b)) sessionByBare.set(b, s)
+    }
+    for (const item of options.activeNeedsYouItems) {
+      if (!item?.id) continue
+      const triage = prev.itemTriage?.[item.id]
+      if (triage && item.version <= triage.ackedVersion) continue
+      const linked = findLinkedSessionForNeedsYouItem(item, sessions, sessionByBare)
+      const linkedBare = bareId(linked?.id) || bareId(item.chatId)
+      if (linkedBare) activeNeedsYouChatBareIds.add(linkedBare)
+    }
+  }
 
   for (const s of sessions) {
     if (isTidyUpBotChat(s)) continue
@@ -1738,10 +1758,14 @@ export function reconcileSessions(
       continue
     }
 
-    // Rule B: Actively running OR still waiting on live children -> ALWAYS `working`
+    // Rule B: Actively running OR still waiting on live children / cross-Bot external wait -> ALWAYS `working`
+    // High-priority blocking protection: an active (non-triaged) Needs-you decision item on this session
+    // overrides external waiting so owner decision cards are never suppressed into `working`.
     // CRITICAL: NEVER clear `ackCursor` or `snooze` during transient working states!
-    if (s.rawState === 'working' || activeChildren > 0) {
-      const waitingOnly = s.rawState !== 'working' && activeChildren > 0
+    const hasBlockingNeedsYou = activeNeedsYouChatBareIds.has(bareId(s.id))
+    const waitingOnExternal = Boolean(s.waitingForExternal) && !hasBlockingNeedsYou
+    if (s.rawState === 'working' || activeChildren > 0 || waitingOnExternal) {
+      const waitingOnly = s.rawState !== 'working' && (activeChildren > 0 || waitingOnExternal)
       const hasNewHumanInput =
         s.rawState === 'working' &&
         Boolean((s.prompt || '').trim()) &&
@@ -1778,8 +1802,16 @@ export function reconcileSessions(
         pendingBaseUpdatedAt: null,
         pendingBaseReplyHash: null,
         waitingForChildren: waitingOnly,
-        waitingChildrenBaseUpdatedAt: waitingOnly ? s.updatedAt : null,
-        waitingChildrenBaseReplyHash: waitingOnly ? normHash : null,
+        waitingChildrenBaseUpdatedAt: waitingOnly
+          ? old?.waitingForChildren
+            ? (old.waitingChildrenBaseUpdatedAt ?? s.updatedAt)
+            : s.updatedAt
+          : null,
+        waitingChildrenBaseReplyHash: waitingOnly
+          ? old?.waitingForChildren
+            ? (old.waitingChildrenBaseReplyHash ?? normHash)
+            : normHash
+          : null,
         childrenClearedAt: null,
         ...promptMeta,
         ...(baseTitle ? { title: baseTitle } : {}),
@@ -2108,7 +2140,7 @@ export function reconcileSessions(
             }
             newlyInReview.push(s)
           }
-        } else if (options.now - clearedAt < CHILD_HANDOFF_GRACE_MS) {
+        } else if (!hasBlockingNeedsYou && options.now - clearedAt < CHILD_HANDOFF_GRACE_MS) {
           record = {
             ...old,
             bucket: 'working',
@@ -3027,8 +3059,11 @@ export function migrateLegacyV1Store(
       continue
     }
 
-    // P2: live working or activeChildren stays working.
-    if (rec.bucket === 'working' || (live && (live.rawState === 'working' || (live.activeChildCount ?? 0) > 0))) {
+    // P2: live working or activeChildren / external cross-Bot wait stays working.
+    if (
+      rec.bucket === 'working' ||
+      (live && (live.rawState === 'working' || (live.activeChildCount ?? 0) > 0 || Boolean(live.waitingForExternal)))
+    ) {
       if (isLive) {
         stats.workingKept += 1
         nextRecords[rec.id] = {
@@ -3379,10 +3414,21 @@ export function resolveNeedsYouItemRuntime(
       : []
 
   const matchedRec = matchedSession ? store.records[matchedSession.id] : undefined
-  const matchedSessionRunning = matchedSession
-    ? isSessionActivelyWorking(matchedSession, store, activeDescendantsByBare)
-    : false
   const hasRunningWorkers = runningWorkers.length > 0
+  // High-priority blocking protection: a Needs-you decision card must NEVER be suppressed into `working`
+  // solely because its linked chat carries a cross-Bot external wait (`waitingForExternal`) while idle
+  // with zero live local workers.
+  const matchedOnlyWaitingExternal = Boolean(
+    matchedSession &&
+      matchedSession.waitingForExternal &&
+      matchedSession.rawState !== 'working' &&
+      (matchedSession.activeChildCount ?? 0) === 0 &&
+      !hasRunningWorkers
+  )
+  const matchedSessionRunning =
+    matchedSession && !matchedOnlyWaitingExternal
+      ? isSessionActivelyWorking(matchedSession, store, activeDescendantsByBare)
+      : false
 
   if (matchedSessionRunning || hasRunningWorkers) {
     const waitingForChildren = Boolean(
@@ -3679,9 +3725,10 @@ export function buildCards(
     const rec = store.records[s.id]
     const effectiveDescBareIds = sessionBare ? activeDescendantsByBare.get(sessionBare) : undefined
     const activeChildCount = Math.max(s.activeChildCount ?? 0, effectiveDescBareIds?.size ?? 0)
+    const hasExternalWait = Boolean(s.waitingForExternal) && !activeNeedsYouChatIds.has(sessionBare)
     const bucket: ReviewBucket = rec
       ? rec.bucket
-      : s.rawState === 'working' || activeChildCount > 0
+      : s.rawState === 'working' || activeChildCount > 0 || hasExternalWait
         ? 'working'
         : 'review'
     if (bucket === 'review') {
@@ -3703,6 +3750,15 @@ export function buildCards(
     if (bucket === 'working' && workingNeedsYouChatIds.has(sessionBare)) {
       continue
     }
+    if (
+      bucket === 'working' &&
+      activeNeedsYouChatIds.has(sessionBare) &&
+      !workingNeedsYouChatIds.has(sessionBare) &&
+      s.rawState !== 'working' &&
+      activeChildCount === 0
+    ) {
+      continue
+    }
     // Keep `done` focused on top-level human/Bot conversations: hide completed subordinate dispatched workers
     // that were never directly taken over by a human (they still show under their parent while `working`).
     const hadHumanInteraction =
@@ -3719,7 +3775,8 @@ export function buildCards(
       continue
     }
     const needsDecision = s.rawState === 'blocked' || s.rawState === 'waiting'
-    const waitingForChildren = bucket === 'working' && (activeChildCount > 0 || Boolean(rec?.waitingForChildren))
+    const waitingForChildren =
+      bucket === 'working' && (activeChildCount > 0 || hasExternalWait || Boolean(rec?.waitingForChildren))
     const delegatedReviewerName =
       bucket === 'working' && !rec?.pendingHumanTurn ? s.delegatedReviewerName : undefined
     const promptDerived = getDerivedPromptPreview(s.prompt)
@@ -3772,6 +3829,7 @@ export function buildCards(
       needsDecision,
       activeChildCount,
       waitingForChildren,
+      ...(bucket === 'working' && hasExternalWait ? { waitingForExternal: true } : {}),
       ...(workingPhase ? { workingPhase } : {}),
       ...(bucket === 'working' && s.activeToolName ? { activeToolName: s.activeToolName } : {}),
       ...(needsDecision && s.pendingQuestions && s.pendingQuestions.length > 0

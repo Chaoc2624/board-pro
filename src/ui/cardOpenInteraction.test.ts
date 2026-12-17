@@ -7,7 +7,9 @@ import {
   canRenameCardTitle,
   createCardPointerGestureTracker,
   hasNonEmptySelection,
+  isBlockingReviewCard,
   isCardOpenInteractiveTarget,
+  prioritizeBlockingReviewCards,
   renderDoneArchiveIconButton,
   renderDoneCardFooter,
   renderDoneHeaderActions,
@@ -631,8 +633,8 @@ describe('ui/cardOpenInteraction — 已完成与暂缓卡片按钮精简', () =
     assert.ok(reopenHtml.includes('class="icon-btn card-head-icon-btn card-reopen-btn"'))
     assert.ok(reopenHtml.includes('data-action="reopen"'))
     assert.ok(reopenHtml.includes('data-id="chat:done-1"'))
-    assert.ok(reopenHtml.includes('title="Move to Pending"'))
-    assert.ok(reopenHtml.includes('aria-label="Move to Pending"'))
+    assert.ok(reopenHtml.includes('title="Move to Unread"'))
+    assert.ok(reopenHtml.includes('aria-label="Move to Unread"'))
     assert.ok(reopenHtml.includes('<svg viewBox="0 0 16 16"'))
 
     const busyReopen = renderDoneReopenIconButton('chat:done-1', { busy: true })
@@ -767,5 +769,95 @@ describe('ui/cardOpenInteraction — 已完成与暂缓卡片按钮精简', () =
     }
     assert.equal(resolveCardOpenIdOnKeydown({ key: 'Enter', target: input }), null)
     assert.equal(resolveCardOpenIdOnKeydown({ key: ' ', target: editBtn }), null)
+  })
+})
+
+describe('ui/cardOpenInteraction — 非阻塞未读「已读」按钮与阻塞决策卡置顶分层', () => {
+  test('非阻塞未读卡渲染「✓ 已读 / ✓ Mark read」按钮、tooltip/aria-label 及定宽防换行类，配额三列用紧凑短文案', () => {
+    const zhNormal = renderReviewCardActionRow(
+      { id: 'chat:unread-1', needsDecision: false },
+      { isCurrent: false, busy: false, hasPendingQuestions: false, hasInterruption: false, locale: 'zh' }
+    )
+    assert.ok(zhNormal.includes('class="btn btn-solid-success btn-mark-read"'))
+    assert.ok(zhNormal.includes('>✓ 已读</button>'))
+    assert.ok(zhNormal.includes('title="标记为已读（不会终止后台进行中的任务）"'))
+    assert.ok(zhNormal.includes('aria-label="标记为已读（不会终止后台进行中的任务）"'))
+    assert.equal(zhNormal.includes('>✓ 完成<'), false)
+
+    const enNormal = renderReviewCardActionRow(
+      { id: 'chat:unread-1', needsDecision: false },
+      { isCurrent: false, busy: false, hasPendingQuestions: false, hasInterruption: false, locale: 'en' }
+    )
+    assert.ok(enNormal.includes('class="btn btn-solid-success btn-mark-read"'))
+    assert.ok(enNormal.includes('>✓ Mark read</button>'))
+    assert.ok(enNormal.includes('title="Mark as read (does not stop background tasks)"'))
+    assert.ok(enNormal.includes('aria-label="Mark as read (does not stop background tasks)"'))
+
+    // Narrow 3-column quota interruption row uses compact "✓ Read" in English so it never clips or wraps
+    const enQuotaRow = renderReviewCardActionRow(
+      { id: 'chat:quota-1', needsDecision: false },
+      {
+        isCurrent: false,
+        busy: false,
+        hasPendingQuestions: false,
+        hasInterruption: true,
+        resumeButtonHtml: '<button class="btn">Continue</button>',
+        quotaSwitchHtml: '<button class="btn">Switch quota</button>',
+        locale: 'en'
+      }
+    )
+    assert.ok(enQuotaRow.includes('cols-quota'))
+    assert.ok(enQuotaRow.includes('>✓ Read</button>'))
+    assert.ok(enQuotaRow.includes('class="btn btn-mark-read"'))
+  })
+
+  test('阻塞决策卡（Needs you / needsDecision）保留决策操作与「待决策」角标，绝不误改为「已读」，且在未读列表中置顶', () => {
+    // 1. Blocking session cards keep red decision/answer primary buttons, never "已读" / "Mark read"
+    const zhBlocked = renderReviewCardActionRow(
+      { id: 'chat:blocked-1', needsDecision: true },
+      { isCurrent: false, busy: false, hasPendingQuestions: false, hasInterruption: false, locale: 'zh' }
+    )
+    assert.ok(zhBlocked.includes('btn-solid-danger'))
+    assert.ok(zhBlocked.includes('>去处理</button>'))
+    assert.equal(zhBlocked.includes('已读'), false)
+
+    const zhPendingQ = renderReviewCardActionRow(
+      { id: 'chat:pq-zh', needsDecision: true },
+      { isCurrent: false, busy: false, hasPendingQuestions: true, hasInterruption: false, locale: 'zh' }
+    )
+    assert.ok(zhPendingQ.includes('>去对话选择回答 →</button>'))
+    assert.equal(zhPendingQ.includes('已读'), false)
+
+    // 2. prioritizeBlockingReviewCards pins blocking decision items & sessions ahead of normal unread replies
+    //    while preserving newest-first arrival order within each tier
+    const mixed = [
+      { id: 'chat:unread-newest', kind: 'chat' as const, needsDecision: false },
+      { id: 'item:200', kind: 'item' as const, needsDecision: true },
+      { id: 'chat:unread-older', kind: 'chat' as const, needsDecision: false },
+      { id: 'chat:blocked-waiting', kind: 'chat' as const, needsDecision: true },
+      { id: 'item:100', kind: 'item' as const, needsDecision: true }
+    ]
+    assert.equal(isBlockingReviewCard(mixed[0]), false)
+    assert.equal(isBlockingReviewCard(mixed[1]), true)
+    assert.equal(isBlockingReviewCard(mixed[3]), true)
+
+    const ordered = prioritizeBlockingReviewCards(mixed)
+    assert.deepEqual(
+      ordered.map((c) => c.id),
+      ['item:200', 'chat:blocked-waiting', 'item:100', 'chat:unread-newest', 'chat:unread-older']
+    )
+
+    // 3. panel.ts & app.css wiring guarantees: blocking priority, decision badge class, batch mark-all-read & nowrap CSS
+    const uiDir = path.dirname(fileURLToPath(import.meta.url))
+    const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
+    const cssSrc = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
+
+    assert.ok(panelSrc.includes('prioritizeBlockingReviewCards(reviewCards)'))
+    assert.ok(panelSrc.includes('card-decision-badge'))
+    assert.ok(panelSrc.includes("t('panel.review.subbar.clearNonBlockingTitle')"))
+    assert.ok(panelSrc.includes('class="btn btn-xs subbar-clear-btn"'))
+    assert.ok(cssSrc.includes('.btn-mark-read {'))
+    assert.ok(cssSrc.includes('.subbar-clear-btn {'))
+    assert.ok(cssSrc.includes('.badge.card-decision-badge {'))
   })
 })

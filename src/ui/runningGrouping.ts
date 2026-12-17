@@ -1149,6 +1149,15 @@ export function formatWaitingChildrenDurationTitle(
 }
 
 /**
+ * Formats tooltip text for a Bot card waiting solely on a cross-Bot pending ask or linked `Waiting` Orca item
+ * (zero local direct child workers).
+ */
+export function formatWaitingExternalDurationTitle(dur: string, locale: Locale = getLocale()): string {
+  const waitLabel = t('card.badge.waitingExternal', undefined, locale)
+  return dur ? `${waitLabel} · ${t('card.elapsedTitle', { dur }, locale)}` : waitLabel
+}
+
+/**
  * Resolves the unified top-row status pill, duration heat tier, and running-beam eligibility for a Working tab card.
  * Both grouped and flat views keep the exact same heat-colored `.badge-running` duration pill for running and
  * waiting-for-children sessions—never demoting elapsed time to bare gray `.card-time` text or duplicating the
@@ -1169,19 +1178,30 @@ export function resolveWorkingCardTopState(
   const durationTier = hasRunningBeam
     ? resolveWorkingDurationTier(opts.sinceMs > 0 ? Math.max(0, now - opts.sinceMs) : 0)
     : null
-  const waitingChildrenCount = isWaitingOnly ? Math.max(1, card.activeChildCount, opts.workingChildCount) : 0
-  const waitingAttr = isWaitingOnly ? ` data-waiting-children="${waitingChildrenCount}"` : ''
-  const pillTitle = isWaitingOnly
-    ? formatWaitingChildrenDurationTitle(waitingChildrenCount, '', locale)
-    : t('card.runningTitle', undefined, locale)
+  const isExternalWaitingOnly =
+    isWaitingOnly && Boolean(card.waitingForExternal) && card.activeChildCount === 0 && opts.workingChildCount === 0
+  const waitingChildrenCount =
+    isWaitingOnly && !isExternalWaitingOnly ? Math.max(1, card.activeChildCount, opts.workingChildCount) : 0
+  const waitingAttr = isExternalWaitingOnly
+    ? ' data-waiting-external="1"'
+    : isWaitingOnly
+      ? ` data-waiting-children="${waitingChildrenCount}"`
+      : ''
+  const pillTitle = isExternalWaitingOnly
+    ? formatWaitingExternalDurationTitle('', locale)
+    : isWaitingOnly
+      ? formatWaitingChildrenDurationTitle(waitingChildrenCount, '', locale)
+      : t('card.runningTitle', undefined, locale)
 
   const livePhaseTag =
     opts.sinceMs > 0
       ? `<span class="badge badge-running"${waitingAttr} title="${esc(pillTitle)}"><i class="dot"></i><span class="live-duration" data-live-since="${opts.sinceMs}"></span></span>`
       : `<span class="badge badge-running"${waitingAttr}><i class="dot"></i>${esc(
-          isWaitingOnly
-            ? t('card.badge.waitingChildren', { count: waitingChildrenCount }, locale)
-            : t('card.badge.running', undefined, locale)
+          isExternalWaitingOnly
+            ? t('card.badge.waitingExternal', undefined, locale)
+            : isWaitingOnly
+              ? t('card.badge.waitingChildren', { count: waitingChildrenCount }, locale)
+              : t('card.badge.running', undefined, locale)
         )}</span>`
 
   const statusTagHtml = opts.isSubtask

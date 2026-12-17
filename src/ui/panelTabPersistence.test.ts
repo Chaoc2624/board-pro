@@ -249,7 +249,7 @@ function makeSnapshot(placement: Record<string, ReviewBucket>, revision: number,
 }
 
 const EMPTY_TITLE: Record<ReviewBucket, string> = {
-  review: 'No items pending review',
+  review: 'No unread messages',
   working: 'No active sessions',
   snoozed: 'No snoozed sessions',
   done: 'No completed items'

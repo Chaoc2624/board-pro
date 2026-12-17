@@ -16,6 +16,7 @@ import {
   collectActiveWorkingProgressIds,
   formatRunningSubbarStats,
   formatWaitingChildrenDurationTitle,
+  formatWaitingExternalDurationTitle,
   isDirtyPromptTitle,
   isWorkingGroupExpanded,
   isWorkingSubtaskDetailExpanded,
@@ -1692,5 +1693,90 @@ describe('ui/runningGrouping — 打开子任务时父级浅高亮、提示徽�
     assert.deepEqual([...collapsed], ['chat:p-live', 'chat:sub-failed'])
     assert.deepEqual(removed, ['chat:done-1', 'chat:removed-old'])
     assert.equal(pruneCollapsedWorkingProgressIds(collapsed, activeIds), false)
+  })
+
+  test('纯跨 Bot 外部等待（waitingForExternal=true 且本地子任务为 0）渲染「等待协同 / Wait collab」而不误显示「等 0/1 子任务」', () => {
+    const now = 1_797_482_600_000
+    const since5m = now - 5 * 60_000
+    const externalWaitCard = makeWorkingCard({
+      id: 'chat:growth-crossbot-ui',
+      isBotChat: true,
+      botName: 'GrowthBot',
+      workspace: 'GrowthBot',
+      rawState: 'done',
+      activeChildCount: 0,
+      waitingForChildren: true,
+      waitingForExternal: true,
+      workingPhase: 'waiting_children',
+      workingSinceAt: since5m
+    })
+
+    // 1. With live sinceMs: uses data-waiting-external="1" & localized collab tooltip (never data-waiting-children="0/1").
+    const zhTimed = resolveWorkingCardTopState(externalWaitCard, {
+      sinceMs: since5m,
+      isSubtask: false,
+      isStandaloneSubtask: false,
+      workingChildCount: 0,
+      now,
+      locale: 'zh'
+    })
+    assert.equal(zhTimed.isWaitingOnly, true)
+    assert.equal(zhTimed.hasRunningBeam, true)
+    assert.equal(zhTimed.waitingChildrenCount, 0)
+    assert.ok(zhTimed.statusTagHtml.includes('data-waiting-external="1"'))
+    assert.equal(zhTimed.statusTagHtml.includes('data-waiting-children='), false)
+    assert.ok(zhTimed.statusTagHtml.includes('title="等待协同"'))
+    assert.equal(formatWaitingExternalDurationTitle('5m', 'zh'), '等待协同 · 已持续 5m')
+
+    const enTimed = resolveWorkingCardTopState(externalWaitCard, {
+      sinceMs: since5m,
+      isSubtask: false,
+      isStandaloneSubtask: false,
+      workingChildCount: 0,
+      now,
+      locale: 'en'
+    })
+    assert.ok(enTimed.statusTagHtml.includes('data-waiting-external="1"'))
+    assert.ok(enTimed.statusTagHtml.includes('title="Wait collab"'))
+    assert.equal(formatWaitingExternalDurationTitle('5m', 'en'), 'Wait collab · Elapsed 5m')
+
+    // 2. Without sinceMs fallback: renders concise collab badge directly in ZH & EN.
+    const zhFallback = resolveWorkingCardTopState(externalWaitCard, {
+      sinceMs: 0,
+      isSubtask: false,
+      isStandaloneSubtask: false,
+      workingChildCount: 0,
+      now,
+      locale: 'zh'
+    })
+    assert.ok(zhFallback.statusTagHtml.includes('等待协同'))
+    assert.equal(zhFallback.statusTagHtml.includes('子任务'), false)
+
+    const enFallback = resolveWorkingCardTopState(externalWaitCard, {
+      sinceMs: 0,
+      isSubtask: false,
+      isStandaloneSubtask: false,
+      workingChildCount: 0,
+      now,
+      locale: 'en'
+    })
+    assert.ok(enFallback.statusTagHtml.includes('Wait collab'))
+    assert.equal(enFallback.statusTagHtml.includes('Wait 0'), false)
+    assert.equal(enFallback.statusTagHtml.includes('Wait 1'), false)
+
+    // 3. When local active subtasks ARE present alongside waitingForExternal, preserve existing waitingChildren count pill.
+    const mixedWait = resolveWorkingCardTopState(
+      { ...externalWaitCard, activeChildCount: 2 },
+      {
+        sinceMs: since5m,
+        isSubtask: false,
+        isStandaloneSubtask: false,
+        workingChildCount: 2,
+        now,
+        locale: 'zh'
+      }
+    )
+    assert.equal(mixedWait.waitingChildrenCount, 2)
+    assert.ok(mixedWait.statusTagHtml.includes('data-waiting-children="2"'))
   })
 })

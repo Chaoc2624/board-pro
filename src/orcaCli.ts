@@ -1442,6 +1442,7 @@ export interface DetectSessionInterruptionInput {
   updatedAt?: number | null
   now?: number
   openDispatchId?: string | null
+  waitingForExternal?: boolean
 }
 
 const NETWORK_ERROR_RE =
@@ -1480,6 +1481,7 @@ function looksLikeErrorReply(msg: string): boolean {
 export function detectSessionInterruption(input: DetectSessionInterruptionInput): SessionInterruption | undefined {
   if (input.rawState !== 'done') return undefined
   if ((input.activeChildCount ?? 0) > 0) return undefined
+  if (input.waitingForExternal) return undefined
 
   const now = typeof input.now === 'number' && Number.isFinite(input.now) ? input.now : Date.now()
   const updatedAt = typeof input.updatedAt === 'number' && Number.isFinite(input.updatedAt) ? input.updatedAt : 0
@@ -1597,9 +1599,66 @@ export interface RawDockDelegation {
   isOpenRequest?: boolean
 }
 
+export interface RawPendingBotAsk {
+  fromHandle: string
+  messageId: string
+  fromBotId?: string | null
+  toBotId?: string | null
+  purpose?: string | null
+  msgType?: string | null
+  toHandle?: string | null
+  createdAt?: string | number | null
+  outcome?: string | null
+  read?: number | boolean | null
+  answersRequest?: string | null
+  hasReplyMessage?: boolean
+  hasAnsweringRequest?: boolean
+}
+
+export interface RawBotItemChatState {
+  uid: string
+  number: number
+  ownerBotId?: string | null
+  chatId: string
+  status: string
+  title?: string | null
+  updatedAt?: number | null
+  lastActivityAt?: number | null
+}
+
+const PENDING_BOT_ASK_MAX_AGE_MS = 24 * 60 * 60 * 1000
+
+function parseSqliteTimestampMs(value: string | number | null | undefined): number {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return value < 1e12 ? value * 1000 : value
+  }
+  if (typeof value !== 'string') return 0
+  const trimmed = value.trim()
+  if (!trimmed) return 0
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(trimmed)) {
+    const ms = Date.parse(`${trimmed.replace(' ', 'T')}Z`)
+    return Number.isFinite(ms) ? ms : 0
+  }
+  return parseIsoMs(trimmed)
+}
+
+function extractAnswersRequestFromRecord(recordJson: unknown): string | null {
+  if (typeof recordJson !== 'string' || !recordJson.trim()) return null
+  try {
+    const parsed = JSON.parse(recordJson) as { answersRequest?: unknown } | null
+    if (parsed && typeof parsed.answersRequest === 'string' && parsed.answersRequest.trim()) {
+      return parsed.answersRequest.trim()
+    }
+  } catch {
+    // ignore malformed record json
+  }
+  return null
+}
+
 /**
  * Enriches live sessions with hierarchy, Bot Chat vs child worktree separation,
  * real Bot topic titles, cross-Bot handoff parent attribution (`worker_dock_delegations`),
+ * cross-Bot pending ask / Waiting Item external-wait tracking,
  * and authoritative Home Chat binding (NEVER falls back to list[0] on multi-chat Bots).
  */
 export function applyWorktreeHierarchy(
@@ -1614,7 +1673,9 @@ export function applyWorktreeHierarchy(
   homeTitleOverrides: ReadonlyMap<string, string> = new Map(),
   stickyRunCoordByRunId: ReadonlyMap<string, string> = new Map(),
   dockDelegations: readonly RawDockDelegation[] = [],
-  trustRuntimeLiveness = true
+  trustRuntimeLiveness = true,
+  pendingBotAsks: readonly RawPendingBotAsk[] = [],
+  botItemChatStates: readonly RawBotItemChatState[] = []
 ): LiveSession[] {
   const psByPane = new Map<string, RawPsAgent>()
   const psBySessionId = new Map<string, RawPsAgent>()
@@ -2481,6 +2542,84 @@ export function applyWorktreeHierarchy(
     effectiveRawStateById.set(sid, effectiveRawState)
   }
 
+  // Cross-Bot waiting state tracking from two authoritative read-only local SQLite sources:
+  // 1. `orchestration.db` (`open_bot_requests` + `bot_requests` + `bot_request_outcomes` + `messages`):
+  //    unanswered cross-Bot asks (`purpose === 'question'` or non-reply cross-Bot `handoff`).
+  // 2. `bot-items.sqlite` (`items`): linked Bot items currently in `status === 'waiting'`.
+  // High-priority blocking protection: a session in `blocked`/`waiting` OR carrying an active `needs_you`
+  // item in `bot-items.sqlite` is NEVER suppressed into external-wait working state.
+  const waitingItemChatIds = new Set<string>()
+  const needsYouItemChatIds = new Set<string>()
+  for (const row of botItemChatStates) {
+    const cid = bareSessionId(row.chatId)
+    if (!cid || !sessionById.has(cid)) continue
+    const st = (row.status || '').trim().toLowerCase()
+    if (st === 'needs_you' || st === 'needs-you') {
+      needsYouItemChatIds.add(cid)
+    } else if (st === 'waiting') {
+      waitingItemChatIds.add(cid)
+    }
+  }
+
+  const pendingAskSessionIds = new Set<string>()
+  for (const raw of pendingBotAsks) {
+    const rawFrom = (raw.fromHandle || '').trim()
+    if (!rawFrom || rawFrom.toLowerCase().startsWith('plugin:')) continue
+    const fromSid = bareSessionId(rawFrom)
+    if (!fromSid || !sessionById.has(fromSid)) continue
+    const outcome = (raw.outcome || '').trim().toLowerCase()
+    if (outcome) continue
+    if (raw.hasReplyMessage || raw.hasAnsweringRequest) continue
+    const purpose = (raw.purpose || '').trim().toLowerCase()
+    const msgType = (raw.msgType || '').trim().toLowerCase()
+    const effKind = purpose || msgType
+    if (effKind !== 'question' && effKind !== 'handoff') continue
+    if (msgType && msgType !== 'question' && msgType !== 'handoff') continue
+    const answersReq = (raw.answersRequest || '').trim()
+    // A `handoff` carrying `answersRequest` is a one-way completion/wake notice answering an earlier request.
+    if (effKind === 'handoff' && answersReq) continue
+    // For same-Bot internal `handoff` notices without an active target session, avoid locking the sender.
+    const fromBot = (raw.fromBotId || '').trim()
+    const toBot = (raw.toBotId || '').trim()
+    if (effKind === 'handoff' && fromBot && toBot && fromBot === toBot) {
+      const targetSid = bareSessionId(raw.toHandle)
+      const targetState = targetSid ? effectiveRawStateById.get(targetSid) : undefined
+      const targetRunning = targetState === 'working' || targetState === 'blocked' || targetState === 'waiting'
+      if (!targetRunning) continue
+    }
+    const createdAtMs = parseSqliteTimestampMs(raw.createdAt)
+    if (createdAtMs > 0 && nowMs - createdAtMs > PENDING_BOT_ASK_MAX_AGE_MS) continue
+    if (effKind === 'handoff' && isHomeChatById.get(fromSid) && createdAtMs > 0) {
+      const fromSess = sessionById.get(fromSid)
+      const fromPs = fromSess
+        ? (fromSess.paneKey ? psByPane.get(fromSess.paneKey) : undefined) ?? psBySessionId.get(fromSid)
+        : undefined
+      const fromStartedAt =
+        typeof fromPs?.stateStartedAt === 'number' && Number.isFinite(fromPs.stateStartedAt)
+          ? fromPs.stateStartedAt
+          : fromSess?.stateStartedAt
+      const movedOnToHumanTurn = Boolean(
+        !parsedPromptById.get(fromSid) &&
+          fromStartedAt &&
+          fromStartedAt > createdAtMs + 60_000 &&
+          nowMs - createdAtMs > DOCK_HOME_CHAT_RECENCY_MS
+      )
+      if (movedOnToHumanTurn) continue
+    }
+    pendingAskSessionIds.add(fromSid)
+  }
+
+  const waitingExternalById = new Set<string>()
+  for (const s of sessions) {
+    const sid = bareSessionId(s.id)
+    const effectiveRawState = effectiveRawStateById.get(sid) ?? s.rawState
+    if (effectiveRawState === 'blocked' || effectiveRawState === 'waiting') continue
+    if (needsYouItemChatIds.has(sid)) continue
+    if (pendingAskSessionIds.has(sid) || waitingItemChatIds.has(sid)) {
+      waitingExternalById.add(sid)
+    }
+  }
+
   // Unified active-descendant propagation across BOTH direct execution edges (`parentIdsByChild`)
   // and validated cross-Bot handoff edges (`dockParentById`), with full cycle protection.
   // Whenever any descendant in a session's subtask tree (direct worker, cross-Bot handoff target,
@@ -2516,7 +2655,8 @@ export function applyWorktreeHierarchy(
       effectiveRawState === 'working' ||
       effectiveRawState === 'blocked' ||
       effectiveRawState === 'waiting' ||
-      ownDirect > 0
+      ownDirect > 0 ||
+      waitingExternalById.has(sid)
     if (!isActiveSource) continue
 
     const visited = new Set<string>([sid])
@@ -2650,11 +2790,13 @@ export function applyWorktreeHierarchy(
           : undefined
 
     const activeChildCount = directChildren + delegatedDescendants + unreadPending
+    const waitingForExternal = waitingExternalById.has(sid)
     const openDispatchId = openDispatchIdBySession.get(sid) || s.openDispatchId
     const failedWorker = failedWorkerBySession.get(sid)
     const interruption = detectSessionInterruption({
       rawState: effectiveRawState,
       activeChildCount,
+      waitingForExternal,
       interrupted: ps?.interrupted,
       turnOutcome: ps?.mainAgent?.outcome,
       mainAgentOutcome: ps?.mainAgent?.outcome,
@@ -2685,6 +2827,7 @@ export function applyWorktreeHierarchy(
       title: resolvedTitle,
       paneKey,
       activeChildCount,
+      ...(waitingForExternal ? { waitingForExternal: true } : {}),
       hasLiveParent,
       ...(isSupervisedWorker ? { isSupervisedWorker: true } : {}),
       ...(launchTarget
@@ -2853,7 +2996,7 @@ type NodeSqliteCtor = new (
   location: string,
   options?: { readOnly?: boolean; timeout?: number }
 ) => {
-  prepare(sql: string): { all(...params: unknown[]): { payload_json?: string | null }[] }
+  prepare(sql: string): { all(...params: unknown[]): Record<string, unknown>[] }
   close(): void
 }
 
@@ -2900,7 +3043,7 @@ async function readSessionTranscriptFromDb(
            LIMIT ?`
         )
         .all(bare, safeLimit)
-      const ordered = rows.map((r) => r.payload_json).reverse()
+      const ordered = rows.map((r) => (typeof r.payload_json === 'string' ? r.payload_json : null)).reverse()
       const msgs = extractTranscriptMessagesFromJournalPayloads(ordered)
       if (msgs.length > 0) return msgs
     } catch {
@@ -2989,71 +3132,376 @@ function resolveOrchestrationDbPath(): string | null {
   return resolveOrcaDbPath('orchestration.db')
 }
 
-/**
- * Strictly read-only lookup of cross-Bot handoff parent/child edges from Orca's native
- * `orchestration.db` (`worker_dock_delegations` joined with `messages` / `bot_requests` / `bot_request_outcomes`).
- * Gracefully degrades to `{ ok: true, rows: [] }` on older Orca versions lacking these tables.
- */
-async function readWorkerDockDelegations(
-  sessionIds: readonly string[]
-): Promise<{ ok: boolean; rows: RawDockDelegation[] }> {
-  if (sessionIds.length === 0) return { ok: true, rows: [] }
-  const dbPath = resolveOrchestrationDbPath()
-  if (!dbPath) return { ok: true, rows: [] }
-  const bareIds = [...new Set(sessionIds.map((id) => bareSessionId(id)).filter(Boolean))]
-  if (bareIds.length === 0) return { ok: true, rows: [] }
+function resolveBotItemsDbPath(): string | null {
+  return resolveOrcaDbPath('bot-items.sqlite')
+}
 
+export interface OrchestrationCrossBotSignalsResult {
+  ok: boolean
+  dockDelegations: RawDockDelegation[]
+  pendingBotAsks: RawPendingBotAsk[]
+}
+
+/**
+ * Strictly read-only batch lookup of cross-Bot signals from Orca's native `orchestration.db`:
+ * 1. `worker_dock_delegations` (handoff parent/child edges), and
+ * 2. `open_bot_requests` joined with `bot_requests` / `messages` / `bot_request_outcomes` (unanswered cross-Bot asks).
+ * Uses in-process `node:sqlite` (`readOnly: true`, zero subprocesses) with read-only `python3` (`?mode=ro`) fallback.
+ * Gracefully degrades to `{ ok: true, dockDelegations: [], pendingBotAsks: [] }` on older Orca versions lacking these tables.
+ */
+export async function readOrchestrationCrossBotSignals(
+  sessionIds: readonly string[]
+): Promise<OrchestrationCrossBotSignalsResult> {
+  if (sessionIds.length === 0) return { ok: true, dockDelegations: [], pendingBotAsks: [] }
+  const dbPath = resolveOrchestrationDbPath()
+  if (!dbPath) return { ok: true, dockDelegations: [], pendingBotAsks: [] }
+  const bareIds = [...new Set(sessionIds.map((id) => bareSessionId(id)).filter(Boolean))]
+  if (bareIds.length === 0) return { ok: true, dockDelegations: [], pendingBotAsks: [] }
+  const fromHandles = bareIds.map((id) => `orca_session_id:${id}`)
+
+  // Tier 1: Zero-subprocess in-process read-only SQLite (~1ms) when runtime provides `node:sqlite`.
+  const DatabaseSync = await getNodeSqliteCtor()
+  if (DatabaseSync) {
+    let db: InstanceType<NodeSqliteCtor> | null = null
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1500 })
+      const tableRows = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all()
+      const tables = new Set(tableRows.map((r) => String(r.name || '')))
+      const hasMsg = tables.has('messages')
+      const hasBr = tables.has('bot_requests')
+      const hasBro = tables.has('bot_request_outcomes')
+      const hasObr = tables.has('open_bot_requests')
+
+      const dockDelegations: RawDockDelegation[] = []
+      const CHUNK = 400
+      if (tables.has('worker_dock_delegations')) {
+        const cols = ['d.source AS source', 'd.target AS target', 'd.last_at AS last_at', 'd.message_id AS message_id']
+        const joins: string[] = []
+        if (hasMsg) {
+          cols.push('m.type AS msg_type')
+          joins.push('LEFT JOIN messages m ON m.id = d.message_id')
+        } else {
+          cols.push('NULL AS msg_type')
+        }
+        if (hasBr) {
+          cols.push('br.purpose AS purpose')
+          joins.push('LEFT JOIN bot_requests br ON br.message_id = d.message_id')
+        } else {
+          cols.push('NULL AS purpose')
+        }
+        if (hasBro) {
+          cols.push('bro.outcome AS outcome')
+          joins.push('LEFT JOIN bot_request_outcomes bro ON bro.message_id = d.message_id')
+        } else {
+          cols.push('NULL AS outcome')
+        }
+        if (hasObr) {
+          cols.push('EXISTS(SELECT 1 FROM open_bot_requests obr WHERE obr.message_id = d.message_id) AS is_open')
+        } else {
+          cols.push('0 AS is_open')
+        }
+        for (let i = 0; i < bareIds.length; i += CHUNK) {
+          const chunk = bareIds.slice(i, i + CHUNK)
+          const ph = chunk.map(() => '?').join(',')
+          const sql = `SELECT ${cols.join(', ')} FROM worker_dock_delegations d ${joins.join(' ')} WHERE d.target IN (${ph}) ORDER BY d.last_at DESC LIMIT 200`
+          for (const row of db.prepare(sql).all(...chunk)) {
+            const src = typeof row.source === 'string' ? row.source : ''
+            const tgt = typeof row.target === 'string' ? row.target : ''
+            if (!src || !tgt) continue
+            dockDelegations.push({
+              source: src,
+              target: tgt,
+              lastAt: Number(row.last_at || 0),
+              messageId: typeof row.message_id === 'string' ? row.message_id : '',
+              msgType: typeof row.msg_type === 'string' ? row.msg_type : null,
+              purpose: typeof row.purpose === 'string' ? row.purpose : null,
+              outcome: typeof row.outcome === 'string' ? row.outcome : null,
+              isOpenRequest: Boolean(row.is_open)
+            })
+          }
+        }
+      }
+
+      const pendingBotAsks: RawPendingBotAsk[] = []
+      if (hasObr) {
+        const cols = ['obr.from_handle AS from_handle', 'obr.message_id AS message_id']
+        const joins: string[] = []
+        if (hasBr) {
+          cols.push(
+            'br.from_bot_id AS from_bot_id',
+            'br.to_bot_id AS to_bot_id',
+            'br.purpose AS purpose',
+            'br.created_at AS created_at',
+            'br.record AS record_json',
+            `EXISTS(SELECT 1 FROM bot_requests br2 WHERE br2.record LIKE '%"answersRequest":"' || obr.message_id || '"%') AS has_answering_request`
+          )
+          joins.push('LEFT JOIN bot_requests br ON br.message_id = obr.message_id')
+        } else {
+          cols.push(
+            'NULL AS from_bot_id',
+            'NULL AS to_bot_id',
+            'NULL AS purpose',
+            'NULL AS created_at',
+            'NULL AS record_json',
+            '0 AS has_answering_request'
+          )
+        }
+        if (hasMsg) {
+          cols.push(
+            'm.to_handle AS to_handle',
+            'm.type AS msg_type',
+            'm.read AS msg_read',
+            'm.created_at AS msg_created_at',
+            'EXISTS(SELECT 1 FROM messages r WHERE (r.reply_to = obr.message_id OR r.thread_id = obr.message_id) AND r.id != obr.message_id) AS has_reply_msg'
+          )
+          joins.push('LEFT JOIN messages m ON m.id = obr.message_id')
+        } else {
+          cols.push(
+            'NULL AS to_handle',
+            'NULL AS msg_type',
+            'NULL AS msg_read',
+            'NULL AS msg_created_at',
+            '0 AS has_reply_msg'
+          )
+        }
+        if (hasBro) {
+          cols.push('bro.outcome AS outcome')
+          joins.push('LEFT JOIN bot_request_outcomes bro ON bro.message_id = obr.message_id')
+        } else {
+          cols.push('NULL AS outcome')
+        }
+        for (let i = 0; i < fromHandles.length; i += CHUNK) {
+          const chunk = fromHandles.slice(i, i + CHUNK)
+          const ph = chunk.map(() => '?').join(',')
+          const sql = `SELECT ${cols.join(', ')} FROM open_bot_requests obr ${joins.join(' ')} WHERE obr.from_handle IN (${ph}) LIMIT 200`
+          for (const row of db.prepare(sql).all(...chunk)) {
+            const fromHandle = typeof row.from_handle === 'string' ? row.from_handle : ''
+            const messageId = typeof row.message_id === 'string' ? row.message_id : ''
+            if (!fromHandle || !messageId) continue
+            pendingBotAsks.push({
+              fromHandle,
+              messageId,
+              fromBotId: typeof row.from_bot_id === 'string' ? row.from_bot_id : null,
+              toBotId: typeof row.to_bot_id === 'string' ? row.to_bot_id : null,
+              purpose: typeof row.purpose === 'string' ? row.purpose : null,
+              msgType: typeof row.msg_type === 'string' ? row.msg_type : null,
+              toHandle: typeof row.to_handle === 'string' ? row.to_handle : null,
+              createdAt:
+                typeof row.created_at === 'string' || typeof row.created_at === 'number'
+                  ? row.created_at
+                  : typeof row.msg_created_at === 'string' || typeof row.msg_created_at === 'number'
+                    ? row.msg_created_at
+                    : null,
+              outcome: typeof row.outcome === 'string' ? row.outcome : null,
+              read: typeof row.msg_read === 'number' || typeof row.msg_read === 'boolean' ? row.msg_read : null,
+              answersRequest: extractAnswersRequestFromRecord(row.record_json),
+              hasReplyMessage: Boolean(row.has_reply_msg),
+              hasAnsweringRequest: Boolean(row.has_answering_request)
+            })
+          }
+        }
+      }
+      return { ok: true, dockDelegations, pendingBotAsks }
+    } catch {
+      // Fall through to python3 read-only sqlite3 fallback.
+    } finally {
+      try {
+        db?.close()
+      } catch {
+        // ignore close error
+      }
+    }
+  }
+
+  // Tier 2: Read-only python3 sqlite3 (~30ms) when in-process `node:sqlite` is unavailable.
   const uri = toReadOnlySqliteFileUri(dbPath)
   const script = [
     'import json, sqlite3, sys',
     'uri = sys.argv[1]',
     'ids = json.loads(sys.argv[2])',
+    'handles = [f"orca_session_id:{i}" for i in ids]',
     'con = sqlite3.connect(uri, uri=True, timeout=1.5)',
     'tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type=\'table\'")}',
-    'if "worker_dock_delegations" not in tables:',
-    '    print("[]")',
-    '    sys.exit(0)',
     'has_msg = "messages" in tables',
     'has_br = "bot_requests" in tables',
     'has_bro = "bot_request_outcomes" in tables',
     'has_obr = "open_bot_requests" in tables',
-    'cols = ["d.source", "d.target", "d.last_at", "d.message_id"]',
-    'joins = []',
-    'if has_msg:',
-    '    cols.append("m.type")',
-    '    joins.append("LEFT JOIN messages m ON m.id = d.message_id")',
-    'else:',
-    '    cols.append("NULL")',
-    'if has_br:',
-    '    cols.append("br.purpose")',
-    '    joins.append("LEFT JOIN bot_requests br ON br.message_id = d.message_id")',
-    'else:',
-    '    cols.append("NULL")',
-    'if has_bro:',
-    '    cols.append("bro.outcome")',
-    '    joins.append("LEFT JOIN bot_request_outcomes bro ON bro.message_id = d.message_id")',
-    'else:',
-    '    cols.append("NULL")',
-    'if has_obr:',
-    '    cols.append("EXISTS(SELECT 1 FROM open_bot_requests obr WHERE obr.message_id = d.message_id)")',
-    'else:',
-    '    cols.append("0")',
-    'out = []',
+    'dock = []',
+    'asks = []',
     'CHUNK = 400',
-    'for i in range(0, len(ids), CHUNK):',
-    '    chunk = ids[i:i+CHUNK]',
-    '    ph = ",".join("?" for _ in chunk)',
-    '    sql = f"SELECT {\', \'.join(cols)} FROM worker_dock_delegations d {\' \'.join(joins)} WHERE d.target IN ({ph}) ORDER BY d.last_at DESC LIMIT 200"',
-    '    for src, tgt, last_at, mid, mtype, purp, outcome, is_open in con.execute(sql, chunk):',
-    '        if src and tgt:',
-    '            out.append({"source": src, "target": tgt, "lastAt": int(last_at or 0), "messageId": mid or "", "msgType": mtype, "purpose": purp, "outcome": outcome, "isOpenRequest": bool(is_open)})',
-    'print(json.dumps(out, ensure_ascii=False))'
+    'if "worker_dock_delegations" in tables:',
+    '    cols = ["d.source", "d.target", "d.last_at", "d.message_id"]',
+    '    joins = []',
+    '    if has_msg:',
+    '        cols.append("m.type")',
+    '        joins.append("LEFT JOIN messages m ON m.id = d.message_id")',
+    '    else:',
+    '        cols.append("NULL")',
+    '    if has_br:',
+    '        cols.append("br.purpose")',
+    '        joins.append("LEFT JOIN bot_requests br ON br.message_id = d.message_id")',
+    '    else:',
+    '        cols.append("NULL")',
+    '    if has_bro:',
+    '        cols.append("bro.outcome")',
+    '        joins.append("LEFT JOIN bot_request_outcomes bro ON bro.message_id = d.message_id")',
+    '    else:',
+    '        cols.append("NULL")',
+    '    if has_obr:',
+    '        cols.append("EXISTS(SELECT 1 FROM open_bot_requests obr WHERE obr.message_id = d.message_id)")',
+    '    else:',
+    '        cols.append("0")',
+    '    for i in range(0, len(ids), CHUNK):',
+    '        chunk = ids[i:i+CHUNK]',
+    '        ph = ",".join("?" for _ in chunk)',
+    '        sql = f"SELECT {\', \'.join(cols)} FROM worker_dock_delegations d {\' \'.join(joins)} WHERE d.target IN ({ph}) ORDER BY d.last_at DESC LIMIT 200"',
+    '        for src, tgt, last_at, mid, mtype, purp, outcome, is_open in con.execute(sql, chunk):',
+    '            if src and tgt:',
+    '                dock.append({"source": src, "target": tgt, "lastAt": int(last_at or 0), "messageId": mid or "", "msgType": mtype, "purpose": purp, "outcome": outcome, "isOpenRequest": bool(is_open)})',
+    'if has_obr:',
+    '    cols = ["obr.from_handle", "obr.message_id"]',
+    '    joins = []',
+    '    if has_br:',
+    '        cols.extend(["br.from_bot_id", "br.to_bot_id", "br.purpose", "br.created_at", "br.record", "EXISTS(SELECT 1 FROM bot_requests br2 WHERE br2.record LIKE \'%\\"answersRequest\\":\\"\' || obr.message_id || \'\\"%\')"])',
+    '        joins.append("LEFT JOIN bot_requests br ON br.message_id = obr.message_id")',
+    '    else:',
+    '        cols.extend(["NULL", "NULL", "NULL", "NULL", "NULL", "0"])',
+    '    if has_msg:',
+    '        cols.extend(["m.to_handle", "m.type", "m.read", "m.created_at", "EXISTS(SELECT 1 FROM messages r WHERE (r.reply_to = obr.message_id OR r.thread_id = obr.message_id) AND r.id != obr.message_id)"])',
+    '        joins.append("LEFT JOIN messages m ON m.id = obr.message_id")',
+    '    else:',
+    '        cols.extend(["NULL", "NULL", "NULL", "NULL", "0"])',
+    '    if has_bro:',
+    '        cols.append("bro.outcome")',
+    '        joins.append("LEFT JOIN bot_request_outcomes bro ON bro.message_id = obr.message_id")',
+    '    else:',
+    '        cols.append("NULL")',
+    '    for i in range(0, len(handles), CHUNK):',
+    '        chunk = handles[i:i+CHUNK]',
+    '        ph = ",".join("?" for _ in chunk)',
+    '        sql = f"SELECT {\', \'.join(cols)} FROM open_bot_requests obr {\' \'.join(joins)} WHERE obr.from_handle IN ({ph}) LIMIT 200"',
+    '        for fh, mid, fbot, tbot, purp, cat, rec, has_ans, toh, mtype, mread, mcat, has_rep, outcome in con.execute(sql, chunk):',
+    '            if not fh or not mid:',
+    '                continue',
+    '            ans_req = None',
+    '            if rec:',
+    '                try:',
+    '                    parsed_rec = json.loads(rec)',
+    '                    if isinstance(parsed_rec, dict) and isinstance(parsed_rec.get("answersRequest"), str):',
+    '                        ans_req = parsed_rec.get("answersRequest")',
+    '                except Exception:',
+    '                    pass',
+    '            asks.append({"fromHandle": fh, "messageId": mid, "fromBotId": fbot, "toBotId": tbot, "purpose": purp, "msgType": mtype, "toHandle": toh, "createdAt": cat or mcat, "outcome": outcome, "read": mread, "answersRequest": ans_req, "hasReplyMessage": bool(has_rep), "hasAnsweringRequest": bool(has_ans)})',
+    'print(json.dumps({"dockDelegations": dock, "pendingBotAsks": asks}, ensure_ascii=False))'
   ].join('\n')
 
   return new Promise((resolve) => {
     execFile(
       'python3',
       ['-c', script, uri, JSON.stringify(bareIds)],
+      { timeout: 2000, maxBuffer: 2 * 1024 * 1024 },
+      (err, stdout) => {
+        if (err || !stdout?.trim()) {
+          resolve({ ok: false, dockDelegations: [], pendingBotAsks: [] })
+          return
+        }
+        try {
+          const parsed = JSON.parse(stdout) as {
+            dockDelegations?: RawDockDelegation[]
+            pendingBotAsks?: RawPendingBotAsk[]
+          } | null
+          if (!parsed || !Array.isArray(parsed.dockDelegations) || !Array.isArray(parsed.pendingBotAsks)) {
+            resolve({ ok: false, dockDelegations: [], pendingBotAsks: [] })
+            return
+          }
+          resolve({
+            ok: true,
+            dockDelegations: parsed.dockDelegations,
+            pendingBotAsks: parsed.pendingBotAsks
+          })
+        } catch {
+          resolve({ ok: false, dockDelegations: [], pendingBotAsks: [] })
+        }
+      }
+    )
+  })
+}
+
+/**
+ * Strictly read-only batch lookup of open `waiting` and `needs_you` Orca Bot items from `bot-items.sqlite`.
+ * Single query across all open items (zero N+1 per-session CLI spawns); uses `node:sqlite` with `python3` fallback.
+ * Gracefully degrades to `{ ok: true, rows: [] }` when `bot-items.sqlite` or `items` table is absent.
+ */
+export async function readBotItemChatStates(): Promise<{ ok: boolean; rows: RawBotItemChatState[] }> {
+  const dbPath = resolveBotItemsDbPath()
+  if (!dbPath) return { ok: true, rows: [] }
+
+  // Tier 1: Zero-subprocess in-process read-only SQLite (~0.5ms) when runtime provides `node:sqlite`.
+  const DatabaseSync = await getNodeSqliteCtor()
+  if (DatabaseSync) {
+    let db: InstanceType<NodeSqliteCtor> | null = null
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1500 })
+      const tableRows = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='items'").all()
+      if (tableRows.length === 0) return { ok: true, rows: [] }
+      const rawRows = db
+        .prepare(
+          `SELECT uid, number, owner_bot_id, chat_id, status, title, updated_at, last_activity_at
+           FROM items
+           WHERE status IN ('waiting', 'needs_you')
+           LIMIT 500`
+        )
+        .all()
+      const rows: RawBotItemChatState[] = []
+      for (const r of rawRows) {
+        const uid = typeof r.uid === 'string' ? r.uid : ''
+        const chatId = typeof r.chat_id === 'string' ? r.chat_id : ''
+        const status = typeof r.status === 'string' ? r.status : ''
+        if (!chatId || !status) continue
+        rows.push({
+          uid,
+          number: Number(r.number || 0),
+          ownerBotId: typeof r.owner_bot_id === 'string' ? r.owner_bot_id : null,
+          chatId,
+          status,
+          title: typeof r.title === 'string' ? r.title : null,
+          updatedAt: typeof r.updated_at === 'number' && Number.isFinite(r.updated_at) ? r.updated_at : null,
+          lastActivityAt:
+            typeof r.last_activity_at === 'number' && Number.isFinite(r.last_activity_at) ? r.last_activity_at : null
+        })
+      }
+      return { ok: true, rows }
+    } catch {
+      // Fall through to python3 read-only sqlite3 fallback.
+    } finally {
+      try {
+        db?.close()
+      } catch {
+        // ignore close error
+      }
+    }
+  }
+
+  // Tier 2: Read-only python3 sqlite3 fallback.
+  const uri = toReadOnlySqliteFileUri(dbPath)
+  const script = [
+    'import json, sqlite3, sys',
+    'con = sqlite3.connect(sys.argv[1], uri=True, timeout=1.5)',
+    'has_items = con.execute("SELECT 1 FROM sqlite_master WHERE type=\'table\' AND name=\'items\'").fetchone()',
+    'if not has_items:',
+    '    print("[]")',
+    '    sys.exit(0)',
+    'out = []',
+    'for uid, num, bot_id, cid, st, title, uat, lat in con.execute("SELECT uid, number, owner_bot_id, chat_id, status, title, updated_at, last_activity_at FROM items WHERE status IN (\'waiting\', \'needs_you\') LIMIT 500"):',
+    '    if cid and st:',
+    '        out.append({"uid": uid or "", "number": int(num or 0), "ownerBotId": bot_id, "chatId": cid, "status": st, "title": title, "updatedAt": int(uat) if uat is not None else None, "lastActivityAt": int(lat) if lat is not None else None})',
+    'print(json.dumps(out, ensure_ascii=False))'
+  ].join('\n')
+
+  return new Promise((resolve) => {
+    execFile(
+      'python3',
+      ['-c', script, uri],
       { timeout: 2000, maxBuffer: 2 * 1024 * 1024 },
       (err, stdout) => {
         if (err || !stdout?.trim()) {
@@ -3066,7 +3514,7 @@ async function readWorkerDockDelegations(
             resolve({ ok: false, rows: [] })
             return
           }
-          resolve({ ok: true, rows: parsed as RawDockDelegation[] })
+          resolve({ ok: true, rows: parsed as RawBotItemChatState[] })
         } catch {
           resolve({ ok: false, rows: [] })
         }
@@ -4266,6 +4714,8 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
   let cachedWorkers: RawWorkerRow[] = []
   let cachedRuns: RawRunRow[] = []
   let cachedDockDelegations: RawDockDelegation[] = []
+  let cachedPendingBotAsks: RawPendingBotAsk[] = []
+  let cachedBotItemChatStates: RawBotItemChatState[] = []
   let hasSlowBaseline = false
   let lastHadActiveOrchestration = false
   let cachedOrcaWindowId: number | null = null
@@ -4547,6 +4997,7 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
       const interruption = detectSessionInterruption({
         rawState: s.rawState,
         activeChildCount: s.activeChildCount,
+        waitingForExternal: s.waitingForExternal,
         interrupted: ps?.interrupted,
         turnOutcome: effectiveOutcome,
         mainAgentOutcome: ps?.mainAgent?.outcome,
@@ -4642,7 +5093,9 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
           new Map(),
           stickyRunCoordByRunId,
           cachedDockDelegations,
-          false
+          false,
+          cachedPendingBotAsks,
+          cachedBotItemChatStates
         )
         rememberStickyRunCoords(fastEnriched, cachedWorkers)
         const fastWithBackfill = mergeBackfilledBotChats(
@@ -4682,7 +5135,8 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
       lastHadActiveOrchestration = hasActiveOrchNow
       const shouldFetchOrch = Boolean(options?.forceOrchestration) || hasActiveOrchNow
       const botsToRefresh = botsNeedingMetaRefresh(worktrees, nowMs, Boolean(options?.forceOrchestration))
-      const dockDelegationsPromise = readWorkerDockDelegations(sessions.map((s) => s.id))
+      const crossBotSignalsPromise = readOrchestrationCrossBotSignals(sessions.map((s) => s.id))
+      const botItemChatStatesPromise = readBotItemChatStates()
 
       if (prefetchOrch) {
         let inboxRes = preInboxRes!
@@ -4735,9 +5189,16 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
         }
       }
 
-      const dockDelegationsRes = await dockDelegationsPromise
-      if (dockDelegationsRes.ok) {
-        cachedDockDelegations = dockDelegationsRes.rows
+      const [crossBotSignalsRes, botItemChatStatesRes] = await Promise.all([
+        crossBotSignalsPromise,
+        botItemChatStatesPromise
+      ])
+      if (crossBotSignalsRes.ok) {
+        cachedDockDelegations = crossBotSignalsRes.dockDelegations
+        cachedPendingBotAsks = crossBotSignalsRes.pendingBotAsks
+      }
+      if (botItemChatStatesRes.ok) {
+        cachedBotItemChatStates = botItemChatStatesRes.rows
       }
 
       hasSlowBaseline = true
@@ -4753,7 +5214,10 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
         botMetaCache,
         new Map(),
         stickyRunCoordByRunId,
-        cachedDockDelegations
+        cachedDockDelegations,
+        true,
+        cachedPendingBotAsks,
+        cachedBotItemChatStates
       )
       const launchDelegations = new Map<string, ParsedDelegatedLaunchPrompt>()
       const probeQueue: { sid: string; sessionId: string; updatedAt: number; prompt: string; promptKey: string }[] = []
@@ -4819,7 +5283,10 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
         botMetaCache,
         new Map(),
         stickyRunCoordByRunId,
-        cachedDockDelegations
+        cachedDockDelegations,
+        true,
+        cachedPendingBotAsks,
+        cachedBotItemChatStates
       )
       rememberStickyRunCoords(finalEnriched, cachedWorkers)
       const finalWithBackfill = mergeBackfilledBotChats(

@@ -536,4 +536,79 @@ describe('triage inbox invariants & replay samples', () => {
     assert.equal(next.store.records['s-wait-old'].bucket, 'review')
     assert.equal(next.newlyInReview.length, 0)
   })
+
+  test('waitingForExternal preserves monotonic ackCursor and never resurrects done or snoozed cards when clearing without a new reply', () => {
+    const t0 = 1_797_482_000_000
+    const sDone = session({
+      id: 'chat:bot-done-ext',
+      isBotChat: true,
+      botName: 'GrowthBot',
+      rawState: 'done',
+      lastAssistantMessage: '上一轮任务已经全部验收完成。',
+      updatedAt: t0
+    })
+    const sSnoozed = session({
+      id: 'chat:bot-snooze-ext',
+      isBotChat: true,
+      botName: 'GrowthBot',
+      rawState: 'done',
+      lastAssistantMessage: '这是一条已暂缓的汇报。',
+      updatedAt: t0
+    })
+
+    let store = markCardDone(emptyStore(), sDone, t0 + 1_000)
+    store = snoozeCard(store, sSnoozed, 'until_new_reply', t0 + 1_000)
+    const initialDoneCursor = { ...store.records[sDone.id].ackCursor! }
+
+    // Transient external wait enters working while strictly preserving ackCursor & snooze.
+    const rWait = reconcileSessions(
+      store,
+      [
+        { ...sDone, waitingForExternal: true, updatedAt: t0 + 10_000 },
+        { ...sSnoozed, waitingForExternal: true, updatedAt: t0 + 10_000 }
+      ],
+      { now: t0 + 10_000, seedExistingDoneOnFirstRun: true }
+    )
+    assert.equal(rWait.store.records[sDone.id].bucket, 'working')
+    assert.deepEqual(rWait.store.records[sDone.id].ackCursor, initialDoneCursor)
+    assert.equal(rWait.store.records[sSnoozed.id].bucket, 'working')
+    assert.ok(rWait.store.records[sSnoozed.id].snooze)
+
+    // External wait clears with NO new reply -> after 45s handoff grace, both restore done / snoozed without resurrection!
+    const rClear1 = reconcileSessions(
+      rWait.store,
+      [
+        { ...sDone, waitingForExternal: false, updatedAt: t0 + 15_000 },
+        { ...sSnoozed, waitingForExternal: false, updatedAt: t0 + 15_000 }
+      ],
+      { now: t0 + 15_000, seedExistingDoneOnFirstRun: true }
+    )
+    const rAfterGrace = reconcileSessions(
+      rClear1.store,
+      [
+        { ...sDone, waitingForExternal: false, updatedAt: t0 + 70_000 },
+        { ...sSnoozed, waitingForExternal: false, updatedAt: t0 + 70_000 }
+      ],
+      { now: t0 + 70_000, seedExistingDoneOnFirstRun: true }
+    )
+    assert.equal(rAfterGrace.store.records[sDone.id].bucket, 'done')
+    const afterGraceCursor = rAfterGrace.store.records[sDone.id].ackCursor!
+    assert.equal(afterGraceCursor.replyHash, initialDoneCursor.replyHash)
+    assert.ok(afterGraceCursor.turnAt >= initialDoneCursor.turnAt, 'ackCursor.turnAt must be strictly monotonic')
+    assert.equal(rAfterGrace.store.records[sSnoozed.id].bucket, 'snoozed')
+    assert.equal(rAfterGrace.newlyInReview.length, 0)
+
+    // Once a genuine new reply arrives, done card wakes cleanly into review while keeping ackCursor monotonic.
+    const rNewReply = reconcileSessions(
+      rAfterGrace.store,
+      [
+        { ...sDone, waitingForExternal: false, lastAssistantMessage: '对方 Bot 已回传结果并完成最终验收。', updatedAt: t0 + 90_000 },
+        { ...sSnoozed, waitingForExternal: false, updatedAt: t0 + 90_000 }
+      ],
+      { now: t0 + 90_000, seedExistingDoneOnFirstRun: true }
+    )
+    assert.equal(rNewReply.store.records[sDone.id].bucket, 'review')
+    assert.deepEqual(rNewReply.store.records[sDone.id].ackCursor, afterGraceCursor)
+    assert.equal(rNewReply.store.records[sSnoozed.id].bucket, 'snoozed')
+  })
 })

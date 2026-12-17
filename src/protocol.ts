@@ -106,6 +106,8 @@ export interface LiveSession {
   updatedAt: number
   /** Number of live running subagents, background commands, or orchestrated child workers under this session. */
   activeChildCount?: number
+  /** True when this session is waiting on an unanswered cross-Bot ask (`open_bot_requests`) or a linked `Waiting` Orca Item (`bot-items.sqlite`). */
+  waitingForExternal?: boolean
   /** True when this session is a dispatched subordinate worker whose coordinator session is still live. */
   hasLiveParent?: boolean
   /** True ONLY when this session is an actual Bot Home chat (wt.botHome || wt.repo === 'Bots'). */
@@ -175,6 +177,8 @@ export interface ReviewCard {
   needsDecision: boolean
   activeChildCount: number
   waitingForChildren: boolean
+  /** True when the card is held in `working` by a cross-Bot pending ask or linked `Waiting` Orca item. */
+  waitingForExternal?: boolean
   /** Fine-grained live activity phase for `working` cards: thinking vs tool executing vs waiting on child workers. */
   workingPhase?: WorkingPhase
   activeToolName?: string

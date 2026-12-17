@@ -379,6 +379,7 @@ function snapshotCachePersistDigest(snap: BoardSnapshot): string {
       rawState: c.rawState,
       activeChildCount: c.activeChildCount,
       waitingForChildren: c.waitingForChildren,
+      waitingForExternal: Boolean(c.waitingForExternal),
       title: c.title,
       workspace: c.workspace
     }))
@@ -2458,18 +2459,22 @@ export default function activate(orca: OrcaWorkerApi): void {
     await ensureTitleLedgerLoaded()
     fetched = stabilizeWorkingParents(applyHomeChatTitleOverrides(fetched, cachedTitleLedger))
 
+    // Update live Needs-you list BEFORE reconciling sessions so high-priority owner decision items
+    // always override cross-Bot external waiting (`waitingForExternal`).
+    const prevNeedsYouSig = [...knownNeedsYouIds].sort().join('|')
+    liveNeedsYouItems = fetchedNeedsYou
+    const activeNeedsYou = getActiveNeedsYouItems(now)
+
     const reconciled = reconcileSessions(cachedStore, fetched, {
       now,
-      seedExistingDoneOnFirstRun: fullSettings.seedExistingDoneOnFirstRun
+      seedExistingDoneOnFirstRun: fullSettings.seedExistingDoneOnFirstRun,
+      activeNeedsYouItems: activeNeedsYou
     })
 
     // Update live session & Needs you item tracking maps.
-    const prevNeedsYouSig = [...knownNeedsYouIds].sort().join('|')
     liveSessions = fetched
     rememberSessionPriorContent(fetched)
     feedLiveSessionPromptsToIndex(fetched)
-    liveNeedsYouItems = fetchedNeedsYou
-    const activeNeedsYou = getActiveNeedsYouItems(now)
     const itemReconciled = reconcileNeedsYouItems(reconciled.store, activeNeedsYou, now)
     const reviewNeedsYou = activeNeedsYou.filter((item) => {
       const triage = itemReconciled.store.itemTriage?.[item.id]
@@ -2490,7 +2495,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     cachedStore = itemReconciled.store
     refreshedAt = now
 
-    const hasActiveWorking = fetched.some((s) => s.rawState === 'working' || (s.activeChildCount ?? 0) > 0)
+    const hasActiveWorking = fetched.some(
+      (s) => s.rawState === 'working' || (s.activeChildCount ?? 0) > 0 || Boolean(s.waitingForExternal)
+    )
     const hasActiveNeedsYou = reviewNeedsYou.length > 0
     const stateDirty = didMigrate || reconciled.dirty || itemReconciled.dirty || pendingCleanedStorePersist
     if (!stateDirty && !hasActiveWorking && !hasActiveNeedsYou && !needsYouChanged) {

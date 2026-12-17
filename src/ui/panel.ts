@@ -81,6 +81,7 @@ import {
 import {
   canRenameCardTitle,
   createCardPointerGestureTracker,
+  prioritizeBlockingReviewCards,
   renderCardQuoteButton,
   renderDoneCardFooter,
   renderDoneHeaderActions,
@@ -167,6 +168,7 @@ import {
   buildRunningHierarchy,
   collectActiveWorkingProgressIds,
   formatWaitingChildrenDurationTitle,
+  formatWaitingExternalDurationTitle,
   isWorkingGroupExpanded,
   normalizeCollapsedWorkingParentIds,
   normalizeCollapsedWorkingProgressIds,
@@ -692,6 +694,11 @@ function triggerBoardSearchRpc(rawQuery: string): void {
 function getFilteredCards(): ReviewCard[] {
   if (!board) return []
   return filterAndSortCardsBySearch(board.cards, searchQuery, workspaceFilter, activeSearchHitsById)
+}
+
+function getOrderedReviewCards(cards: readonly ReviewCard[]): ReviewCard[] {
+  const reviewCards = cards.filter((c) => c.bucket === 'review')
+  return searchQuery.trim() ? reviewCards : prioritizeBlockingReviewCards(reviewCards)
 }
 
 function getFilteredArchivedCards(): ReviewCard[] {
@@ -2098,7 +2105,7 @@ function renderNeedsYouCard(card: ReviewCard, currentId: string | null): string 
           <span class="card-meta-left">${esc(card.botName || localizeSentinelText(card.workspace) || card.workspace)}</span>
         </div>
         <div class="card-tags">
-          <span class="badge badge-danger"><i class="dot"></i>${esc(t('card.badge.needsYou'))}</span>
+          <span class="badge badge-danger card-decision-badge"><i class="dot"></i>${esc(t('card.badge.needsYou'))}</span>
           ${card.itemNumber ? `<span class="badge badge-neutral">#${card.itemNumber}</span>` : ''}
           ${
             isCurrent
@@ -2605,7 +2612,7 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
         </div>
         <div class="card-tags">
           ${isTurnSnap ? `<span class="badge badge-neutral">${esc(t('card.badge.pastTurn'))}</span>` : ''}
-          ${card.needsDecision ? `<span class="badge badge-danger"><i class="dot"></i>${esc(t('card.badge.needsDecision'))}</span>` : renderInterruptionBadge(card)}
+          ${card.needsDecision ? `<span class="badge badge-danger card-decision-badge"><i class="dot"></i>${esc(t('card.badge.needsDecision'))}</span>` : renderInterruptionBadge(card)}
           ${
             isCurrent
               ? `<span class="badge badge-success card-current-badge"><i class="dot"></i><span>${esc(t('card.badge.current'))}</span></span>`
@@ -2988,12 +2995,15 @@ function refreshLiveWorkingDurations(): void {
       const isRunningBadge = el.classList.contains('live-duration')
       const badge = isRunningBadge ? el.closest<HTMLElement>('.badge-running') : null
       const waitingChildrenCount = Number(badge?.dataset.waitingChildren || 0)
+      const waitingExternal = badge?.dataset.waitingExternal === '1'
       const nextText =
         dur ||
         (isRunningBadge
           ? waitingChildrenCount > 0
             ? t('card.badge.waitingChildren', { count: waitingChildrenCount })
-            : t('card.badge.running')
+            : waitingExternal
+              ? t('card.badge.waitingExternal')
+              : t('card.badge.running')
           : '')
       if (el.textContent !== nextText) {
         el.textContent = nextText
@@ -3002,9 +3012,11 @@ function refreshLiveWorkingDurations(): void {
         const nextTitle =
           waitingChildrenCount > 0
             ? formatWaitingChildrenDurationTitle(waitingChildrenCount, dur)
-            : dur
-              ? t('card.runningElapsedTitle', { dur })
-              : t('card.runningTitle')
+            : waitingExternal
+              ? formatWaitingExternalDurationTitle(dur)
+              : dur
+                ? t('card.runningElapsedTitle', { dur })
+                : t('card.runningTitle')
         if (badge && badge.title !== nextTitle) {
           badge.title = nextTitle
         }
@@ -3070,7 +3082,7 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
 
   const currentId = resolveCurrentBoardCardId(board, optimisticFocus)
 
-  const baseBucketCards = filtered.filter((c) => c.bucket === activeTab)
+  const baseBucketCards = activeTab === 'review' ? getOrderedReviewCards(filtered) : filtered.filter((c) => c.bucket === activeTab)
   const bucketCards = activeTab === 'review' ? mergeGhostCards(baseBucketCards, switchSuccess) : baseBucketCards
   const runningSummary = activeTab === 'working' ? getRunningHierarchy() : null
   const isWorkingEmpty = Boolean(
@@ -3106,12 +3118,13 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
     lastListTailHtml = ''
     lastStaticListHtml = ''
     const clearableIds = bucketCards.filter((c) => c.kind !== 'item' && !c.needsDecision).map((c) => c.id)
+    const clearAllTitle = esc(t('panel.review.subbar.clearNonBlockingTitle'))
     const subbar = `
       <div class="subbar">
         <span>${esc(t('panel.review.subbar.pending', { count: bucketCards.length }))}</span>
         ${
           clearableIds.length > 0
-            ? `<button class="btn btn-xs" type="button" data-action="clear-non-blocking">${esc(t('panel.review.subbar.clearNonBlocking', { count: clearableIds.length }))}</button>`
+            ? `<button class="btn btn-xs subbar-clear-btn" type="button" data-action="clear-non-blocking" title="${clearAllTitle}" aria-label="${clearAllTitle}">${esc(t('panel.review.subbar.clearNonBlocking', { count: clearableIds.length }))}</button>`
             : ''
         }
       </div>`
@@ -3939,9 +3952,7 @@ async function runQuotaSwitch(cardId: string, key: string): Promise<void> {
     const state = quotaSwitch
     if (!state || state.cardId !== cardId) return
     const card = board?.cards.find((c) => c.id === cardId)
-    const reviewIndex = getFilteredCards()
-      .filter((c) => c.bucket === 'review')
-      .findIndex((c) => c.id === cardId)
+    const reviewIndex = getOrderedReviewCards(getFilteredCards()).findIndex((c) => c.id === cardId)
     quotaSwitch = beginQuotaSubmit(state, key)
     busyIds.add(cardId)
     renderReviewView({ forceCardId: cardId })
@@ -4005,9 +4016,7 @@ async function confirmSwitcher(cardId: string): Promise<void> {
     const state = switcher
     if (!state || state.cardId !== cardId || !canConfirmSwitcher(state)) return
     const card = board?.cards.find((c) => c.id === cardId)
-    const reviewIndex = getFilteredCards()
-      .filter((c) => c.bucket === 'review')
-      .findIndex((c) => c.id === cardId)
+    const reviewIndex = getOrderedReviewCards(getFilteredCards()).findIndex((c) => c.id === cardId)
     switcher = { ...state, phase: 'submitting', error: null }
     busyIds.add(cardId)
     renderReviewView({ forceCardId: cardId })

@@ -23,10 +23,14 @@ import {
   isWorkerDispatchClosed,
   matchTerminalHandleForSession,
   parseAgentListRows,
+  readBotItemChatStates,
+  readOrchestrationCrossBotSignals,
   readOwnerUtterancesFromDbFile,
   resolveAgentSessionKind,
   type BotChatsMeta,
-  type RawDockDelegation
+  type RawBotItemChatState,
+  type RawDockDelegation,
+  type RawPendingBotAsk
 } from './orcaCli'
 import type { LiveSession } from './protocol'
 
@@ -2235,5 +2239,322 @@ describe('CLI terminal handle matching and renameSessionTitle fallback', () => {
     assert.equal(ok, true)
     assert.ok(calls.some((c) => c[0] === 'terminal' && c[1] === 'rename' && c.includes('term_qoder_1')))
     assert.ok(calls.some((c) => c[0] === 'terminal' && c[1] === 'set-pane-title' && c.includes('term_qoder_1')))
+  })
+})
+
+describe('Cross-Bot pending ask & Waiting Item external wait tracking', () => {
+  const makeBotSession = (overrides: Partial<LiveSession> & Pick<LiveSession, 'id' | 'rawState'>): LiveSession => ({
+    kind: 'chat',
+    agent: 'antigravity',
+    worktreeId: 'folder:bot',
+    workspace: 'GrowthBot',
+    repo: 'Bots',
+    paneKey: `structured-agent-session-${overrides.id}:p`,
+    title: 'GrowthBot',
+    isBotChat: true,
+    botName: 'GrowthBot',
+    lastAssistantMessage: '已委托给 ShipBot 处理，等待回复。',
+    updatedAt: 1_797_482_400_000,
+    ...overrides
+  })
+
+  test('marks waitingForExternal for pending cross-Bot asks and Waiting items while filtering stale/answered/one-way notices and protecting blocking states', () => {
+    const now = 1_797_482_500_000
+    const sessions: LiveSession[] = [
+      makeBotSession({ id: 'chat:ask-pending', rawState: 'done', updatedAt: now - 30_000 }),
+      makeBotSession({ id: 'chat:ask-answered', rawState: 'done', updatedAt: now - 30_000 }),
+      makeBotSession({ id: 'chat:ask-stale', rawState: 'done', updatedAt: now - 30_000 }),
+      makeBotSession({ id: 'chat:handoff-notice', rawState: 'done', updatedAt: now - 30_000 }),
+      makeBotSession({ id: 'chat:item-waiting', rawState: 'done', isHomeChat: true, updatedAt: now - 30_000 }),
+      makeBotSession({ id: 'chat:item-needs-you', rawState: 'done', updatedAt: now - 30_000 }),
+      makeBotSession({ id: 'chat:raw-blocked', rawState: 'waiting', updatedAt: now - 30_000 })
+    ]
+
+    const pendingBotAsks: RawPendingBotAsk[] = [
+      // 1. Live unanswered cross-Bot `question` -> MUST mark waitingForExternal.
+      {
+        fromHandle: 'orca_session_id:ask-pending',
+        messageId: 'msg_q_open',
+        fromBotId: 'bot-growth',
+        toBotId: 'bot-ship',
+        purpose: 'question',
+        msgType: 'question',
+        toHandle: 'orca_session_id:target-ship',
+        createdAt: now - 60_000,
+        outcome: null,
+        hasReplyMessage: false,
+        hasAnsweringRequest: false
+      },
+      // 2. Answered ask (outcome or reply message present) -> MUST NOT mark waitingForExternal.
+      {
+        fromHandle: 'orca_session_id:ask-answered',
+        messageId: 'msg_q_done',
+        fromBotId: 'bot-growth',
+        toBotId: 'bot-ship',
+        purpose: 'question',
+        msgType: 'question',
+        createdAt: now - 60_000,
+        outcome: 'answered',
+        hasReplyMessage: true
+      },
+      // 3. Stale (>24h) orphan open_bot_requests handoff -> MUST NOT lock session forever.
+      {
+        fromHandle: 'orca_session_id:ask-stale',
+        messageId: 'msg_stale_6d',
+        fromBotId: 'bot-ops',
+        toBotId: 'bot-ship',
+        purpose: 'handoff',
+        msgType: 'handoff',
+        createdAt: now - 6 * 24 * 60 * 60 * 1000,
+        outcome: null
+      },
+      // 4. One-way completion/wake notice handoff carrying `answersRequest` -> MUST NOT lock sender.
+      {
+        fromHandle: 'orca_session_id:handoff-notice',
+        messageId: 'msg_notice_1',
+        fromBotId: 'bot-ship',
+        toBotId: 'bot-ship',
+        purpose: 'handoff',
+        msgType: 'handoff',
+        createdAt: now - 10_000,
+        answersRequest: 'msg_prev_req',
+        outcome: null
+      },
+      // 5. Non-session plugin sender -> safely ignored.
+      {
+        fromHandle: 'plugin:board-pro',
+        messageId: 'msg_plugin_1',
+        purpose: 'handoff',
+        msgType: 'handoff',
+        createdAt: now - 10_000,
+        outcome: null
+      },
+      // 6. Session with BOTH pending ask AND active needs_you item -> high-priority blocking wins!
+      {
+        fromHandle: 'orca_session_id:item-needs-you',
+        messageId: 'msg_q_blocked',
+        fromBotId: 'bot-growth',
+        toBotId: 'bot-ship',
+        purpose: 'question',
+        msgType: 'question',
+        createdAt: now - 15_000,
+        outcome: null
+      },
+      // 7. Session in rawState `waiting` (interactive ask_question) with pending ask -> high-priority blocking wins!
+      {
+        fromHandle: 'orca_session_id:raw-blocked',
+        messageId: 'msg_q_raw_wait',
+        fromBotId: 'bot-growth',
+        toBotId: 'bot-ship',
+        purpose: 'question',
+        msgType: 'question',
+        createdAt: now - 15_000,
+        outcome: null
+      }
+    ]
+
+    const botItemChatStates: RawBotItemChatState[] = [
+      {
+        uid: 'uid-305',
+        number: 305,
+        ownerBotId: 'bot-growth',
+        chatId: 'item-waiting',
+        status: 'waiting',
+        title: '等待 ShipBot 上线预警模块',
+        updatedAt: now - 20_000
+      },
+      {
+        uid: 'uid-291-wait',
+        number: 292,
+        ownerBotId: 'bot-growth',
+        chatId: 'item-needs-you',
+        status: 'waiting',
+        title: '同会话另有等待项',
+        updatedAt: now - 25_000
+      },
+      {
+        uid: 'uid-291',
+        number: 291,
+        ownerBotId: 'bot-growth',
+        chatId: 'item-needs-you',
+        status: 'needs_you',
+        title: '需要主人拍板方案',
+        updatedAt: now - 5_000
+      }
+    ]
+
+    const enriched = applyWorktreeHierarchy(
+      sessions,
+      [],
+      [],
+      now,
+      [],
+      [],
+      new Map(),
+      new Map(),
+      new Map(),
+      new Map(),
+      [],
+      true,
+      pendingBotAsks,
+      botItemChatStates
+    )
+
+    const byId = new Map(enriched.map((s) => [s.id, s]))
+    assert.equal(byId.get('chat:ask-pending')?.waitingForExternal, true)
+    assert.equal(byId.get('chat:item-waiting')?.waitingForExternal, true)
+    assert.equal(byId.get('chat:ask-answered')?.waitingForExternal, undefined)
+    assert.equal(byId.get('chat:ask-stale')?.waitingForExternal, undefined)
+    assert.equal(byId.get('chat:handoff-notice')?.waitingForExternal, undefined)
+    assert.equal(byId.get('chat:item-needs-you')?.waitingForExternal, undefined, 'active needs_you item must override external waiting')
+    assert.equal(byId.get('chat:raw-blocked')?.waitingForExternal, undefined, 'blocked/waiting rawState must override external waiting')
+
+    // Interruption detector must NOT flag an externally waiting Bot chat as stalled.
+    const stalledCheck = detectSessionInterruption({
+      rawState: 'done',
+      activeChildCount: 0,
+      waitingForExternal: true,
+      taskSteps: [{ title: '等待 ShipBot 回传结果', status: 'in_progress' }],
+      updatedAt: now - STALLED_GRACE_WINDOW_MS - 10_000,
+      now
+    })
+    assert.equal(stalledCheck, undefined)
+  })
+
+  test('reads real SQLite orchestration.db + bot-items.sqlite in single batch and caches across fast polls with zero N+1 CLI spawns', async () => {
+    const tmpDir = mkdtempSync(path.join(tmpdir(), 'board-pro-crossbot-wait-'))
+    const prevUserData = process.env.ORCA_USER_DATA_PATH
+    try {
+      const orchPath = path.join(tmpDir, 'orchestration.db')
+      const itemsPath = path.join(tmpDir, 'bot-items.sqlite')
+      const nowIso = new Date().toISOString().replace('T', ' ').slice(0, 19)
+      const nowMs = Date.now()
+
+      await new Promise<void>((resolve, reject) => {
+        const py = [
+          'import json, sqlite3, sys',
+          'orch = sqlite3.connect(sys.argv[1])',
+          'orch.executescript("""',
+          '  CREATE TABLE worker_dock_delegations (source TEXT NOT NULL, target TEXT NOT NULL, last_at INTEGER NOT NULL, message_id TEXT NOT NULL, PRIMARY KEY(source, target));',
+          '  CREATE TABLE open_bot_requests (from_handle TEXT NOT NULL, message_id TEXT NOT NULL, PRIMARY KEY(from_handle, message_id)) WITHOUT ROWID;',
+          '  CREATE TABLE bot_requests (message_id TEXT PRIMARY KEY, root_key TEXT NOT NULL, from_bot_id TEXT, to_bot_id TEXT NOT NULL, purpose TEXT NOT NULL, depth INTEGER NOT NULL, record TEXT NOT NULL, created_at TEXT NOT NULL);',
+          '  CREATE TABLE bot_request_outcomes (message_id TEXT PRIMARY KEY, outcome TEXT NOT NULL);',
+          '  CREATE TABLE messages (id TEXT NOT NULL, from_handle TEXT NOT NULL, to_handle TEXT NOT NULL, type TEXT NOT NULL, read INTEGER NOT NULL DEFAULT 0, thread_id TEXT, reply_to TEXT, created_at TEXT NOT NULL);',
+          '""")',
+          'now_iso = sys.argv[3]',
+          'orch.execute("INSERT INTO open_bot_requests VALUES (?, ?)", ("orca_session_id:bot-ask-1", "msg_open_q"))',
+          'orch.execute("INSERT INTO bot_requests VALUES (?, ?, ?, ?, ?, ?, ?, ?)", ("msg_open_q", "rk1", "bot-a", "bot-b", "question", 1, json.dumps({"purpose":"question"}), now_iso))',
+          'orch.execute("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?)", ("msg_open_q", "orca_session_id:bot-ask-1", "orca_session_id:bot-b-1", "question", 1, None, None, now_iso))',
+          'orch.execute("INSERT INTO open_bot_requests VALUES (?, ?)", ("orca_session_id:bot-notice-1", "msg_notice_h"))',
+          'orch.execute("INSERT INTO bot_requests VALUES (?, ?, ?, ?, ?, ?, ?, ?)", ("msg_notice_h", "rk2", "bot-b", "bot-b", "handoff", 2, json.dumps({"answersRequest":"msg_old"}), now_iso))',
+          'orch.execute("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?)", ("msg_notice_h", "orca_session_id:bot-notice-1", "orca_session_id:bot-b-2", "handoff", 1, None, None, now_iso))',
+          'orch.commit(); orch.close()',
+          'items = sqlite3.connect(sys.argv[2])',
+          'items.executescript("""',
+          '  CREATE TABLE items (uid TEXT PRIMARY KEY, number INTEGER NOT NULL UNIQUE, owner_bot_id TEXT NOT NULL, chat_id TEXT NOT NULL, status TEXT NOT NULL, title TEXT NOT NULL, updated_at INTEGER NOT NULL, last_activity_at INTEGER NOT NULL);',
+          '""")',
+          'now_ms = int(sys.argv[4])',
+          'items.execute("INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?)", ("u1", 305, "bot-a", "bot-wait-item", "waiting", "等 ShipBot 上线", now_ms, now_ms))',
+          'items.execute("INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?)", ("u2", 291, "bot-a", "bot-needs-you", "needs_you", "需要主人拍板", now_ms, now_ms))',
+          'items.execute("INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?)", ("u3", 302, "bot-a", "bot-done-item", "done", "已完成项", now_ms, now_ms))',
+          'items.commit(); items.close()'
+        ].join('\n')
+        execFile('python3', ['-c', py, orchPath, itemsPath, nowIso, String(nowMs)], {}, (err) => {
+          if (err) reject(err)
+          else resolve()
+        })
+      })
+
+      process.env.ORCA_USER_DATA_PATH = tmpDir
+
+      const sessionIds = ['bot-ask-1', 'bot-notice-1', 'bot-wait-item', 'bot-needs-you', 'bot-done-item', 'bot-idle-6']
+      const [orchRes, itemsRes] = await Promise.all([
+        readOrchestrationCrossBotSignals(sessionIds),
+        readBotItemChatStates()
+      ])
+      assert.equal(orchRes.ok, true)
+      assert.equal(orchRes.pendingBotAsks.length, 2)
+      assert.equal(orchRes.pendingBotAsks.find((r) => r.messageId === 'msg_open_q')?.purpose, 'question')
+      assert.equal(orchRes.pendingBotAsks.find((r) => r.messageId === 'msg_notice_h')?.answersRequest, 'msg_old')
+
+      assert.equal(itemsRes.ok, true)
+      assert.equal(itemsRes.rows.length, 2)
+      assert.equal(itemsRes.rows.find((r) => r.chatId === 'bot-wait-item')?.status, 'waiting')
+      assert.equal(itemsRes.rows.find((r) => r.chatId === 'bot-needs-you')?.status, 'needs_you')
+
+      // Verify createOrcaCliAdapter slow + fast track reuse batch SQLite reads with ZERO per-session `bot asks` / `bot item` CLI spawns!
+      const cliCalls: string[][] = []
+      const cli = createOrcaCliAdapter({
+        runOrcaJson: async (args) => {
+          cliCalls.push(args)
+          if (args[0] === 'agent' && args[1] === 'list') {
+            return {
+              ok: true,
+              result: {
+                agents: sessionIds.map((id) => ({
+                  orcaSessionId: `chat:${id}`,
+                  kind: 'chat',
+                  agent: 'antigravity',
+                  state: 'done',
+                  worktreeId: 'folder:bot-a',
+                  workspace: 'GrowthBot',
+                  repo: 'Bots',
+                  paneKey: `structured-agent-session-${id}:p`,
+                  title: id,
+                  lastAssistantMessage: '等待对方回复',
+                  updatedAt: nowMs
+                }))
+              }
+            }
+          }
+          if (args[0] === 'worktree' && args[1] === 'ps') {
+            return {
+              ok: true,
+              result: {
+                worktrees: [
+                  {
+                    worktreeId: 'folder:bot-a',
+                    bot: 'GrowthBot',
+                    botHome: true,
+                    repo: 'Bots',
+                    displayName: 'GrowthBot',
+                    agents: sessionIds.map((id) => ({
+                      orcaSessionId: id,
+                      paneKey: `structured-agent-session-${id}:p`,
+                      state: 'done'
+                    }))
+                  }
+                ]
+              }
+            }
+          }
+          return { ok: true, result: {} }
+        }
+      })
+
+      const slowList = await cli.listSessions({ track: 'slow' })
+      assert.equal(slowList.find((s) => s.id === 'chat:bot-ask-1')?.waitingForExternal, true)
+      assert.equal(slowList.find((s) => s.id === 'chat:bot-wait-item')?.waitingForExternal, true)
+      assert.equal(slowList.find((s) => s.id === 'chat:bot-notice-1')?.waitingForExternal, undefined)
+      assert.equal(slowList.find((s) => s.id === 'chat:bot-needs-you')?.waitingForExternal, undefined)
+      assert.equal(slowList.find((s) => s.id === 'chat:bot-done-item')?.waitingForExternal, undefined)
+      assert.equal(
+        cliCalls.filter((c) => c[0] === 'bot' && (c[1] === 'asks' || c[1] === 'item')).length,
+        0,
+        'must NEVER spawn per-session orca bot asks / bot item CLI subprocesses'
+      )
+
+      // Fast track must reuse cached cross-Bot signals with only 1 `agent list` CLI call.
+      const beforeFastCalls = cliCalls.length
+      const fastList = await cli.listSessions({ track: 'fast' })
+      assert.equal(cliCalls.length - beforeFastCalls, 1)
+      assert.deepEqual(cliCalls[cliCalls.length - 1], ['agent', 'list', '--json'])
+      assert.equal(fastList.find((s) => s.id === 'chat:bot-ask-1')?.waitingForExternal, true)
+      assert.equal(fastList.find((s) => s.id === 'chat:bot-wait-item')?.waitingForExternal, true)
+    } finally {
+      if (prevUserData === undefined) delete process.env.ORCA_USER_DATA_PATH
+      else process.env.ORCA_USER_DATA_PATH = prevUserData
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
   })
 })

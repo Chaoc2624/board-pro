@@ -5184,4 +5184,141 @@ describe('review state machine', () => {
       '支付验签手动改名'
     )
   })
+
+  test('cross-Bot pending ask & Waiting item hold Bot chat in working (waitingForChildren), wake immediately into review on final reply, and yield to Needs-you blocking cards', () => {
+    const t0 = 1_797_482_000_000
+    const botWorking = session({
+      id: 'chat:growth-home',
+      workspace: 'GrowthBot',
+      repo: 'Bots',
+      isBotChat: true,
+      isHomeChat: true,
+      botName: 'GrowthBot',
+      title: '主聊天',
+      rawState: 'working',
+      prompt: '把每日预警接入 Demo Board',
+      lastAssistantMessage: '',
+      activeChildCount: 1,
+      updatedAt: t0
+    })
+
+    // 1. Local direct worker finishes (activeChildCount -> 0) while cross-Bot ask / Waiting item is active -> MUST stay in working (`waitingForChildren`), never falsely pop into review.
+    const rStart = reconcileSessions(emptyStore(), [botWorking], {
+      now: t0,
+      seedExistingDoneOnFirstRun: false
+    })
+    const botWaitingExternal = session({
+      ...botWorking,
+      rawState: 'done',
+      activeChildCount: 0,
+      waitingForExternal: true,
+      lastAssistantMessage: '我方 demo-kit Worker 已合入推 main，已委托 ShipBot 完成 demo-board 上线并等待回复。',
+      updatedAt: t0 + 15_000
+    })
+    const rWait1 = reconcileSessions(rStart.store, [botWaitingExternal], {
+      now: t0 + 15_000,
+      seedExistingDoneOnFirstRun: false
+    })
+    assert.equal(rWait1.store.records[botWorking.id]?.bucket, 'working')
+    assert.equal(rWait1.store.records[botWorking.id]?.waitingForChildren, true)
+    assert.equal(rWait1.newlyInReview.length, 0)
+
+    const builtWait = buildCards(rWait1.store, [botWaitingExternal], [])
+    const waitCard = builtWait.cards.find((c) => c.id === botWorking.id)!
+    assert.equal(waitCard.bucket, 'working')
+    assert.equal(waitCard.waitingForChildren, true)
+    assert.equal(waitCard.workingPhase, 'waiting_children')
+    assert.equal(builtWait.counts.review, 0)
+    assert.equal(builtWait.counts.working, 1)
+
+    // Steady idle poll while still waiting -> zero dirty write!
+    const rWaitIdle = reconcileSessions(rWait1.store, [botWaitingExternal], {
+      now: t0 + 25_000,
+      seedExistingDoneOnFirstRun: false
+    })
+    assert.equal(rWaitIdle.dirty, false, 'steady cross-Bot waiting poll must produce zero idle disk writes')
+
+    // 2. Peer Bot answers and wakes session -> final reply arrives (even if poll skipped transient `working` state) -> MUST enter review immediately with zero card swallowing!
+    const botFinalReply = session({
+      ...botWaitingExternal,
+      rawState: 'done',
+      waitingForExternal: false,
+      lastAssistantMessage: 'ShipBot 已上线 demo-board 预警页，端到端真实同步验数全部通过并结单！',
+      updatedAt: t0 + 90_000
+    })
+    const rFinal = reconcileSessions(rWaitIdle.store, [botFinalReply], {
+      now: t0 + 90_000,
+      seedExistingDoneOnFirstRun: false
+    })
+    assert.equal(rFinal.store.records[botWorking.id]?.bucket, 'review')
+    assert.equal(rFinal.store.records[botWorking.id]?.waitingForChildren, false)
+    assert.equal(rFinal.newlyInReview.length, 1)
+
+    // 3. High-priority blocking protection: active Needs-you item MUST surface in review immediately even if session simultaneously carries `waitingForExternal: true`!
+    const itemNeedsYou: NeedsYouItem = {
+      id: 'item:291',
+      number: 291,
+      uid: 'uid-291',
+      title: '需要主人拍板部署策略',
+      botName: 'GrowthBot',
+      chatId: 'growth-home',
+      chatTitle: '主聊天',
+      questions: [{ prompt: '选哪个方案？', options: [{ label: '方案 A' }, { label: '方案 B' }] }],
+      updatedAt: t0 + 100_000,
+      version: 2
+    }
+    const rWaitAgain = reconcileSessions(rWait1.store, [botWaitingExternal], {
+      now: t0 + 95_000,
+      seedExistingDoneOnFirstRun: false
+    })
+    assert.equal(rWaitAgain.store.records[botWorking.id]?.bucket, 'working')
+
+    const rBlockedByNeedsYou = reconcileSessions(rWaitAgain.store, [botWaitingExternal], {
+      now: t0 + 100_000,
+      seedExistingDoneOnFirstRun: false,
+      activeNeedsYouItems: [itemNeedsYou]
+    })
+    assert.equal(
+      rBlockedByNeedsYou.store.records[botWorking.id]?.bucket,
+      'review',
+      'active Needs-you item must immediately override waitingForExternal without 45s handoff grace delay'
+    )
+    const builtBlocked = buildCards(rBlockedByNeedsYou.store, [botWaitingExternal], [], [itemNeedsYou])
+    const itemCard = builtBlocked.cards.find((c) => c.id === 'item:291')
+    assert.equal(itemCard?.bucket, 'review', 'Needs-you decision card must stay in review, never suppressed into working')
+    assert.equal(builtBlocked.counts.review, 1)
+    assert.equal(builtBlocked.counts.working, 0)
+
+    // Even if `buildCards` is invoked directly while store record was still `working` from `waitingForExternal`,
+    // `resolveNeedsYouItemRuntime` STILL keeps the Needs-you decision card in `review`!
+    const builtDirectGuard = buildCards(rWaitAgain.store, [botWaitingExternal], [], [itemNeedsYou])
+    assert.equal(builtDirectGuard.cards.find((c) => c.id === 'item:291')?.bucket, 'review')
+    assert.equal(builtDirectGuard.cards.filter((c) => c.id === botWorking.id).length, 0)
+
+    // 4. Multi-level propagation: parent Bot A stays in `working` when child Bot B is `done` with `waitingForExternal: true`.
+    const parentBot = session({
+      id: 'chat:parent-a',
+      isBotChat: true,
+      botName: 'LeadBot',
+      rawState: 'done',
+      lastAssistantMessage: '已交由 GrowthBot 推进。',
+      updatedAt: t0
+    })
+    const childBotExternalWait = session({
+      id: 'chat:child-b',
+      isBotChat: true,
+      botName: 'GrowthBot',
+      parentSessionId: 'chat:parent-a',
+      rawState: 'done',
+      waitingForExternal: true,
+      lastAssistantMessage: '等待 ShipBot 回复。',
+      updatedAt: t0 + 5_000
+    })
+    const rProp = reconcileSessions(emptyStore(), [parentBot, childBotExternalWait], {
+      now: t0 + 10_000,
+      seedExistingDoneOnFirstRun: false
+    })
+    assert.equal(rProp.store.records['chat:parent-a']?.bucket, 'working')
+    assert.equal(rProp.store.records['chat:parent-a']?.waitingForChildren, true)
+  })
 })

@@ -643,7 +643,7 @@ test('tracks focusedWorkspaceId/focusedSessionId across workspace.changed and ca
   assert.deepEqual(snapWithWorking.recentArrivals?.workingIds, ['s-2'])
   const statusCalls = host.callsOf('statusBar.update')
   const lastStatusText = (statusCalls[statusCalls.length - 1] as { text?: string } | undefined)?.text || ''
-  assert.equal(lastStatusText, 'Pending 1 / Working 1')
+  assert.equal(lastStatusText, 'Unread 1 / Working 1')
 
   // 3. Opening s-2 via card.open immediately updates focusedSessionId to s-2 and clears its arrival highlight.
   const openRes = await worker.request('card.open', { id: 's-2' })
@@ -4810,6 +4810,104 @@ test('qoder CLI terminal session falls back cleanly when transcript is empty and
   } finally {
     workerModule.__setAutoTitleInTestsForTests(false)
     workerModule.__setTitleGeneratorForTests(null)
+    await worker.deactivate()
+  }
+})
+
+test('worker keeps cross-Bot externally waiting chat in working with zero idle storage writes, lets active Needs-you override immediately, and wakes into review on final reply', async () => {
+  const t0 = 1_797_482_000_000
+  const sessionsRef = {
+    list: [
+      {
+        id: 'chat:growth-crossbot',
+        kind: 'chat' as const,
+        agent: 'antigravity',
+        rawState: 'done' as const,
+        worktreeId: 'folder:growth',
+        workspace: 'GrowthBot',
+        repo: 'Bots',
+        paneKey: 'structured-agent-session-growth-crossbot:p',
+        title: '预警模块跨 Bot 协同',
+        lastAssistantMessage: '已委托 ShipBot 完成 demo-board 上线，等待回复。',
+        updatedAt: t0,
+        activeChildCount: 0,
+        waitingForExternal: true,
+        isBotChat: true,
+        botName: 'GrowthBot'
+      }
+    ]
+  }
+  const itemsRef: { list: NeedsYouItem[] } = { list: [] }
+  const cli = makeMockCli(sessionsRef)
+  cli.listNeedsYouItems = async () => itemsRef.list
+  workerModule.__setCliAdapterForTests(cli)
+
+  const host = mockHost({ settings: { language: 'zh', seedExistingDoneOnFirstRun: false } })
+  const worker = await mountWorker(workerModule, { host })
+  try {
+    // 1. Cross-Bot waiting holds chat in working (`waitingForChildren: true`), NOT review.
+    const snapWait1 = await worker.request('board.get', { refresh: true })
+    const waitCard = snapWait1.cards.find((c) => c.id === 'chat:growth-crossbot')
+    assert.equal(waitCard?.bucket, 'working')
+    assert.equal(waitCard?.waitingForChildren, true)
+    assert.equal(waitCard?.workingPhase, 'waiting_children')
+    assert.equal(snapWait1.counts.review, 0)
+    assert.equal(snapWait1.counts.working, 1)
+
+    // 2. Repeated unchanged refresh triggers ZERO extra disk writes to `orca.storage`.
+    const writesBeforeIdle = host.callsOf('storage.set').length
+    const snapWait2 = await worker.request('board.get', { refresh: true })
+    assert.equal(snapWait2.counts.working, 1)
+    assert.equal(
+      host.callsOf('storage.set').length,
+      writesBeforeIdle,
+      'steady cross-Bot waiting refresh must write 0 bytes to orca.storage'
+    )
+
+    // 3. Active Needs-you decision item overrides waitingForExternal immediately into review!
+    itemsRef.list = [
+      {
+        id: 'item:505',
+        number: 505,
+        uid: 'uid-505',
+        title: '确认是否开启生产推送',
+        botName: 'GrowthBot',
+        chatId: 'growth-crossbot',
+        chatTitle: '预警模块跨 Bot 协同',
+        questions: [{ prompt: '立即开启推送？', options: [{ label: '开启' }, { label: '暂缓' }] }],
+        updatedAt: t0 + 10_000,
+        version: 1
+      }
+    ]
+    const snapNeedsYou = await worker.request('board.get', { refresh: true })
+    assert.equal(snapNeedsYou.cards.find((c) => c.id === 'item:505')?.bucket, 'review')
+    assert.equal(snapNeedsYou.counts.review, 1)
+    assert.equal(snapNeedsYou.counts.working, 0)
+
+    // 4. Once Needs-you clears, external wait ends, and peer Bot reply wakes chat with a new final reply -> enters review cleanly.
+    itemsRef.list = []
+    sessionsRef.list = [
+      {
+        ...sessionsRef.list[0],
+        waitingForExternal: true,
+        updatedAt: t0 + 20_000
+      }
+    ]
+    await worker.request('board.get', { refresh: true })
+
+    sessionsRef.list = [
+      {
+        ...sessionsRef.list[0],
+        waitingForExternal: false,
+        lastAssistantMessage: 'ShipBot 已完成部署并回复，预警模块端到端验收全部通过！',
+        updatedAt: t0 + 40_000
+      }
+    ]
+    const snapReview = await worker.request('board.get', { refresh: true })
+    assert.equal(snapReview.cards.find((c) => c.id === 'chat:growth-crossbot')?.bucket, 'review')
+    assert.equal(snapReview.counts.review, 1)
+    assert.equal(snapReview.counts.working, 0)
+  } finally {
     await worker.deactivate()
   }
 })

@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "board-pro",
   "name": "Board Pro",
-  "version": "0.8.28",
+  "version": "0.8.29",
   "icon": "assets/icon.png",
   "cover": {
     "path": "assets/cover.png",
@@ -168,7 +168,7 @@
       {
         "key": "defaultSnoozeMode",
         "title": "Default Snooze Duration",
-        "description": "Default wake policy when clicking Snooze on a card to temporarily remove it from Pending.",
+        "description": "Default wake policy when clicking Snooze on a card to temporarily remove it from Unread.",
         "type": "string",
         "default": "until_new_reply",
         "enum": [
@@ -185,7 +185,7 @@
       {
         "key": "showLastReply",
         "title": "Show Last Assistant Reply Summary",
-        "description": "Preview the assistant's latest reply directly inside Pending cards for faster review.",
+        "description": "Preview the assistant's latest reply directly inside Unread cards for faster scanning.",
         "type": "boolean",
         "default": true
       },
@@ -199,7 +199,7 @@
       {
         "key": "seedExistingDoneOnFirstRun",
         "title": "Mark Historical Idle Chats as Done on First Run",
-        "description": "Prevents flooding Pending with old chats on first launch; any new reply still moves them to Pending.",
+        "description": "Prevents flooding Unread with old chats on first launch; any new reply still moves them to Unread.",
         "type": "boolean",
         "default": true
       },

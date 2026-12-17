@@ -99,6 +99,30 @@ export function canRenameCardTitle(card: Pick<ReviewCard, 'kind'>): boolean {
   return card.kind !== 'item'
 }
 
+/**
+ * Returns true when a review-bucket card is genuinely blocking on owner decision/approval
+ * (Bot `Needs you` item or blocked/waiting/question session) and should be pinned above normal unread replies.
+ */
+export function isBlockingReviewCard(card: Pick<ReviewCard, 'kind' | 'needsDecision'>): boolean {
+  return card.kind === 'item' || Boolean(card.needsDecision)
+}
+
+/**
+ * Stably partitions unread/review cards so blocking decision cards stay pinned ahead of
+ * non-blocking unread replies while preserving arrival order inside each tier.
+ */
+export function prioritizeBlockingReviewCards<T extends Pick<ReviewCard, 'kind' | 'needsDecision'>>(
+  cards: readonly T[]
+): T[] {
+  const blocking: T[] = []
+  const nonBlocking: T[] = []
+  for (const card of cards) {
+    if (isBlockingReviewCard(card)) blocking.push(card)
+    else nonBlocking.push(card)
+  }
+  return blocking.length === 0 || nonBlocking.length === 0 ? [...cards] : [...blocking, ...nonBlocking]
+}
+
 export function isCardOpenInteractiveTarget(target: unknown): boolean {
   const el = asClosestElement(target)
   if (!el) return false
@@ -255,10 +279,12 @@ export function renderReviewCardActionRow(
 
   if (hasInterruption) {
     const replyLbl = esc(t('card.action.reply', undefined, locale))
+    const readLbl = esc(t(quotaSwitchHtml ? 'card.action.completeShort' : 'card.action.complete', undefined, locale))
+    const readTitle = esc(t('card.action.completeTitle', undefined, locale))
     return `<div class="btn-row">
          <div class="btn-grid ${quotaSwitchHtml ? 'cols-quota' : 'cols-2'}">
            ${resumeButtonHtml}${quotaSwitchHtml}
-           <button class="btn" type="button" data-action="complete" data-id="${idAttr}" ${disabledAttr}>${esc(t('card.action.complete', undefined, locale))}</button>
+           <button class="btn btn-mark-read" type="button" data-action="complete" data-id="${idAttr}" title="${readTitle}" aria-label="${readTitle}" ${disabledAttr}>${readLbl}</button>
          </div>
          <button class="icon-btn" type="button" data-action="open-reply" data-id="${idAttr}" title="${replyLbl}" aria-label="${replyLbl}" ${disabledAttr}>
            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3.5h10a1 1 0 0 1 1 1v6.2a1 1 0 0 1-1 1H6.8L3.5 14v-2.3H3a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1Z" /></svg>
@@ -267,9 +293,11 @@ export function renderReviewCardActionRow(
   }
 
   const snoozeLbl = esc(t('card.action.snooze', undefined, locale))
+  const readLbl = esc(t('card.action.complete', undefined, locale))
+  const readTitle = esc(t('card.action.completeTitle', undefined, locale))
   return `<div class="btn-row">
          <div class="btn-grid cols-2">
-           <button class="btn btn-solid-success" type="button" data-action="complete" data-id="${idAttr}" ${disabledAttr}>${esc(t('card.action.complete', undefined, locale))}</button>
+           <button class="btn btn-solid-success btn-mark-read" type="button" data-action="complete" data-id="${idAttr}" title="${readTitle}" aria-label="${readTitle}" ${disabledAttr}>${readLbl}</button>
            <button class="btn" type="button" data-action="open-reply" data-id="${idAttr}" ${disabledAttr}>${esc(t('card.action.reply', undefined, locale))}</button>
          </div>
          <button class="icon-btn" type="button" data-action="snooze" data-id="${idAttr}" title="${snoozeLbl}" aria-label="${snoozeLbl}" ${disabledAttr}>
