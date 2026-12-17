@@ -5,6 +5,7 @@ import type {
   NeedsYouReplyDelivery,
   NeedsYouReplyRoute
 } from '../protocol'
+import { formatCardSubmitLabel, type CardQuestionsEvaluation } from './questionAnswerState'
 import {
   catalogDraftToPayload,
   pickDefaultDraftFromCatalog,
@@ -276,6 +277,48 @@ function formatLiveCandidateOption(
   if (candidate.isHomeChat) tags.push(tr('card.needsYouRoute.modeChatHomeTag'))
   if (candidate.rawState === 'working') tags.push(tr('card.badge.running'))
   return tags.length > 0 ? `${base} · ${tags.join(' · ')}` : base
+}
+
+export function formatNeedsYouSubmitLabel(
+  evaluation: Pick<CardQuestionsEvaluation, 'answeredCount' | 'optionQuestionCount'>,
+  totalQuestions: number,
+  route: NeedsYouReplyRoute | undefined,
+  draft: NeedsYouRouteDraft | undefined,
+  busy: boolean,
+  tOrLocale?: TranslateOrLocale
+): string {
+  const tr = resolveTranslator(tOrLocale)
+  if (busy || !route || route.kind !== 'reroute_required') {
+    return formatCardSubmitLabel(evaluation, totalQuestions, busy, resolveLocaleHint(tOrLocale))
+  }
+  const effective = syncNeedsYouRouteDraft(route, draft)
+  if (effective.mode === 'chat') {
+    return totalQuestions <= 1
+      ? tr('card.needsYouRoute.submitChatSingle')
+      : tr('card.needsYouRoute.submitChatMulti', {
+          answered: evaluation.answeredCount,
+          total: evaluation.optionQuestionCount
+        })
+  }
+  return totalQuestions <= 1
+    ? tr('card.needsYouRoute.submitRelaySingle')
+    : tr('card.needsYouRoute.submitRelayMulti', {
+        answered: evaluation.answeredCount,
+        total: evaluation.optionQuestionCount
+      })
+}
+
+export function formatNeedsYouDecisionSubmitLabel(
+  route: NeedsYouReplyRoute | undefined,
+  draft: NeedsYouRouteDraft | undefined,
+  tOrLocale?: TranslateOrLocale
+): string {
+  const tr = resolveTranslator(tOrLocale)
+  if (!route || route.kind !== 'reroute_required') return tr('card.decisionSubmit')
+  const effective = syncNeedsYouRouteDraft(route, draft)
+  return effective.mode === 'chat'
+    ? tr('card.needsYouRoute.decisionSubmitChat')
+    : tr('card.needsYouRoute.decisionSubmitRelay')
 }
 
 export function renderNeedsYouRouteSection(

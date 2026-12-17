@@ -827,11 +827,13 @@ export function renderHandoffLine(
   if (!h) return ''
   const target = [h.toAgentLabel, h.modelLabel, h.effort].filter(Boolean).join(' · ')
   const text =
-    h.route === 'handoff' && h.coordinator
-      ? i18nT('resume.handoffLine', { coordinator: h.coordinator, target }, locale)
-      : card.resumeSwitch === 'native'
-        ? i18nT('resume.botRelayLine', { target }, locale)
-        : i18nT('resume.relayLine', { target }, locale)
+    h.route === 'reroute'
+      ? i18nT('resume.rerouteLine', { target: h.targetTitle || target }, locale)
+      : h.route === 'handoff' && h.coordinator
+        ? i18nT('resume.handoffLine', { coordinator: h.coordinator, target }, locale)
+        : card.resumeSwitch === 'native'
+          ? i18nT('resume.botRelayLine', { target }, locale)
+          : i18nT('resume.relayLine', { target }, locale)
   return `<div class="rs-handoff-line" title="${esc(text)}">↪ ${esc(text)}</div>`
 }
 

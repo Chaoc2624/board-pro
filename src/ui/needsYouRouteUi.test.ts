@@ -10,6 +10,8 @@ import {
   chooseNeedsYouRelayModel,
   defaultNeedsYouRouteDraft,
   failNeedsYouRelayOptions,
+  formatNeedsYouDecisionSubmitLabel,
+  formatNeedsYouSubmitLabel,
   renderNeedsYouRouteSection,
   resolveNeedsYouDelivery,
   selectNeedsYouLiveChat,
@@ -244,5 +246,31 @@ describe('Needs you route section bilingual rendering', () => {
         assert.ok(noLiveHtml.includes('No live chat available'))
       }
     }
+  })
+
+  test('submit button labels reflect reroute / relay delivery mode in en and zh without changing direct labels', () => {
+    const route = makeReroute()
+    const chatDraft = defaultNeedsYouRouteDraft(route)
+    const relayDraft = setNeedsYouRouteMode(chatDraft, route, 'relay')
+    const singleEval = { answeredCount: 1, optionQuestionCount: 1 }
+    const multiEval = { answeredCount: 1, optionQuestionCount: 2 }
+
+    assert.equal(formatNeedsYouSubmitLabel(singleEval, 1, { kind: 'direct', chatId: 'c-1' }, undefined, false, 'zh'), '确认拍板')
+    assert.equal(formatNeedsYouSubmitLabel(singleEval, 1, route, chatDraft, false, 'zh'), '确认拍板并转投')
+    assert.equal(formatNeedsYouSubmitLabel(multiEval, 2, route, chatDraft, false, 'zh'), '确认拍板并转投（已选 1/2 项）')
+    assert.equal(formatNeedsYouSubmitLabel(singleEval, 1, route, relayDraft, false, 'zh'), '确认拍板并新开接力')
+    assert.equal(formatNeedsYouSubmitLabel(multiEval, 2, route, relayDraft, false, 'zh'), '确认拍板并新开接力（已选 1/2 项）')
+    assert.equal(formatNeedsYouSubmitLabel(singleEval, 1, route, chatDraft, true, 'zh'), '提交中…')
+    assert.equal(formatNeedsYouDecisionSubmitLabel({ kind: 'direct', chatId: 'c-1' }, undefined, 'zh'), '提交拍板')
+    assert.equal(formatNeedsYouDecisionSubmitLabel(route, chatDraft, 'zh'), '提交并转投')
+    assert.equal(formatNeedsYouDecisionSubmitLabel(route, relayDraft, 'zh'), '提交并新开接力')
+
+    assert.equal(formatNeedsYouSubmitLabel(singleEval, 1, { kind: 'direct', chatId: 'c-1' }, undefined, false, 'en'), 'Confirm Decision')
+    assert.equal(formatNeedsYouSubmitLabel(singleEval, 1, route, chatDraft, false, 'en'), 'Confirm & Reroute')
+    assert.equal(formatNeedsYouSubmitLabel(multiEval, 2, route, chatDraft, false, 'en'), 'Confirm & Reroute (1/2)')
+    assert.equal(formatNeedsYouSubmitLabel(singleEval, 1, route, relayDraft, false, 'en'), 'Confirm & Start Relay')
+    assert.equal(formatNeedsYouSubmitLabel(multiEval, 2, route, relayDraft, false, 'en'), 'Confirm & Start Relay (1/2)')
+    assert.equal(formatNeedsYouDecisionSubmitLabel(route, chatDraft, 'en'), 'Send & Reroute')
+    assert.equal(formatNeedsYouDecisionSubmitLabel(route, relayDraft, 'en'), 'Send & Start Relay')
   })
 })

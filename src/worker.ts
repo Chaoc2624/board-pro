@@ -519,7 +519,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   let liveSessions: LiveSession[] = []
   let liveNeedsYouItems: NeedsYouItem[] = []
   let cachedBots: BotCatalogRow[] = []
-  const cachedAgentQuotas: Record<string, { exhausted: boolean }> = {}
+  const cachedAgentQuotas: Record<string, { status: 'ok' | 'unknown'; exhausted: boolean; updatedAt: number }> = {}
   let knownNeedsYouIds = new Set<string>()
   let needsYouBaselineEstablished = false
   const optimisticAnsweredItems = new Map<string, { version: number; answeredAt: number }>()
@@ -3764,9 +3764,14 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   function recordAgentQuotas(agents: readonly ResumeAgentOption[]): void {
+    const recordedAt = Date.now()
     for (const a of agents) {
       if (!a?.id) continue
-      cachedAgentQuotas[a.id.trim().toLowerCase()] = { exhausted: Boolean(a.quota?.exhausted) }
+      cachedAgentQuotas[a.id.trim().toLowerCase()] = {
+        status: a.quota?.status === 'ok' ? 'ok' : 'unknown',
+        exhausted: Boolean(a.quota?.exhausted),
+        updatedAt: recordedAt
+      }
     }
   }
 
@@ -4546,6 +4551,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     let message = ''
     let newSessionId: string | undefined
     let optimisticTargetChatId: string | undefined = item.chatId
+    let deliveredMode: 'origin' | 'chat' | 'relay' = 'origin'
+    let targetSessionIdOut: string | undefined
+    let targetTitleOut: string | undefined
+    const originBareForHandoff = bareSessionId(item.chatId)
+    const originSessionForHandoff = originBareForHandoff
+      ? liveSessions.find((s) => bareSessionId(s.id) === originBareForHandoff)
+      : undefined
 
     if (delivery?.mode === 'chat') {
       const requestedBare = bareSessionId(delivery.chatId)
@@ -4566,6 +4578,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         return { ok: false, message: t('worker.item.targetChatMissing'), route }
       }
       const targetSessionId = matchedCandidate?.sessionId || liveTargetSession!.id
+      const targetAgent = (matchedCandidate?.agent || liveTargetSession?.agent || '').trim() || 'agent'
       const targetTitle =
         matchedCandidate?.title ||
         liveTargetSession?.activityTitle ||
@@ -4584,8 +4597,23 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!res.ok) {
         return { ok: false, message: res.message || t('worker.item.submitFailed'), route }
       }
+      deliveredMode = 'chat'
+      targetSessionIdOut = targetSessionId
+      targetTitleOut = targetTitle
       message = t('worker.item.sentRerouted', { bot: item.botName, chat: targetTitle, num: item.number })
       optimisticTargetChatId = targetSessionId
+      if (originSessionForHandoff && bareSessionId(originSessionForHandoff.id) !== bareSessionId(targetSessionId)) {
+        await persistResumeStore(
+          recordHandoff(cachedResume, originSessionForHandoff.id, {
+            toAgent: targetAgent,
+            toAgentLabel: targetAgent,
+            targetTitle,
+            newSessionId: targetSessionId,
+            route: 'reroute',
+            at: now
+          })
+        )
+      }
     } else if (delivery?.mode === 'relay') {
       if (!cli.listResumeAgents || !cli.launchAgentChat) {
         return { ok: false, message: t('worker.resume.switchUnsupported'), route }
@@ -4632,13 +4660,26 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
       }
       newSessionId = launched.sessionId
-      await persistResumeStore(
-        rememberChoice(cachedResume, {
-          agent: checked.agent,
-          model: checked.model,
-          effort: checked.effort
+      deliveredMode = 'relay'
+      targetSessionIdOut = newSessionId
+      targetTitleOut = summary
+      let nextResume = rememberChoice(cachedResume, {
+        agent: checked.agent,
+        model: checked.model,
+        effort: checked.effort
+      })
+      if (originSessionForHandoff) {
+        nextResume = recordHandoff(nextResume, originSessionForHandoff.id, {
+          toAgent: checked.agent,
+          toAgentLabel: checked.agentName,
+          ...(checked.modelLabel ? { modelLabel: checked.modelLabel } : {}),
+          ...(checked.effort ? { effort: checked.effort } : {}),
+          ...(newSessionId ? { newSessionId } : {}),
+          route: 'relay',
+          at: now
         })
-      )
+      }
+      await persistResumeStore(nextResume)
       message = t('worker.item.sentRelay', { bot: item.botName, num: item.number, summary })
       optimisticTargetChatId = undefined
     } else {
@@ -4646,6 +4687,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!res.ok) {
         return { ok: false, message: res.message || t('worker.item.submitFailed') }
       }
+      deliveredMode = 'origin'
       message = res.message || t('worker.item.sent', { bot: item.botName, num: item.number })
     }
 
@@ -4686,6 +4728,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     return {
       ok: true,
       message,
+      deliveredMode,
+      ...(targetSessionIdOut ? { targetSessionId: targetSessionIdOut } : {}),
+      ...(targetTitleOut ? { targetTitle: targetTitleOut } : {}),
       ...(newSessionId ? { newSessionId } : {}),
       snapshot
     }

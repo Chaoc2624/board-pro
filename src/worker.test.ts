@@ -5068,13 +5068,19 @@ test('Needs-you item injects itemReplyRoute, fails closed on dead origin chat, a
       delivery: { mode: 'chat', chatId: 'chat:live-neon-99' }
     })
     assert.equal(rerouted.ok, true)
+    assert.equal(rerouted.deliveredMode, 'chat')
+    assert.equal(rerouted.targetSessionId, 'chat:live-neon-99')
+    assert.ok(rerouted.targetTitle)
     assert.equal(answerCalls.length, 1)
     assert.equal(answerCalls[0].targetChatId, 'chat:live-neon-99')
     assert.ok(answerCalls[0].bodyOverride?.includes('#76'))
     assert.ok(answerCalls[0].bodyOverride?.includes('方案 A'))
     assert.equal(rerouted.snapshot?.cards.find((c) => c.id === 'item:76'), undefined, 'answered Needs you item leaves unread optimistically')
     assert.equal(rerouted.snapshot?.cards.find((c) => c.id === 'chat:live-neon-99')?.bucket, 'working')
-    assert.equal(rerouted.snapshot?.cards.find((c) => c.id === 'chat:dead-qoder-76')?.bucket, 'review', 'dead origin chat must not be marked working')
+    const deadOriginAfterReroute = rerouted.snapshot?.cards.find((c) => c.id === 'chat:dead-qoder-76')
+    assert.equal(deadOriginAfterReroute?.bucket, 'review', 'dead origin chat must not be marked working')
+    assert.equal(deadOriginAfterReroute?.handoff?.route, 'reroute', 'rerouted origin chat records explicit handoff line')
+    assert.equal(deadOriginAfterReroute?.handoff?.newSessionId, 'chat:live-neon-99')
 
     itemsRef.list = [
       {
@@ -5105,7 +5111,10 @@ test('Needs-you item injects itemReplyRoute, fails closed on dead origin chat, a
       delivery: { mode: 'relay', agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' }
     })
     assert.equal(relayed.ok, true)
+    assert.equal(relayed.deliveredMode, 'relay')
     assert.equal(relayed.newSessionId, 'chat:relay-item-76')
+    assert.equal(relayed.targetSessionId, 'chat:relay-item-76')
+    assert.equal(relayed.snapshot?.cards.find((c) => c.id === 'chat:dead-qoder-76')?.handoff?.route, 'relay')
     assert.equal(answerCalls.length, 1, 'relay mode must not call answerNeedsYouItem')
     assert.equal(launchCalls.length, 1)
     assert.equal(launchCalls[0][launchCalls[0].indexOf('--worktree') + 1], 'folder:bot-doc')

@@ -160,6 +160,8 @@ import {
   chooseNeedsYouRelayEffort,
   chooseNeedsYouRelayModel,
   failNeedsYouRelayOptions,
+  formatNeedsYouDecisionSubmitLabel,
+  formatNeedsYouSubmitLabel,
   renderNeedsYouRouteSection,
   resolveNeedsYouDelivery,
   selectNeedsYouLiveChat,
@@ -277,7 +279,6 @@ import {
   buildQuestionSignature,
   clearCardQuestionDrafts,
   evaluateCardQuestions,
-  formatCardSubmitLabel,
   normalizeQuestionOptions,
   pruneStaleQuestionDrafts,
   selectPresetOption,
@@ -909,14 +910,6 @@ function renderReplyComposer(cardId: string, placeholder: string, submitAction: 
     </div>`
 }
 
-function formatItemSubmitLabel(
-  evaluation: CardQuestionsEvaluation,
-  totalQuestions: number,
-  busy: boolean
-): string {
-  return formatCardSubmitLabel(evaluation, totalQuestions, busy)
-}
-
 // Empty / unanswered state keeps the normal label and is only grayed (aria-disabled, still clickable so a real
 // attempt can show a light toast). Real `disabled` is reserved for in-flight submits.
 function submitButtonStateAttrs(evaluation: CardQuestionsEvaluation, busy: boolean): string {
@@ -956,10 +949,12 @@ function syncCardQuestionValidationDom(cardId: string, card: ReviewCard): void {
 
   const submitBtn = article.querySelector<HTMLButtonElement>(`[data-item-submit="${CSS.escape(cardId)}"]`)
   if (submitBtn) {
+    const effectiveRoute = getEffectiveNeedsYouRoute(card)
+    const routeDraft = effectiveRoute?.kind === 'reroute_required' ? getSyncedNeedsYouRouteDraft(cardId, effectiveRoute) : undefined
     submitBtn.disabled = busy
     if (!busy && !evaluation.canSubmit) submitBtn.setAttribute('aria-disabled', 'true')
     else submitBtn.removeAttribute('aria-disabled')
-    submitBtn.textContent = formatItemSubmitLabel(evaluation, questions.length, busy)
+    submitBtn.textContent = formatNeedsYouSubmitLabel(evaluation, questions.length, effectiveRoute, routeDraft, busy, t)
   }
 }
 
@@ -2215,6 +2210,22 @@ function renderNeedsYouCard(card: ReviewCard, currentId: string | null): string 
        </div>`
     : ''
 
+  const effectiveRoute = getEffectiveNeedsYouRoute(card)
+  const routeDraft =
+    effectiveRoute?.kind === 'reroute_required' ? getSyncedNeedsYouRouteDraft(card.id, effectiveRoute) : undefined
+  let routeSectionHtml = ''
+  if (effectiveRoute?.kind === 'reroute_required' && routeDraft) {
+    if (routeDraft.mode === 'relay' && !routeDraft.options && !routeDraft.optionsLoading && !routeDraft.optionsError) {
+      queueMicrotask(() => {
+        void ensureNeedsYouRelayOptionsLoaded(card.id, effectiveRoute)
+      })
+    }
+    routeSectionHtml = renderNeedsYouRouteSection(card.id, effectiveRoute, routeDraft, t, {
+      busy,
+      now: Date.now()
+    })
+  }
+
   let questionsHtml = ''
   if (questions.length > 0) {
     const evaluation = evaluateCardQuestions(questionDrafts, card.id, questions)
@@ -2301,25 +2312,10 @@ function renderNeedsYouCard(card: ReviewCard, currentId: string | null): string 
                data-id="${esc(card.id)}"
                data-item-submit="${esc(card.id)}"
                ${submitButtonStateAttrs(evaluation, busy)}
-             >${esc(formatItemSubmitLabel(evaluation, questions.length, busy))}</button>
+             >${esc(formatNeedsYouSubmitLabel(evaluation, questions.length, effectiveRoute, routeDraft, busy, t))}</button>
            </div>`
         : ''
     questionsHtml = `<div class="question-stack">${blocksHtml}${submitBar}</div>`
-  }
-
-  const effectiveRoute = getEffectiveNeedsYouRoute(card)
-  let routeSectionHtml = ''
-  if (effectiveRoute?.kind === 'reroute_required') {
-    const routeDraft = getSyncedNeedsYouRouteDraft(card.id, effectiveRoute)
-    if (routeDraft.mode === 'relay' && !routeDraft.options && !routeDraft.optionsLoading && !routeDraft.optionsError) {
-      queueMicrotask(() => {
-        void ensureNeedsYouRelayOptionsLoaded(card.id, effectiveRoute)
-      })
-    }
-    routeSectionHtml = renderNeedsYouRouteSection(card.id, effectiveRoute, routeDraft, t, {
-      busy,
-      now: Date.now()
-    })
   }
 
   return `
@@ -2349,7 +2345,7 @@ function renderNeedsYouCard(card: ReviewCard, currentId: string | null): string 
       ${questionsHtml}
       ${
         showReply
-          ? `${renderReplyComposer(card.id, t('card.decisionPlaceholder'), 'submit-item-answer', t('card.decisionSubmit'))}${renderNeedsYouComposerTriageRow(card.id, { busy })}`
+          ? `${renderReplyComposer(card.id, t('card.decisionPlaceholder'), 'submit-item-answer', formatNeedsYouDecisionSubmitLabel(effectiveRoute, routeDraft, t))}${renderNeedsYouComposerTriageRow(card.id, { busy })}`
           : renderNeedsYouCardFooter(card.id, { busy })
       }
     </article>`
@@ -3985,7 +3981,15 @@ async function openCardFromPanel(
 
 async function runCardAction(
   cardId: string,
-  fn: () => Promise<{ ok: boolean; message?: string; snapshot?: BoardSnapshot; locateFallback?: TurnLocateFallback }>,
+  fn: () => Promise<{
+    ok: boolean
+    message?: string
+    snapshot?: BoardSnapshot
+    locateFallback?: TurnLocateFallback
+    deliveredMode?: 'origin' | 'chat' | 'relay'
+    targetSessionId?: string
+    targetTitle?: string
+  }>,
   successToast?: string,
   _options?: { consumeReviewAction?: boolean }
 ): Promise<void> {
@@ -4021,7 +4025,21 @@ async function runCardAction(
             : {})
         })
       } else if (successToast || res.message) {
-        pushToast(successToast || res.message || t('common.done'), { tone: 'success' })
+        const isRerouteToast = res.deliveredMode === 'chat' || res.deliveredMode === 'relay'
+        const targetId = isRerouteToast ? res.targetSessionId?.trim() || '' : ''
+        pushToast(successToast || res.message || t('common.done'), {
+          tone: 'success',
+          ...(isRerouteToast ? { ttlMs: 7000, replaceId: `ny-delivered:${cardId}` } : {}),
+          ...(targetId
+            ? {
+                actionLabel: t('card.needsYouRoute.openTargetChat'),
+                onAction: () => {
+                  if (isCurrentCardOpenBlocked(targetId, board, optimisticFocus)) return
+                  void openCardFromPanel(targetId, () => orca.plugin.request('card.open', { id: targetId }))
+                }
+              }
+            : {})
+        })
       }
     } catch (err) {
       pushToast((err as Error).message || t('common.requestFailed'), { tone: 'danger' })

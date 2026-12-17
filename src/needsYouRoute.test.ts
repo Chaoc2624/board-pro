@@ -86,6 +86,128 @@ describe('collectExhaustedAgents', () => {
     assert.equal(exhausted.has('codex'), false, 'working sessions are considered recovered')
     assert.equal(exhausted.has('antigravity'), false)
   })
+
+  test('repro #318: stale historical or superseded quota card never marks healthy antigravity exhausted', () => {
+    const staleQuotaAt = NOW - 3 * 24 * 60 * 60 * 1000
+    const earlierTodayQuotaAt = NOW - 41 * 60 * 1000
+    const healthyRecentAt = NOW - 2 * 60 * 1000
+    const antigravityMultiBucketHealthy = {
+      status: 'ok',
+      session: { usedPercent: 8, resetsAt: NOW + 3 * 60 * 60 * 1000 },
+      weekly: { usedPercent: 23, resetsAt: NOW + 5 * 24 * 60 * 60 * 1000 },
+      buckets: [
+        { group: 'Gemini Models', name: 'Gemini Models · Weekly', usedPercent: 23, resetsAt: NOW + 5 * 24 * 60 * 60 * 1000 },
+        { group: 'Gemini Models', name: 'Gemini Models · Five Hour', usedPercent: 8, resetsAt: NOW + 3 * 60 * 60 * 1000 },
+        { group: 'Claude and GPT models', name: 'Claude and GPT models · Weekly', usedPercent: 18, resetsAt: NOW + 5 * 24 * 60 * 60 * 1000 },
+        { group: 'Claude and GPT models', name: 'Claude and GPT models · Five Hour', usedPercent: 0, resetsAt: null }
+      ]
+    }
+
+    // 1. Exact production snapshot shape: 3-day-old ad91d98b quota card + healthy ea8a164e at 01:44 + healthy account list
+    const staleQuotaCard = makeSession({
+      id: 'ad91d98b-bfad-4088-8a2e-03a8ac7fe7fa',
+      botName: '增长老师',
+      agent: 'antigravity',
+      rawState: 'done',
+      updatedAt: staleQuotaAt,
+      interruption: { kind: 'quota', label: '配额不足', detail: 'Antigravity hit its usage limit.' }
+    })
+    const healthyOrigin = makeSession({
+      id: 'ea8a164e-66d0-4c52-8dbd-3e5415adbf7b',
+      botName: '增长老师',
+      agent: 'antigravity',
+      rawState: 'done',
+      updatedAt: healthyRecentAt
+    })
+    const claudePeer = makeSession({
+      id: '5f0aedb3-acf5-4697-8049-34fc218df8fe',
+      botName: '增长老师',
+      agent: 'claude',
+      rawState: 'done',
+      updatedAt: NOW - 60_000
+    })
+
+    const exhaustedProd = collectExhaustedAgents(
+      [staleQuotaCard, healthyOrigin, claudePeer],
+      { antigravity: antigravityMultiBucketHealthy },
+      NOW
+    )
+    assert.equal(exhaustedProd.has('antigravity'), false, '3-day-old quota card must not exhaust antigravity')
+
+    const routeProd = resolveNeedsYouReplyRoute({
+      item: makeItem({
+        id: 'item:318',
+        number: 318,
+        botName: '增长老师',
+        chatId: 'ea8a164e-66d0-4c52-8dbd-3e5415adbf7b',
+        updatedAt: healthyRecentAt
+      }),
+      liveSessions: [staleQuotaCard, healthyOrigin, claudePeer],
+      bots: [{ name: '增长老师', agent: 'antigravity' }],
+      rateLimits: { antigravity: antigravityMultiBucketHealthy },
+      now: NOW
+    })
+    assert.deepEqual(routeProd, {
+      kind: 'direct',
+      chatId: 'ea8a164e-66d0-4c52-8dbd-3e5415adbf7b'
+    })
+
+    // 2. Same-day earlier quota card (01:03) superseded by newer healthy origin session (01:44) even without rateLimits
+    const earlierQuotaCard = makeSession({
+      id: 'chat:earlier-0103',
+      botName: '增长老师',
+      agent: 'antigravity',
+      rawState: 'done',
+      updatedAt: earlierTodayQuotaAt,
+      interruption: { kind: 'quota', label: '配额不足', detail: 'Antigravity hit its usage limit.' }
+    })
+    const exhaustedSuperseded = collectExhaustedAgents([earlierQuotaCard, healthyOrigin], {}, NOW)
+    assert.equal(exhaustedSuperseded.has('antigravity'), false, 'newer healthy session proves agent recovered')
+
+    const routeSuperseded = resolveNeedsYouReplyRoute({
+      item: makeItem({
+        id: 'item:318',
+        number: 318,
+        botName: '增长老师',
+        chatId: 'ea8a164e-66d0-4c52-8dbd-3e5415adbf7b',
+        updatedAt: healthyRecentAt
+      }),
+      liveSessions: [earlierQuotaCard, healthyOrigin, claudePeer],
+      bots: [{ name: '增长老师', agent: 'antigravity' }],
+      now: NOW
+    })
+    assert.deepEqual(routeSuperseded, {
+      kind: 'direct',
+      chatId: 'ea8a164e-66d0-4c52-8dbd-3e5415adbf7b'
+    })
+
+    // 3. Multi-bucket rateLimits: Claude/GPT bucket 100% full while Gemini bucket still has plenty of quota
+    const partialBucketFull = {
+      status: 'ok',
+      session: { usedPercent: 100, resetsAt: NOW + 3 * 60 * 60 * 1000 },
+      weekly: { usedPercent: 23, resetsAt: NOW + 5 * 24 * 60 * 60 * 1000 },
+      buckets: [
+        { group: 'Gemini Models', name: 'Gemini Models · Five Hour', usedPercent: 8, resetsAt: NOW + 3 * 60 * 60 * 1000 },
+        { group: 'Gemini Models', name: 'Gemini Models · Weekly', usedPercent: 23, resetsAt: NOW + 5 * 24 * 60 * 60 * 1000 },
+        { group: 'Claude and GPT models', name: 'Claude and GPT models · Five Hour', usedPercent: 100, resetsAt: NOW + 3 * 60 * 60 * 1000 },
+        { group: 'Claude and GPT models', name: 'Claude and GPT models · Weekly', usedPercent: 40, resetsAt: NOW + 5 * 24 * 60 * 60 * 1000 }
+      ]
+    }
+    const exhaustedPartialBucket = collectExhaustedAgents([healthyOrigin], { antigravity: partialBucketFull }, NOW)
+    assert.equal(exhaustedPartialBucket.has('antigravity'), false, 'single exhausted bucket must not exhaust multi-bucket agent')
+
+    // 4. Multi-bucket rateLimits: ALL bucket groups 100% full => genuinely exhausted
+    const allBucketsFull = {
+      status: 'ok',
+      session: { usedPercent: 100, resetsAt: NOW + 3 * 60 * 60 * 1000 },
+      buckets: [
+        { group: 'Gemini Models', name: 'Gemini Models · Five Hour', usedPercent: 100, resetsAt: NOW + 3 * 60 * 60 * 1000 },
+        { group: 'Claude and GPT models', name: 'Claude and GPT models · Five Hour', usedPercent: 100, resetsAt: NOW + 2 * 60 * 60 * 1000 }
+      ]
+    }
+    const exhaustedAllBuckets = collectExhaustedAgents([healthyOrigin], { antigravity: allBucketsFull }, NOW)
+    assert.equal(exhaustedAllBuckets.has('antigravity'), true, 'all exhausted bucket groups must mark agent exhausted')
+  })
 })
 
 describe('resolveNeedsYouReplyRoute', () => {

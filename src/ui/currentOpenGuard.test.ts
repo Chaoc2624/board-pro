@@ -226,11 +226,11 @@ describe('ui/currentOpenGuard', () => {
     const uiDir = path.dirname(fileURLToPath(import.meta.url))
     const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
 
-    // 1. All 3 card.open call sites exist (keydown, card click, action=open).
+    // 1. All 4 card.open call sites exist (keydown, card click, action=open, reroute toast action).
     const openReqCount = (panelSrc.match(/orca\.plugin\.request\('card\.open'/g) ?? []).length
     const guardCallCount = (panelSrc.match(/isCurrentCardOpenBlocked\(/g) ?? []).length
-    assert.equal(openReqCount, 3, 'expected exactly 3 card.open call sites (keydown, card click, action=open)')
-    assert.equal(guardCallCount, 3, 'every card.open call site routes through isCurrentCardOpenBlocked')
+    assert.equal(openReqCount, 4, 'expected exactly 4 card.open call sites (keydown, card click, action=open, reroute toast)')
+    assert.equal(guardCallCount, 4, 'every card.open call site routes through isCurrentCardOpenBlocked')
 
     // 2. Cards always keep `is-clickable` and `renderWorkingCardOpenAttrs` (never stripped when `isCurrent`).
     assert.equal(panelSrc.includes("const classes = isCurrent ? ['card'] : ['card', 'is-clickable']"), false)

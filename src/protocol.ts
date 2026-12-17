@@ -58,9 +58,11 @@ export interface ResumeHandoffInfo {
   modelLabel?: string
   effort?: string
   newSessionId?: string
-  /** `handoff`: the coordinator Bot was asked to restart the Worker; `relay`: a new chat was launched. */
-  route?: ResumeSwitchRoute
+  /** `handoff`: the coordinator Bot was asked to restart the Worker; `relay`: a new chat was launched; `reroute`: Needs you decision was rerouted to another live chat. */
+  route?: ResumeSwitchRoute | 'reroute'
   coordinator?: string
+  /** Target live chat title when `route === 'reroute'`. */
+  targetTitle?: string
   at: number
 }
 
@@ -374,6 +376,9 @@ export interface AnswerNeedsYouResult extends ActionResult {
   code?: 'ORIGIN_SESSION_UNAVAILABLE'
   route?: NeedsYouReplyRoute
   newSessionId?: string
+  deliveredMode?: 'origin' | 'chat' | 'relay'
+  targetSessionId?: string
+  targetTitle?: string
 }
 
 export type ResumeQuotaStatus = 'ok' | 'unknown'

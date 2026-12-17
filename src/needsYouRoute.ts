@@ -10,19 +10,18 @@ import type {
 } from './protocol'
 import { isQuotaFailure } from './quotaErrors'
 import {
-  AGENT_RATE_LIMIT_KEY,
-  quotaFromRateLimit,
+  collectExhaustedAgents,
   RELAY_PROMPT_MAX_CHARS,
   truncateKeepHead,
-  type RawRateLimit
+  type ExhaustedRateLimitEntry
 } from './resumeSwitch'
+
+export { collectExhaustedAgents, type ExhaustedRateLimitEntry }
 
 export const MAX_NEEDS_YOU_LIVE_CANDIDATES = 5
 const ITEM_CONTEXT_MAX_CHARS = 1200
 const ITEM_QUESTIONS_MAX_CHARS = 1200
 const ITEM_ANSWER_MAX_CHARS = 2000
-
-export type ExhaustedRateLimitEntry = RawRateLimit | { exhausted?: boolean | null } | null | undefined
 
 export interface NeedsYouBotCatalogEntry {
   id?: string
@@ -54,17 +53,6 @@ export interface BuildNeedsYouRelayPromptInput {
   originDetail?: string
 }
 
-const RATE_LIMIT_KEY_TO_AGENTS: ReadonlyMap<string, readonly string[]> = (() => {
-  const map = new Map<string, string[]>()
-  for (const [agentId, limitKey] of Object.entries(AGENT_RATE_LIMIT_KEY)) {
-    const k = limitKey.trim().toLowerCase()
-    const list = map.get(k) ?? []
-    list.push(agentId.trim().toLowerCase())
-    map.set(k, list)
-  }
-  return map
-})()
-
 function bareSessionId(id: string | null | undefined): string {
   return (id || '')
     .replace(/^chat:/i, '')
@@ -90,44 +78,6 @@ function isHardInterruption(interruption: SessionInterruption | null | undefined
     interruption.kind === 'network' ||
     interruption.kind === 'cancelled'
   )
-}
-
-function isRateLimitEntryExhausted(entry: ExhaustedRateLimitEntry, now: number): boolean {
-  if (!entry || typeof entry !== 'object') return false
-  if (typeof (entry as { exhausted?: unknown }).exhausted === 'boolean') {
-    return (entry as { exhausted: boolean }).exhausted
-  }
-  return quotaFromRateLimit(entry as RawRateLimit, now).exhausted
-}
-
-/**
- * Merges agents exhausted in `rateLimits` (supporting both raw `orca account list` payloads and parsed quota objects)
- * with agents currently carrying an unrecovered quota failure in `liveSessions`. Returned IDs are lowercase.
- */
-export function collectExhaustedAgents(
-  liveSessions: readonly LiveSession[],
-  rateLimits?: Readonly<Record<string, ExhaustedRateLimitEntry>> | null,
-  now = Date.now()
-): Set<string> {
-  const exhausted = new Set<string>()
-  if (rateLimits && typeof rateLimits === 'object') {
-    for (const [rawKey, entry] of Object.entries(rateLimits)) {
-      if (!isRateLimitEntryExhausted(entry, now)) continue
-      const key = normalizeAgent(rawKey)
-      if (!key) continue
-      exhausted.add(key)
-      for (const mapped of RATE_LIMIT_KEY_TO_AGENTS.get(key) ?? []) {
-        exhausted.add(mapped)
-      }
-    }
-  }
-  for (const session of liveSessions) {
-    if (session.rawState === 'working') continue
-    if (!isQuotaFailure(session.interruption)) continue
-    const agent = normalizeAgent(session.agent)
-    if (agent) exhausted.add(agent)
-  }
-  return exhausted
 }
 
 function resolveBotWorktreeId(

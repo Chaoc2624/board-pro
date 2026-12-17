@@ -232,6 +232,13 @@ export const zh: Record<MessageKey, string> = {
   'card.needsYouRoute.blockedRetry': '原会话已中断或欠费，已在下方刷新可用目标，请确认后重试提交',
   'card.needsYouRoute.selectRelayModelFirst': '请先为新开接力会话选择可用的 Agent 与模型',
   'card.needsYouRoute.selectLiveChatFirst': '请先选择一个存活会话作为改投目标',
+  'card.needsYouRoute.submitChatSingle': '确认拍板并转投',
+  'card.needsYouRoute.submitChatMulti': '确认拍板并转投（已选 {answered}/{total} 项）',
+  'card.needsYouRoute.submitRelaySingle': '确认拍板并新开接力',
+  'card.needsYouRoute.submitRelayMulti': '确认拍板并新开接力（已选 {answered}/{total} 项）',
+  'card.needsYouRoute.decisionSubmitChat': '提交并转投',
+  'card.needsYouRoute.decisionSubmitRelay': '提交并新开接力',
+  'card.needsYouRoute.openTargetChat': '查看目标会话',
 
   // Interruption labels
   'interruption.quota': '配额不足',
@@ -297,6 +304,7 @@ export const zh: Record<MessageKey, string> = {
   'resume.handoffLine': '已请 {coordinator} 用 {target} 续跑',
   'resume.relayLine': '已转交 {target} 新会话接力',
   'resume.botRelayLine': '已转交 {target} 新会话接力',
+  'resume.rerouteLine': '已将拍板改投至「{target}」处理',
   'resume.botRelayHint': 'Bot 会话配额不足时，可点「继续 ▾」换可用模型在同 Bot 工作区新开会话接力。',
   'resume.switchedDefault': '已切换并续跑',
   'resume.switchFailedRetry': '切换失败，请稍后重试',

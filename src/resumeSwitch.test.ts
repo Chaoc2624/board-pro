@@ -104,6 +104,39 @@ test('quota: a 100% window whose reset time has already passed no longer counts 
   assert.equal(weekly.resetsAt, NOW + 5 * HOUR)
 })
 
+test('quota: multi-bucket agent is exhausted only when every bucket group is exhausted', () => {
+  const partialFull = quotaFromRateLimit(
+    {
+      status: 'ok',
+      session: { usedPercent: 100, resetsAt: NOW + 2 * HOUR },
+      weekly: { usedPercent: 23, resetsAt: NOW + 24 * HOUR },
+      buckets: [
+        { group: 'Gemini Models', name: 'Gemini Models · Five Hour', usedPercent: 8, resetsAt: NOW + 3 * HOUR },
+        { group: 'Gemini Models', name: 'Gemini Models · Weekly', usedPercent: 23, resetsAt: NOW + 24 * HOUR },
+        { group: 'Claude and GPT models', name: 'Claude and GPT models · Five Hour', usedPercent: 100, resetsAt: NOW + 2 * HOUR },
+        { group: 'Claude and GPT models', name: 'Claude and GPT models · Weekly', usedPercent: 18, resetsAt: NOW + 24 * HOUR }
+      ]
+    },
+    NOW
+  )
+  assert.equal(partialFull.exhausted, false)
+  assert.equal(partialFull.resetsAt, null)
+
+  const allFull = quotaFromRateLimit(
+    {
+      status: 'ok',
+      session: { usedPercent: 100, resetsAt: NOW + 3 * HOUR },
+      buckets: [
+        { group: 'Gemini Models', name: 'Gemini Models · Five Hour', usedPercent: 100, resetsAt: NOW + 3 * HOUR },
+        { group: 'Claude and GPT models', name: 'Claude and GPT models · Five Hour', usedPercent: 100, resetsAt: NOW + 2 * HOUR }
+      ]
+    },
+    NOW
+  )
+  assert.equal(allFull.exhausted, true)
+  assert.equal(allFull.resetsAt, NOW + 2 * HOUR)
+})
+
 test('quotaForAgent maps agent ids to rateLimits keys and treats unmapped agents (omp) as unknown', () => {
   const limits = {
     claude: { status: 'ok', session: { usedPercent: 34 } },
@@ -491,6 +524,45 @@ test('evaluateCoordinatorAvailability detects interrupted coordinator and same-e
     available: true,
     coordinatorName: 'AtlasBot',
     coordinatorSessionId: 'chat:bot-healthy'
+  })
+
+  // Healthy antigravity coordinator (01:44) must NOT be falsely killed by an earlier (01:03) antigravity quota card
+  const olderAgQuotaCard = session({
+    id: 'chat:old-ag-quota',
+    agent: 'antigravity',
+    isBotChat: true,
+    botName: '增长老师',
+    rawState: 'done',
+    updatedAt: NOW - 41 * 60 * 1000,
+    interruption: { kind: 'quota', label: '配额不足', detail: 'Antigravity hit its usage limit.' }
+  })
+  const recentHealthyAgCoord = session({
+    id: 'chat:healthy-ag-coord',
+    agent: 'antigravity',
+    isBotChat: true,
+    isHomeChat: true,
+    botName: '增长老师',
+    rawState: 'done',
+    updatedAt: NOW - 2 * 60 * 1000
+  })
+  const failedWorkerUnderHealthyCoord = session({
+    id: 'chat:w-other',
+    agent: 'qoder-cn',
+    isSupervisedWorker: true,
+    parentSessionId: 'chat:healthy-ag-coord',
+    updatedAt: NOW - 60_000,
+    interruption: { kind: 'quota', label: '配额不足' }
+  })
+  const rCoordNotCrossKilled = evaluateCoordinatorAvailability({
+    session: failedWorkerUnderHealthyCoord,
+    coordinatorName: '增长老师',
+    liveSessions: [olderAgQuotaCard, recentHealthyAgCoord, failedWorkerUnderHealthyCoord],
+    now: NOW
+  })
+  assert.deepEqual(rCoordNotCrossKilled, {
+    available: true,
+    coordinatorName: '增长老师',
+    coordinatorSessionId: 'chat:healthy-ag-coord'
   })
 })
 

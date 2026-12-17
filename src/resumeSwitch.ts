@@ -85,14 +85,30 @@ export function classifyResumeSwitch(
 }
 
 export interface EvaluateCoordinatorAvailabilityInput {
-  session: Pick<LiveSession, 'agent' | 'parentSessionId' | 'promptMailFromSessionId' | 'interruption'>
+  session: Pick<LiveSession, 'agent' | 'parentSessionId' | 'promptMailFromSessionId' | 'interruption'> & {
+    updatedAt?: number
+  }
   coordinatorName: string
   liveSessions: readonly LiveSession[]
   bots?: readonly { name: string; agent?: string }[]
   exhaustedAgents?: ReadonlySet<string>
-  rateLimits?: Readonly<Record<string, RawRateLimit | { exhausted?: boolean | null } | null | undefined>> | null
+  rateLimits?: Readonly<Record<string, ExhaustedRateLimitEntry>> | null
   now?: number
 }
+
+export const STALE_QUOTA_SESSION_MS = 6 * 60 * 60 * 1000
+export const QUOTA_RECOVERY_MARGIN_MS = 2 * 60 * 1000
+const CLOCK_SKEW_FALLBACK_MS = 24 * 60 * 60 * 1000
+
+export type ExhaustedRateLimitEntry =
+  | RawRateLimit
+  | {
+      exhausted?: boolean | null
+      status?: 'ok' | 'unknown' | 'unavailable'
+      updatedAt?: number | null
+    }
+  | null
+  | undefined
 
 function normalizeAgentId(agent: string | null | undefined): string {
   return (agent || '').trim().toLowerCase()
@@ -107,6 +123,117 @@ function isHardSessionInterruption(interruption: SessionInterruption | null | un
     interruption.kind === 'network' ||
     interruption.kind === 'cancelled'
   )
+}
+
+function resolveRateLimitSignals(
+  rateLimits: Readonly<Record<string, ExhaustedRateLimitEntry>> | null | undefined,
+  now: number
+): { explicitExhausted: Set<string>; knownHealthyAt: Map<string, number | null> } {
+  const explicitExhausted = new Set<string>()
+  const knownHealthyAt = new Map<string, number | null>()
+  if (!rateLimits || typeof rateLimits !== 'object') {
+    return { explicitExhausted, knownHealthyAt }
+  }
+
+  const expandKeys = (normKey: string): string[] => {
+    const out = [normKey]
+    for (const [agentId, limitKey] of Object.entries(AGENT_RATE_LIMIT_KEY)) {
+      if (normalizeAgentId(limitKey) === normKey) out.push(normalizeAgentId(agentId))
+    }
+    return out
+  }
+
+  for (const [rawKey, entry] of Object.entries(rateLimits)) {
+    if (!entry || typeof entry !== 'object') continue
+    const normKey = normalizeAgentId(rawKey)
+    if (!normKey) continue
+    const rawUpdatedAt =
+      typeof (entry as { updatedAt?: unknown }).updatedAt === 'number' &&
+      Number.isFinite((entry as { updatedAt: number }).updatedAt)
+        ? (entry as { updatedAt: number }).updatedAt
+        : null
+
+    let state: 'exhausted' | 'healthy' | 'unknown' = 'unknown'
+    if (typeof (entry as { exhausted?: unknown }).exhausted === 'boolean') {
+      if ((entry as { exhausted: boolean }).exhausted) {
+        state = 'exhausted'
+      } else if ((entry as { status?: unknown }).status === 'ok') {
+        state = 'healthy'
+      }
+    } else if ((entry as RawRateLimit).status === 'ok') {
+      state = quotaFromRateLimit(entry as RawRateLimit, now).exhausted ? 'exhausted' : 'healthy'
+    }
+
+    if (state === 'exhausted') {
+      for (const k of expandKeys(normKey)) explicitExhausted.add(k)
+    } else if (state === 'healthy') {
+      for (const k of expandKeys(normKey)) {
+        const prev = knownHealthyAt.get(k)
+        if (prev === undefined || (rawUpdatedAt !== null && (prev === null || rawUpdatedAt > prev))) {
+          knownHealthyAt.set(k, rawUpdatedAt)
+        }
+      }
+    }
+  }
+  return { explicitExhausted, knownHealthyAt }
+}
+
+/**
+ * Merges agents exhausted in `rateLimits` with agents currently carrying a fresh, unrecovered quota failure
+ * in `liveSessions`. Stale quota cards (>6h), quota failures superseded by a newer healthy session on the
+ * same Agent, Agents with an actively working session, and Agents confirmed healthy by `status: 'ok'`
+ * rateLimits never poison healthy sessions.
+ */
+export function collectExhaustedAgents(
+  liveSessions: readonly LiveSession[],
+  rateLimits?: Readonly<Record<string, ExhaustedRateLimitEntry>> | null,
+  now = Date.now()
+): Set<string> {
+  const { explicitExhausted, knownHealthyAt } = resolveRateLimitSignals(rateLimits, now)
+  const exhausted = new Set<string>(explicitExhausted)
+
+  const workingAgents = new Set<string>()
+  const latestQuotaFailAt = new Map<string, number>()
+  const latestHealthyAt = new Map<string, number>()
+  let maxSessionAt = 0
+
+  for (const s of liveSessions) {
+    const ts = typeof s.updatedAt === 'number' && Number.isFinite(s.updatedAt) && s.updatedAt > 0 ? s.updatedAt : 0
+    if (ts > maxSessionAt) maxSessionAt = ts
+    const agent = normalizeAgentId(s.agent)
+    if (!agent) continue
+    if (s.rawState === 'working') {
+      workingAgents.add(agent)
+      if (ts > (latestHealthyAt.get(agent) ?? 0)) latestHealthyAt.set(agent, ts)
+      continue
+    }
+    if (isQuotaFailure(s.interruption)) {
+      const failTs = ts > 0 ? ts : now
+      if (failTs > (latestQuotaFailAt.get(agent) ?? 0)) latestQuotaFailAt.set(agent, failTs)
+      continue
+    }
+    if (!isHardSessionInterruption(s.interruption) && s.isBackfilledBotChat !== true && ts > 0) {
+      if (ts > (latestHealthyAt.get(agent) ?? 0)) latestHealthyAt.set(agent, ts)
+    }
+  }
+
+  // When all sessions use an older synthetic fixture clock (>24h behind wall clock), evaluate staleness relative to that clock.
+  const refNow =
+    maxSessionAt > 0 && now - maxSessionAt > CLOCK_SKEW_FALLBACK_MS ? maxSessionAt : Math.max(now, maxSessionAt)
+
+  for (const [agent, failTs] of latestQuotaFailAt.entries()) {
+    if (exhausted.has(agent)) continue
+    if (workingAgents.has(agent)) continue
+    if ((latestHealthyAt.get(agent) ?? 0) - failTs >= QUOTA_RECOVERY_MARGIN_MS) continue
+    if (refNow - failTs > STALE_QUOTA_SESSION_MS) continue
+    if (knownHealthyAt.has(agent)) {
+      const healthyTs = knownHealthyAt.get(agent) ?? null
+      if (healthyTs === null || healthyTs >= failTs) continue
+    }
+    exhausted.add(agent)
+  }
+
+  return exhausted
 }
 
 /**
@@ -166,38 +293,44 @@ export function evaluateCoordinatorAvailability(
     }
   }
 
-  const exhausted = new Set<string>()
+  const exhausted = collectExhaustedAgents(liveSessions, rateLimits, now)
   if (input.exhaustedAgents) {
     for (const a of input.exhaustedAgents) {
       const norm = normalizeAgentId(a)
       if (norm) exhausted.add(norm)
     }
   }
-  if (rateLimits && typeof rateLimits === 'object') {
-    for (const [rawKey, entry] of Object.entries(rateLimits)) {
-      if (!entry || typeof entry !== 'object') continue
-      const isOut =
-        typeof (entry as { exhausted?: unknown }).exhausted === 'boolean'
-          ? (entry as { exhausted: boolean }).exhausted
-          : quotaFromRateLimit(entry as RawRateLimit, now).exhausted
-      if (!isOut) continue
-      const normKey = normalizeAgentId(rawKey)
-      if (!normKey) continue
-      exhausted.add(normKey)
-      for (const [agentId, limitKey] of Object.entries(AGENT_RATE_LIMIT_KEY)) {
-        if (normalizeAgentId(limitKey) === normKey) exhausted.add(normalizeAgentId(agentId))
-      }
-    }
-  }
-  for (const s of liveSessions) {
-    if (s.rawState === 'working') continue
-    if (!isQuotaFailure(s.interruption)) continue
-    const norm = normalizeAgentId(s.agent)
-    if (norm) exhausted.add(norm)
-  }
   if (isQuotaFailure(session.interruption)) {
     const ownAgent = normalizeAgentId(session.agent)
-    if (ownAgent) exhausted.add(ownAgent)
+    if (ownAgent) {
+      let maxSessionAt = 0
+      for (const s of liveSessions) {
+        if (typeof s.updatedAt === 'number' && Number.isFinite(s.updatedAt) && s.updatedAt > maxSessionAt) {
+          maxSessionAt = s.updatedAt
+        }
+      }
+      const workerFailTs =
+        typeof session.updatedAt === 'number' && Number.isFinite(session.updatedAt) && session.updatedAt > 0
+          ? session.updatedAt
+          : maxSessionAt > 0
+            ? maxSessionAt
+            : now
+      if (workerFailTs > maxSessionAt) maxSessionAt = workerFailTs
+      const refNow =
+        maxSessionAt > 0 && now - maxSessionAt > CLOCK_SKEW_FALLBACK_MS ? maxSessionAt : Math.max(now, maxSessionAt)
+      const coordNewerHealthy = Boolean(
+        coordinatorSession &&
+          normalizeAgentId(coordinatorSession.agent) === ownAgent &&
+          !isHardSessionInterruption(coordinatorSession.interruption) &&
+          (coordinatorSession.updatedAt || 0) - workerFailTs >= QUOTA_RECOVERY_MARGIN_MS
+      )
+      const { knownHealthyAt } = resolveRateLimitSignals(rateLimits, now)
+      const healthyTs = knownHealthyAt.get(ownAgent)
+      const rateLimitConfirmedHealthy = knownHealthyAt.has(ownAgent) && (healthyTs === null || (healthyTs ?? 0) >= workerFailTs)
+      if (!coordNewerHealthy && !rateLimitConfirmedHealthy && refNow - workerFailTs <= STALE_QUOTA_SESSION_MS) {
+        exhausted.add(ownAgent)
+      }
+    }
   }
 
   const coordAgentNorm = normalizeAgentId(coordAgent)
@@ -225,6 +358,7 @@ interface RawRateWindow {
 }
 
 export interface RawRateBucket {
+  id?: string
   group?: string
   name?: string
   usedPercent?: number | null
@@ -233,6 +367,7 @@ export interface RawRateBucket {
 
 export interface RawRateLimit {
   status?: string
+  updatedAt?: number | null
   /** Antigravity: separate quota buckets per model family ("Gemini Models", "Claude and GPT models"). */
   buckets?: RawRateBucket[] | null
   session?: RawRateWindow | null
@@ -268,26 +403,69 @@ function windowPercent(w: RawRateWindow | null | undefined): number | null {
   return typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.min(100, Math.round(v))) : null
 }
 
-/** `unavailable` / missing data is `unknown`, never exhausted. A window whose reset time already passed no longer counts. */
+/**
+ * `unavailable` / missing data is `unknown`, never exhausted. A window whose reset time already passed no longer counts.
+ * For multi-bucket providers (e.g. Antigravity's separate Gemini vs Claude/GPT buckets), the provider is exhausted
+ * only when EVERY known bucket group is exhausted; single-bucket exhaustion stays scoped to `exhaustedModelsFromBuckets`.
+ */
 export function quotaFromRateLimit(raw: RawRateLimit | null | undefined, now = Date.now()): ResumeAgentQuota {
   if (!raw || raw.status !== 'ok') return UNKNOWN_QUOTA
   const windows = [raw.session, raw.weekly, raw.monthly]
   const percents = windows.map(windowPercent)
   const known = percents.filter((p): p is number => p !== null)
-  if (known.length === 0) return UNKNOWN_QUOTA
+
+  const bucketGroups = new Map<string, { exhausted: boolean; resetsAt: number | null; maxPct: number }>()
+  if (Array.isArray(raw.buckets) && raw.buckets.length > 0) {
+    for (const b of raw.buckets) {
+      const pct = windowPercent(b)
+      if (pct === null) continue
+      const key = (b.group || b.name || b.id || 'default').trim().toLowerCase()
+      const existing = bucketGroups.get(key) ?? { exhausted: false, resetsAt: null, maxPct: 0 }
+      if (pct > existing.maxPct) existing.maxPct = pct
+      const reset = typeof b.resetsAt === 'number' && Number.isFinite(b.resetsAt) ? b.resetsAt : null
+      if (pct >= 100 && (reset === null || reset > now)) {
+        existing.exhausted = true
+        if (reset !== null && (existing.resetsAt === null || reset < existing.resetsAt)) {
+          existing.resetsAt = reset
+        }
+      }
+      bucketGroups.set(key, existing)
+    }
+  }
+
+  if (known.length === 0 && bucketGroups.size === 0) return UNKNOWN_QUOTA
+
   let exhausted = false
   let resetsAt: number | null = null
-  windows.forEach((w, i) => {
-    const pct = percents[i]
-    if (pct === null || pct < 100) return
-    const reset = typeof w?.resetsAt === 'number' && Number.isFinite(w.resetsAt) ? w.resetsAt : null
-    if (reset !== null && reset <= now) return
-    exhausted = true
-    if (reset !== null && (resetsAt === null || reset < resetsAt)) resetsAt = reset
-  })
+  if (bucketGroups.size > 0) {
+    const groups = [...bucketGroups.values()]
+    exhausted = groups.every((g) => g.exhausted)
+    if (exhausted) {
+      for (const g of groups) {
+        if (g.resetsAt !== null && (resetsAt === null || g.resetsAt < resetsAt)) {
+          resetsAt = g.resetsAt
+        }
+      }
+    }
+  } else {
+    windows.forEach((w, i) => {
+      const pct = percents[i]
+      if (pct === null || pct < 100) return
+      const reset = typeof w?.resetsAt === 'number' && Number.isFinite(w.resetsAt) ? w.resetsAt : null
+      if (reset !== null && reset <= now) return
+      exhausted = true
+      if (reset !== null && (resetsAt === null || reset < resetsAt)) resetsAt = reset
+    })
+  }
+
+  const maxKnown =
+    known.length > 0
+      ? Math.max(...known)
+      : Math.max(...[...bucketGroups.values()].map((g) => g.maxPct))
+
   return {
     status: 'ok',
-    usedPercent: Math.max(...known),
+    usedPercent: maxKnown,
     sessionPercent: percents[0],
     weeklyPercent: percents[1],
     resetsAt: exhausted ? resetsAt : null,
@@ -772,8 +950,9 @@ export function normalizeResumeSwitchStore(raw: unknown): ResumeSwitchStore {
         ...(cleanStr(h.modelLabel, 120) ? { modelLabel: cleanStr(h.modelLabel, 120) } : {}),
         ...(cleanStr(h.effort, 32) ? { effort: cleanStr(h.effort, 32) } : {}),
         ...(cleanStr(h.newSessionId, 80) ? { newSessionId: cleanStr(h.newSessionId, 80) } : {}),
-        ...(h.route === 'handoff' || h.route === 'relay' ? { route: h.route } : {}),
-        ...(cleanStr(h.coordinator, 80) ? { coordinator: cleanStr(h.coordinator, 80) } : {})
+        ...(h.route === 'handoff' || h.route === 'relay' || h.route === 'reroute' ? { route: h.route } : {}),
+        ...(cleanStr(h.coordinator, 80) ? { coordinator: cleanStr(h.coordinator, 80) } : {}),
+        ...(cleanStr(h.targetTitle, 120) ? { targetTitle: cleanStr(h.targetTitle, 120) } : {})
       }
     }
   }

@@ -230,6 +230,13 @@ export const en = {
   'card.needsYouRoute.blockedRetry': 'Origin chat became unavailable — pick a live chat or relay model below and submit again',
   'card.needsYouRoute.selectRelayModelFirst': 'Select an available Agent and model for the relay chat first',
   'card.needsYouRoute.selectLiveChatFirst': 'Select a live chat target first',
+  'card.needsYouRoute.submitChatSingle': 'Confirm & Reroute',
+  'card.needsYouRoute.submitChatMulti': 'Confirm & Reroute ({answered}/{total})',
+  'card.needsYouRoute.submitRelaySingle': 'Confirm & Start Relay',
+  'card.needsYouRoute.submitRelayMulti': 'Confirm & Start Relay ({answered}/{total})',
+  'card.needsYouRoute.decisionSubmitChat': 'Send & Reroute',
+  'card.needsYouRoute.decisionSubmitRelay': 'Send & Start Relay',
+  'card.needsYouRoute.openTargetChat': 'Open target',
 
   // Interruption labels
   'interruption.quota': 'Quota limit',
@@ -295,6 +302,7 @@ export const en = {
   'resume.handoffLine': 'Asked {coordinator} to continue with {target}',
   'resume.relayLine': 'Handed off to new {target} chat',
   'resume.botRelayLine': 'Handed off to new {target} relay chat',
+  'resume.rerouteLine': 'Decision rerouted to "{target}"',
   'resume.botRelayHint': 'Bot chat out of quota? Switch model via the Continue dropdown to start a relay chat in this Bot workspace.',
   'resume.switchedDefault': 'Switched and resumed',
   'resume.switchFailedRetry': 'Switch failed — try again later',
