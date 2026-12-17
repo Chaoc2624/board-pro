@@ -192,11 +192,11 @@ describe('quota switch card UI', () => {
     assert.equal(showsQuotaSwitch(card({ needsDecision: true })), false)
   })
 
-  test('single target switches at once; several open the menu with the default selected; none shows the error', () => {
+  test('single in-place target switches at once; several open the menu with the default selected; none shows the error', () => {
     const base = createQuotaSwitchState('c1')
-    const one = applyQuotaOptions(base, { ok: true, targets: [t1], defaultKey: t1.key })
+    const one = applyQuotaOptions(base, { ok: true, targets: [t2], defaultKey: t2.key })
     assert.equal(one.phase, 'submitting')
-    assert.equal(one.selectedKey, t1.key)
+    assert.equal(one.selectedKey, t2.key)
 
     const many = applyQuotaOptions(base, { ok: true, targets: [t2, t1], defaultKey: t2.key })
     assert.equal(many.phase, 'menu')
@@ -230,7 +230,7 @@ describe('quota switch card UI', () => {
     const failed = failQuotaSubmit(submitting, 'launch failed')
     assert.equal(failed.phase, 'menu')
     assert.equal(failed.error, 'launch failed')
-    const solo = failQuotaSubmit(beginQuotaSubmit(applyQuotaOptions(createQuotaSwitchState('c1'), { ok: true, targets: [t1], defaultKey: t1.key }), t1.key), 'boom')
+    const solo = failQuotaSubmit(beginQuotaSubmit(applyQuotaOptions(createQuotaSwitchState('c1'), { ok: true, targets: [t2], defaultKey: t2.key }), t2.key), 'boom')
     assert.equal(solo.phase, 'error')
   })
 
@@ -261,6 +261,24 @@ describe('quota switch card UI', () => {
     assert.equal(renderQuotaSwitchPanel(createQuotaSwitchState('c1'), 'en'), '')
     assert.equal(renderQuotaSwitchPanel(null, 'en'), '')
   })
+
+  test('repro: single cross-Agent relay target (plain or Bot relayFork) must never auto-submit silently and must disclose new relay session in menu', () => {
+    const base = createQuotaSwitchState('c1')
+    const soloCrossAgent = applyQuotaOptions(base, { ok: true, targets: [t1], defaultKey: t1.key })
+    assert.equal(soloCrossAgent.phase, 'menu', 'single cross-Agent target must pause in confirmation menu')
+    const crossHtmlZh = renderQuotaSwitchPanel(soloCrossAgent, 'zh')
+    assert.ok(crossHtmlZh.includes('新开'), 'zh menu must explicitly disclose starting a new relay chat')
+    assert.ok(crossHtmlZh.includes('接力'), 'zh menu must label cross-Agent target as relay')
+    const crossHtmlEn = renderQuotaSwitchPanel(soloCrossAgent, 'en')
+    assert.ok(/new .*relay/i.test(crossHtmlEn), 'en menu must explicitly disclose starting a new relay chat')
+    assert.equal(failQuotaSubmit(beginQuotaSubmit(soloCrossAgent, t1.key), 'boom').phase, 'menu')
+
+    const botRelayFork: QuotaSwitchTarget = { ...t1, relayFork: true }
+    const soloBotFork = applyQuotaOptions(base, { ok: true, targets: [botRelayFork], defaultKey: botRelayFork.key })
+    assert.equal(soloBotFork.phase, 'menu', 'single Bot relayFork target must pause in confirmation menu')
+    assert.ok(renderQuotaSwitchPanel(soloBotFork, 'zh').includes('同 Bot 工作区新开会话接力'))
+    assert.ok(renderQuotaSwitchPanel(soloBotFork, 'en').includes('Starts a new relay chat in this Bot workspace'))
+  })
 })
 
 describe('panel wiring for 「切换额度并继续」', () => {
@@ -275,6 +293,9 @@ describe('panel wiring for 「切换额度并继续」', () => {
     const runBlock = panelSrc.slice(panelSrc.indexOf('async function runQuotaSwitch('), panelSrc.indexOf('/** 「切换额度并继续」 click'))
     assert.equal(runBlock.includes("tone: 'danger'"), false, 'quota switch failures must stay inline, not toast')
     assert.ok(runBlock.includes('failQuotaSubmit('))
+    assert.ok(runBlock.includes('confirmedCrossAgent'), 'panel runQuotaSwitch must forward confirmedCrossAgent')
+    const pickBlock = panelSrc.slice(panelSrc.indexOf("if (action === 'quota-pick')"), panelSrc.indexOf("if (action === 'rs-toggle')"))
+    assert.ok(pickBlock.includes('runQuotaSwitch(id, btn.dataset.key, true)'), 'explicit menu pick must pass confirmedCrossAgent=true')
   })
 
   test('CSS keeps three buttons on one row without wrapping and gives the button a fixed height', () => {

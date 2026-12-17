@@ -98,6 +98,18 @@ export function botSetCommand(botName: string, modelId: string): string {
   return `orca bot set --bot "${botName.replace(/"/g, '\\"')}" --model ${modelId}`
 }
 
+/** True when this target switches to a different Agent (starts a new relay session instead of continuing in place). */
+export function isCrossAgentQuotaTarget(target: Pick<QuotaSwitchTarget, 'kind' | 'relayFork'>): boolean {
+  return target.kind === 'agent' || target.relayFork === true
+}
+
+/** True when executing this target must always pause in the confirmation menu instead of auto-submitting on click. */
+export function requiresQuotaSwitchConfirmation(
+  target: Pick<QuotaSwitchTarget, 'kind' | 'persistent' | 'relayFork'>
+): boolean {
+  return Boolean(target.persistent || isCrossAgentQuotaTarget(target))
+}
+
 export function buildQuotaSwitchTargets(input: {
   currentAgent: string
   agents: readonly ResumeAgentOption[]

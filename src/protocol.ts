@@ -954,7 +954,7 @@ declare module 'orca' {
       output: QuotaSwitchOptionsResult
     }
     'card.quotaSwitch': {
-      input: { id: string; key: string }
+      input: { id: string; key: string; confirmedCrossAgent?: boolean }
       output: ResumeWithResult
     }
     'item.answer': {

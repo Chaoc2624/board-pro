@@ -442,7 +442,7 @@ test('quota switch: with no other account it falls back to the Agent that still 
   assert.equal(opts.targets[0].model, 'claude-model')
   assert.equal(opts.targets[0].effort, 'high')
 
-  const res = await worker.request('card.quotaSwitch', { id: 'chat-quota-1', key: 'agent:claude' })
+  const res = await worker.request('card.quotaSwitch', { id: 'chat-quota-1', key: 'agent:claude', confirmedCrossAgent: true })
   assert.equal(res.ok, true)
   assert.equal(res.route, 'relay')
   assert.equal(cli.calls.selects.length, 0, 'no account switch when the target is another Agent')
@@ -614,7 +614,7 @@ test('Bot main chat with no model bucket info and no spare account relays to ano
   assert.deepEqual(opts.targets.map((x) => x.key), ['agent:claude'])
   assert.equal(opts.targets[0].relayFork, true)
 
-  const res = await worker.request('card.quotaSwitch', { id: 'bot-quota-1', key: 'agent:claude' })
+  const res = await worker.request('card.quotaSwitch', { id: 'bot-quota-1', key: 'agent:claude', confirmedCrossAgent: true })
   assert.equal(res.ok, true)
   assert.equal(res.route, 'relay')
   assert.equal(cli.calls.botSets.length, 0)
@@ -843,5 +843,118 @@ test('plain chat: the same-Agent model with quota left is the first target and r
   assert.equal(res.ok, true)
   assert.deepEqual(cli.calls.launches[0].slice(0, 8), ['agent', 'launch', '--agent', 'antigravity', '--model', 'claude-opus-5-5', '--effort', 'high'])
   assert.equal(cli.calls.botSets.length, 0)
+  await worker.deactivate()
+})
+
+test('repro: multi-turn relay with short slash reply (/gemini-web-neon A) must carry session id, prior assistant options, read-back command, and anti-guess guard', async () => {
+  const origId = 'aaaa1111-2222-4333-8444-555555555555'
+  const botSession: LiveSession = {
+    ...BOT_CHAT,
+    id: origId,
+    isHomeChat: false,
+    botName: 'AtlasBot',
+    workspace: 'AtlasBot',
+    title: '每日多轨目录同步巡检',
+    agent: 'antigravity',
+    rawState: 'done',
+    prompt: '/gemini-web-neon A',
+    lastAssistantMessage: '',
+    interruption: { kind: 'quota', label: '配额不足', detail: 'Antigravity hit its usage limit.' }
+  }
+  const transcript = [
+    {
+      role: 'user' as const,
+      text: '严格按 /daily-sync 无人值守模式执行每日目录同步巡检，读取 targets-sample.yaml 并按高优队列推进。'
+    },
+    { role: 'assistant' as const, text: '已完成 targets-sample.yaml 校验（7 项启用），开始排查新增候选清单。' },
+    {
+      role: 'assistant' as const,
+      text: [
+        '查完了！和本地索引库逐一比对后的真实结果：纯新可用候选源只有 2 个：example-dir-a.test、example-dir-b.test。',
+        '',
+        '接下来你看怎么推进最合适？',
+        '1. 先把这 2 个新源（example-dir-a.test、example-dir-b.test）导入默认队列，并调低 6 个旧源日配额。',
+        '2. 给 6 个项目跑一轮「垂类竞品现挖扫描」。',
+        '3. 跑一次 /manual-check 处理高权人工校验项。',
+        '',
+        '你想先执行哪几项？（可以直接回数字，比如「1+2」或「先 1」）'
+      ].join('\n')
+    },
+    { role: 'user' as const, text: '/gemini-web-neon A' }
+  ]
+
+  const cli = makeCli([botSession], { transcripts: { [origId]: transcript } })
+  const worker = await mount(cli)
+  await worker.request('board.get', { refresh: true })
+
+  const res = await worker.request('card.resumeWith', {
+    id: origId,
+    agent: 'claude',
+    model: 'claude-model',
+    effort: 'high'
+  })
+  assert.equal(res.ok, true)
+  assert.equal(cli.calls.launches.length, 1)
+  const promptArg = cli.calls.launches[0].find((a) => a.startsWith('--prompt=')) || ''
+  const prompt = promptArg.slice('--prompt='.length)
+
+  assert.ok(prompt.length <= 4200, `relay prompt should stay within CLI budget (got ${prompt.length})`)
+  assert.ok(prompt.includes(`orca_session_id:${origId}`), 'relay prompt must include original session id')
+  assert.ok(
+    prompt.includes(`orca agent read --id orca_session_id:${origId}`),
+    'relay prompt must include exact orca agent read command for full context lookup'
+  )
+  assert.ok(prompt.includes('/daily-sync'), 'relay prompt must include initial core goal')
+  assert.ok(prompt.includes('example-dir-a.test'), 'relay prompt must keep prior assistant option 1')
+  assert.ok(prompt.includes('垂类竞品现挖扫描'), 'relay prompt must keep prior assistant option 2')
+  assert.ok(prompt.includes('/manual-check'), 'relay prompt must keep prior assistant option 3')
+  assert.ok(prompt.includes('忽略') || prompt.includes('切模型'), 'relay prompt must clarify host-only /gemini-web-neon prefix')
+  assert.ok(prompt.includes('严禁') && (prompt.includes('猜测') || prompt.includes('脑补')), 'relay prompt must enforce anti-guess guard')
+  await worker.deactivate()
+})
+
+test('repro: card.quotaSwitch refuses unconfirmed silent cross-Agent relay launch on the worker boundary', async () => {
+  const cli = makeCli([quotaSession()])
+  const worker = await mount(cli)
+  await worker.request('board.get', { refresh: true })
+
+  const unconfirmed = await worker.request('card.quotaSwitch', { id: 'chat-quota-1', key: 'agent:claude' })
+  assert.equal(unconfirmed.ok, false, 'unconfirmed cross-Agent quotaSwitch must be rejected by worker')
+  assert.equal(cli.calls.launches.length, 0, 'unconfirmed cross-Agent quotaSwitch must never launch a new chat')
+  await worker.deactivate()
+})
+
+test('plain chat multi-turn relay via confirmed quotaSwitch includes session id, prior assistant options, and anti-guess guard', async () => {
+  const plainId = '22222222-3333-4444-5555-666666666666'
+  const plain = quotaSession({
+    id: plainId,
+    title: '多轮重构排查',
+    prompt: '/gemini-web-neon A',
+    lastAssistantMessage: 'Antigravity hit its usage limit.'
+  })
+  const cli = makeCli([plain], {
+    transcripts: {
+      [plainId]: [
+        { role: 'user', text: '重构缓存层并消除竞态' },
+        { role: 'assistant', text: '可选方案：\nOption A: 引入单飞锁\nOption B: 拆分为读写双锁' },
+        { role: 'user', text: '/gemini-web-neon A' }
+      ]
+    }
+  })
+  const worker = await mount(cli)
+  await worker.request('board.get', { refresh: true })
+
+  const res = await worker.request('card.quotaSwitch', {
+    id: plainId,
+    key: 'agent:claude',
+    confirmedCrossAgent: true
+  })
+  assert.equal(res.ok, true)
+  const promptArg = cli.calls.launches[0].find((a) => a.startsWith('--prompt=')) || ''
+  assert.ok(promptArg.includes(`orca_session_id:${plainId}`))
+  assert.ok(promptArg.includes(`orca agent read --id orca_session_id:${plainId}`))
+  assert.ok(promptArg.includes('Option A: 引入单飞锁'))
+  assert.ok(promptArg.includes('Option B: 拆分为读写双锁'))
+  assert.ok(promptArg.includes('严禁猜测或擅自扩大范围'))
   await worker.deactivate()
 })

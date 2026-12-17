@@ -4536,7 +4536,7 @@ describe('review state machine', () => {
       number: 200,
       uid: 'uid-200',
       title: '最新到达的拍板项',
-      botName: '潮宝',
+      botName: 'OrbitBot',
       questions: [{ prompt: '发版吗？', options: [{ label: '发版' }] }],
       updatedAt: t0 + 5000,
       version: 1
@@ -5470,14 +5470,14 @@ describe('review state machine', () => {
       agent: 'claude',
       isBotChat: true,
       isHomeChat: true,
-      botName: '增长老师',
-      workspace: '增长老师',
+      botName: 'AtlasBot',
+      workspace: 'AtlasBot',
       repo: 'Bots',
       rawState: 'done',
       activeChildCount: 2,
       activeChildSessionIds: ['chat:080a2b6b', 'chat:dc01118b'],
       waitingForExternal: true,
-      lastAssistantMessage: '已转发给美国大豆包处理',
+      lastAssistantMessage: '已转发给 NovaBot 处理',
       updatedAt: t0 - 120_000
     })
     const midBot = session({
@@ -5485,8 +5485,8 @@ describe('review state machine', () => {
       agent: 'antigravity',
       isBotChat: true,
       isHomeChat: true,
-      botName: '🇺🇸美国大豆包',
-      workspace: '🇺🇸美国大豆包',
+      botName: 'NovaBot',
+      workspace: 'NovaBot',
       repo: 'Bots',
       rawState: 'done',
       parentSessionId: 'chat:ea8a164e',

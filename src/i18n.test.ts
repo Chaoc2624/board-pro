@@ -185,7 +185,7 @@ describe('i18n dictionary integrity & strict key parity gate', () => {
       ['card.subtaskHealth.waitingExternal', undefined],
       ['card.subtaskHealth.interrupted', undefined],
       ['card.subtaskDepthBadge', { level: 4 }],
-      ['card.subtaskOpenWithParentTitle', { name: 'design-panorama', parent: '美国大豆包' }],
+      ['card.subtaskOpenWithParentTitle', { name: 'design-panorama', parent: 'NovaBot' }],
       ['card.treeHealth.running', { count: 2 }],
       ['card.treeHealth.waiting', { count: 1 }],
       ['card.treeHealth.failed', { count: 1 }],

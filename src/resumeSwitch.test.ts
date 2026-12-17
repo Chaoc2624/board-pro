@@ -6,18 +6,23 @@ import {
   buildCoordinatorHandoff,
   buildRelayPrompt,
   classifyResumeSwitch,
+  enrichNeedsYouRelayPrompt,
   evaluateCoordinatorAvailability,
   extractDispatchIdentity,
   extractTaskText,
+  isShortAmbiguousUserReply,
   normalizeResumeSwitchStore,
   parseModelCatalog,
   pickRecommendedAgent,
   quotaForAgent,
   quotaFromRateLimit,
   RELAY_PROMPT_MAX_CHARS,
+  RELAY_PROMPT_TARGET_CHARS,
   recordHandoff,
   rememberChoice,
   resolveWorkerIdentity,
+  stripHostSlashCommands,
+  truncateAssistantTurnForRelay,
   validateSwitchChoice,
   worktreeSelector,
   emptyResumeSwitchStore,
@@ -531,7 +536,7 @@ test('evaluateCoordinatorAvailability detects interrupted coordinator and same-e
     id: 'chat:old-ag-quota',
     agent: 'antigravity',
     isBotChat: true,
-    botName: '增长老师',
+    botName: 'AtlasBot',
     rawState: 'done',
     updatedAt: NOW - 41 * 60 * 1000,
     interruption: { kind: 'quota', label: '配额不足', detail: 'Antigravity hit its usage limit.' }
@@ -541,7 +546,7 @@ test('evaluateCoordinatorAvailability detects interrupted coordinator and same-e
     agent: 'antigravity',
     isBotChat: true,
     isHomeChat: true,
-    botName: '增长老师',
+    botName: 'AtlasBot',
     rawState: 'done',
     updatedAt: NOW - 2 * 60 * 1000
   })
@@ -555,13 +560,13 @@ test('evaluateCoordinatorAvailability detects interrupted coordinator and same-e
   })
   const rCoordNotCrossKilled = evaluateCoordinatorAvailability({
     session: failedWorkerUnderHealthyCoord,
-    coordinatorName: '增长老师',
+    coordinatorName: 'AtlasBot',
     liveSessions: [olderAgQuotaCard, recentHealthyAgCoord, failedWorkerUnderHealthyCoord],
     now: NOW
   })
   assert.deepEqual(rCoordNotCrossKilled, {
     available: true,
-    coordinatorName: '增长老师',
+    coordinatorName: 'AtlasBot',
     coordinatorSessionId: 'chat:healthy-ag-coord'
   })
 })
@@ -604,4 +609,90 @@ test('buildBotRelayPrompt skips Side chat failed system notices and uses the lat
   })
   assert.ok(direct.includes('帮我检查昨天的构建日志'))
   assert.equal(direct.includes('更早的问题'), false)
+})
+
+test('stripHostSlashCommands strips host-only model-switch commands while keeping task skills; isShortAmbiguousUserReply detects short references', () => {
+  assert.deepEqual(stripHostSlashCommands('/gemini-web-neon A'), {
+    raw: '/gemini-web-neon A',
+    strippedCommands: ['/gemini-web-neon'],
+    effectiveText: 'A'
+  })
+  assert.deepEqual(stripHostSlashCommands('/gemini-web-hydrogen /gemini-mcp 1+2'), {
+    raw: '/gemini-web-hydrogen /gemini-mcp 1+2',
+    strippedCommands: ['/gemini-web-hydrogen', '/gemini-mcp'],
+    effectiveText: '1+2'
+  })
+  assert.deepEqual(stripHostSlashCommands('/daily-sync 跑巡检'), {
+    raw: '/daily-sync 跑巡检',
+    strippedCommands: [],
+    effectiveText: '/daily-sync 跑巡检'
+  })
+
+  for (const short of ['A', 'B', '1', '1+2', '先 1', '选 A', '继续', '可以', '按你说的办', 'ok', 'go ahead']) {
+    assert.equal(isShortAmbiguousUserReply(short), true, `expected ambiguous: ${short}`)
+  }
+  for (const full of ['修复 src/worker.ts 中的登录按钮样式并补单测', '/daily-sync 执行每日巡检任务']) {
+    assert.equal(isShortAmbiguousUserReply(full), false, `expected explicit: ${full}`)
+  }
+})
+
+test('buildRelayPrompt preserves initial goal, trailing options in oversized assistant turns, session id, read-back command, and anti-guess guard within 4200 chars', () => {
+  const longMiddle = '背景排查日志行。'.repeat(400)
+  const optionsTail = [
+    '结论：接下来请选择方案：',
+    'A. 只修复单测与文档',
+    'B. 同时升级配额与接力提示词',
+    'C. 暂缓上线先观察'
+  ].join('\n')
+  const prompt = buildRelayPrompt({
+    workspace: 'feat-relay',
+    fromAgentLabel: 'Antigravity',
+    interruptionLabel: '配额不足',
+    interruptionDetail: 'Antigravity hit its usage limit.',
+    sessionId: 'chat:11111111-2222-3333-4444-555555555555',
+    sessionTitle: '修复接力上下文',
+    task: '/gemini-web-neon A',
+    lastReply: 'Antigravity hit its usage limit.',
+    toLabel: 'Claude · Opus 5.5 · high',
+    transcript: [
+      { role: 'user', text: '排查接力会话丢失上下文问题并设计修复方案' },
+      { role: 'assistant', text: '进度 1：读取源码中。' },
+      { role: 'user', text: '继续查 worker.ts' },
+      { role: 'assistant', text: '进度 2：已定位 executeResumeSwitchLaunch。' },
+      { role: 'assistant', text: '进度 3：检查 quotaSwitcher。' },
+      { role: 'assistant', text: '进度 4：核对单测。' },
+      { role: 'assistant', text: `${longMiddle}\n\n${optionsTail}` },
+      { role: 'assistant', text: 'Antigravity hit its usage limit.' },
+      { role: 'user', text: '/gemini-web-neon A' }
+    ]
+  })
+  assert.ok(prompt.length <= RELAY_PROMPT_TARGET_CHARS, `expected <= ${RELAY_PROMPT_TARGET_CHARS}, got ${prompt.length}`)
+  assert.ok(prompt.includes('orca_session_id:11111111-2222-3333-4444-555555555555'))
+  assert.ok(prompt.includes('orca agent read --id orca_session_id:11111111-2222-3333-4444-555555555555'))
+  assert.ok(prompt.includes('【初始核心目标】'))
+  assert.ok(prompt.includes('排查接力会话丢失上下文问题'))
+  assert.ok(prompt.includes('A. 只修复单测与文档'))
+  assert.ok(prompt.includes('B. 同时升级配额与接力提示词'))
+  assert.ok(prompt.includes('C. 暂缓上线先观察'))
+  assert.ok(prompt.includes('/gemini-web-neon'))
+  assert.ok(prompt.includes('严禁猜测或擅自扩大范围'))
+  assert.ok(prompt.includes('【接力执行与防漂移规则】'))
+  assert.ok(truncateAssistantTurnForRelay(`${longMiddle}\n\n${optionsTail}`, 500).includes('C. 暂缓上线先观察'))
+})
+
+test('enrichNeedsYouRelayPrompt attaches origin session id, transcript excerpt, read-back command, and anti-guess guard without exceeding budget', () => {
+  const enriched = enrichNeedsYouRelayPrompt('基础 Needs you 接力提示', {
+    sessionId: 'bbbb1111-2222-4333-8444-555555555555',
+    sessionTitle: '模板密度诊断',
+    transcript: [
+      { role: 'user', text: '诊断模板文字密集问题' },
+      { role: 'assistant', text: '方案 A：改规则门禁；方案 B：改看板布局。' }
+    ]
+  })
+  assert.ok(enriched.length <= RELAY_PROMPT_TARGET_CHARS)
+  assert.ok(enriched.includes('基础 Needs you 接力提示'))
+  assert.ok(enriched.includes('orca_session_id:bbbb1111-2222-4333-8444-555555555555'))
+  assert.ok(enriched.includes('orca agent read --id orca_session_id:bbbb1111-2222-4333-8444-555555555555'))
+  assert.ok(enriched.includes('方案 A：改规则门禁'))
+  assert.ok(enriched.includes('严禁猜测或擅自扩大范围'))
 })

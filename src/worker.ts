@@ -62,6 +62,7 @@ import {
   choiceSummary,
   classifyResumeSwitch,
   emptyResumeSwitchStore,
+  enrichNeedsYouRelayPrompt,
   evaluateCoordinatorAvailability,
   extractTaskText,
   handoffForSession,
@@ -77,7 +78,7 @@ import {
   type ValidatedChoice,
   type WorkerIdentity
 } from './resumeSwitch'
-import { buildQuotaSwitchTargets } from './quotaSwitch'
+import { buildQuotaSwitchTargets, isCrossAgentQuotaTarget } from './quotaSwitch'
 import { isQuotaFailure } from './quotaErrors'
 import { isBatchRelayEligibleInterruption, isSystemNoticeSession } from './batchRelay'
 import {
@@ -3997,29 +3998,32 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     const isBotRelay = Boolean(routeInfo.isBotRelay || isRealBotChat(original))
     if (route === 'relay') {
+      let transcript: { role: 'user' | 'assistant'; text: string }[] = []
+      if (cli.readSessionTranscript) {
+        try {
+          transcript = await cli.readSessionTranscript(original.id)
+        } catch {
+          transcript = []
+        }
+      }
       let prompt = ''
       if (isBotRelay) {
-        let transcriptUserMessages: string[] | undefined
-        const needsTranscript =
-          !original.prompt?.trim() || isSystemNoticeSession(original) || /\bSide chat failed:/i.test(original.prompt)
-        if (needsTranscript && cli.readSessionTranscript) {
-          const transcript = await cli.readSessionTranscript(original.id)
-          transcriptUserMessages = transcript.filter((m) => m.role === 'user').map((m) => m.text)
-        }
         prompt = buildBotRelayPrompt({
           botName: original.botName || original.workspace,
           topic: original.activityTitle || original.title || original.workspace,
           fromAgentLabel,
           interruptionLabel: original.interruption?.label,
+          interruptionDetail: original.interruption?.detail,
+          sessionId: original.id,
           latestPrompt: original.prompt,
-          transcriptUserMessages,
+          transcript: transcript.length > 0 ? transcript : undefined,
+          transcriptUserMessages: transcript.filter((m) => m.role === 'user').map((m) => m.text),
           lastReply: original.lastAssistantMessage || '',
           toLabel: summary
         })
       } else {
         let task = extractTaskText(original.prompt)
-        if (!task && cli.readSessionTranscript) {
-          const transcript = await cli.readSessionTranscript(original.id)
+        if (!task && transcript.length > 0) {
           const lastUser = [...transcript].reverse().find((m) => m.role === 'user')
           task = extractTaskText(lastUser?.text)
         }
@@ -4027,8 +4031,12 @@ export default function activate(orca: OrcaWorkerApi): void {
           workspace: original.workspace,
           fromAgentLabel,
           interruptionLabel: original.interruption?.label,
+          interruptionDetail: original.interruption?.detail,
+          sessionId: original.id,
+          sessionTitle: original.activityTitle || original.title,
           task,
           lastReply: original.lastAssistantMessage || '',
+          transcript: transcript.length > 0 ? transcript : undefined,
           toLabel: summary
         })
       }
@@ -4186,7 +4194,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { ok: true, targets: loaded.targets, defaultKey: loaded.targets[0].key }
   })
 
-  orca.panels.handle('card.quotaSwitch', async ({ id, key }): Promise<ResumeWithResult> => {
+  orca.panels.handle('card.quotaSwitch', async ({ id, key, confirmedCrossAgent }): Promise<ResumeWithResult> => {
     await ensureStoreLoaded()
     if (refreshedAt === 0 && liveSessions.length === 0) {
       await refreshInternal({ track: 'slow', push: false })
@@ -4203,6 +4211,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     const target = loaded.targets.find((x) => x.key === key)
     if (!target) {
       return { ok: false, message: loaded.targets.length === 0 ? t('worker.quota.noTarget') : t('worker.quota.targetGone') }
+    }
+    if (isCrossAgentQuotaTarget(target) && confirmedCrossAgent !== true) {
+      return { ok: false, message: t('worker.quota.confirmCrossAgentRequired') }
     }
 
     let agents = loaded.agents
@@ -4636,12 +4647,26 @@ export default function activate(orca: OrcaWorkerApi): void {
         return { ok: false, message: checked.message, route }
       }
       const summary = choiceSummary(checked.agentName, checked.modelLabel, checked.effort)
-      const relayPrompt = buildNeedsYouRelayPrompt({
+      let originTranscript: { role: 'user' | 'assistant'; text: string }[] | undefined
+      if (item.chatId && cli.readSessionTranscript) {
+        try {
+          const msgs = await cli.readSessionTranscript(item.chatId)
+          if (msgs.length > 0) originTranscript = msgs
+        } catch {
+          originTranscript = undefined
+        }
+      }
+      const baseRelayPrompt = buildNeedsYouRelayPrompt({
         item,
         answer: text,
         toLabel: summary,
         originAgent: route.kind === 'reroute_required' ? route.originAgent : undefined,
         originDetail: route.kind === 'reroute_required' ? route.originDetail : undefined
+      })
+      const relayPrompt = enrichNeedsYouRelayPrompt(baseRelayPrompt, {
+        sessionId: item.chatId,
+        sessionTitle: item.chatTitle,
+        transcript: originTranscript
       })
       const launched = await cli.launchAgentChat(
         buildAgentLaunchArgs({

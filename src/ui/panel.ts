@@ -4373,7 +4373,7 @@ function closeQuotaSwitch(): void {
   renderReviewView({ forceCardId: id })
 }
 
-async function runQuotaSwitch(cardId: string, key: string): Promise<void> {
+async function runQuotaSwitch(cardId: string, key: string, confirmedCrossAgent = false): Promise<void> {
   await submitGuard.run(`quota-with:${cardId}`, async () => {
     const state = quotaSwitch
     if (!state || state.cardId !== cardId) return
@@ -4383,7 +4383,11 @@ async function runQuotaSwitch(cardId: string, key: string): Promise<void> {
     busyIds.add(cardId)
     renderReviewView({ forceCardId: cardId })
     try {
-      const res = await orca.plugin.request('card.quotaSwitch', { id: cardId, key })
+      const res = await orca.plugin.request('card.quotaSwitch', {
+        id: cardId,
+        key,
+        ...(confirmedCrossAgent ? { confirmedCrossAgent: true } : {})
+      })
       if (res.snapshot) setBaseBoard(res.snapshot)
       if (res.ok) {
         quotaSwitch = null
@@ -5264,7 +5268,9 @@ reviewListEl.addEventListener('click', (ev) => {
   }
   if (action === 'quota-pick') {
     ev.stopPropagation()
-    if (quotaSwitch?.cardId === id && quotaSwitch.phase === 'menu' && btn.dataset.key) void runQuotaSwitch(id, btn.dataset.key)
+    if (quotaSwitch?.cardId === id && quotaSwitch.phase === 'menu' && btn.dataset.key) {
+      void runQuotaSwitch(id, btn.dataset.key, true)
+    }
     return
   }
   if (action === 'rs-toggle') {

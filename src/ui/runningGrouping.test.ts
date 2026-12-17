@@ -1910,15 +1910,15 @@ describe('ui/runningGrouping — 多层任务树健康态模型、3 层异常中
     }
   })
 
-  test('3 层真实场景回归：增长老师 (L1) -> working 桶 network 异常的 🇺🇸美国大豆包 (L2 Bot) -> 3/5 执行中的 design-panorama-jragent (L3 Worker)', () => {
+  test('3 层场景回归：AtlasBot (L1) -> working 桶 network 异常的 NovaBot (L2 Bot) -> 3/5 执行中的 design-panorama-jragent (L3 Worker)', () => {
     const now = 1_797_500_000_000
     const l1Growth = makeWorkingCard({
       id: 'chat:ea8a164e',
       bucket: 'working',
       rawState: 'done',
       isBotChat: true,
-      botName: '增长老师',
-      workspace: '增长老师',
+      botName: 'AtlasBot',
+      workspace: 'AtlasBot',
       repo: 'Bots',
       title: '全站视觉与增长改版总控',
       waitingForChildren: true,
@@ -1934,12 +1934,12 @@ describe('ui/runningGrouping — 多层任务树健康态模型、3 层异常中
       bucket: 'working',
       rawState: 'done',
       isBotChat: true,
-      botName: '🇺🇸美国大豆包',
-      workspace: '🇺🇸美国大豆包',
+      botName: 'NovaBot',
+      workspace: 'NovaBot',
       repo: 'Bots',
-      title: '增长老师: 推进 halo-board 视觉改版',
+      title: 'AtlasBot: 推进 demo-board 视觉改版',
       parentSessionId: 'chat:ea8a164e',
-      parentSessionTitle: '增长老师',
+      parentSessionTitle: 'AtlasBot',
       childSessionIds: ['chat:dc01118b'],
       activeChildCount: 1,
       waitingForChildren: true,
@@ -1959,10 +1959,10 @@ describe('ui/runningGrouping — 多层任务树健康态模型、3 层异常中
       bucket: 'working',
       rawState: 'working',
       workspace: 'design-panorama-jragent',
-      repo: 'halo-board',
+      repo: 'demo-board',
       title: '复检部署与视觉回归',
       parentSessionId: 'chat:080a2b6b',
-      parentSessionTitle: '🇺🇸美国大豆包',
+      parentSessionTitle: 'NovaBot',
       workingPhase: 'executing',
       activeToolName: 'schedule',
       taskSteps: [
@@ -2010,14 +2010,14 @@ describe('ui/runningGrouping — 多层任务树健康态模型、3 层异常中
     assert.equal(nodeL2.health, 'interrupted')
     assert.equal(nodeL2.role, 'bot')
     assert.equal(nodeL2.isFailed, true)
-    assert.equal(nodeL2.parentDisplayName, '增长老师')
+    assert.equal(nodeL2.parentDisplayName, 'AtlasBot')
 
     assert.equal(nodeL3.card.id, 'chat:dc01118b')
     assert.equal(nodeL3.depth, 2)
     assert.equal(nodeL3.health, 'running')
     assert.equal(nodeL3.role, 'worker')
     assert.equal(nodeL3.isFailed, undefined)
-    assert.equal(nodeL3.parentDisplayName, '🇺🇸美国大豆包')
+    assert.equal(nodeL3.parentDisplayName, 'NovaBot')
 
     // 3. Drawer rendering: Bot badge + Network error badge + real error detail + rs-toggle caret + zero inline .rs-panel
     const drawerHtml = renderSubtaskTreeDrawer(l1Growth.id, group.children, {
@@ -2050,7 +2050,7 @@ describe('ui/runningGrouping — 多层任务树健康态模型、3 层异常中
     assert.ok(rowL2.includes('data-subtask-health="interrupted"'))
     assert.ok(rowL2.includes('data-subtask-role="bot"'))
     assert.ok(rowL2.includes('<span class="subtask-role-badge is-bot">Bot</span>'))
-    assert.ok(rowL2.includes('🇺🇸美国大豆包'))
+    assert.ok(rowL2.includes('NovaBot'))
     assert.ok(rowL2.includes('subtask-failed-badge is-network'))
     assert.ok(rowL2.includes('⚠ 网络中断'))
     assert.ok(rowL2.includes('There was a network issue connecting to the server, please try again.'))

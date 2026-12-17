@@ -103,25 +103,25 @@ describe('collectExhaustedAgents', () => {
       ]
     }
 
-    // 1. Exact production snapshot shape: 3-day-old ad91d98b quota card + healthy ea8a164e at 01:44 + healthy account list
+    // 1. Multi-day stale quota card + healthy recent origin session + healthy multi-bucket account list
     const staleQuotaCard = makeSession({
-      id: 'ad91d98b-bfad-4088-8a2e-03a8ac7fe7fa',
-      botName: '增长老师',
+      id: 'aaaa1111-2222-4333-8444-555555555555',
+      botName: 'AtlasBot',
       agent: 'antigravity',
       rawState: 'done',
       updatedAt: staleQuotaAt,
       interruption: { kind: 'quota', label: '配额不足', detail: 'Antigravity hit its usage limit.' }
     })
     const healthyOrigin = makeSession({
-      id: 'ea8a164e-66d0-4c52-8dbd-3e5415adbf7b',
-      botName: '增长老师',
+      id: 'bbbb1111-2222-4333-8444-555555555555',
+      botName: 'AtlasBot',
       agent: 'antigravity',
       rawState: 'done',
       updatedAt: healthyRecentAt
     })
     const claudePeer = makeSession({
-      id: '5f0aedb3-acf5-4697-8049-34fc218df8fe',
-      botName: '增长老师',
+      id: 'cccc1111-2222-4333-8444-555555555555',
+      botName: 'AtlasBot',
       agent: 'claude',
       rawState: 'done',
       updatedAt: NOW - 60_000
@@ -138,24 +138,24 @@ describe('collectExhaustedAgents', () => {
       item: makeItem({
         id: 'item:318',
         number: 318,
-        botName: '增长老师',
-        chatId: 'ea8a164e-66d0-4c52-8dbd-3e5415adbf7b',
+        botName: 'AtlasBot',
+        chatId: 'bbbb1111-2222-4333-8444-555555555555',
         updatedAt: healthyRecentAt
       }),
       liveSessions: [staleQuotaCard, healthyOrigin, claudePeer],
-      bots: [{ name: '增长老师', agent: 'antigravity' }],
+      bots: [{ name: 'AtlasBot', agent: 'antigravity' }],
       rateLimits: { antigravity: antigravityMultiBucketHealthy },
       now: NOW
     })
     assert.deepEqual(routeProd, {
       kind: 'direct',
-      chatId: 'ea8a164e-66d0-4c52-8dbd-3e5415adbf7b'
+      chatId: 'bbbb1111-2222-4333-8444-555555555555'
     })
 
     // 2. Same-day earlier quota card (01:03) superseded by newer healthy origin session (01:44) even without rateLimits
     const earlierQuotaCard = makeSession({
       id: 'chat:earlier-0103',
-      botName: '增长老师',
+      botName: 'AtlasBot',
       agent: 'antigravity',
       rawState: 'done',
       updatedAt: earlierTodayQuotaAt,
@@ -168,17 +168,17 @@ describe('collectExhaustedAgents', () => {
       item: makeItem({
         id: 'item:318',
         number: 318,
-        botName: '增长老师',
-        chatId: 'ea8a164e-66d0-4c52-8dbd-3e5415adbf7b',
+        botName: 'AtlasBot',
+        chatId: 'bbbb1111-2222-4333-8444-555555555555',
         updatedAt: healthyRecentAt
       }),
       liveSessions: [earlierQuotaCard, healthyOrigin, claudePeer],
-      bots: [{ name: '增长老师', agent: 'antigravity' }],
+      bots: [{ name: 'AtlasBot', agent: 'antigravity' }],
       now: NOW
     })
     assert.deepEqual(routeSuperseded, {
       kind: 'direct',
-      chatId: 'ea8a164e-66d0-4c52-8dbd-3e5415adbf7b'
+      chatId: 'bbbb1111-2222-4333-8444-555555555555'
     })
 
     // 3. Multi-bucket rateLimits: Claude/GPT bucket 100% full while Gemini bucket still has plenty of quota

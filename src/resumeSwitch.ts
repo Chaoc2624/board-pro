@@ -23,13 +23,19 @@ import type {
   ResumeSwitchSupport,
   SessionInterruption
 } from './protocol'
-import { isQuotaFailure } from './quotaErrors'
+import { isQuotaErrorText, isQuotaFailure } from './quotaErrors'
 
 export const RESUME_SWITCH_STORE_KEY = 'resume-switch-v1'
 export const RESUME_HANDOFF_MAX_ENTRIES = 80
 export const RELAY_PROMPT_MAX_CHARS = 6000
-const RELAY_TASK_MAX_CHARS = 2800
-const RELAY_REPLY_MAX_CHARS = 2000
+export const RELAY_PROMPT_TARGET_CHARS = 4200
+const RELAY_INITIAL_GOAL_MAX_CHARS = 420
+const RELAY_LATEST_USER_MAX_CHARS = 600
+const RELAY_LAST_ASSISTANT_MIN_CHARS = 1400
+const RELAY_RECENT_OTHER_MAX_CHARS = 340
+const RELAY_RECENT_MAX_MESSAGES = 6
+const RELAY_TASK_MAX_CHARS = 1800
+const RELAY_REPLY_MAX_CHARS = 1600
 
 // ───────────────────────────── classification ─────────────────────────────
 
@@ -749,24 +755,384 @@ export function extractTaskText(raw: string | null | undefined): string {
   return text
 }
 
-export function buildRelayPrompt(input: {
+export interface RelayTranscriptMessage {
+  role: 'user' | 'assistant'
+  text: string
+}
+
+export interface CleanedSlashPrompt {
+  raw: string
+  strippedCommands: string[]
+  effectiveText: string
+}
+
+const HOST_SWITCH_SLASH_CMD_RE = /^(\/(?:gemini-web(?:-[a-z0-9-]+)?|gemini-mcp))(?=\s|$)/i
+
+/** Strips leading host-only model-switch slash commands (e.g. `/gemini-web-neon`) while keeping task skills like `/daily-sync`. */
+export function stripHostSlashCommands(raw: string | null | undefined): CleanedSlashPrompt {
+  const clean = (raw || '').trim()
+  if (!clean) return { raw: '', strippedCommands: [], effectiveText: '' }
+  const strippedCommands: string[] = []
+  let rest = clean
+  while (rest) {
+    const m = rest.match(HOST_SWITCH_SLASH_CMD_RE)
+    if (!m) break
+    strippedCommands.push(m[1])
+    rest = rest.slice(m[0].length).trimStart()
+  }
+  return { raw: clean, strippedCommands, effectiveText: rest.trim() }
+}
+
+const SHORT_OPTION_REPLY_RE =
+  /^(?:(?:选项|方案|option|plan|choice)\s*)?[a-f1-9](?:\s*[+＋&/、,，和与]\s*[a-f1-9])*$/i
+const SHORT_ACTION_OPTION_RE =
+  /^(?:先|选|走|用|执行|做)?\s*(?:第?\s*)?[a-f1-9](?:\s*[+＋&/、,，和与]\s*[a-f1-9])*(?:\s*(?:项|个|号|步|方案))?$/i
+const SHORT_ACK_REPLY_RE =
+  /^(?:好|好的|可以|行|没问题|同意|确认|继续|接着做|开始|开始吧|按你说的办|照办|按方案做|直接做|全部|都做|全做|ok|okay|yes|yep|sure|go|go ahead|continue|proceed|do it|sounds good|lgtm)$/i
+
+/** True when a user message is a short context-dependent reference (e.g. `A`, `1+2`, `继续`, `可以`) prone to guessing drift. */
+export function isShortAmbiguousUserReply(text: string | null | undefined): boolean {
+  const clean = (text || '').trim().replace(/[。！!？?.,，\s]+$/g, '').trim()
+  if (!clean) return false
+  if (SHORT_OPTION_REPLY_RE.test(clean) || SHORT_ACTION_OPTION_RE.test(clean) || SHORT_ACK_REPLY_RE.test(clean)) {
+    return true
+  }
+  const compact = clean.replace(/\s+/g, '')
+  return compact.length <= 6 && !compact.includes('/') && !/\.[a-z0-9]{1,5}$/i.test(compact)
+}
+
+export function formatRelaySessionRef(sessionId: string | null | undefined): string {
+  const id = bare(sessionId)
+  return id ? `orca_session_id:${id}` : ''
+}
+
+const ASSISTANT_OPTIONS_SIGNAL_RE =
+  /(?:^|\n)\s*(?:[1-9][.、）)]|[A-Da-d][.、）)]|[-*]\s+\*\*|\*\*结论\*\*|接下来|选项|方案|你想|请选择)/m
+
+/** Truncates a long assistant turn while protecting its trailing options/question block from being cut in half. */
+export function truncateAssistantTurnForRelay(text: string, max: number): string {
+  const clean = text.trim()
+  if (clean.length <= max) return clean
+  if (max < 80) return truncateKeepTail(clean, max)
+  if (ASSISTANT_OPTIONS_SIGNAL_RE.test(clean)) {
+    const marker = '\n…（已略去中间过程）…\n'
+    const usable = Math.max(40, max - marker.length)
+    const headBudget = Math.floor(usable * 0.28)
+    const tailBudget = usable - headBudget
+    if (headBudget >= 30 && tailBudget >= 80) {
+      return `${clean.slice(0, headBudget).trimEnd()}${marker}${clean.slice(clean.length - tailBudget).trimStart()}`
+    }
+  }
+  return truncateKeepTail(clean, max)
+}
+
+function isPureQuotaNoiseAssistant(text: string): boolean {
+  const clean = text.trim()
+  if (!clean || clean.length >= 240) return false
+  if (ASSISTANT_OPTIONS_SIGNAL_RE.test(clean)) return false
+  return isQuotaErrorText(clean)
+}
+
+function formatCleanedUserPrompt(cleaned: CleanedSlashPrompt, inline = false): string {
+  if (cleaned.strippedCommands.length === 0) return cleaned.effectiveText
+  const cmds = cleaned.strippedCommands.join(' ')
+  if (!cleaned.effectiveText) {
+    return `（原用户仅发送了原宿主切模型命令「${cleaned.raw}」，无新增业务指令，请依据上下文核实后再继续）`
+  }
+  if (inline) {
+    return `${cleaned.effectiveText}（原输入：${cleaned.raw}，其中 ${cmds} 仅为原宿主切模型命令，请忽略）`
+  }
+  return `${cleaned.effectiveText}\n（注：原用户输入为「${cleaned.raw}」，其中 ${cmds} 仅为原宿主切模型命令，在新会话中无业务含义，请忽略该斜杠前缀。）`
+}
+
+interface ExtractedRelayContext {
+  initialGoal: string
+  recentMessages: RelayTranscriptMessage[]
+  latestUser: CleanedSlashPrompt
+  latestAssistant: string
+  isShortAmbiguous: boolean
+  hasMultiTurnTranscript: boolean
+}
+
+function extractRelayContext(input: {
+  transcript?: readonly RelayTranscriptMessage[]
+  latestPrompt?: string | null
+  lastReply?: string | null
+  skipSystemNotices?: boolean
+}): ExtractedRelayContext {
+  const skipNotice = input.skipSystemNotices === true
+  const rawList = Array.isArray(input.transcript) ? input.transcript : []
+
+  const cleanedTranscript: RelayTranscriptMessage[] = []
+  for (const msg of rawList) {
+    if (!msg || (msg.role !== 'user' && msg.role !== 'assistant')) continue
+    if (msg.role === 'user') {
+      const rawText = (msg.text || '').trim()
+      if (!rawText || (skipNotice && SYSTEM_NOTICE_PROMPT_RE.test(rawText))) continue
+      const extracted = extractTaskText(rawText)
+      if (!extracted) continue
+      cleanedTranscript.push({ role: 'user', text: extracted })
+    } else {
+      const text = (msg.text || '').trim()
+      if (!text) continue
+      cleanedTranscript.push({ role: 'assistant', text })
+    }
+  }
+
+  const hasSubstantiveAssistant = cleanedTranscript.some(
+    (m) => m.role === 'assistant' && !isPureQuotaNoiseAssistant(m.text)
+  )
+  const filtered = hasSubstantiveAssistant
+    ? cleanedTranscript.filter((m) => !(m.role === 'assistant' && isPureQuotaNoiseAssistant(m.text)))
+    : cleanedTranscript
+
+  const latestRaw = (input.latestPrompt || '').trim()
+  const latestExtracted =
+    latestRaw && !(skipNotice && SYSTEM_NOTICE_PROMPT_RE.test(latestRaw)) ? extractTaskText(latestRaw) : ''
+  if (latestExtracted) {
+    const lastUserInList = [...filtered].reverse().find((m) => m.role === 'user')
+    if (!lastUserInList || lastUserInList.text !== latestExtracted) {
+      filtered.push({ role: 'user', text: latestExtracted })
+    }
+  }
+
+  const lastReplyClean = (input.lastReply || '').trim()
+  const hasAnyAssistant = filtered.some((m) => m.role === 'assistant')
+  if (!hasAnyAssistant && lastReplyClean) {
+    const lastIdx = filtered.length - 1
+    if (lastIdx >= 0 && filtered[lastIdx].role === 'user') {
+      filtered.splice(lastIdx, 0, { role: 'assistant', text: lastReplyClean })
+    } else {
+      filtered.push({ role: 'assistant', text: lastReplyClean })
+    }
+  }
+
+  const userMessages = filtered.filter((m) => m.role === 'user')
+  const assistantMessages = filtered.filter((m) => m.role === 'assistant')
+
+  const firstMeaningfulUser = userMessages.find((m) => {
+    const c = stripHostSlashCommands(m.text)
+    return Boolean(c.effectiveText) && !isShortAmbiguousUserReply(c.effectiveText)
+  })
+  const initialGoal = firstMeaningfulUser ? stripHostSlashCommands(firstMeaningfulUser.text).effectiveText : ''
+
+  const latestUserText = userMessages[userMessages.length - 1]?.text || latestExtracted || ''
+  const latestUser = stripHostSlashCommands(latestUserText)
+  const latestAssistant = assistantMessages[assistantMessages.length - 1]?.text || lastReplyClean || ''
+
+  const recentMessages = filtered.slice(-RELAY_RECENT_MAX_MESSAGES)
+  const hasMultiTurnTranscript =
+    rawList.length > 0 && (recentMessages.length >= 2 || (userMessages.length >= 1 && assistantMessages.length >= 1))
+
+  return {
+    initialGoal,
+    recentMessages,
+    latestUser,
+    latestAssistant,
+    isShortAmbiguous: isShortAmbiguousUserReply(latestUser.effectiveText),
+    hasMultiTurnTranscript
+  }
+}
+
+function formatRecentTranscriptBlock(messages: readonly RelayTranscriptMessage[], budgetChars: number): string {
+  if (messages.length === 0 || budgetChars <= 120) return ''
+  let lastAssistantIdx = -1
+  let lastUserIdx = -1
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (lastAssistantIdx < 0 && messages[i].role === 'assistant') lastAssistantIdx = i
+    if (lastUserIdx < 0 && messages[i].role === 'user') lastUserIdx = i
+  }
+
+  const renderEntry = (idx: number, cap: number): string => {
+    const msg = messages[idx]
+    if (msg.role === 'user') {
+      const cleaned = stripHostSlashCommands(msg.text)
+      const body = formatCleanedUserPrompt(cleaned, true)
+      return `[用户] ${truncateKeepHead(body, cap)}`
+    }
+    const body =
+      idx === lastAssistantIdx ? truncateAssistantTurnForRelay(msg.text, cap) : truncateKeepHead(msg.text, cap)
+    return `[助手] ${body}`
+  }
+
+  const lastUserCap = Math.min(RELAY_LATEST_USER_MAX_CHARS, Math.max(240, Math.floor(budgetChars * 0.25)))
+  const lastAssistantCap = Math.min(
+    Math.max(RELAY_LAST_ASSISTANT_MIN_CHARS, Math.floor(budgetChars * 0.62)),
+    Math.max(400, budgetChars - (lastUserIdx >= 0 ? lastUserCap + 40 : 0))
+  )
+
+  const mustKeep = new Set<number>()
+  if (lastAssistantIdx >= 0) mustKeep.add(lastAssistantIdx)
+  if (lastUserIdx >= 0) mustKeep.add(lastUserIdx)
+
+  const linesByIndex = new Map<number, string>()
+  let used = 0
+  if (lastUserIdx >= 0) {
+    const line = renderEntry(lastUserIdx, lastUserCap)
+    linesByIndex.set(lastUserIdx, line)
+    used += line.length + 2
+  }
+  if (lastAssistantIdx >= 0) {
+    const avail = Math.max(360, Math.min(lastAssistantCap, budgetChars - used))
+    const line = renderEntry(lastAssistantIdx, avail)
+    linesByIndex.set(lastAssistantIdx, line)
+    used += line.length + 2
+  }
+
+  // Fill earlier turns from newest to oldest within the remaining budget so the latest assistant options are never squeezed.
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (mustKeep.has(i)) continue
+    const remaining = budgetChars - used
+    if (remaining < 110) break
+    const cap = Math.min(RELAY_RECENT_OTHER_MAX_CHARS, remaining - 20)
+    const line = renderEntry(i, cap)
+    if (used + line.length + 2 > budgetChars) continue
+    linesByIndex.set(i, line)
+    used += line.length + 2
+  }
+
+  const ordered: string[] = []
+  for (let i = 0; i < messages.length; i += 1) {
+    const line = linesByIndex.get(i)
+    if (line) ordered.push(line)
+  }
+  return ordered.join('\n\n')
+}
+
+function buildRelayGuardSection(opts: {
+  sessionRef: string
+  isShortAmbiguous: boolean
+  isBot: boolean
+}): string {
+  const lines: string[] = ['【接力执行与防漂移规则】']
+  let step = 1
+  if (opts.sessionRef) {
+    lines.push(
+      `${step}. 如上方摘录仍缺少关键细节，请先执行 \`orca agent read --id ${opts.sessionRef}\` 读取原会话完整上下文。`
+    )
+    step += 1
+  }
+  lines.push(
+    `${step}. 严禁猜测或擅自扩大范围：当用户最新指令是简短指代（如 A、1、继续、可以等）且从上方上下文或原会话全文仍无法 100% 确定具体指代对象时，绝不能自行脑补（例如绝不能把未定义的 A 猜成 All 全部执行），必须先回溯原会话或向主人简短确认后再动手。`
+  )
+  step += 1
+  if (opts.isShortAmbiguous) {
+    lines.push(
+      `${step}. 注意：当前最新用户回复属于依赖前文的简短指代，动手前请先核对上方最近对话上下文${
+        opts.sessionRef ? `（或用 \`orca agent read --id ${opts.sessionRef}\` 核验原文）` : ''
+      }；若回复字母/编号与前文选项存在歧义，严禁猜测，先用 1–2 句向主人确认再执行。`
+    )
+    step += 1
+  }
+  lines.push(
+    opts.isBot
+      ? `${step}. 确认无歧义后，先快速核对当前工作区上下文与已有产出，再从中断处继续完成；已完成的部分不要重复执行。完成后用简短中文汇报结果。`
+      : `${step}. 确认无歧义后，先快速核对工作区现状（git status、相关文件改动），再从中断处继续；已完成的部分不要重做。完成后用简短中文汇报结果。`
+  )
+  return lines.join('\n')
+}
+
+function formatInterruptionClause(label?: string, detail?: string): string {
+  const cleanLabel = (label || '').trim()
+  const cleanDetail = (detail || '').trim().replace(/\s+/g, ' ')
+  if (!cleanLabel && !cleanDetail) return ''
+  const shortDetail = cleanDetail ? truncateKeepHead(cleanDetail, 140) : ''
+  if (cleanLabel && shortDetail && !shortDetail.includes(cleanLabel)) {
+    return `因「${cleanLabel}」（${shortDetail}）`
+  }
+  return `因「${cleanLabel || shortDetail}」`
+}
+
+function joinRelaySectionsWithFixedBookends(
+  header: string,
+  middleParts: readonly string[],
+  guard: string,
+  maxChars: number
+): string {
+  const bookends = `${header}\n\n${guard}`
+  const middle = middleParts.filter(Boolean).join('\n\n')
+  if (!middle) return truncateKeepHead(bookends, maxChars)
+  const full = `${header}\n\n${middle}\n\n${guard}`
+  if (full.length <= maxChars) return full
+  const midBudget = maxChars - header.length - guard.length - 4
+  if (midBudget <= 40) return truncateKeepHead(bookends, maxChars)
+  return `${header}\n\n${truncateKeepHead(middle, midBudget)}\n\n${guard}`
+}
+
+export interface BuildRelayPromptInput {
   workspace: string
   fromAgentLabel: string
   interruptionLabel?: string
+  interruptionDetail?: string
+  sessionId?: string
+  sessionTitle?: string
   task: string
   lastReply: string
+  transcript?: readonly RelayTranscriptMessage[]
   toLabel: string
-}): string {
-  const task = truncateKeepHead(input.task, RELAY_TASK_MAX_CHARS)
-  const reply = truncateKeepTail(input.lastReply, RELAY_REPLY_MAX_CHARS)
-  const why = input.interruptionLabel ? `因「${input.interruptionLabel}」` : ''
-  const parts = [
-    `你是接力会话（${input.toLabel}）：原会话（${input.fromAgentLabel}）${why}中断，主人让你在当前工作区「${input.workspace}」接着把任务做完。`,
-    task ? `【原任务】\n${task}` : '',
-    reply ? `【原会话最后的进展】\n${reply}` : '',
-    '请先快速核对工作区现状（git status、相关文件改动），再从中断处继续；已完成的部分不要重做。完成后用简短中文汇报结果。'
-  ].filter(Boolean)
-  return truncateKeepHead(parts.join('\n\n'), RELAY_PROMPT_MAX_CHARS)
+}
+
+export function buildRelayPrompt(input: BuildRelayPromptInput): string {
+  const sessionRef = formatRelaySessionRef(input.sessionId)
+  const title = input.sessionTitle?.trim() ? truncateKeepHead(input.sessionTitle, 120) : ''
+  const why = formatInterruptionClause(input.interruptionLabel, input.interruptionDetail)
+  const originMeta = [input.fromAgentLabel, sessionRef ? `ID：${sessionRef}` : ''].filter(Boolean).join('，')
+  const originLabel = title ? `原会话「${title}」（${originMeta}）` : `原会话（${originMeta}）`
+  const header = `你是接力会话（${input.toLabel}）：${originLabel}${why}中断，主人让你在当前工作区「${input.workspace}」接着把任务做完。`
+
+  const ctx = extractRelayContext({
+    transcript: input.transcript,
+    latestPrompt: input.task,
+    lastReply: input.lastReply,
+    skipSystemNotices: false
+  })
+  const guard = buildRelayGuardSection({
+    sessionRef,
+    isShortAmbiguous: ctx.isShortAmbiguous,
+    isBot: false
+  })
+
+  const middleBudget = Math.max(600, RELAY_PROMPT_TARGET_CHARS - header.length - guard.length - 16)
+  const middleParts: string[] = []
+  let remaining = middleBudget
+
+  const latestUserBlock = formatCleanedUserPrompt(ctx.latestUser, false)
+  if (latestUserBlock) {
+    const taskCap = ctx.hasMultiTurnTranscript
+      ? Math.min(RELAY_LATEST_USER_MAX_CHARS, Math.floor(remaining * 0.25))
+      : Math.min(RELAY_TASK_MAX_CHARS, Math.floor(remaining * 0.55))
+    const section = `【原任务】\n${truncateKeepHead(latestUserBlock, Math.max(160, taskCap))}`
+    middleParts.push(section)
+    remaining -= section.length + 2
+  }
+
+  const recentTextSet = new Set(ctx.recentMessages.filter((m) => m.role === 'user').map((m) => stripHostSlashCommands(m.text).effectiveText))
+  const distinctInitialGoal =
+    ctx.initialGoal &&
+    ctx.initialGoal !== ctx.latestUser.effectiveText &&
+    (!ctx.hasMultiTurnTranscript || !recentTextSet.has(ctx.initialGoal))
+  if (distinctInitialGoal && remaining >= 160) {
+    const goalCap = Math.min(RELAY_INITIAL_GOAL_MAX_CHARS, Math.max(140, Math.floor(remaining * 0.22)))
+    const section = `【初始核心目标】\n${truncateKeepHead(ctx.initialGoal, goalCap)}`
+    middleParts.push(section)
+    remaining -= section.length + 2
+  }
+
+  if (ctx.hasMultiTurnTranscript && remaining >= 240) {
+    const excerpt = formatRecentTranscriptBlock(ctx.recentMessages, remaining - 32)
+    if (excerpt) {
+      middleParts.push(`【最近对话上下文（按时间顺序）】\n${excerpt}`)
+      remaining -= excerpt.length + 34
+    }
+  } else {
+    const replyText = ctx.latestAssistant || input.lastReply || ''
+    if (replyText.trim() && remaining >= 120) {
+      const replyCap = Math.min(RELAY_REPLY_MAX_CHARS, remaining - 20)
+      middleParts.push(`【原会话最后的进展】\n${truncateAssistantTurnForRelay(replyText, replyCap)}`)
+    }
+  }
+
+  return joinRelaySectionsWithFixedBookends(header, middleParts, guard, RELAY_PROMPT_TARGET_CHARS)
 }
 
 export interface BuildBotRelayPromptInput {
@@ -774,8 +1140,11 @@ export interface BuildBotRelayPromptInput {
   topic: string
   fromAgentLabel: string
   interruptionLabel?: string
+  interruptionDetail?: string
+  sessionId?: string
   latestPrompt?: string | null
   transcriptUserMessages?: readonly string[]
+  transcript?: readonly RelayTranscriptMessage[]
   lastReply?: string | null
   toLabel: string
 }
@@ -804,24 +1173,114 @@ function pickEffectiveBotUserMessage(
 
 /**
  * Builds the relay prompt for launching a fresh side chat in a Bot's workspace (`isRealBotChat`),
- * skipping `Side chat failed:` system status mail in favor of the latest real owner message from transcript.
+ * skipping `Side chat failed:` system status mail and attaching multi-turn transcript context when available.
  */
 export function buildBotRelayPrompt(input: BuildBotRelayPromptInput): string {
   const botName = (input.botName || '').trim() || 'Bot'
   const topic = truncateKeepHead(input.topic || botName, 160)
-  const userMessage = truncateKeepHead(
-    pickEffectiveBotUserMessage(input.latestPrompt, input.transcriptUserMessages),
-    RELAY_TASK_MAX_CHARS
+  const sessionRef = formatRelaySessionRef(input.sessionId)
+  const why = formatInterruptionClause(input.interruptionLabel, input.interruptionDetail)
+  const originMeta = [input.fromAgentLabel, sessionRef ? `ID：${sessionRef}` : ''].filter(Boolean).join('，')
+  const header = `你是 Bot「${botName}」的接力会话（${input.toLabel}）：原对话「${topic}」（${originMeta}）${why}中断，主人让你在当前 Bot 工作区接力继续推进。`
+
+  const hasStructuredTranscript = Array.isArray(input.transcript) && input.transcript.length > 0
+  const effectiveLatestPrompt = hasStructuredTranscript
+    ? input.latestPrompt
+    : pickEffectiveBotUserMessage(input.latestPrompt, input.transcriptUserMessages)
+
+  const ctx = extractRelayContext({
+    transcript: hasStructuredTranscript ? input.transcript : undefined,
+    latestPrompt: effectiveLatestPrompt,
+    lastReply: input.lastReply,
+    skipSystemNotices: true
+  })
+  const guard = buildRelayGuardSection({
+    sessionRef,
+    isShortAmbiguous: ctx.isShortAmbiguous,
+    isBot: true
+  })
+
+  const middleBudget = Math.max(600, RELAY_PROMPT_TARGET_CHARS - header.length - guard.length - 16)
+  const middleParts: string[] = []
+  let remaining = middleBudget
+
+  const latestUserBlock = formatCleanedUserPrompt(ctx.latestUser, false)
+  if (latestUserBlock) {
+    const userCap = ctx.hasMultiTurnTranscript
+      ? Math.min(RELAY_LATEST_USER_MAX_CHARS, Math.floor(remaining * 0.25))
+      : Math.min(RELAY_TASK_MAX_CHARS, Math.floor(remaining * 0.55))
+    const section = `【最近一条有效用户消息】\n${truncateKeepHead(latestUserBlock, Math.max(160, userCap))}`
+    middleParts.push(section)
+    remaining -= section.length + 2
+  }
+
+  const recentUserSet = new Set(ctx.recentMessages.filter((m) => m.role === 'user').map((m) => stripHostSlashCommands(m.text).effectiveText))
+  const distinctInitialGoal =
+    ctx.hasMultiTurnTranscript &&
+    ctx.initialGoal &&
+    ctx.initialGoal !== ctx.latestUser.effectiveText &&
+    !recentUserSet.has(ctx.initialGoal)
+  if (distinctInitialGoal && remaining >= 160) {
+    const goalCap = Math.min(RELAY_INITIAL_GOAL_MAX_CHARS, Math.max(140, Math.floor(remaining * 0.22)))
+    const section = `【初始核心目标】\n${truncateKeepHead(ctx.initialGoal, goalCap)}`
+    middleParts.push(section)
+    remaining -= section.length + 2
+  }
+
+  if (ctx.hasMultiTurnTranscript && remaining >= 240) {
+    const excerpt = formatRecentTranscriptBlock(ctx.recentMessages, remaining - 32)
+    if (excerpt) {
+      middleParts.push(`【最近对话上下文（按时间顺序）】\n${excerpt}`)
+      remaining -= excerpt.length + 34
+    }
+  } else {
+    const replyText = ctx.latestAssistant || input.lastReply || ''
+    if (replyText.trim() && remaining >= 120) {
+      const replyCap = Math.min(RELAY_REPLY_MAX_CHARS, remaining - 20)
+      middleParts.push(`【原会话最后的助手回复摘要】\n${truncateAssistantTurnForRelay(replyText, replyCap)}`)
+    }
+  }
+
+  return joinRelaySectionsWithFixedBookends(header, middleParts, guard, RELAY_PROMPT_TARGET_CHARS)
+}
+
+/** Appends origin session id, recent transcript excerpt, read-back command, and anti-guess guard to a Needs-you relay prompt. */
+export function enrichNeedsYouRelayPrompt(
+  basePrompt: string,
+  input: {
+    sessionId?: string
+    sessionTitle?: string
+    transcript?: readonly RelayTranscriptMessage[]
+  }
+): string {
+  const cleanBase = basePrompt.trim()
+  const sessionRef = formatRelaySessionRef(input.sessionId)
+  const hasTranscript = Array.isArray(input.transcript) && input.transcript.length > 0
+  if (!sessionRef && !hasTranscript) return cleanBase
+
+  const ctx = hasTranscript
+    ? extractRelayContext({ transcript: input.transcript, skipSystemNotices: true })
+    : null
+  const guardLines: string[] = ['【原会话回溯与防漂移规则】']
+  if (sessionRef) {
+    const titleSuffix = input.sessionTitle?.trim() ? `（${truncateKeepHead(input.sessionTitle, 80)}）` : ''
+    guardLines.push(`- 原会话 ID：${sessionRef}${titleSuffix}`)
+    guardLines.push(`- 若需核对完整前文，请先执行 \`orca agent read --id ${sessionRef}\`。`)
+  }
+  guardLines.push(
+    '- 严禁猜测或擅自扩大范围：若拍板回复或前文存在歧义，先核对原会话全文或向主人简短确认后再动手。'
   )
-  const reply = truncateKeepTail(input.lastReply || '', RELAY_REPLY_MAX_CHARS)
-  const why = input.interruptionLabel ? `因「${input.interruptionLabel}」` : ''
-  const parts = [
-    `你是 Bot「${botName}」的接力会话（${input.toLabel}）：原对话「${topic}」（${input.fromAgentLabel}）${why}中断，主人让你在当前 Bot 工作区接力继续推进。`,
-    userMessage ? `【最近一条有效用户消息】\n${userMessage}` : '',
-    reply ? `【原会话最后的助手回复摘要】\n${reply}` : '',
-    '请先快速核对当前工作区上下文与已有产出，再从中断处继续完成；已完成的部分不要重复执行。完成后用简短中文汇报结果。'
-  ].filter(Boolean)
-  return truncateKeepHead(parts.join('\n\n'), RELAY_PROMPT_MAX_CHARS)
+  const guardBlock = guardLines.join('\n')
+
+  const available = RELAY_PROMPT_TARGET_CHARS - cleanBase.length - guardBlock.length - 8
+  const middleParts: string[] = []
+  if (ctx && ctx.recentMessages.length > 0 && available >= 220) {
+    const excerpt = formatRecentTranscriptBlock(ctx.recentMessages, Math.min(1400, available - 32))
+    if (excerpt) {
+      middleParts.push(`【原会话最近对话摘录】\n${excerpt}`)
+    }
+  }
+  return joinRelaySectionsWithFixedBookends(cleanBase, middleParts, guardBlock, RELAY_PROMPT_TARGET_CHARS)
 }
 
 // ───────────────────────────── worker identity + coordinator handoff ─────────────────────────────
