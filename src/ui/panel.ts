@@ -213,6 +213,7 @@ import {
 } from './reviewArrivalState'
 import {
   ACTIVE_TAB_PREF_KEY,
+  createWorkingToUnreadAutoSwitchTracker,
   isReviewConsumingAction,
   normalizeSavedReviewTab,
   resolveCardListRowId
@@ -398,6 +399,7 @@ const questionFieldErrors = new Map<string, { qIdx: number | null; message: stri
 const todoDispatchErrors = new Map<string, string>()
 
 const reviewArrivalTracker = createReviewArrivalTracker()
+const workingToUnreadTracker = createWorkingToUnreadAutoSwitchTracker()
 
 function setBaseBoard(next: BoardSnapshot | null): void {
   baseBoard = next
@@ -851,10 +853,10 @@ function syncWorkspaceSelect(): void {
   workspaceSelect.value = workspaceFilter === prev ? prev : '__all__'
 }
 
-function updateTabOdometers(filtered: ReviewCard[]): void {
+function updateTabOdometers(filtered: ReviewCard[], precomputedCounts?: Record<ReviewBucket, number>): void {
   const isFiltered = workspaceFilter !== '__all__' || searchQuery.trim().length > 0
-  const filteredWorkingSummary = isFiltered ? getRunningHierarchy() : null
-  const counts = resolvePanelTabCounts(board, filtered, filteredWorkingSummary, isFiltered)
+  const counts =
+    precomputedCounts ?? resolvePanelTabCounts(board, filtered, isFiltered ? getRunningHierarchy() : null, isFiltered)
   const reviewCards = filtered.filter((c) => c.bucket === 'review')
   for (const key of ['review', 'working', 'snoozed', 'done'] as ReviewBucket[]) {
     const odoEl = odoContainers[key].querySelector<HTMLElement>('.odometer')
@@ -3338,14 +3340,14 @@ function refreshLiveWorkingDurations(): void {
 }
 
 function renderReviewView(opts?: { forceCardId?: string }): void {
-  const nextExitCtx = captureExitContext()
-  const allowExitAnimation = shouldAnimateCardExit(lastExitContext, nextExitCtx)
-  lastExitContext = nextExitCtx
-  if (!allowExitAnimation) {
-    cardExitController.cancelAll()
-  }
-
   if (!board) {
+    workingToUnreadTracker.reset()
+    const nextExitCtx = captureExitContext()
+    const allowExitAnimation = shouldAnimateCardExit(lastExitContext, nextExitCtx)
+    lastExitContext = nextExitCtx
+    if (!allowExitAnimation) {
+      cardExitController.cancelAll()
+    }
     deactivateVirtualList()
     lastReviewSubbarHtml = ''
     lastListSubbarHtml = ''
@@ -3361,7 +3363,34 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
   if (quotaSwitch && !board.cards.some((c) => c.id === quotaSwitch!.cardId)) quotaSwitch = null
   syncWorkspaceSelect()
   const filtered = getFilteredCards()
-  updateTabOdometers(filtered)
+  const isFiltered = workspaceFilter !== '__all__' || searchQuery.trim().length > 0
+  const filteredWorkingSummary = isFiltered ? getRunningHierarchy() : null
+  const tabCounts = resolvePanelTabCounts(board, filtered, filteredWorkingSummary, isFiltered)
+
+  const autoTargetTab = workingToUnreadTracker.observe({
+    activeMode,
+    activeTab,
+    workspaceFilter,
+    searchQuery,
+    workingCount: tabCounts.working,
+    reviewCount: tabCounts.review
+  })
+  if (autoTargetTab && autoTargetTab !== activeTab) {
+    tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
+    activeTab = autoTargetTab
+    newPendingAboveCount = 0
+    syncNewAboveBannerDom()
+    pendingRestoreScrollTop = 0
+  }
+
+  const nextExitCtx = captureExitContext()
+  const allowExitAnimation = shouldAnimateCardExit(lastExitContext, nextExitCtx)
+  lastExitContext = nextExitCtx
+  if (!allowExitAnimation) {
+    cardExitController.cancelAll()
+  }
+
+  updateTabOdometers(filtered, tabCounts)
 
   document.querySelectorAll<HTMLButtonElement>('.tab-btn').forEach((btn) => {
     const isAct = btn.dataset.tab === activeTab
@@ -4735,6 +4764,7 @@ document.querySelectorAll<HTMLButtonElement>('.mode-btn').forEach((btn) => {
     if (activeMode === 'review') {
       tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
       deactivateVirtualList()
+      workingToUnreadTracker.reset()
     }
     activeMode = next
     if (next === 'review') {

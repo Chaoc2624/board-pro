@@ -201,7 +201,7 @@ function parseFirstElement(html: string): FakeEl | null {
 // Fixtures (fictional)
 // ---------------------------------------------------------------------------------------------------------------
 
-function makeCard(id: string, bucket: ReviewBucket): ReviewCard {
+function makeCard(id: string, bucket: ReviewBucket, workspace = 'demo-workspace'): ReviewCard {
   return {
     id,
     kind: 'chat',
@@ -211,8 +211,8 @@ function makeCard(id: string, bucket: ReviewBucket): ReviewCard {
     needsDecision: false,
     activeChildCount: 0,
     waitingForChildren: false,
-    worktreeId: 'wt-demo',
-    workspace: 'demo-workspace',
+    worktreeId: `wt-${workspace}`,
+    workspace,
     repo: 'demo-repo',
     paneKey: `pane-${id}`,
     title: `Demo task ${id}`,
@@ -221,6 +221,52 @@ function makeCard(id: string, bucket: ReviewBucket): ReviewCard {
     workingSinceAt: bucket === 'working' ? 1_700_000_000_000 : null,
     reviewSinceAt: bucket === 'review' ? 1_700_000_000_000 : null,
     completedAt: bucket === 'done' ? 1_700_000_000_000 : null
+  }
+}
+
+function makeWorkspaceSnapshot(
+  entries: Array<{ id: string; bucket: ReviewBucket; workspace?: string }>,
+  revision: number
+): BoardSnapshot {
+  const cards = entries.map((e) => makeCard(e.id, e.bucket, e.workspace ?? 'demo-workspace'))
+  const count = (b: ReviewBucket): number => cards.filter((c) => c.bucket === b).length
+  const wsNames = [...new Set(cards.map((c) => c.workspace))]
+  const workspaces = (wsNames.length > 0 ? wsNames : ['demo-workspace']).map((name) => ({
+    name,
+    repo: 'demo-repo',
+    reviewCount: cards.filter((c) => c.workspace === name && c.bucket === 'review').length,
+    workingCount: cards.filter((c) => c.workspace === name && c.bucket === 'working').length,
+    snoozedCount: cards.filter((c) => c.workspace === name && c.bucket === 'snoozed').length
+  }))
+  return {
+    cards,
+    archivedCards: [],
+    workspaces,
+    focusedWorkspace: null,
+    focusedSessionId: null,
+    settings: {
+      workspaceScope: 'all',
+      defaultDensity: 'standard',
+      defaultSnoozeMode: 'until_new_reply',
+      showLastReply: true,
+      notifyOnReviewReady: false,
+      hiddenWorkspaces: []
+    },
+    counts: {
+      review: count('review'),
+      needsDecision: 0,
+      working: count('working'),
+      workingRoots: count('working'),
+      workingSubtasks: 0,
+      workingTotal: count('working'),
+      snoozed: count('snoozed'),
+      done: count('done'),
+      turnHistory: 0,
+      archived: 0
+    },
+    revision,
+    refreshedAt: 1_700_000_000_000 + revision,
+    error: null
   }
 }
 
@@ -764,6 +810,128 @@ describe('ui/panelTabPersistence — the visible tab only ever follows the user'
       assert.equal(cardEl2.dataset.cardOpen, 'demo-a', 'current review card must still keep data-card-open')
       await h.clickCard('demo-a')
       assert.equal(h.requests.filter((r) => r === 'card.open').length, 2, 'clicking current review card must still send card.open')
+    })
+  })
+
+  test('sole working task completes into Unread (working 1->0, unread 0->1): auto-switches to Unread without toast, and manual return to empty Working stays put', async () => {
+    const storage = new Map<string, unknown>()
+    const initial = makeSnapshot({ 'demo-w1': 'working' }, 1)
+    const completed = makeSnapshot({ 'demo-w1': 'review' }, 2)
+    const nextUnread = makeSnapshot({ 'demo-w1': 'review', 'demo-r2': 'review' }, 3)
+
+    await withPanel({ storage, initial }, async (h) => {
+      await h.clickTab('working')
+      h.assertParkedOn('working', initial, 'parked on Working with 1 active task')
+      assert.deepEqual(h.persistedTabWrites(), ['working'])
+
+      // Sole working task finishes and enters Unread -> immediately switches to Unread.
+      await h.push(completed)
+      h.assertParkedOn('review', completed, 'auto-switched to Unread when sole working task completed')
+      assert.equal(h.el('toast-dock').innerHTML.trim(), '', 'auto-switch must not emit a toast')
+      assert.deepEqual(h.persistedTabWrites(), ['working'], 'auto-switch must not overwrite manual tab preference')
+
+      // User manually clicks back into empty Working tab while Unread has items -> MUST NOT bounce back.
+      await h.clickTab('working')
+      h.assertParkedOn('working', completed, 'manual click back to empty Working must stick')
+      await h.push(nextUnread)
+      h.assertParkedOn('working', nextUnread, 'subsequent Unread arrival while already on empty Working must not bounce')
+    })
+  })
+
+  test('multiple working tasks: stays on Working while remaining tasks run (2->1), auto-switches only when the last clears into Unread (1->0)', async () => {
+    const storage = new Map<string, unknown>()
+    const twoWorking = makeSnapshot({ 'demo-w1': 'working', 'demo-w2': 'working' }, 1)
+    const oneLeft = makeSnapshot({ 'demo-w1': 'review', 'demo-w2': 'working' }, 2)
+    const allDoneToUnread = makeSnapshot({ 'demo-w1': 'review', 'demo-w2': 'review' }, 3)
+
+    await withPanel({ storage, initial: twoWorking }, async (h) => {
+      await h.clickTab('working')
+      h.assertParkedOn('working', twoWorking, 'two working tasks')
+
+      await h.push(oneLeft)
+      h.assertParkedOn('working', oneLeft, 'must stay on Working while 1 task is still running')
+
+      await h.push(allDoneToUnread)
+      h.assertParkedOn('review', allDoneToUnread, 'must auto-switch to Unread when last working task completes')
+    })
+  })
+
+  test('multiple working tasks clearing together into Unread (working 2->0, unread 0->2) auto-switches to Unread', async () => {
+    const storage = new Map<string, unknown>()
+    const twoWorking = makeSnapshot({ 'demo-w1': 'working', 'demo-w2': 'working' }, 1)
+    const bothUnread = makeSnapshot({ 'demo-w1': 'review', 'demo-w2': 'review' }, 2)
+
+    await withPanel({ storage, initial: twoWorking }, async (h) => {
+      await h.clickTab('working')
+      await h.push(bothUnread)
+      h.assertParkedOn('review', bothUnread, 'auto-switch when multiple working tasks clear into Unread together')
+    })
+  })
+
+  test('working empties without new Unread (cancelled/archived/done directly, working 1->0, unread 0->0) stays on Working', async () => {
+    const storage = new Map<string, unknown>()
+    const oneWorking = makeSnapshot({ 'demo-w1': 'working' }, 1)
+    const directlyDone = makeSnapshot({ 'demo-w1': 'done' }, 2)
+
+    await withPanel({ storage, initial: oneWorking }, async (h) => {
+      await h.clickTab('working')
+      await h.push(directlyDone)
+      h.assertParkedOn('working', directlyDone, 'must stay on Working when no new Unread arrived')
+    })
+  })
+
+  for (const parked of ['review', 'done', 'snoozed'] as const) {
+    test(`user parked on ${parked} is unaffected when sole working task finishes into Unread`, async () => {
+      const storage = new Map<string, unknown>()
+      const oneWorking = makeSnapshot({ 'demo-w1': 'working', 'demo-d1': 'done', 'demo-s1': 'snoozed' }, 1)
+      const movedToUnread = makeSnapshot({ 'demo-w1': 'review', 'demo-d1': 'done', 'demo-s1': 'snoozed' }, 2)
+
+      await withPanel({ storage, initial: oneWorking }, async (h) => {
+        await h.clickTab(parked)
+        await h.push(movedToUnread)
+        h.assertParkedOn(parked, movedToUnread, `parked on ${parked} must not switch`)
+      })
+    })
+  }
+
+  test('changing workspace filter on Working tab from an active workspace to an unread-only workspace does not false-trigger auto-switch', async () => {
+    const storage = new Map<string, unknown>()
+    const multiWs = makeWorkspaceSnapshot(
+      [
+        { id: 'demo-a-w', bucket: 'working', workspace: 'ws-alpha' },
+        { id: 'demo-b-r1', bucket: 'review', workspace: 'ws-beta' },
+        { id: 'demo-b-r2', bucket: 'review', workspace: 'ws-beta' }
+      ],
+      1
+    )
+
+    await withPanel({ storage, initial: multiWs }, async (h) => {
+      await h.clickTab('working')
+      const wsSelect = h.el('review-workspace')
+      wsSelect.value = 'ws-alpha'
+      wsSelect.dispatch('change')
+      await h.settle()
+      assert.equal(h.visibleTab(), 'working')
+
+      // Switching workspace filter to ws-beta (working: 0, review: 2) must stay on Working.
+      wsSelect.value = 'ws-beta'
+      wsSelect.dispatch('change')
+      await h.settle()
+      assert.equal(h.visibleTab(), 'working', 'workspace filter change must not trigger auto-switch')
+    })
+  })
+
+  test('completing the sole working task while user is viewing Worklog mode does not switch Working tab upon returning', async () => {
+    const storage = new Map<string, unknown>()
+    const oneWorking = makeSnapshot({ 'demo-w1': 'working' }, 1)
+    const completed = makeSnapshot({ 'demo-w1': 'review' }, 2)
+
+    await withPanel({ storage, initial: oneWorking }, async (h) => {
+      await h.clickTab('working')
+      await h.clickMode('worklog')
+      await h.push(completed)
+      await h.clickMode('review')
+      h.assertParkedOn('working', completed, 'returning from worklog must preserve prior tab')
     })
   })
 })
