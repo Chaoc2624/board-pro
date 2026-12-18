@@ -54,7 +54,7 @@ class FakeEl {
   value = ''
   textContent = ''
   content: { firstElementChild: FakeEl | null } = { firstElementChild: null }
-  private html = ''
+  html = ''
 
   constructor(tag = 'div') {
     this.tagName = tag.toUpperCase()
@@ -191,6 +191,7 @@ function parseFirstElement(html: string): FakeEl | null {
     return el
   }
   const root = build(tags[0][1], tags[0][2])
+  root.html = html
   for (const t of tags.slice(1)) {
     if (/data-card-id=/.test(t[2])) root.appendChild(build(t[1], t[2]))
   }
@@ -495,6 +496,13 @@ class PanelHarness {
   }
   async clickCard(id: string): Promise<void> {
     const target = { closest: (sel: string) => (sel === '[data-card-open]' ? { dataset: { cardOpen: id } } : null) }
+    this.el('review-list').dispatch('click', { target, clientX: 0, clientY: 0 })
+    await this.settle()
+  }
+  async clickDoneSubView(view: string): Promise<void> {
+    const target = {
+      closest: (sel: string) => (sel === '[data-action]' ? { dataset: { action: 'set-done-view', view } } : null)
+    }
     this.el('review-list').dispatch('click', { target, clientX: 0, clientY: 0 })
     await this.settle()
   }
@@ -932,6 +940,247 @@ describe('ui/panelTabPersistence — the visible tab only ever follows the user'
       await h.push(completed)
       await h.clickMode('review')
       h.assertParkedOn('working', completed, 'returning from worklog must preserve prior tab')
+    })
+  })
+
+  test('Done tab defaults to All (Done + deduped Past Turns, excluding Archived), switches cleanly across 4 sub-views, and syncs search/workspace filters', async () => {
+    const storage = new Map<string, unknown>([[ACTIVE_TAB_PREF_KEY, 'done']])
+    const now = 1_797_500_000_000
+    const snap: BoardSnapshot = {
+      ...makeWorkspaceSnapshot(
+        [
+          { id: 'done-alpha', bucket: 'done', workspace: 'ws-alpha' },
+          { id: 'done-beta', bucket: 'done', workspace: 'ws-beta' }
+        ],
+        1
+      ),
+      cards: [
+        {
+          id: 'done-alpha',
+          cardType: 'session',
+          kind: 'chat',
+          agent: 'antigravity',
+          rawState: 'done',
+          bucket: 'done',
+          needsDecision: false,
+          activeChildCount: 0,
+          waitingForChildren: false,
+          worktreeId: 'wt-alpha',
+          workspace: 'ws-alpha',
+          repo: 'demo',
+          paneKey: 'pane-alpha',
+          title: 'Alpha release checklist',
+          replyPreview: 'Alpha deploy verified',
+          updatedAt: now - 10_000,
+          reviewSinceAt: null,
+          completedAt: now - 10_000
+        },
+        {
+          id: 'done-beta',
+          cardType: 'session',
+          kind: 'chat',
+          agent: 'codex',
+          rawState: 'done',
+          bucket: 'done',
+          needsDecision: false,
+          activeChildCount: 0,
+          waitingForChildren: false,
+          worktreeId: 'wt-beta',
+          workspace: 'ws-beta',
+          repo: 'demo',
+          paneKey: 'pane-beta',
+          title: 'Beta schema audit',
+          replyPreview: 'Schema looks clean',
+          updatedAt: now - 40_000,
+          reviewSinceAt: null,
+          completedAt: now - 40_000
+        }
+      ],
+      archivedCards: [
+        {
+          id: 'arch-alpha',
+          cardType: 'session',
+          kind: 'chat',
+          agent: 'claude',
+          rawState: 'done',
+          bucket: 'done',
+          needsDecision: false,
+          activeChildCount: 0,
+          waitingForChildren: false,
+          worktreeId: 'wt-alpha',
+          workspace: 'ws-alpha',
+          repo: 'demo',
+          paneKey: 'pane-arch',
+          title: 'Archived alpha note',
+          replyPreview: 'Old archived summary',
+          updatedAt: now - 5_000,
+          reviewSinceAt: null,
+          completedAt: now - 5_000,
+          archivedAt: now - 1_000
+        }
+      ],
+      turnHistoryCards: [
+        {
+          cardType: 'turn_history',
+          id: 'turn:sess-alpha:a:160:h1',
+          turn: {
+            id: 'turn:sess-alpha:a:160:h1',
+            sessionId: 'sess-alpha',
+            turnFingerprint: 'a:160:h1',
+            title: 'Alpha earlier turn',
+            prompt: 'check alpha rollout',
+            reply: 'Earlier alpha rollout summary',
+            replyHash: '200:h1',
+            completedAt: now - 20_000,
+            archivedAt: null,
+            workspace: 'ws-alpha',
+            agent: 'antigravity'
+          },
+          sourceSessionLiveness: 'running_self',
+          sourceSessionRunning: true
+        },
+        {
+          // Duplicate fingerprint for the exact same turn — must be deduped in panel!
+          cardType: 'turn_history',
+          id: 'turn:sess-alpha:p:3:h1dup',
+          turn: {
+            id: 'turn:sess-alpha:p:3:h1dup',
+            sessionId: 'sess-alpha',
+            turnFingerprint: 'p:3:h1dup',
+            title: 'Alpha earlier turn',
+            prompt: 'check alpha rollout',
+            reply: 'Earlier alpha rollout summary',
+            replyHash: '200:h1',
+            completedAt: now - 20_000,
+            archivedAt: null,
+            workspace: 'ws-alpha',
+            agent: 'antigravity'
+          },
+          sourceSessionLiveness: 'running_self',
+          sourceSessionRunning: true
+        },
+        {
+          cardType: 'turn_history',
+          id: 'turn:sess-beta:p:20:h2',
+          turn: {
+            id: 'turn:sess-beta:p:20:h2',
+            sessionId: 'sess-beta',
+            turnFingerprint: 'p:20:h2',
+            title: 'Beta earlier turn',
+            prompt: 'review beta logs',
+            reply: 'No errors in beta logs',
+            replyHash: '200:h2',
+            completedAt: now - 30_000,
+            archivedAt: null,
+            workspace: 'ws-beta',
+            agent: 'codex'
+          },
+          sourceSessionLiveness: 'idle',
+          sourceSessionRunning: false
+        }
+      ],
+      counts: {
+        review: 0,
+        needsDecision: 0,
+        working: 0,
+        workingRoots: 0,
+        workingSubtasks: 0,
+        workingTotal: 0,
+        snoozed: 0,
+        done: 2,
+        turnHistory: 3,
+        archived: 1
+      }
+    }
+
+    const getRenderedHtml = (h: PanelHarness): string => {
+      const listEl = h.el('review-list')
+      return listEl.children.length > 0 ? listEl.children.map((c) => c.innerHTML).join('\n') : listEl.innerHTML
+    }
+    const extractSubBtn = (html: string, view: string): { selected: string; count: string } => {
+      const re = new RegExp(
+        `<button[^>]*data-action="set-done-view"[^>]*data-view="${view}"[^>]*aria-selected="(true|false)"[^>]*>[\\s\\S]*?<span class="subbar-toggle-num">(\\d+)<\\/span>`,
+        'i'
+      )
+      const m = html.match(re)
+      assert.ok(m, `done sub-view button "${view}" must render in HTML`)
+      return { selected: m[1], count: m[2] }
+    }
+    const extractCardIds = (h: PanelHarness): string[] => {
+      const domIds = h.listCardIds()
+      if (domIds.length > 0) return domIds
+      return [...h.listHtml().matchAll(/data-card-id="([^"]+)"/g)].map((m) => m[1])
+    }
+
+    await withPanel({ storage, initial: snap }, async (h) => {
+      assert.equal(h.visibleTab(), 'done')
+
+      // 1. Default sub-view is "All" with count 4 (2 done + 2 deduped turns; archived excluded).
+      let html = getRenderedHtml(h)
+      assert.deepEqual(extractSubBtn(html, 'all'), { selected: 'true', count: '4' })
+      assert.deepEqual(extractSubBtn(html, 'done'), { selected: 'false', count: '2' })
+      assert.deepEqual(extractSubBtn(html, 'turn_history'), { selected: 'false', count: '2' })
+      assert.deepEqual(extractSubBtn(html, 'archived'), { selected: 'false', count: '1' })
+      assert.deepEqual(
+        extractCardIds(h),
+        ['done-alpha', 'turn:sess-alpha:a:160:h1', 'turn:sess-beta:p:20:h2', 'done-beta'],
+        'All view renders done + deduped turns in descending time order and excludes archived'
+      )
+      // Verify running past-turn card clicks through to live source session while idle past-turn card opens turn id.
+      assert.ok(html.includes('data-card-id="turn:sess-alpha:a:160:h1"'))
+      assert.ok(html.includes('data-card-open="sess-alpha"'))
+      assert.ok(html.includes('data-card-open="turn:sess-beta:p:20:h2"'))
+
+      // 2. Switch to "Done" only -> shows only the 2 completed sessions (no toast).
+      await h.clickDoneSubView('done')
+      html = getRenderedHtml(h)
+      assert.deepEqual(extractSubBtn(html, 'done'), { selected: 'true', count: '2' })
+      assert.deepEqual(extractSubBtn(html, 'all'), { selected: 'false', count: '4' })
+      assert.deepEqual(extractCardIds(h), ['done-alpha', 'done-beta'])
+      assert.equal(h.el('toast-wrap').children.length, 0, 'switching done sub-views must not emit bottom toasts')
+
+      // 3. Switch to "Past Turns" only -> shows only the 2 deduped turns.
+      await h.clickDoneSubView('turn_history')
+      html = getRenderedHtml(h)
+      assert.deepEqual(extractSubBtn(html, 'turn_history'), { selected: 'true', count: '2' })
+      assert.deepEqual(extractCardIds(h), ['turn:sess-alpha:a:160:h1', 'turn:sess-beta:p:20:h2'])
+
+      // 4. Switch to "Archived" only -> shows only the archived session.
+      await h.clickDoneSubView('archived')
+      html = getRenderedHtml(h)
+      assert.deepEqual(extractSubBtn(html, 'archived'), { selected: 'true', count: '1' })
+      assert.deepEqual(extractCardIds(h), ['arch-alpha'])
+
+      // 5. Switch back to "All" and apply workspace filter + search query.
+      await h.clickDoneSubView('all')
+      const wsSelect = h.el('review-workspace')
+      wsSelect.value = 'ws-alpha'
+      wsSelect.dispatch('change')
+      await h.settle()
+      html = getRenderedHtml(h)
+      assert.deepEqual(extractSubBtn(html, 'all'), { selected: 'true', count: '2' })
+      assert.deepEqual(extractSubBtn(html, 'done'), { selected: 'false', count: '1' })
+      assert.deepEqual(extractSubBtn(html, 'turn_history'), { selected: 'false', count: '1' })
+      assert.deepEqual(extractSubBtn(html, 'archived'), { selected: 'false', count: '1' })
+      assert.deepEqual(extractCardIds(h), ['done-alpha', 'turn:sess-alpha:a:160:h1'])
+
+      // Search filters both done and past turns in All view and updates counts synchronously.
+      const searchInput = h.el('review-search')
+      searchInput.value = 'rollout'
+      searchInput.dispatch('input')
+      await h.settle()
+      html = getRenderedHtml(h)
+      assert.deepEqual(extractSubBtn(html, 'all'), { selected: 'true', count: '1' })
+      assert.deepEqual(extractSubBtn(html, 'done'), { selected: 'false', count: '0' })
+      assert.deepEqual(extractSubBtn(html, 'turn_history'), { selected: 'false', count: '1' })
+      assert.deepEqual(extractCardIds(h), ['turn:sess-alpha:a:160:h1'])
+
+      // Clear search query to verify counts restore cleanly and cancel pending debounce timer before teardown.
+      searchInput.value = ''
+      searchInput.dispatch('input')
+      await h.settle()
+      html = getRenderedHtml(h)
+      assert.deepEqual(extractSubBtn(html, 'all'), { selected: 'true', count: '2' })
     })
   })
 })

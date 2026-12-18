@@ -527,3 +527,82 @@ export function isRunningLiveness(liveness: SessionLiveness): boolean {
     liveness === 'waiting_external'
   )
 }
+
+const TURN_DEDUPE_WINDOW_MS = 5_000
+
+function normalizeTurnTextKey(text: string | null | undefined, maxChars = 120): string {
+  return (text || '').replace(/\s+/g, ' ').trim().slice(0, maxChars)
+}
+
+/**
+ * Returns true when two `HistoricalTurn` records represent the exact same completed turn
+ * (e.g. dual fingerprint drift `a:160:...` vs `p:3:...` across collector/adapter paths).
+ */
+export function isDuplicateHistoricalTurn(a: HistoricalTurn, b: HistoricalTurn): boolean {
+  if (a.id === b.id) return true
+  if (!a.sessionId || a.sessionId !== b.sessionId) return false
+
+  const sameReplyHash = Boolean(a.replyHash && b.replyHash && a.replyHash === b.replyHash)
+  const samePrompt = normalizeTurnTextKey(a.prompt, 120) === normalizeTurnTextKey(b.prompt, 120)
+  const sameReply = normalizeTurnTextKey(a.reply, 120) === normalizeTurnTextKey(b.reply, 120)
+
+  if (a.completedAt > 0 && a.completedAt === b.completedAt) {
+    if (sameReplyHash || (samePrompt && sameReply)) return true
+  }
+  if (sameReplyHash && samePrompt && Math.abs(a.completedAt - b.completedAt) <= TURN_DEDUPE_WINDOW_MS) {
+    return true
+  }
+  return false
+}
+
+function chooseCanonicalHistoricalTurn(a: HistoricalTurn, b: HistoricalTurn): HistoricalTurn {
+  const archivedAt = a.archivedAt ?? b.archivedAt ?? null
+  const scoreA = a.reply.length + a.prompt.length + a.title.length + (a.replyHash ? 8 : 0)
+  const scoreB = b.reply.length + b.prompt.length + b.title.length + (b.replyHash ? 8 : 0)
+  const winner =
+    scoreA !== scoreB
+      ? scoreA > scoreB
+        ? a
+        : b
+      : a.completedAt !== b.completedAt
+        ? a.completedAt > b.completedAt
+          ? a
+          : b
+        : a.id <= b.id
+          ? a
+          : b
+  return winner.archivedAt === archivedAt ? { ...winner } : { ...winner, archivedAt }
+}
+
+/**
+ * Deterministically deduplicates `HistoricalTurn[]` by exact id and semantic turn identity
+ * while preserving genuine distinct turns, sorted by `completedAt` desc then `id` asc.
+ */
+export function dedupeHistoricalTurns(turns: readonly HistoricalTurn[]): HistoricalTurn[] {
+  if (turns.length <= 1) {
+    return turns.map((t) => ({ ...t }))
+  }
+  const bySession = new Map<string, HistoricalTurn[]>()
+  for (const raw of turns) {
+    const bucket = bySession.get(raw.sessionId)
+    if (!bucket) {
+      bySession.set(raw.sessionId, [{ ...raw }])
+      continue
+    }
+    const dupIdx = bucket.findIndex((prev) => isDuplicateHistoricalTurn(prev, raw))
+    if (dupIdx >= 0) {
+      bucket[dupIdx] = chooseCanonicalHistoricalTurn(bucket[dupIdx], raw)
+    } else {
+      bucket.push({ ...raw })
+    }
+  }
+  const deduped: HistoricalTurn[] = []
+  for (const bucket of bySession.values()) {
+    for (const item of bucket) deduped.push(item)
+  }
+  deduped.sort((a, b) => {
+    if (a.completedAt !== b.completedAt) return b.completedAt - a.completedAt
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+  })
+  return deduped
+}

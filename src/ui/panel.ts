@@ -255,7 +255,10 @@ import {
   type RunningViewMode
 } from './runningGrouping'
 import {
+  DEFAULT_DONE_SUB_VIEW,
+  buildDoneUnifiedList,
   filterTurnHistoryCards,
+  formatDoneTabTooltip,
   normalizeDoneSubView,
   renderDecisionLinkedSessionBlock,
   renderDoneSubbar,
@@ -263,7 +266,8 @@ import {
   renderTurnHistoryEmptyState,
   resolvePanelTabCounts,
   sanitizeCachedBoardSnapshot,
-  type DoneSubView
+  type DoneSubView,
+  type DoneUnifiedListItem
 } from './polymorphicViews'
 import {
   hydrateCollapsedWorkingTaskSteps,
@@ -352,7 +356,7 @@ let activeTab: ReviewBucket = 'review'
 let densityOverride: DensityMode | null = null
 let workspaceFilter = '__all__'
 let searchQuery = ''
-let doneSubView: DoneSubView = 'done'
+let doneSubView: DoneSubView = DEFAULT_DONE_SUB_VIEW
 let optimisticFocus: OptimisticFocusState | null = null
 let optimisticFocusTimer: number | null = null
 let openCardRequestSeq = 0
@@ -539,10 +543,15 @@ let lastListTailHtml = ''
 let lastStaticListHtml = ''
 let lastListRenderFingerprint = ''
 
+interface VirtualListRowLike {
+  id: string
+}
+
 interface VirtualListSession {
   listKey: string
-  cards: readonly ReviewCard[]
-  renderCard: (card: ReviewCard, index: number) => string
+  cards: readonly VirtualListRowLike[]
+  renderCard: (card: VirtualListRowLike, index: number) => string
+  resolveSessionKey: (card: VirtualListRowLike) => string
   onCardInserted?: (el: HTMLElement) => void
   gap: number
   estimatedItemHeight: number
@@ -867,6 +876,12 @@ function updateTabOdometers(filtered: ReviewCard[], precomputedCounts?: Record<R
     const workingTip = !isFiltered && board ? formatWorkingTabTooltip(board.counts) : ''
     if (workingTip) workingTabBtn.setAttribute('title', workingTip)
     else workingTabBtn.removeAttribute('title')
+  }
+  const doneTabBtn = document.querySelector<HTMLButtonElement>('.tab-btn[data-tab="done"]')
+  if (doneTabBtn) {
+    const doneTip = formatDoneTabTooltip(board, isFiltered)
+    if (doneTip) doneTabBtn.setAttribute('title', doneTip)
+    else doneTabBtn.removeAttribute('title')
   }
   const hasActionRequired = resolveReviewStrobeLevel(reviewCards) === 'red-fast'
   odoContainers.review.classList.toggle('has-danger', hasActionRequired)
@@ -1347,8 +1362,10 @@ function syncReviewListDom(
 
 function getCurrentReviewScrollKey(): string {
   if (activeTab === 'done') {
+    if (doneSubView === 'all') return 'done:all'
     if (doneSubView === 'archived') return 'done:archived'
     if (doneSubView === 'turn_history') return 'done:turn_history'
+    return 'done:done'
   }
   return activeTab
 }
@@ -1414,6 +1431,51 @@ function buildCardListFingerprint(
     h = hashFingerprintStep(h, rowSig)
   }
   return `${listKey}:${cards.length}:${(h >>> 0).toString(36)}`
+}
+
+function buildDoneUnifiedListFingerprint(
+  listKey: string,
+  subbarHtml: string,
+  items: readonly DoneUnifiedListItem[],
+  currentId: string | null
+): string {
+  const density = getDensity()
+  const locale = getLocale()
+  const showLastReply = board?.settings?.showLastReply !== false ? '1' : '0'
+  const minuteBucket = Math.floor(Date.now() / 60_000)
+  const switcherSig = switcher ? switcher.cardId : ''
+  const quotaSig = quotaSwitch
+    ? `${quotaSwitch.cardId}:${quotaSwitch.phase}:${quotaSwitch.selectedKey || ''}:${quotaSwitch.targets.length}:${quotaSwitch.error || ''}`
+    : ''
+  const titlingSig = board?.titlingSessionIds?.length ? board.titlingSessionIds.join(',') : ''
+  const renameSig = editingTitleCardId ? `${editingTitleCardId}:${editingTitleSaving ? 1 : 0}` : ''
+  const optSig = `${boardOverlay.size()}:${cardExitController.activeCount()}`
+  const searchSig = searchQuery.trim()
+  let h = 0x811c9dc5
+  h = hashFingerprintStep(
+    h,
+    `${listKey}|${density}|${locale}|${showLastReply}|${currentId || ''}|${minuteBucket}|${detailCacheVersion}|${optSig}|${switcherSig}|${quotaSig}|${titlingSig}|${renameSig}|${searchSig}|${subbarHtml}|`
+  )
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i]
+    if (item.kind === 'done') {
+      const c = item.card
+      const quoteState = resolveCardQuoteState(c.id)
+      const isExp = expandedDetailIds.has(c.id) ? '1' : '0'
+      const isBusy = busyIds.has(c.id) ? '1' : '0'
+      const isResuming = resumingIds.has(c.id) ? '1' : '0'
+      const isCurConv = isCardCurrentConversation(c, board, optimisticFocus) ? '1' : '0'
+      const hitSig = searchSig ? buildSearchHitFingerprint(searchSig, getActiveSearchHit(c.id)) : ''
+      const healthSig = c.health && c.health.kind !== 'ok' ? `${c.health.kind}:${c.health.hard ? 1 : 0}` : ''
+      const rowSig = `d\x1f${c.id}\x1f${c.updatedAt}\x1f${c.completedAt || 0}\x1f${c.title}\x1f${c.replyHash || ''}\x1f${c.promptPreview?.length || 0}\x1f${c.replyPreview?.length || 0}\x1f${c.interruption?.kind || ''}\x1f${healthSig}\x1f${c.handoff?.toAgent || ''}\x1f${isExp}${isBusy}${isResuming}${isCurConv}${quoteState}\x1f${hitSig}\x1e`
+      h = hashFingerprintStep(h, rowSig)
+    } else {
+      const tc = item.turnCard
+      const rowSig = `t\x1f${tc.id}\x1f${tc.turn.completedAt}\x1f${tc.turn.title}\x1f${tc.turn.prompt.length}\x1f${tc.turn.reply.length}\x1f${tc.sourceSessionRunning ? 1 : 0}\x1f${tc.sourceSessionLiveness || ''}\x1e`
+      h = hashFingerprintStep(h, rowSig)
+    }
+  }
+  return `${listKey}:${items.length}:${(h >>> 0).toString(36)}`
 }
 
 function measureAndSyncVirtualHeights(session: VirtualListSession, rangeStart: number, rangeEnd: number, headerOffsetPx: number): void {
@@ -1490,7 +1552,7 @@ function paintVirtualWindow(
 
   for (let i = range.start; i < range.end; i += 1) {
     const card = session.cards[i]
-    const sessionKey = resolveCardSessionKey(card)
+    const sessionKey = session.resolveSessionKey(card)
     if (cardExitController.isExiting(card.id)) {
       cardExitController.cancelCard(card.id)
     }
@@ -1519,7 +1581,7 @@ function paintVirtualWindow(
   // Only animate cards genuinely removed from `session.cards` (never cards merely scrolled out of the virtual window).
   const sessionCardIds = opts?.allowExitAnimation ? new Set(session.cards.map((c) => c.id)) : null
   const sessionKeys = opts?.allowExitAnimation
-    ? new Set(session.cards.map((c) => resolveCardSessionKey(c)).filter(Boolean))
+    ? new Set(session.cards.map((c) => session.resolveSessionKey(c)).filter(Boolean))
     : null
   const removedCards: Array<{ cardId: string; sessionKey?: string; el: HTMLElement }> = []
   for (const child of Array.from(session.itemsEl.children) as HTMLElement[]) {
@@ -1558,7 +1620,7 @@ function paintVirtualWindow(
   measureAndSyncVirtualHeights(session, range.start, range.end, headerOffsetPx)
 }
 
-interface SyncCardListOptions {
+interface SyncCardListOptions<T extends VirtualListRowLike = ReviewCard> {
   virtualize?: boolean
   estimatedItemHeight?: number
   gap?: number
@@ -1566,21 +1628,25 @@ interface SyncCardListOptions {
   renderFingerprint?: string
   force?: boolean
   allowExitAnimation?: boolean
+  resolveSessionKey?: (card: T) => string
 }
 
 /**
- * Incrementally patches `working` / `snoozed` / `done` / `done:archived` card lists by `data-card-id`.
+ * Incrementally patches `working` / `snoozed` / `done:all` / `done:done` / `done:archived` card lists by `data-card-id`.
  * Automatically engages variable-height virtual scrolling when `virtualize` is enabled and `cards.length > 24`,
  * mounting only the visible viewport + overscan window (~12-18 cards) while preserving incremental DOM reuse.
  */
-function syncCardListDom(
+function syncCardListDom<T extends VirtualListRowLike = ReviewCard>(
   subbarHtml: string,
-  cards: readonly ReviewCard[],
-  renderCard: (card: ReviewCard, index: number) => string,
+  cards: readonly T[],
+  renderCard: (card: T, index: number) => string,
   tailHtml = '',
   onCardInserted?: (el: HTMLElement) => void,
-  listOpts?: SyncCardListOptions
+  listOpts?: SyncCardListOptions<T>
 ): void {
+  const getSessionKey: (card: T) => string =
+    listOpts?.resolveSessionKey ??
+    ((card: T) => resolveCardSessionKey(card as unknown as Pick<ReviewCard, 'id' | 'kind' | 'itemChatId' | 'isTurnSnapshot'>))
   lastStaticListHtml = ''
   const allowExitAnimation = Boolean(listOpts?.allowExitAnimation)
   const useVirtual = Boolean(listOpts?.virtualize && cards.length > VIRTUAL_LIST_THRESHOLD && !tailHtml)
@@ -1709,7 +1775,8 @@ function syncCardListDom(
     const session: VirtualListSession = {
       listKey,
       cards,
-      renderCard,
+      renderCard: (card, index) => renderCard(card as T, index),
+      resolveSessionKey: (card) => getSessionKey(card as T),
       onCardInserted,
       gap,
       estimatedItemHeight,
@@ -1789,7 +1856,7 @@ function syncCardListDom(
   for (let i = 0; i < cards.length; i += 1) {
     const card = cards[i]
     nextCardIds.add(card.id)
-    const sessionKey = resolveCardSessionKey(card)
+    const sessionKey = getSessionKey(card)
     if (sessionKey) nextSessionKeys.add(sessionKey)
     if (cardExitController.isExiting(card.id)) {
       cardExitController.cancelCard(card.id)
@@ -3220,7 +3287,7 @@ function renderArchivedCardsList(archivedCards: readonly ReviewCard[], currentId
       <div class="empty-state">
         <div class="empty-title">${esc(t('panel.review.archivedEmptyTitle'))}</div>
         <div class="empty-desc">${esc(t('panel.review.archivedEmptyDesc'))}</div>
-        <button class="btn btn-xs" type="button" data-action="toggle-archived" style="margin-top:8px;">${esc(t('panel.review.archivedBackBtn'))}</button>
+        <button class="btn btn-xs" type="button" data-action="set-done-view" data-view="all" style="margin-top:8px;">${esc(t('panel.review.doneAllBackBtn'))}</button>
       </div>`
   }
   return `<div class="archived-list">
@@ -3581,22 +3648,62 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
   }
 
   lastReviewSubbarHtml = ''
-  const pureDoneCards = bucketCards.filter((c) => !c.isTurnSnapshot)
+  const pureDoneCards = bucketCards.filter((c) => !c.isTurnSnapshot && c.archivedAt == null)
   const filteredTurnHistory = filterTurnHistoryCards(board.turnHistoryCards, searchQuery, workspaceFilter)
+  const unifiedAllItems = buildDoneUnifiedList(pureDoneCards, filteredTurnHistory)
   const archivedCount = filteredArchived.length
   const turnHistoryCount = filteredTurnHistory.length
   const doneSubbar = renderDoneSubbar({
     subView: doneSubView,
+    allCount: unifiedAllItems.length,
     doneCount: pureDoneCards.length,
     turnHistoryCount,
     archivedCount
   })
+  const compact = getDensity() === 'compact'
+
+  if (doneSubView === 'all') {
+    if (unifiedAllItems.length === 0) {
+      deactivateVirtualList()
+      lastListSubbarHtml = ''
+      lastListTailHtml = ''
+      const desc =
+        archivedCount > 0
+          ? t('panel.review.empty.doneAllWithArchivedDesc', { count: archivedCount })
+          : t('panel.review.empty.done.desc')
+      const emptyBodyHtml = `<div class="empty-state">
+          <div class="empty-title">${esc(t('panel.review.empty.done.title'))}</div>
+          <div class="empty-desc">${esc(desc)}</div>
+        </div>`
+      transitionReviewListToEmpty(emptyBodyHtml, allowExitAnimation, doneSubbar)
+      return
+    }
+    syncCardListDom<DoneUnifiedListItem>(
+      doneSubbar,
+      unifiedAllItems,
+      (item) =>
+        item.kind === 'done'
+          ? renderDoneCard(item.card, currentId)
+          : renderTurnHistoryCard(item.turnCard, { compact, searchQuery }),
+      '',
+      undefined,
+      {
+        virtualize: true,
+        estimatedItemHeight: compact ? 96 : 164,
+        listKey: 'done:all',
+        renderFingerprint: buildDoneUnifiedListFingerprint('done:all', doneSubbar, unifiedAllItems, currentId),
+        force: Boolean(opts?.forceCardId),
+        allowExitAnimation,
+        resolveSessionKey: (item) => (item.kind === 'done' ? resolveCardSessionKey(item.card) : '')
+      }
+    )
+    return
+  }
 
   if (doneSubView === 'turn_history') {
     deactivateVirtualList()
     lastListSubbarHtml = ''
     lastListTailHtml = ''
-    const compact = getDensity() === 'compact'
     const turnBodyHtml =
       filteredTurnHistory.length === 0
         ? renderTurnHistoryEmptyState()
@@ -3669,7 +3776,6 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
     transitionReviewListToEmpty(emptyBodyHtml, allowExitAnimation, doneSubbar)
     return
   }
-  const compact = getDensity() === 'compact'
   syncCardListDom(
     doneSubbar,
     pureDoneCards,
@@ -3679,8 +3785,8 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
     {
       virtualize: true,
       estimatedItemHeight: compact ? 96 : 168,
-      listKey: 'done',
-      renderFingerprint: buildCardListFingerprint('done', doneSubbar, pureDoneCards, currentId),
+      listKey: 'done:done',
+      renderFingerprint: buildCardListFingerprint('done:done', doneSubbar, pureDoneCards, currentId),
       force: Boolean(opts?.forceCardId),
       allowExitAnimation
     }
@@ -4867,7 +4973,7 @@ document.querySelectorAll<HTMLButtonElement>('.tab-btn').forEach((btn) => {
     tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
     userPickedTabManually = true
     activeTab = next
-    doneSubView = 'done'
+    doneSubView = DEFAULT_DONE_SUB_VIEW
     newPendingAboveCount = 0
     syncNewAboveBannerDom()
     pendingRestoreScrollTop = tabScrollMemory.get(getCurrentReviewScrollKey())
@@ -5287,14 +5393,14 @@ reviewListEl.addEventListener('click', (ev) => {
   }
   if (action === 'toggle-turn-history') {
     tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
-    doneSubView = doneSubView === 'turn_history' ? 'done' : 'turn_history'
+    doneSubView = doneSubView === 'turn_history' ? DEFAULT_DONE_SUB_VIEW : 'turn_history'
     pendingRestoreScrollTop = tabScrollMemory.get(getCurrentReviewScrollKey())
     renderReviewView()
     return
   }
   if (action === 'toggle-archived') {
     tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
-    doneSubView = doneSubView === 'archived' ? 'done' : 'archived'
+    doneSubView = doneSubView === 'archived' ? DEFAULT_DONE_SUB_VIEW : 'archived'
     pendingRestoreScrollTop = tabScrollMemory.get(getCurrentReviewScrollKey())
     renderReviewView()
     return

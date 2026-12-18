@@ -5,9 +5,14 @@ import { assert, describe, test } from 'orca/testing'
 import type { BoardSnapshot, ExecutionTree, ReviewCard, TurnHistoryCard } from '../protocol'
 import { applyOptimisticBoardMutation } from './optimisticState'
 import {
+  DEFAULT_DONE_SUB_VIEW,
+  buildDoneUnifiedList,
+  dedupeTurnHistoryCards,
   filterTurnHistoryCards,
+  formatDoneTabTooltip,
   isTurnHistorySourceActive,
   normalizeDoneSubView,
+  normalizePersistedDoneSubView,
   renderDecisionLinkedSessionBlock,
   renderDoneSubbar,
   renderTurnHistoryCard,
@@ -452,9 +457,17 @@ describe('Path B Wave 2B UI — 统一计数口径、多态决策卡、硬异常
 
     assert.equal(isTurnHistorySourceActive(runningTurn), true)
     assert.equal(isTurnHistorySourceActive(idleTurn), false)
+    assert.equal(DEFAULT_DONE_SUB_VIEW, 'all')
+    assert.equal(normalizeDoneSubView('all'), 'all')
+    assert.equal(normalizeDoneSubView('done'), 'done')
     assert.equal(normalizeDoneSubView('turn_history'), 'turn_history')
     assert.equal(normalizeDoneSubView('archived'), 'archived')
-    assert.equal(normalizeDoneSubView('invalid'), 'done')
+    assert.equal(normalizeDoneSubView('completed'), 'all')
+    assert.equal(normalizeDoneSubView('invalid'), 'all')
+    assert.equal(normalizePersistedDoneSubView('done'), 'all', 'legacy persisted default "done" upgrades to "all"')
+    assert.equal(normalizePersistedDoneSubView('completed'), 'all', 'legacy persisted "completed" upgrades to "all"')
+    assert.equal(normalizePersistedDoneSubView({ version: 2, view: 'done' }), 'done')
+    assert.equal(normalizePersistedDoneSubView({ version: 2, view: 'archived' }), 'archived')
 
     for (const locale of ['zh', 'en'] as const) {
       const subbarHtml = renderDoneSubbar({
@@ -464,6 +477,13 @@ describe('Path B Wave 2B UI — 统一计数口径、多态决策卡、硬异常
         archivedCount: 1,
         locale
       })
+      const idxAll = subbarHtml.indexOf('data-view="all"')
+      const idxDone = subbarHtml.indexOf('data-view="done"')
+      const idxTurn = subbarHtml.indexOf('data-view="turn_history"')
+      const idxArch = subbarHtml.indexOf('data-view="archived"')
+      assert.ok(idxAll >= 0 && idxAll < idxDone && idxDone < idxTurn && idxTurn < idxArch, '4 sub-views must appear in All -> Done -> Past Turns -> Archived order')
+      assert.ok(subbarHtml.includes('data-action="set-done-view" data-view="all" aria-selected="false"'))
+      assert.ok(subbarHtml.includes('>5<'), 'All count badge must equal doneCount(3) + turnHistoryCount(2) = 5')
       assert.ok(subbarHtml.includes('data-action="set-done-view" data-view="done" aria-selected="false"'))
       assert.ok(subbarHtml.includes('data-action="set-done-view" data-view="turn_history" aria-selected="true"'))
       assert.ok(subbarHtml.includes('data-action="set-done-view" data-view="archived" aria-selected="false"'))
@@ -490,17 +510,71 @@ describe('Path B Wave 2B UI — 统一计数口径、多态决策卡、硬异常
       assert.equal(RAW_KEY_PATTERN.test(idleHtml), false)
 
       const emptyHtml = renderTurnHistoryEmptyState(locale)
-      assert.ok(emptyHtml.includes('data-action="set-done-view" data-view="done"'))
+      assert.ok(emptyHtml.includes('data-action="set-done-view" data-view="all"'))
       assert.equal(RAW_KEY_PATTERN.test(emptyHtml), false)
     }
 
-    // Search & workspace filtering on TurnHistoryCard[]
+    // Unified "All" list merges pure Done cards + deduplicated non-archived Past Turns by timestamp desc,
+    // strictly excluding archived sessions, archived turns, and legacy `isTurnSnapshot` cards.
+    const doneNewest = makeCard({ id: 'chat:done-new', bucket: 'done', completedAt: 1_797_498_000_000, updatedAt: 1_797_498_000_000 })
+    const doneOlder = makeCard({ id: 'chat:done-old', bucket: 'done', completedAt: 1_797_492_000_000, updatedAt: 1_797_492_000_000 })
+    const archivedDone = makeCard({ id: 'chat:done-arch', bucket: 'done', completedAt: 1_797_499_000_000, archivedAt: 1_797_499_500_000 })
+    const duplicateRunningTurn: TurnHistoryCard = {
+      ...runningTurn,
+      id: 'turn:chat:live-1:p:3:altfp',
+      turn: { ...runningTurn.turn, id: 'turn:chat:live-1:p:3:altfp', turnFingerprint: 'p:3:altfp' }
+    }
+    const archivedTurn: TurnHistoryCard = {
+      ...idleTurn,
+      id: 'turn:chat:arch-turn:fp3',
+      turn: { ...idleTurn.turn, id: 'turn:chat:arch-turn:fp3', completedAt: 1_797_499_900_000, archivedAt: 1_797_499_999_000 }
+    }
+
+    const unified = buildDoneUnifiedList(
+      [doneOlder, doneNewest, archivedDone],
+      [idleTurn, runningTurn, duplicateRunningTurn, archivedTurn]
+    )
     assert.deepEqual(
-      filterTurnHistoryCards([runningTurn, idleTurn], 'storage', '__all__').map((t) => t.id),
+      unified.map((item) => item.id),
+      ['chat:done-new', 'turn:chat:live-1:fp1', 'chat:done-old', 'turn:chat:idle-2:fp2'],
+      'All view must interleave done + non-archived deduped past turns by completion time desc'
+    )
+    assert.deepEqual(
+      unified.map((item) => item.kind),
+      ['done', 'turn_history', 'done', 'turn_history']
+    )
+    assert.equal(dedupeTurnHistoryCards([runningTurn, duplicateRunningTurn, idleTurn]).length, 2)
+
+    // Top Done tab count stays aligned with loaded done cards when 220KiB IPC guard trims tail done cards.
+    const ipcTrimmedSnap = makeSnapshot({
+      cards: [doneNewest, doneOlder],
+      turnHistoryCards: [runningTurn, duplicateRunningTurn],
+      counts: {
+        review: 0,
+        needsDecision: 0,
+        working: 0,
+        workingRoots: 0,
+        workingSubtasks: 0,
+        workingTotal: 0,
+        snoozed: 0,
+        done: 188,
+        turnHistory: 117,
+        archived: 0
+      }
+    })
+    const trimmedTabCounts = resolvePanelTabCounts(ipcTrimmedSnap, ipcTrimmedSnap.cards, null, false)
+    assert.equal(trimmedTabCounts.done, 2, 'top Done tab aligns with loaded done cards when IPC budget trims tail')
+    assert.equal(formatDoneTabTooltip(ipcTrimmedSnap, false, 'zh'), '已完成：188（当前展示最近 2 条）')
+    assert.equal(formatDoneTabTooltip(ipcTrimmedSnap, false, 'en'), 'Done: 188 (showing latest 2)')
+    assert.equal(formatDoneTabTooltip(ipcTrimmedSnap, true, 'zh'), '')
+
+    // Search & workspace filtering on TurnHistoryCard[] (also dedupes & excludes archived turns)
+    assert.deepEqual(
+      filterTurnHistoryCards([runningTurn, duplicateRunningTurn, idleTurn, archivedTurn], 'storage', '__all__').map((t) => t.id),
       ['turn:chat:idle-2:fp2']
     )
     assert.deepEqual(
-      filterTurnHistoryCards([runningTurn, idleTurn], '', 'AtlasBot').map((t) => t.id),
+      filterTurnHistoryCards([runningTurn, duplicateRunningTurn, idleTurn, archivedTurn], '', 'AtlasBot').map((t) => t.id),
       ['turn:chat:live-1:fp1']
     )
 
@@ -545,6 +619,9 @@ describe('Path B Wave 2B UI — 统一计数口径、多态决策卡、硬异常
   test('6. CSS 交互细节门禁：已激活切换按钮与静态附注区禁用 cursor: pointer，计数徽章等宽防抖动', () => {
     const uiDir = path.dirname(fileURLToPath(import.meta.url))
     const css = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
+
+    const doneSwitchRule = css.match(/\.done-view-switch\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(doneSwitchRule.includes('overflow-x: auto;'), '4-way done subbar must safely avoid wrapping/overflow on narrow sidebars')
 
     const doneActiveRule = css.match(/\.done-view-btn\.is-active\s*\{[\s\S]*?\}/)?.[0] ?? ''
     assert.ok(doneActiveRule.includes('cursor: default;'), 'active done sub-view button must use cursor: default')

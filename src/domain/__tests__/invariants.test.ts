@@ -632,4 +632,99 @@ describe('Domain Engine — 12 Mandatory Invariants & 04:54:38 Incident Regressi
     assert.equal(proj.counts.workingRoots, 1)
     assert.equal(proj.counts.workingTotal, 1)
   })
+
+  test('I8/I10 (Turn Deduplication & Fingerprint-Drift Guard): identical completed turn across p:/a: fingerprint drift never duplicates', () => {
+    const turnCompletedAt = BASE_TS + 1_000
+    const s1FpPrompt = makeSession({
+      id: 'chat:drift-1',
+      rawState: 'done',
+      prompt: '继续',
+      reply: '已完成本轮分析并输出最终方案。',
+      turnFingerprint: 'p:2:abc123',
+      turnCompleted: true,
+      updatedAt: turnCompletedAt
+    })
+    const ledger = ackSessionInLedger(createEmptyLedger(true), s1FpPrompt, turnCompletedAt + 100)
+    const w1 = makeWorld({ capturedAt: turnCompletedAt + 200, rawSessions: [s1FpPrompt] })
+    const r1 = deriveBoardModel(w1, ledger, createEmptyCarryState(), turnCompletedAt + 200)
+
+    // Same completed turn observed through another path with assistant-based fingerprint (`a:160:...`):
+    // MUST NOT treat as a rollover or emit a duplicate HistoricalTurn.
+    const s1FpAssistant = { ...s1FpPrompt, turnFingerprint: 'a:160:xyz789' }
+    const w2 = makeWorld({ capturedAt: turnCompletedAt + 500, rawSessions: [s1FpAssistant] })
+    const r2 = deriveBoardModel(w2, r1.ledger, r1.carryState, turnCompletedAt + 500, { turnHistory: r1.turnHistory })
+    const p2 = projectBoardModel(r2.model)
+    assertAllTwelveInvariants({ world: w2, prevLedger: r1.ledger, prevCarry: r1.carryState, result: r2, projection: p2, now: turnCompletedAt + 500 })
+    assert.equal(r2.turnHistory.length, 0, 'fingerprint drift on same completed turn must not create a historical turn')
+    assert.equal(r2.turnHistoryDirty, false)
+
+    // Genuine second turn rollover captures exactly one historical turn.
+    const s1Turn2 = makeSession({
+      id: 'chat:drift-1',
+      rawState: 'working',
+      prompt: '下一步开始实现并补单测',
+      reply: '',
+      turnFingerprint: 'p:12:turn2',
+      turnCompleted: false,
+      updatedAt: turnCompletedAt + 20_000
+    })
+    const w3 = makeWorld({ capturedAt: turnCompletedAt + 20_000, rawSessions: [s1Turn2] })
+    const r3 = deriveBoardModel(w3, r2.ledger, r2.carryState, turnCompletedAt + 20_000, { turnHistory: r2.turnHistory })
+    const p3 = projectBoardModel(r3.model)
+    assertAllTwelveInvariants({ world: w3, prevLedger: r2.ledger, prevCarry: r2.carryState, result: r3, projection: p3, now: turnCompletedAt + 20_000 })
+    assert.equal(r3.turnHistory.length, 1)
+    assert.equal(r3.turnHistory[0].completedAt, turnCompletedAt)
+
+    // Even if a duplicate historical turn with another fingerprint for the same (sessionId, completedAt, replyHash)
+    // is passed alongside a genuinely different turn, semantic dedupe collapses only the duplicate.
+    const dupTurn = {
+      ...r3.turnHistory[0],
+      id: 'turn:chat:drift-1:p:2:abc123',
+      turnFingerprint: 'p:2:abc123'
+    }
+    const distinctTurn = {
+      ...r3.turnHistory[0],
+      id: 'turn:chat:drift-1:p:99:older',
+      turnFingerprint: 'p:99:older',
+      prompt: '更早一轮提问',
+      reply: '更早一轮回复内容',
+      replyHash: '10:olderhash',
+      completedAt: turnCompletedAt - 60_000
+    }
+    const r4 = deriveBoardModel(w3, r3.ledger, r3.carryState, turnCompletedAt + 25_000, {
+      turnHistory: [r3.turnHistory[0], distinctTurn]
+    })
+    assert.equal(r4.turnHistory.length, 2)
+    assert.equal(r4.turnHistoryDirty, false)
+    // Feeding duplicate addition on rollover with identical replyHash + completedAt stays deduplicated.
+    const w5 = makeWorld({
+      capturedAt: turnCompletedAt + 30_000,
+      rawSessions: [{ ...s1FpPrompt, turnFingerprint: 'p:2:other', rawState: 'working', turnCompleted: false, updatedAt: turnCompletedAt + 30_000 }]
+    })
+    const r5 = deriveBoardModel(
+      w5,
+      r3.ledger,
+      {
+        ...r3.carryState,
+        activeTurns: {
+          'chat:drift-1': {
+            fingerprint: dupTurn.turnFingerprint,
+            title: dupTurn.title,
+            prompt: dupTurn.prompt,
+            reply: dupTurn.reply,
+            replyHash: dupTurn.replyHash,
+            normalizedReplyHash: dupTurn.replyHash,
+            completedAt: dupTurn.completedAt,
+            completed: true,
+            origin: 'human',
+            isNonOwnerTurn: false
+          }
+        }
+      },
+      turnCompletedAt + 30_000,
+      { turnHistory: [r3.turnHistory[0], distinctTurn] }
+    )
+    assert.equal(r5.turnHistory.length, 2, 'semantic duplicate turn must not be appended')
+    assert.equal(r5.turnHistoryDirty, false)
+  })
 })

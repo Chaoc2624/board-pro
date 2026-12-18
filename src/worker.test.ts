@@ -5498,3 +5498,80 @@ test('worker board.batchRelay relays network, cancelled, and stalled unread card
     await worker.deactivate()
   }
 })
+
+test('startup load deduplicates semantic duplicate records in turn-history-v3 and heals persisted storage', async () => {
+  const now = 1_797_584_931_714
+  const sessId = 'sess-dedupe-1'
+  const cli = makeMockCli({ list: [] })
+  workerModule.__setCliAdapterForTests(cli)
+
+  const host = mockHost({
+    settings: { seedExistingDoneOnFirstRun: false },
+    storage: {
+      'triage-ledger-v3': { version: 3, bootstrapped: true, sessionIntents: {}, decisionIntents: {} },
+      'turn-history-v3-non-owner-cleaned': true,
+      'turn-history-v3': {
+        version: 3,
+        turns: [
+          {
+            id: `turn:${sessId}:a:160:dup1`,
+            sessionId: sessId,
+            turnFingerprint: 'a:160:dup1',
+            title: 'Repeated turn sample',
+            prompt: '继续',
+            reply: '已完成本轮整理与校验。',
+            replyHash: '200:samehash',
+            completedAt: now,
+            archivedAt: null,
+            workspace: 'demo-bot',
+            agent: 'antigravity',
+            botName: 'DemoBot',
+            isBotChat: true
+          },
+          {
+            id: `turn:${sessId}:p:2:dup2`,
+            sessionId: sessId,
+            turnFingerprint: 'p:2:dup2',
+            title: 'Repeated turn sample',
+            prompt: '继续',
+            reply: '已完成本轮整理与校验。',
+            replyHash: '200:samehash',
+            completedAt: now,
+            archivedAt: null,
+            workspace: 'demo-bot',
+            agent: 'antigravity',
+            botName: 'DemoBot',
+            isBotChat: true
+          },
+          {
+            id: `turn:${sessId}:p:10:distinct`,
+            sessionId: sessId,
+            turnFingerprint: 'p:10:distinct',
+            title: 'Distinct earlier turn',
+            prompt: '先检查日志',
+            reply: '日志检查无异常。',
+            replyHash: '200:otherhash',
+            completedAt: now - 60_000,
+            archivedAt: null,
+            workspace: 'demo-bot',
+            agent: 'antigravity',
+            botName: 'DemoBot',
+            isBotChat: true
+          }
+        ]
+      }
+    }
+  })
+
+  const worker = await mountWorker(workerModule, { host })
+  try {
+    const snap = await worker.request('board.get', { refresh: true })
+    assert.equal(snap.turnHistoryCards?.length, 2, 'duplicate turn must be collapsed while keeping distinct turn')
+    assert.equal(snap.counts.turnHistory, 2)
+    await new Promise((r) => setTimeout(r, 40))
+    const healed = host.data().storage['turn-history-v3'] as { version: number; turns: Array<{ id: string }> }
+    assert.equal(healed.turns.length, 2, 'deduplicated turn-history-v3 must be written back to storage')
+  } finally {
+    await worker.deactivate()
+  }
+})

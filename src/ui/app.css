@@ -3666,10 +3666,11 @@ html.dark .card.is-flat-subtask.is-running-beam:not(.is-current) {
   font-variant-numeric: tabular-nums;
 }
 
-/* --- Done subheader 3-way segmented view switch (Done | Past Turns | Archived) --- */
+/* --- Done subheader 4-way segmented view switch (All | Done | Past Turns | Archived) --- */
 .done-subbar {
   min-height: 26px;
   justify-content: flex-start;
+  overflow: hidden;
 }
 .done-view-switch {
   display: inline-flex;
@@ -3680,22 +3681,33 @@ html.dark .card.is-flat-subtask.is-running-beam:not(.is-current) {
   border: 1px solid var(--border);
   background: var(--surface);
   max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+.done-view-switch::-webkit-scrollbar {
+  display: none;
 }
 .done-view-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  height: 20px;
-  padding: 0 7px;
+  flex-shrink: 0;
+  gap: 3px;
+  height: 21px;
+  padding: 0 6px;
   border-radius: 5px;
   font-size: 11px;
   font-weight: 500;
-  line-height: 20px;
+  line-height: 21px;
   color: var(--text-2);
   white-space: nowrap;
   cursor: pointer;
   transition: background 120ms var(--ease), color 120ms var(--ease);
+}
+.done-view-btn .subbar-toggle-num {
+  font-size: 10px;
 }
 .done-view-btn:hover:not(.is-active) {
   color: var(--text);

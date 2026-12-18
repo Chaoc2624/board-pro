@@ -3,7 +3,7 @@
 // - First-frame view cache sanitization (prevents legacy `isTurnSnapshot` leaks into Done)
 // - Polymorphic DecisionCard collapsed `linkedSessionSummary` renderer
 // - Independent "Past Turns" (`TurnHistoryCard`) sub-view filter, subbar, and card renderer
-import { isRunningLiveness } from '../domain/types'
+import { isDuplicateHistoricalTurn, isRunningLiveness } from '../domain/types'
 import type {
   BoardSnapshot,
   LinkedSessionSummary,
@@ -23,11 +23,111 @@ import {
   stripLegacyTitlePrefix
 } from './shared'
 
-export type DoneSubView = 'done' | 'turn_history' | 'archived'
+export type DoneSubView = 'all' | 'done' | 'turn_history' | 'archived'
+export const DEFAULT_DONE_SUB_VIEW: DoneSubView = 'all'
+
+export type DoneUnifiedListItem =
+  | { kind: 'done'; id: string; sortTs: number; card: ReviewCard }
+  | { kind: 'turn_history'; id: string; sortTs: number; turnCard: TurnHistoryCard }
 
 export function normalizeDoneSubView(raw: unknown): DoneSubView {
+  if (raw === 'all' || raw === 'done' || raw === 'turn_history' || raw === 'archived') return raw
+  return DEFAULT_DONE_SUB_VIEW
+}
+
+/**
+ * Normalizes a persisted Done sub-view preference while upgrading legacy default strings
+ * (`'done'` / `'completed'` stored before the 4-way All sub-filter existed) to `'all'`.
+ */
+export function normalizePersistedDoneSubView(raw: unknown): DoneSubView {
+  if (raw && typeof raw === 'object' && (raw as { version?: unknown }).version === 2) {
+    return normalizeDoneSubView((raw as { view?: unknown }).view)
+  }
   if (raw === 'turn_history' || raw === 'archived') return raw
-  return 'done'
+  return DEFAULT_DONE_SUB_VIEW
+}
+
+/**
+ * Idempotent view-layer deduplication for `TurnHistoryCard[]` (guards cached/wire snapshots
+ * against legacy duplicate turn records with identical session/timestamp/reply).
+ */
+export function dedupeTurnHistoryCards(
+  turnHistoryCards: readonly TurnHistoryCard[] | undefined
+): TurnHistoryCard[] {
+  if (!turnHistoryCards || turnHistoryCards.length === 0) return []
+  const bySession = new Map<string, TurnHistoryCard[]>()
+  for (const tc of turnHistoryCards) {
+    if (!tc || !tc.turn || !tc.turn.sessionId) continue
+    const bucket = bySession.get(tc.turn.sessionId)
+    if (!bucket) {
+      bySession.set(tc.turn.sessionId, [tc])
+      continue
+    }
+    const dupIdx = bucket.findIndex((prev) => isDuplicateHistoricalTurn(prev.turn, tc.turn))
+    if (dupIdx >= 0) {
+      const prev = bucket[dupIdx]
+      const prevScore =
+        prev.turn.reply.length + prev.turn.prompt.length + prev.turn.title.length + (prev.sourceSessionRunning ? 4 : 0)
+      const nextScore =
+        tc.turn.reply.length + tc.turn.prompt.length + tc.turn.title.length + (tc.sourceSessionRunning ? 4 : 0)
+      if (nextScore > prevScore || (nextScore === prevScore && tc.id < prev.id)) {
+        bucket[dupIdx] = tc
+      }
+    } else {
+      bucket.push(tc)
+    }
+  }
+  const out: TurnHistoryCard[] = []
+  for (const bucket of bySession.values()) {
+    for (const item of bucket) out.push(item)
+  }
+  out.sort((a, b) => {
+    if (a.turn.completedAt !== b.turn.completedAt) return b.turn.completedAt - a.turn.completedAt
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+  })
+  return out
+}
+
+/**
+ * Builds the unified "All" presentation list for the Done tab by merging completed sessions
+ * and non-archived historical turns in descending completion time order (strictly view-layer;
+ * never mutates or mixes `triage-ledger-v3` and `turn-history-v3`).
+ */
+export function buildDoneUnifiedList(
+  doneCards: readonly ReviewCard[],
+  turnHistoryCards: readonly TurnHistoryCard[]
+): DoneUnifiedListItem[] {
+  const items: DoneUnifiedListItem[] = []
+  const seenIds = new Set<string>()
+
+  for (const card of doneCards) {
+    if (!card || card.isTurnSnapshot || card.archivedAt != null || seenIds.has(card.id)) continue
+    seenIds.add(card.id)
+    items.push({
+      kind: 'done',
+      id: card.id,
+      sortTs: card.completedAt || card.updatedAt || 0,
+      card
+    })
+  }
+
+  for (const turnCard of dedupeTurnHistoryCards(turnHistoryCards)) {
+    if (turnCard.turn.archivedAt != null || seenIds.has(turnCard.id)) continue
+    seenIds.add(turnCard.id)
+    items.push({
+      kind: 'turn_history',
+      id: turnCard.id,
+      sortTs: turnCard.turn.completedAt || 0,
+      turnCard
+    })
+  }
+
+  items.sort((a, b) => {
+    if (a.sortTs !== b.sortTs) return b.sortTs - a.sortTs
+    if (a.kind !== b.kind) return a.kind === 'done' ? -1 : 1
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+  })
+  return items
 }
 
 /**
@@ -44,7 +144,9 @@ export function sanitizeCachedBoardSnapshot(
   const cleanArchived = Array.isArray(raw.archivedCards)
     ? raw.archivedCards.filter((c) => c && !c.isTurnSnapshot)
     : []
-  const turnHistoryCards = Array.isArray(raw.turnHistoryCards) ? raw.turnHistoryCards : []
+  const turnHistoryCards = dedupeTurnHistoryCards(
+    Array.isArray(raw.turnHistoryCards) ? raw.turnHistoryCards : []
+  )
 
   const rawCounts = raw.counts
   const reviewCount =
@@ -121,11 +223,17 @@ export function resolvePanelTabCounts(
     return { review: 0, working: 0, snoozed: 0, done: 0 }
   }
   if (!isFiltered) {
+    const loadedDone = board.cards.reduce(
+      (acc, c) => acc + (c.bucket === 'done' && !c.isTurnSnapshot && c.archivedAt == null ? 1 : 0),
+      0
+    )
+    // Keep top Done tab aligned with the Done sub-bar when IPC 220KiB budget trims tail done cards.
+    const effectiveDone = loadedDone > 0 && loadedDone < board.counts.done ? loadedDone : board.counts.done
     return {
       review: board.counts.review,
       working: board.counts.working,
       snoozed: board.counts.snoozed,
-      done: board.counts.done
+      done: effectiveDone
     }
   }
   let review = 0
@@ -135,7 +243,7 @@ export function resolvePanelTabCounts(
   for (const c of filteredCards) {
     if (c.bucket === 'review') review += 1
     else if (c.bucket === 'snoozed') snoozed += 1
-    else if (c.bucket === 'done') done += 1
+    else if (c.bucket === 'done' && !c.isTurnSnapshot && c.archivedAt == null) done += 1
     else if (c.bucket === 'working') fallbackWorking += 1
   }
   return {
@@ -144,6 +252,22 @@ export function resolvePanelTabCounts(
     snoozed,
     done
   }
+}
+
+export function formatDoneTabTooltip(
+  board: BoardSnapshot | null,
+  isFiltered: boolean,
+  locale: Locale = getLocale()
+): string {
+  if (!board || isFiltered) return ''
+  const loadedDone = board.cards.reduce(
+    (acc, c) => acc + (c.bucket === 'done' && !c.isTurnSnapshot && c.archivedAt == null ? 1 : 0),
+    0
+  )
+  if (loadedDone > 0 && loadedDone < board.counts.done) {
+    return t('panel.tab.doneTooltipTruncated', { total: board.counts.done, loaded: loadedDone }, locale)
+  }
+  return ''
 }
 
 /**
@@ -202,18 +326,20 @@ export function isTurnHistorySourceActive(card: Pick<TurnHistoryCard, 'sourceSes
 }
 
 /**
- * Filters `TurnHistoryCard[]` by workspace/bot and search query without touching `done` cards.
+ * Filters non-archived `TurnHistoryCard[]` (deduplicated) by workspace/bot and search query
+ * without touching `done` cards.
  */
 export function filterTurnHistoryCards(
   turnHistoryCards: readonly TurnHistoryCard[] | undefined,
   query: string,
   workspaceFilter: string
 ): TurnHistoryCard[] {
-  if (!turnHistoryCards || turnHistoryCards.length === 0) return []
+  const deduped = dedupeTurnHistoryCards(turnHistoryCards).filter((tc) => tc.turn.archivedAt == null)
+  if (deduped.length === 0) return []
   const wsFiltered =
     workspaceFilter === '__all__'
-      ? [...turnHistoryCards]
-      : turnHistoryCards.filter(
+      ? deduped
+      : deduped.filter(
           (tc) => tc.turn.workspace === workspaceFilter || tc.turn.botName === workspaceFilter
         )
   const q = query.trim().toLowerCase()
@@ -236,12 +362,13 @@ export function filterTurnHistoryCards(
 }
 
 /**
- * Renders the compact 3-way sub-view bar for the "Done" tab:
- * Done (pure completed) | Past Turns (`turnHistory`) | Archived.
+ * Renders the compact 4-way sub-view bar for the "Done" tab:
+ * All (Done + Past Turns, excluding Archived) | Done | Past Turns (`turnHistory`) | Archived.
  * Active segment uses `cursor: default`; count badges use tabular numerals for zero width jitter.
  */
 export function renderDoneSubbar(opts: {
   subView: DoneSubView
+  allCount?: number
   doneCount: number
   turnHistoryCount: number
   archivedCount: number
@@ -249,24 +376,33 @@ export function renderDoneSubbar(opts: {
 }): string {
   const locale = opts.locale ?? getLocale()
   const switchAria = esc(t('panel.review.doneView.aria', undefined, locale))
+  const allCount = opts.allCount ?? opts.doneCount + opts.turnHistoryCount
+  const allActive = opts.subView === 'all'
   const doneActive = opts.subView === 'done'
   const turnActive = opts.subView === 'turn_history'
   const archivedActive = opts.subView === 'archived'
 
+  const allLabel = esc(t('panel.review.doneView.all', undefined, locale))
   const doneLabel = esc(t('panel.review.doneView.done', undefined, locale))
   const turnLabel = esc(t('panel.review.doneView.turnHistory', undefined, locale))
   const archivedLabel = esc(t('panel.review.doneView.archived', undefined, locale))
 
+  const allTitle = esc(t('panel.review.doneAllToggleViewTitle', undefined, locale))
+  const doneTitle = esc(t('panel.review.doneOnlyToggleViewTitle', undefined, locale))
   const turnTitle = esc(t('panel.review.turnHistoryToggleViewTitle', undefined, locale))
   const archivedTitle = esc(t('panel.review.archivedToggleViewTitle', undefined, locale))
 
+  const doneMuted = !doneActive && opts.doneCount === 0 ? ' is-muted' : ''
   const turnMuted = !turnActive && opts.turnHistoryCount === 0 ? ' is-muted' : ''
   const archivedMuted = !archivedActive && opts.archivedCount === 0 ? ' is-muted' : ''
 
   return `
       <div class="subbar done-subbar">
         <div class="done-view-switch" role="tablist" aria-label="${switchAria}">
-          <button class="done-view-btn${doneActive ? ' is-active' : ''}" type="button" role="tab" data-action="set-done-view" data-view="done" aria-selected="${doneActive}">
+          <button class="done-view-btn${allActive ? ' is-active' : ''}" type="button" role="tab" data-action="set-done-view" data-view="all" aria-selected="${allActive}" title="${allTitle}">
+            <span>${allLabel}</span><span class="subbar-toggle-num">${allCount}</span>
+          </button>
+          <button class="done-view-btn${doneActive ? ' is-active' : ''}${doneMuted}" type="button" role="tab" data-action="set-done-view" data-view="done" aria-selected="${doneActive}" title="${doneTitle}">
             <span>${doneLabel}</span><span class="subbar-toggle-num">${opts.doneCount}</span>
           </button>
           <button class="done-view-btn${turnActive ? ' is-active' : ''}${turnMuted}" type="button" role="tab" data-action="set-done-view" data-view="turn_history" aria-selected="${turnActive}" title="${turnTitle}">
@@ -371,8 +507,8 @@ export function renderTurnHistoryEmptyState(locale: Locale = getLocale()): strin
       <div class="empty-state">
         <div class="empty-title">${esc(t('panel.review.turnHistoryEmptyTitle', undefined, locale))}</div>
         <div class="empty-desc">${esc(t('panel.review.turnHistoryEmptyDesc', undefined, locale))}</div>
-        <button class="btn btn-xs" type="button" data-action="set-done-view" data-view="done" style="margin-top:8px;">${esc(
-          t('panel.review.archivedBackBtn', undefined, locale)
+        <button class="btn btn-xs" type="button" data-action="set-done-view" data-view="all" style="margin-top:8px;">${esc(
+          t('panel.review.doneAllBackBtn', undefined, locale)
         )}</button>
       </div>`
 }

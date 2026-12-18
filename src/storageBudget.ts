@@ -304,17 +304,26 @@ function slimBoardSnapshotForWire(snapshot: BoardSnapshot): BoardSnapshot {
         ...tc,
         turn: {
           ...tc.turn,
-          prompt: slimText(tc.turn.prompt, 180) ?? '',
-          reply: slimText(tc.turn.reply, 240) ?? ''
+          prompt: slimText(tc.turn.prompt, 140) ?? '',
+          reply: slimText(tc.turn.reply, 200) ?? ''
         }
       }))
     : snapshot.turnHistoryCards
 
   const cards = snapshot.cards.map((c) => {
-    if (c.bucket !== 'done' || !c.taskSteps || c.taskSteps.length === 0) return c
-    const { taskSteps: _unusedSteps, ...restCard } = c
-    void _unusedSteps
-    return restCard as ReviewCard
+    if (c.bucket !== 'done') return c
+    const next: Record<string, unknown> = { ...c }
+    delete next.taskSteps
+    if (next.workingSinceAt === null) delete next.workingSinceAt
+    if (next.reviewSinceAt === null) delete next.reviewSinceAt
+    if (next.snooze === null) delete next.snooze
+    if (typeof next.promptPreview === 'string' && next.promptPreview.length > 140) {
+      next.promptPreview = slimText(next.promptPreview, 140)
+    }
+    if (typeof next.replyPreview === 'string' && next.replyPreview.length > 220) {
+      next.replyPreview = slimText(next.replyPreview, 220)
+    }
+    return next as unknown as ReviewCard
   })
 
   return {

@@ -9,6 +9,7 @@
 //   `isTurnSnapshot: true` cards from `board-view-cache-v1` when v2's 200 KiB fitter wiped `turnSnapshots`.
 
 import {
+  dedupeHistoricalTurns,
   hashDomainText,
   type DecisionIntentRecord,
   type HistoricalTurn,
@@ -526,12 +527,7 @@ export function migrateV2ToV3(
     }
   }
 
-  const sortedTurns = Array.from(turnsById.values())
-    .sort((a, b) => {
-      if (a.completedAt !== b.completedAt) return b.completedAt - a.completedAt
-      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
-    })
-    .slice(0, Math.max(1, maxTurns))
+  const sortedTurns = dedupeHistoricalTurns(Array.from(turnsById.values())).slice(0, Math.max(1, maxTurns))
 
   const ledger: UserIntentLedger = {
     version: 3,
@@ -636,14 +632,7 @@ export function fitTurnHistoryV3ToBudget(
   budgetBytes: number = STORAGE_V3_TURNS_BUDGET_BYTES,
   maxTurns: number = MAX_TURN_HISTORY_V3
 ): TurnHistoryStoreV3 {
-  let turns = store.turns
-    .slice()
-    .sort((a, b) => {
-      if (a.completedAt !== b.completedAt) return b.completedAt - a.completedAt
-      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
-    })
-    .slice(0, Math.max(1, maxTurns))
-    .map((t) => ({ ...t }))
+  let turns = dedupeHistoricalTurns(store.turns).slice(0, Math.max(1, maxTurns))
 
   const build = (list: HistoricalTurn[]): TurnHistoryStoreV3 => ({ version: 3, turns: list })
   if (measureUtf8JsonBytes(build(turns)) <= budgetBytes) return build(turns)

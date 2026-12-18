@@ -15,6 +15,7 @@ import {
   archiveDecisionInLedger,
   archiveSessionInLedger,
   createEmptyCarryState,
+  dedupeHistoricalTurns,
   deriveBoardModel,
   emptyLedgerV3,
   emptyTurnHistoryV3,
@@ -596,11 +597,7 @@ export function normalizeTurnHistoryV3(raw: unknown): TurnHistoryStoreV3 {
       ...(t.isBotChat ? { isBotChat: true } : {})
     })
   }
-  turns.sort((a, b) => {
-    if (a.completedAt !== b.completedAt) return b.completedAt - a.completedAt
-    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
-  })
-  return { version: 3, turns }
+  return { version: 3, turns: dedupeHistoricalTurns(turns) }
 }
 
 // --- Pure User-Intent Ledger & Turn History Mutators ---

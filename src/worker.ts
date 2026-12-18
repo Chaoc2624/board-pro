@@ -127,6 +127,7 @@ import {
   buildRawInterruption,
   collectedFactsToRawWorldSnapshot,
   createEmptyCarryState,
+  dedupeHistoricalTurns,
   emptyLedgerV3,
   emptyTurnHistoryV3,
   fitLedgerV3ToBudget,
@@ -806,7 +807,18 @@ export default function activate(orca: OrcaWorkerApi): void {
       storeLoaded = true
       healOversizedOnLoad(LEDGER_KEY, rawLedgerV3, cachedLedger, fitLedgerV3ToBudget)
       if (rawTurnsV3) {
-        healOversizedOnLoad(TURN_HISTORY_KEY, rawTurnsV3, cachedTurnHistory, fitTurnHistoryV3ToBudget)
+        const rawTurnCount =
+          typeof rawTurnsV3 === 'object' && Array.isArray((rawTurnsV3 as { turns?: unknown }).turns)
+            ? ((rawTurnsV3 as { turns: unknown[] }).turns.length)
+            : 0
+        if (rawTurnCount > cachedTurnHistory.turns.length) {
+          orca.log(
+            `[turn-history] startup dedupe cleaned ${rawTurnCount - cachedTurnHistory.turns.length} duplicate turn(s) (${rawTurnCount} -> ${cachedTurnHistory.turns.length})`
+          )
+          void persistTurnHistoryV3Only(cachedTurnHistory)
+        } else {
+          healOversizedOnLoad(TURN_HISTORY_KEY, rawTurnsV3, cachedTurnHistory, fitTurnHistoryV3ToBudget)
+        }
       }
     }
 
@@ -2380,11 +2392,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const byId = new Map<string, HistoricalTurn>()
     for (const t of imported.turns) byId.set(t.id, t)
     for (const t of existing.turns) byId.set(t.id, t)
-    const turns = [...byId.values()].sort((a, b) => {
-      if (a.completedAt !== b.completedAt) return b.completedAt - a.completedAt
-      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
-    })
-    return { version: 3, turns }
+    return { version: 3, turns: dedupeHistoricalTurns([...byId.values()]) }
   }
 
   async function markLegacyMigrationDone(): Promise<void> {

@@ -10,7 +10,9 @@
 
 import { buildExecutionDAG, computeSubtreeStats, type GraphNodeActivity } from './graph'
 import {
+  dedupeHistoricalTurns,
   hashDomainText,
+  isDuplicateHistoricalTurn,
   isRunningLiveness,
   isSilentDomainReply,
   normalizeBareSessionId,
@@ -233,23 +235,25 @@ function mergeTurnHistoryList(
     return { turns: sorted, changed: false }
   }
   const byId = new Map<string, HistoricalTurn>()
+  const existingList: HistoricalTurn[] = []
   for (const t of existing) {
-    byId.set(t.id, cloneHistoricalTurn(t))
+    const cloned = cloneHistoricalTurn(t)
+    byId.set(t.id, cloned)
+    existingList.push(cloned)
   }
   let changed = false
   for (const t of additions) {
-    if (!byId.has(t.id)) {
-      byId.set(t.id, cloneHistoricalTurn(t))
-      changed = true
-    }
+    if (byId.has(t.id)) continue
+    if (existingList.some((prev) => isDuplicateHistoricalTurn(prev, t))) continue
+    const cloned = cloneHistoricalTurn(t)
+    byId.set(t.id, cloned)
+    existingList.push(cloned)
+    changed = true
   }
   if (!changed) {
     return { turns: existing.map(cloneHistoricalTurn), changed: false }
   }
-  const merged = Array.from(byId.values()).sort((a, b) => {
-    if (a.completedAt !== b.completedAt) return b.completedAt - a.completedAt
-    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
-  })
+  const merged = dedupeHistoricalTurns(existingList)
   return {
     turns: merged.slice(0, Math.max(1, maxTurns)),
     changed: true
@@ -671,9 +675,20 @@ export function deriveBoardModel(
     const prevTurn = prevState?.activeTurns[id]
 
     if (eligible && currFp) {
+      // Guard against false rollover when the exact same completed turn switches fingerprint
+      // representation (e.g. `p:3:...` -> `a:160:...` across vague-prompt or collector/adapter paths).
+      const isSameCompletedSnapshot = Boolean(
+        prevTurn &&
+          prevTurn.completed &&
+          prevTurn.completedAt > 0 &&
+          raw.updatedAt === prevTurn.completedAt &&
+          normalizedReplyHash !== '' &&
+          normalizedReplyHash === prevTurn.normalizedReplyHash
+      )
       if (
         prevTurn &&
         prevTurn.fingerprint !== currFp &&
+        !isSameCompletedSnapshot &&
         prevTurn.completed &&
         !prevTurn.isNonOwnerTurn &&
         prevTurn.normalizedReplyHash !== ''
@@ -708,8 +723,16 @@ export function deriveBoardModel(
         reply: (raw.reply ?? '').trim(),
         replyHash,
         normalizedReplyHash,
-        completedAt: isCompletedNow ? raw.updatedAt || now : prevTurn?.fingerprint === currFp ? prevTurn.completedAt : 0,
-        completed: isCompletedNow || (prevTurn?.fingerprint === currFp && prevTurn.completed && normalizedReplyHash !== ''),
+        completedAt: isCompletedNow
+          ? raw.updatedAt || now
+          : prevTurn?.fingerprint === currFp || isSameCompletedSnapshot
+            ? prevTurn!.completedAt
+            : 0,
+        completed:
+          isCompletedNow ||
+          ((prevTurn?.fingerprint === currFp || isSameCompletedSnapshot) &&
+            Boolean(prevTurn?.completed) &&
+            normalizedReplyHash !== ''),
         origin: raw.origin,
         isNonOwnerTurn: false
       }
