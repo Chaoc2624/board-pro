@@ -68,6 +68,8 @@ export interface RunningSubtaskNode {
   role: RunningNodeRole
   /** Direct parent's concise display name for hover tooltips / lineage attribution. */
   parentDisplayName?: string
+  /** True when at least one descendant strictly beneath this node is actively running (`health === 'running'`). */
+  hasRunningDescendant?: boolean
   /** True when at least one descendant strictly beneath this node is interrupted. */
   hasInterruptedDescendant?: boolean
 }
@@ -101,6 +103,8 @@ export interface RunningFlatItem {
   isOrphanSubtask: boolean
   /** True when the card is an abnormally interrupted/failed child surfaced under an active parent. */
   isFailedSubtask?: boolean
+  /** True when at least one descendant strictly beneath this node is actively running (`health === 'running'`). */
+  hasRunningDescendant?: boolean
   /** Concise parent title for the flat-mode eyebrow (`↳ 子任务 · <parentShortTitle>`). */
   parentShortTitle: string | null
   /** Full parent title for tooltip display. */
@@ -931,21 +935,24 @@ export function buildRunningHierarchy(
     return shortTitle ?? undefined
   }
 
-  const annotateInterruptedDescendants = (nodes: RunningSubtaskNode[]): void => {
+  const annotateDescendantStates = (nodes: RunningSubtaskNode[]): void => {
     if (nodes.length === 0) return
     const nodeById = new Map<string, RunningSubtaskNode>()
     for (const node of nodes) {
       nodeById.set(node.card.id, node)
     }
     for (const node of nodes) {
-      if (node.health !== 'interrupted') continue
+      if (node.health !== 'interrupted' && node.health !== 'running') continue
+      const isInterrupted = node.health === 'interrupted'
+      const isRunning = node.health === 'running'
       const visited = new Set<string>([node.card.id])
       let curParentId = node.parentId
       while (curParentId && !visited.has(curParentId)) {
         visited.add(curParentId)
         const ancestor = nodeById.get(curParentId)
         if (!ancestor) break
-        ancestor.hasInterruptedDescendant = true
+        if (isInterrupted) ancestor.hasInterruptedDescendant = true
+        if (isRunning) ancestor.hasRunningDescendant = true
         curParentId = ancestor.parentId
       }
     }
@@ -1019,7 +1026,7 @@ export function buildRunningHierarchy(
     }
 
     visit(rootId)
-    annotateInterruptedDescendants(childNodes)
+    annotateDescendantStates(childNodes)
     return { children, childNodes }
   }
 
@@ -1051,11 +1058,12 @@ export function buildRunningHierarchy(
         depth: depthById.get(node.card.id) ?? 1,
         parentId,
         hasNestedChildren: hasNestedSet.has(node.card.id),
+        hasRunningDescendant: undefined,
         hasInterruptedDescendant: undefined,
         ...(parentDisplayName ? { parentDisplayName } : {})
       }
     })
-    annotateInterruptedDescendants(next)
+    annotateDescendantStates(next)
     return next
   }
 
@@ -1088,7 +1096,11 @@ export function buildRunningHierarchy(
     })
   ]
 
-  const toFlatItem = (card: ReviewCard, isOrphanSubtask: boolean): RunningFlatItem => {
+  const toFlatItem = (
+    card: ReviewCard,
+    isOrphanSubtask: boolean,
+    hasRunningDescendant = false
+  ): RunningFlatItem => {
     const treeNode = workingTree.nodesById[card.id]
     const isFailedRefSubtask = !treeNode && isFailedSubtaskCard(card)
     const directParentId = treeNode?.parentId ?? parentIdInTreeById.get(card.id) ?? null
@@ -1107,6 +1119,7 @@ export function buildRunningHierarchy(
       isSubtask: hasActiveParent || isOrphanSubtask,
       isOrphanSubtask,
       ...(isFailedRefSubtask ? { isFailedSubtask: true } : {}),
+      ...(hasRunningDescendant ? { hasRunningDescendant: true } : {}),
       parentShortTitle: shortTitle,
       parentFullTitle: fullTitle
     }
@@ -1140,22 +1153,25 @@ export function buildRunningHierarchy(
 
   if (!isFiltered || !matchingIds) {
     for (const g of baseGroups) {
-      groups.push(buildGroupRecord(g.card, g.children, g.childNodes, g.isOrphanSubtask, false))
-      flatItems.push(toFlatItem(g.card, g.isOrphanSubtask))
-      for (const child of g.children) {
-        flatItems.push(toFlatItem(child, false))
+      const record = buildGroupRecord(g.card, g.children, g.childNodes, g.isOrphanSubtask, false)
+      groups.push(record)
+      flatItems.push(toFlatItem(g.card, g.isOrphanSubtask, record.treeHealth.activeRunningCount > 0))
+      for (const childNode of g.childNodes) {
+        flatItems.push(toFlatItem(childNode.card, false, Boolean(childNode.hasRunningDescendant)))
       }
     }
   } else {
     for (const g of baseGroups) {
       const parentMatched = matchingIds.has(g.card.id)
       const matchedChildren = g.children.filter((ch) => matchingIds.has(ch.id))
+      const childNodeById = new Map(g.childNodes.map((n) => [n.card.id, n]))
+      const groupHasRunningDescendant = g.childNodes.some((n) => n.health === 'running')
 
       if (parentMatched) {
-        flatItems.push(toFlatItem(g.card, g.isOrphanSubtask))
+        flatItems.push(toFlatItem(g.card, g.isOrphanSubtask, groupHasRunningDescendant))
       }
       for (const ch of matchedChildren) {
-        flatItems.push(toFlatItem(ch, false))
+        flatItems.push(toFlatItem(ch, false, Boolean(childNodeById.get(ch.id)?.hasRunningDescendant)))
       }
 
       if (!parentMatched && matchedChildren.length === 0) {
@@ -1429,6 +1445,8 @@ export interface WorkingCardTopStateOptions {
   isSubtask: boolean
   isStandaloneSubtask: boolean
   workingChildCount: number
+  /** Explicit count of actively running descendants (`health === 'running'`). When > 0, outer host card suppresses its own shimmer sweep. */
+  runningDescendantCount?: number
   now?: number
   locale?: Locale
 }
@@ -1482,12 +1500,27 @@ export function resolveWorkingCardTopState(
   const isActuallyRunning = card.rawState === 'working' && !isWaitingOnly
   const isUpstreamReview =
     !opts.isSubtask && !opts.isStandaloneSubtask && Boolean(card.delegatedReviewerName) && !isActuallyRunning
-  const hasRunningBeam = isActuallyRunning || (isWaitingOnly && !opts.isSubtask && !isUpstreamReview)
-  const durationTier = hasRunningBeam
+  const hasRunningDescendants =
+    opts.runningDescendantCount !== undefined
+      ? opts.runningDescendantCount > 0
+      : opts.workingChildCount > 0 || (isWaitingOnly && !card.waitingForExternal && card.activeChildCount > 0)
+  const isExternalWaitingOnly =
+    isWaitingOnly &&
+    Boolean(card.waitingForExternal) &&
+    card.activeChildCount === 0 &&
+    opts.workingChildCount === 0 &&
+    !hasRunningDescendants
+  // Host parent cards with actively running descendants stay completely calm (no outer shimmer sweep);
+  // standalone running main cards (and main cards whose subtasks are all finished/failed) keep their shimmer.
+  const hasRunningBeam =
+    !hasRunningDescendants &&
+    !isUpstreamReview &&
+    (isActuallyRunning || (isExternalWaitingOnly && !opts.isSubtask))
+  const hasDurationTier =
+    !isUpstreamReview && (hasRunningBeam || (!opts.isSubtask && (isActuallyRunning || isWaitingOnly)))
+  const durationTier = hasDurationTier
     ? resolveWorkingDurationTier(opts.sinceMs > 0 ? Math.max(0, now - opts.sinceMs) : 0)
     : null
-  const isExternalWaitingOnly =
-    isWaitingOnly && Boolean(card.waitingForExternal) && card.activeChildCount === 0 && opts.workingChildCount === 0
   const waitingChildrenCount =
     isWaitingOnly && !isExternalWaitingOnly ? Math.max(1, card.activeChildCount, opts.workingChildCount) : 0
   const waitingAttr = isExternalWaitingOnly
@@ -1770,7 +1803,8 @@ export function renderSubtaskTreeDrawer(
           ? 'subtask-dot is-waiting'
           : 'subtask-dot is-running'
       const cliBadgeHtml = renderCliSessionBadge(child, { locale, variant: 'subtask' })
-      const hasRunningSheen = !isFailed && !isWaiting
+      // Only actively running leaf subtask blocks sweep shimmer; intermediate host containers stay calm.
+      const hasRunningSheen = !isFailed && !isWaiting && !node.hasRunningDescendant
       const sheenAttrs = hasRunningSheen
         ? ` data-subtask-sheen="1" style="--beam-delay: ${resolveGroupedSubtaskSheenDelayMs(runningSheenIndex++)}ms;"`
         : ''
@@ -1786,26 +1820,28 @@ export function renderSubtaskTreeDrawer(
       return `
         <div class="${rowClasses.join(' ')}" data-subtask-row="1" data-subtask-depth="${visualDepth}" data-subtask-real-depth="${node.depth}" data-subtask-health="${health}" data-subtask-role="${role}"${isFailed ? ' data-subtask-failed="1"' : ''}${isInterruptedRef ? ' data-subtask-interrupted-ref="1"' : ''} data-duration-tier="${durationTier}"${sheenAttrs}>
           ${outerTrunkHtml}
-          <div class="subtask-tree-top">
-            <div class="subtask-tree-main${hasStepsHit ? ' has-steps-hit' : ''}" role="button" tabindex="0" data-action="open" data-id="${esc(child.id)}" data-subtask-open="${esc(child.id)}" title="${esc(openTitle)}" aria-label="${esc(openTitle)}">
-              <div class="subtask-tree-line">
-                <span class="subtask-open-head">
-                  <i class="${dotClass}" aria-hidden="true"></i>
-                  ${cliBadgeHtml}
-                  ${roleBadgeHtml}
-                  ${depthBadgeHtml}
-                  <span class="subtask-name">${esc(displayName)}</span>
-                </span>
-                ${stateTagHtml}
-                ${stepsHtml}
-                ${durHtml}
-                ${currentBadgeHtml}
+          <div class="subtask-block">
+            <div class="subtask-tree-top">
+              <div class="subtask-tree-main${hasStepsHit ? ' has-steps-hit' : ''}" role="button" tabindex="0" data-action="open" data-id="${esc(child.id)}" data-subtask-open="${esc(child.id)}" title="${esc(openTitle)}" aria-label="${esc(openTitle)}">
+                <div class="subtask-tree-line">
+                  <span class="subtask-open-head">
+                    <i class="${dotClass}" aria-hidden="true"></i>
+                    ${cliBadgeHtml}
+                    ${roleBadgeHtml}
+                    ${depthBadgeHtml}
+                    <span class="subtask-name">${esc(displayName)}</span>
+                  </span>
+                  ${stateTagHtml}
+                  ${stepsHtml}
+                  ${durHtml}
+                  ${currentBadgeHtml}
+                </div>
+                ${secondaryLabel && !isDetailExpanded ? `<div class="subtask-sub">${esc(secondaryLabel)}</div>` : ''}
               </div>
-              ${secondaryLabel && !isDetailExpanded ? `<div class="subtask-sub">${esc(secondaryLabel)}</div>` : ''}
+              ${isFailed ? `<div class="subtask-actions">${resumeControlsHtml}</div>` : quoteBtnHtml}
             </div>
-            ${isFailed ? `<div class="subtask-actions">${resumeControlsHtml}</div>` : quoteBtnHtml}
+            ${detailPanelHtml}
           </div>
-          ${detailPanelHtml}
         </div>`
     })
     .join('')

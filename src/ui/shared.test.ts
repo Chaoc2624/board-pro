@@ -1259,12 +1259,25 @@ describe('ui/shared helpers', () => {
       isSubtask: false,
       isStandaloneSubtask: false,
       workingChildCount: 1,
+      runningDescendantCount: 1,
       now,
       locale: 'zh'
     })
     assert.equal(topState.isActuallyRunning, true)
-    assert.equal(topState.hasRunningBeam, true)
+    assert.equal(topState.hasRunningBeam, false, 'host item card with active child worker must suppress outer shimmer')
+    assert.equal(topState.durationTier, 'normal')
     assert.ok(topState.statusTagHtml.includes('data-live-since='))
+
+    const standaloneItemTopState = resolveWorkingCardTopState(activeItemCard, {
+      sinceMs: activeItemCard.workingSinceAt!,
+      isSubtask: false,
+      isStandaloneSubtask: false,
+      workingChildCount: 0,
+      runningDescendantCount: 0,
+      now,
+      locale: 'zh'
+    })
+    assert.equal(standaloneItemTopState.hasRunningBeam, true, 'standalone running item card without active child keeps shimmer')
 
     const workingTree = {
       roots: [activeItemCard.id],

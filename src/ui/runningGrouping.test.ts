@@ -1196,8 +1196,8 @@ describe('ui/runningGrouping — cardOpenInteraction 防冒泡白名单与 panel
       })
 
       assert.equal(groupedWaiting.isWaitingOnly, true)
-      assert.equal(groupedWaiting.hasRunningBeam, true, 'waiting main card keeps heat-tier duration pill coloring')
-      assert.equal(groupedWaiting.durationTier, 'warn')
+      assert.equal(groupedWaiting.hasRunningBeam, false, 'host parent with running child must stay calm without outer shimmer')
+      assert.equal(groupedWaiting.durationTier, 'warn', 'host parent still preserves heat-tier duration pill coloring')
       assert.equal(groupedWaiting.waitingChildrenCount, 1)
       assert.equal(RAW_KEY_PATTERN.test(groupedWaiting.statusTagHtml), false)
       assert.ok(groupedWaiting.statusTagHtml.includes('class="badge badge-running"'))
@@ -1207,14 +1207,14 @@ describe('ui/runningGrouping — cardOpenInteraction 防冒泡白名单与 panel
       assert.equal(groupedWaiting.statusTagHtml.includes('badge-warning'), false, 'must not render duplicate waitingChildren warning pill')
       assert.equal(groupedWaiting.statusTagHtml.includes('card-time'), false, 'must not demote duration to bare gray text')
 
-      // 无子任务主卡与有子任务主卡结构一致
+      // 无运行中子任务的独立主卡保留柔和流光
       assert.equal(groupedRunning.hasRunningBeam, true)
       assert.equal(groupedRunning.durationTier, 'warn')
       assert.ok(groupedRunning.statusTagHtml.includes('class="badge badge-running"'))
       assert.ok(groupedRunning.statusTagHtml.includes(`title="${runningTitle}"`))
       assert.equal(groupedRunning.statusTagHtml.includes('data-waiting-children'), false)
 
-      // 平铺模式主卡（下方无子任务抽屉，workingChildCount = 0）：同样保持统一耗时胶囊 + tooltip 呈现等待子任务态，绝不降级裸灰字
+      // 平铺模式主卡（activeChildCount = 1，子任务在下方作为独立卡运行）：关闭宿主父卡流光，仍保持统一耗时胶囊
       const flatWaiting = resolveWorkingCardTopState(waitingParent, {
         sinceMs: since17m,
         isSubtask: false,
@@ -1223,7 +1223,7 @@ describe('ui/runningGrouping — cardOpenInteraction 防冒泡白名单与 panel
         now,
         locale
       })
-      assert.equal(flatWaiting.hasRunningBeam, true)
+      assert.equal(flatWaiting.hasRunningBeam, false, 'flat host parent with active child must not double-shimmer')
       assert.equal(flatWaiting.durationTier, 'warn')
       assert.ok(flatWaiting.statusTagHtml.includes('class="badge badge-running"'))
       assert.ok(flatWaiting.statusTagHtml.includes('data-waiting-children="1"'))
@@ -2028,7 +2028,7 @@ describe('ui/runningGrouping — 打开子任务时父级浅高亮、提示徽�
     assert.equal(enFallback.statusTagHtml.includes('Wait 0'), false)
     assert.equal(enFallback.statusTagHtml.includes('Wait 1'), false)
 
-    // 3. When local active subtasks ARE present alongside waitingForExternal, preserve existing waitingChildren count pill.
+    // 3. When local active subtasks ARE present alongside waitingForExternal, preserve existing waitingChildren count pill and suppress host shimmer.
     const mixedWait = resolveWorkingCardTopState(
       { ...externalWaitCard, activeChildCount: 2 },
       {
@@ -2041,7 +2041,139 @@ describe('ui/runningGrouping — 打开子任务时父级浅高亮、提示徽�
       }
     )
     assert.equal(mixedWait.waitingChildrenCount, 2)
+    assert.equal(mixedWait.hasRunningBeam, false)
     assert.ok(mixedWait.statusTagHtml.includes('data-waiting-children="2"'))
+  })
+
+  test('v0.9.5 流光归属与整块包裹不变量：有在跑子任务时父卡与中间宿主关流光、仅末端叶子扫整块 .subtask-block，无在跑子任务时独立主卡保流光', () => {
+    const now = 1_797_600_000_000
+    // 场景 A：3 层嵌套且 L1/L2 自身也 rawState === 'working'，L3 叶子运行中 -> L1 父卡与 L2 中间宿主均关流光，仅 L3 叶子整块挂流光
+    const rootRunning = makeWorkingCard({
+      id: 'chat:v095-root',
+      isBotChat: true,
+      botName: 'OpsBot',
+      rawState: 'working',
+      workingPhase: 'executing',
+      workingSinceAt: now - 120_000
+    })
+    const midRunning = makeWorkingCard({
+      id: 'chat:v095-mid',
+      isBotChat: true,
+      botName: 'SyncBot',
+      parentSessionId: 'chat:v095-root',
+      rawState: 'working',
+      workingPhase: 'executing',
+      workingSinceAt: now - 90_000
+    })
+    const leafRunning = makeWorkingCard({
+      id: 'chat:v095-leaf',
+      workspace: 'webcafe-kb-sync',
+      parentSessionId: 'chat:v095-mid',
+      rawState: 'working',
+      workingPhase: 'executing',
+      workingSinceAt: now - 48_000,
+      promptPreview: '同步最新知识库条目并校验索引完整性',
+      taskSteps: [
+        { title: '拉取变更集', status: 'in_progress' },
+        { title: '增量写入索引', status: 'pending' },
+        { title: '回写验收状态', status: 'pending' }
+      ]
+    })
+
+    const { tree, allCards } = makeTestExecutionTree([
+      {
+        card: rootRunning,
+        children: [{ card: midRunning, children: [{ card: leafRunning }] }]
+      }
+    ])
+    const summary = buildRunningHierarchy(tree, allCards, { locale: 'zh' })
+    assert.equal(summary.groups.length, 1)
+    const grp = summary.groups[0]
+    assert.equal(grp.treeHealth.activeRunningCount, 2)
+    assert.equal(grp.childNodes?.[0].hasRunningDescendant, true, 'L2 中间层底下存在运行中 L3 叶子')
+    assert.equal(grp.childNodes?.[1].hasRunningDescendant, undefined, 'L3 末端叶子无下级运行中后代')
+
+    // 1. 宿主父卡关闭流光（即使自身 rawState === 'working'）
+    const rootTop = resolveWorkingCardTopState(rootRunning, {
+      sinceMs: rootRunning.workingSinceAt!,
+      isSubtask: false,
+      isStandaloneSubtask: false,
+      workingChildCount: grp.runningChildCount ?? 0,
+      runningDescendantCount: grp.treeHealth.activeRunningCount,
+      now,
+      locale: 'zh'
+    })
+    assert.equal(rootTop.hasRunningBeam, false, '存在在跑子任务时外层宿主父卡必须关闭流光')
+    assert.equal(rootTop.durationTier, 'normal', '宿主父卡顶部时长胶囊仍保留热阶着色')
+
+    // 2. Flat 视图下，L1 与 L2 均标记 hasRunningDescendant=true（关流光），仅 L3 为 falsy（保流光）
+    const flatById = new Map(summary.flatItems.map((it) => [it.card.id, it]))
+    assert.equal(flatById.get(rootRunning.id)?.hasRunningDescendant, true)
+    assert.equal(flatById.get(midRunning.id)?.hasRunningDescendant, true)
+    assert.equal(Boolean(flatById.get(leafRunning.id)?.hasRunningDescendant), false)
+    const flatMidTop = resolveWorkingCardTopState(midRunning, {
+      sinceMs: midRunning.workingSinceAt!,
+      isSubtask: true,
+      isStandaloneSubtask: false,
+      workingChildCount: 0,
+      runningDescendantCount: flatById.get(midRunning.id)?.hasRunningDescendant ? 1 : 0,
+      now,
+      locale: 'zh'
+    })
+    assert.equal(flatMidTop.hasRunningBeam, false, '平铺模式下带在跑后代的中间层宿主不得扫流光')
+    const flatLeafTop = resolveWorkingCardTopState(leafRunning, {
+      sinceMs: leafRunning.workingSinceAt!,
+      isSubtask: true,
+      isStandaloneSubtask: false,
+      workingChildCount: 0,
+      runningDescendantCount: flatById.get(leafRunning.id)?.hasRunningDescendant ? 1 : 0,
+      now,
+      locale: 'zh'
+    })
+    assert.equal(flatLeafTop.hasRunningBeam, true, '平铺模式下运行中末端叶子子任务保留流光')
+
+    // 3. 抽屉渲染：L2 中间层不挂 data-subtask-sheen，L3 叶子挂 data-subtask-sheen 且由 .subtask-block 完整包裹头部 + 展开步骤
+    const drawerHtml = renderSubtaskTreeDrawer(rootRunning.id, grp.children, {
+      currentId: leafRunning.id,
+      compact: false,
+      now,
+      locale: 'zh',
+      childNodes: grp.childNodes,
+      isBusy: () => false,
+      resolveQuoteState: () => 'idle',
+      isCurrentConversation: (c) => c.id === leafRunning.id
+    })
+    const rows = drawerHtml.split('<div class="subtask-tree-row')
+    assert.equal(rows.length, 3)
+    const rowL2 = rows[1]
+    const rowL3 = rows[2]
+    assert.equal(rowL2.includes('data-subtask-sheen="1"'), false, '中间层宿主子行不得叠加流光')
+    assert.ok(rowL3.includes('data-subtask-sheen="1"'), '末端在跑叶子子行必须挂载流光')
+    assert.ok(rowL3.includes('is-current'), '激活态挂在叶子子行上驱动整块 .subtask-block 翠绿聚焦')
+    // 验证 .subtask-block 同时包住 .subtask-tree-top 与 .subtask-detail-panel
+    const blockStart = rowL3.indexOf('<div class="subtask-block">')
+    const topIdx = rowL3.indexOf('<div class="subtask-tree-top">')
+    const detailIdx = rowL3.indexOf('<div class="subtask-detail-panel"')
+    const blockEnd = rowL3.lastIndexOf('</div>\n        </div>')
+    assert.ok(blockStart >= 0 && topIdx > blockStart && detailIdx > topIdx && blockEnd > detailIdx, '.subtask-block 必须完整包裹 .subtask-tree-top 与 .subtask-detail-panel')
+
+    // 4. 场景 B：子任务全部失败/已结束、当前是主任务自己正在运行 -> 主卡必须恢复流光
+    const mainWithOnlyFailedChildTop = resolveWorkingCardTopState(rootRunning, {
+      sinceMs: rootRunning.workingSinceAt!,
+      isSubtask: false,
+      isStandaloneSubtask: false,
+      workingChildCount: 0,
+      runningDescendantCount: 0,
+      now,
+      locale: 'zh'
+    })
+    assert.equal(mainWithOnlyFailedChildTop.hasRunningBeam, true, '无运行中子任务（或子任务全失败）且主任务自己在跑时，必须保留主卡流光')
+
+    // 5. CSS 门禁：.subtask-quote-btn 无负右边距防裁切
+    const uiDir = path.dirname(fileURLToPath(import.meta.url))
+    const cssSrc = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
+    const quoteRule = cssSrc.match(/\.subtask-quote-btn\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(quoteRule.includes('margin: 0;'), '右侧幽灵引用按钮在 .subtask-block 内不得使用负右边距防 overflow: hidden 裁切')
   })
 })
 

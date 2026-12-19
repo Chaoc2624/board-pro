@@ -27,6 +27,7 @@ const SLOT_CLASSES = [
   'subtask-toggle-bar',
   'card-search-hit',
   'subtask-drawer',
+  'subtask-block',
   'subtask-outer-trunk',
   'subtask-tree-top',
   'subtask-tree-line',

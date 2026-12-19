@@ -665,15 +665,39 @@ describe('ui/cardDomPatch — 流光 CSS 0% 零瞬闪与 panel.ts 接入不变�
       '兄弟行结束导致索引前移时，已运行行的 --beam-delay 相位必须原样保留不重播'
     )
 
-    // 3. CSS 接线、正延迟前基础隐藏态（防错峰等待期显露）与 reduced-motion 护栏
+    // 3. CSS 接线（流光与激活聚焦统一提升至整块 .subtask-block）、正延迟前基础隐藏态与 reduced-motion 护栏
     const css = readFileSync(path.join(UI_DIR, 'app.css'), 'utf8')
+    const subBlockBase = css.match(/\.subtask-block\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(subBlockBase.includes('border: 1px solid transparent;'), '未激活 .subtask-block 默认无静态边框')
+    assert.ok(subBlockBase.includes('background: transparent;'), '未激活 .subtask-block 默认透明底色')
+
+    const subBlockCurrent = css.match(/\.subtask-tree-row\.is-current \.subtask-block\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(subBlockCurrent.includes('background: var(--active-emerald-bg);'), '激活态柔和翠绿底色必须包住整块 .subtask-block')
+    assert.ok(subBlockCurrent.includes('border-color: var(--active-emerald-border);'), '激活态对称 1px 翠绿描边必须包住整块 .subtask-block')
+
+    const subSheenBlockWrap =
+      css.match(/\.subtask-tree-row\[data-subtask-sheen='1'\] \.subtask-block\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(subSheenBlockWrap.includes('overflow: hidden;'), '运行中子任务流光容器 .subtask-block 必须开启 overflow: hidden 裁剪圆角')
+    assert.ok(subSheenBlockWrap.includes('isolation: isolate;'))
+
+    const subSheenContentLayer =
+      css.match(/\.subtask-tree-row\[data-subtask-sheen='1'\] \.subtask-block > \*\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(subSheenContentLayer.includes('z-index: 1;'), '子任务头部、引用按钮与展开步骤须在流光层之上')
+
     const subSheenBeforeBlock =
-      css.match(/\.subtask-tree-row\[data-subtask-sheen='1'\] \.subtask-tree-main::before\s*\{[\s\S]*?\}/)?.[0] ?? ''
+      css.match(/\.subtask-tree-row\[data-subtask-sheen='1'\] \.subtask-block::before\s*\{[\s\S]*?\}/)?.[0] ?? ''
     assert.ok(subSheenBeforeBlock.includes('opacity: 0;'), '归组子任务流光伪元素基础态必须为 opacity: 0，避免正延迟等待期提前显露')
     assert.ok(subSheenBeforeBlock.includes('transform: translate3d(-115%, 0, 0);'))
+    assert.ok(subSheenBeforeBlock.includes('z-index: 0;'))
+    assert.equal(css.includes(".subtask-tree-row[data-subtask-sheen='1'] .subtask-tree-main::before"), false, '流光不得退回仅挂首行 .subtask-tree-main')
     assert.ok(css.includes(".subtask-tree-row[data-subtask-sheen='1'].is-current"))
     assert.ok(css.includes('animation: subtask-sheen-sweep var(--sub-sheen-period, 5.4s) linear var(--beam-delay, 0ms) infinite;'))
-    assert.ok(css.includes(".subtask-tree-row[data-subtask-sheen='1'] .subtask-tree-main::before {\n    animation: none;\n    opacity: 0;\n  }"))
+    assert.ok(css.includes(".subtask-tree-row[data-subtask-sheen='1'] .subtask-block::before {\n    animation: none;\n    opacity: 0;\n  }"))
+
+    // 4. .subtask-block 节点本身在原地 patch 中保持 === 复用
+    const subBBlockBefore = subBRowBefore.querySelector('.subtask-block')
+    assert.ok(subBBlockBefore, '子任务行内必须由 .subtask-block 包裹头部与详情')
+    assert.equal(subBRowBefore.querySelector('.subtask-block'), subBBlockBefore)
   })
 
   test('父卡在常态 ↔ 含当前子任务浅高亮 ↔ 折叠抽屉切换时，外层 .card 原地复用且保留 --beam-delay 相位', () => {

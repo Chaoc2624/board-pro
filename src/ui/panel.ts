@@ -3016,11 +3016,22 @@ function renderWorkingCard(
   const isExpanded = Boolean(opts.isExpanded && workingChildCount > 0)
   const promptText = cleanCardPrompt(card.promptPreview)
   const sinceMs = isFailedFlatSubtask ? (card.reviewSinceAt || card.updatedAt) : (card.workingSinceAt || card.updatedAt)
+  const runningDescendantCount =
+    treeHealth !== undefined
+      ? treeHealth.activeRunningCount
+      : flatItem !== undefined
+        ? flatItem.hasRunningDescendant
+          ? 1
+          : 0
+        : children.length > 0
+          ? runningChildCount
+          : undefined
   const topState = resolveWorkingCardTopState(card, {
     sinceMs,
     isSubtask,
     isStandaloneSubtask,
-    workingChildCount: runningChildCount
+    workingChildCount: runningChildCount,
+    runningDescendantCount
   })
   const durationTier = isFailedFlatSubtask ? null : topState.durationTier
 
@@ -3379,6 +3390,14 @@ function refreshLiveWorkingDurations(): void {
           if (beamCard.dataset.durationTier !== nextTier) {
             beamCard.dataset.durationTier = nextTier
             syncWorkingBeamPhase(beamCard)
+          }
+        } else {
+          const hostCard = el.closest<HTMLElement>('.card[data-duration-tier]')
+          if (hostCard) {
+            const nextTier = resolveWorkingDurationTier(Math.max(0, now - since))
+            if (hostCard.dataset.durationTier !== nextTier) {
+              hostCard.dataset.durationTier = nextTier
+            }
           }
         }
       }

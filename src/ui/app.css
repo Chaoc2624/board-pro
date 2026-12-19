@@ -1009,6 +1009,52 @@ html.dark .new-above-pill:active {
   contain: layout style;
 }
 
+/* Calm host parent cards (with active running descendants): keep semantic duration dot/text heat, zero outer shimmer */
+.card[data-duration-tier='normal']:not(.is-running-beam) {
+  --dot-pulse-period: 1.6s;
+  --heat-dot: #3b78e7;
+  --heat-dot-glow: rgba(59, 120, 231, 0.36);
+  --heat-text: #475569;
+}
+html.dark .card[data-duration-tier='normal']:not(.is-running-beam) {
+  --heat-dot: #7aa7f7;
+  --heat-dot-glow: rgba(122, 167, 247, 0.44);
+  --heat-text: #9aa4b8;
+}
+.card[data-duration-tier='warm']:not(.is-running-beam) {
+  --dot-pulse-period: 2.2s;
+  --heat-dot: #d97706;
+  --heat-dot-glow: rgba(217, 119, 6, 0.38);
+  --heat-text: #a16207;
+}
+html.dark .card[data-duration-tier='warm']:not(.is-running-beam) {
+  --heat-dot: #eab349;
+  --heat-dot-glow: rgba(234, 179, 73, 0.46);
+  --heat-text: #e5bd6e;
+}
+.card[data-duration-tier='warn']:not(.is-running-beam) {
+  --dot-pulse-period: 2.8s;
+  --heat-dot: #ea580c;
+  --heat-dot-glow: rgba(234, 88, 12, 0.40);
+  --heat-text: #c2410c;
+}
+html.dark .card[data-duration-tier='warn']:not(.is-running-beam) {
+  --heat-dot: #f5924c;
+  --heat-dot-glow: rgba(245, 146, 76, 0.48);
+  --heat-text: #f0a36e;
+}
+.card[data-duration-tier='critical']:not(.is-running-beam) {
+  --dot-pulse-period: 3.6s;
+  --heat-dot: #dc2626;
+  --heat-dot-glow: rgba(220, 38, 38, 0.42);
+  --heat-text: #b91c1c;
+}
+html.dark .card[data-duration-tier='critical']:not(.is-running-beam) {
+  --heat-dot: #f07171;
+  --heat-dot-glow: rgba(240, 113, 113, 0.50);
+  --heat-text: #f29090;
+}
+
 .card.is-running-beam {
   overflow: hidden;
   isolation: isolate;
@@ -1693,6 +1739,20 @@ html.dark .card.is-subtask.is-running-beam.is-current:not([data-duration-tier='w
   color: var(--text-3);
 }
 
+/* Whole subtask content block (header + summary + expanded steps/detail): borderless at rest,
+   carries both the full-block duration shimmer and the active soft-emerald focus shell in exact alignment. */
+.subtask-block {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  transition: background 120ms var(--ease), border-color 120ms var(--ease);
+}
+
 .subtask-tree-main {
   flex: 1 1 auto;
   min-width: 0;
@@ -1701,14 +1761,13 @@ html.dark .card.is-subtask.is-running-beam.is-current:not([data-duration-tier='w
   gap: 1px;
   padding: 4px 6px;
   border-radius: 6px;
-  border: 1px solid transparent;
+  border: none;
   background: transparent;
   cursor: pointer;
-  transition: background 120ms var(--ease), border-color 120ms var(--ease);
+  transition: background 120ms var(--ease);
 }
 .subtask-tree-main:hover:not(:has(.subtask-steps-hit:hover)) {
   background: var(--hover);
-  border-color: transparent;
 }
 .subtask-tree-main:focus:not(:focus-visible) {
   outline: none;
@@ -1716,25 +1775,26 @@ html.dark .card.is-subtask.is-running-beam.is-current:not([data-duration-tier='w
 }
 .subtask-tree-main:focus-visible {
   outline: none;
-  border-color: var(--focus-ring);
-  box-shadow: 0 0 0 1px var(--focus-ring);
+  box-shadow: inset 0 0 0 1px var(--focus-ring);
 }
-/* Exclusive soft emerald highlight when this subtask row is the active conversation */
-.subtask-tree-row.is-current .subtask-tree-main {
+/* Exclusive soft emerald highlight wraps the entire subtask block (header + summary + expanded steps) */
+.subtask-tree-row.is-current .subtask-block {
   background: var(--active-emerald-bg);
   border-color: var(--active-emerald-border);
+}
+.subtask-tree-row.is-current .subtask-tree-main {
+  background: transparent;
   cursor: default;
 }
 .subtask-tree-row.is-current .subtask-tree-main:hover {
-  background: var(--active-emerald-bg);
-  border-color: var(--active-emerald-border);
+  background: transparent;
 }
 .subtask-tree-row.is-busy .subtask-tree-main {
   opacity: 0.72;
   cursor: progress;
 }
 
-/* Grouped running subtask rows: subtle low-saturation sheen sharing 0%->66% quiet-rest sweep & staggered delay */
+/* Grouped running subtask blocks: subtle low-saturation sheen sharing 0%->66% quiet-rest sweep & staggered delay */
 .subtask-tree-row[data-subtask-sheen='1'] {
   --sub-sheen-period: 5.4s;
   --sub-sheen-edge: rgba(59, 120, 231, 0.028);
@@ -1764,26 +1824,25 @@ html.dark .subtask-tree-row[data-subtask-sheen='1'] {
   --sub-sheen-core: rgba(239, 68, 68, 0.095);
   --sub-sheen-spark: rgba(248, 113, 113, 0.14);
 }
-.subtask-tree-row[data-subtask-sheen='1'].is-current {
+.subtask-tree-row[data-subtask-sheen='1'].is-current:not([data-duration-tier='warm']):not([data-duration-tier='warn']):not([data-duration-tier='critical']) {
   --sub-sheen-edge: rgba(16, 185, 129, 0.03);
   --sub-sheen-core: rgba(16, 185, 129, 0.07);
   --sub-sheen-spark: rgba(52, 211, 153, 0.11);
 }
-html.dark .subtask-tree-row[data-subtask-sheen='1'].is-current {
+html.dark .subtask-tree-row[data-subtask-sheen='1'].is-current:not([data-duration-tier='warm']):not([data-duration-tier='warn']):not([data-duration-tier='critical']) {
   --sub-sheen-edge: rgba(52, 211, 153, 0.035);
   --sub-sheen-core: rgba(52, 211, 153, 0.08);
   --sub-sheen-spark: rgba(134, 239, 172, 0.12);
 }
-.subtask-tree-row[data-subtask-sheen='1'] .subtask-tree-main {
-  position: relative;
+.subtask-tree-row[data-subtask-sheen='1'] .subtask-block {
   overflow: hidden;
   isolation: isolate;
 }
-.subtask-tree-row[data-subtask-sheen='1'] .subtask-tree-main > * {
+.subtask-tree-row[data-subtask-sheen='1'] .subtask-block > * {
   position: relative;
   z-index: 1;
 }
-.subtask-tree-row[data-subtask-sheen='1'] .subtask-tree-main::before {
+.subtask-tree-row[data-subtask-sheen='1'] .subtask-block::before {
   content: '';
   position: absolute;
   inset: 0;
@@ -1807,7 +1866,7 @@ html.dark .subtask-tree-row[data-subtask-sheen='1'].is-current {
   animation: subtask-sheen-sweep var(--sub-sheen-period, 5.4s) linear var(--beam-delay, 0ms) infinite;
 }
 @media (prefers-reduced-motion: reduce) {
-  .subtask-tree-row[data-subtask-sheen='1'] .subtask-tree-main::before {
+  .subtask-tree-row[data-subtask-sheen='1'] .subtask-block::before {
     animation: none;
     opacity: 0;
   }
@@ -1840,8 +1899,7 @@ html.dark .subtask-tree-row[data-subtask-sheen='1'].is-current {
   background: var(--danger);
   box-shadow: 0 0 0 1.5px var(--danger-soft);
 }
-.subtask-tree-row.is-failed .subtask-tree-main {
-  border-color: transparent;
+.subtask-tree-row.is-failed:not(.is-current) .subtask-tree-main {
   background: var(--danger-soft);
   padding: 4px 5px;
 }
@@ -1851,9 +1909,9 @@ html.dark .subtask-tree-row[data-subtask-sheen='1'].is-current {
 .subtask-tree-row.is-failed .subtask-dur.is-failed-time {
   font-size: 10px;
 }
-.subtask-tree-row.is-failed .subtask-tree-main:hover:not(:has(.subtask-steps-hit:hover)) {
-  border-color: var(--danger-border);
+.subtask-tree-row.is-failed:not(.is-current) .subtask-tree-main:hover:not(:has(.subtask-steps-hit:hover)) {
   background: var(--danger-soft);
+  box-shadow: inset 0 0 0 1px var(--danger-border);
 }
 .subtask-failed-badge {
   display: inline-flex;
@@ -1880,7 +1938,7 @@ html.dark .subtask-tree-row[data-subtask-sheen='1'].is-current {
   display: inline-flex;
   align-items: flex-start;
   align-self: stretch;
-  padding: 2px 0 2px 4px;
+  padding: 2px 3px 2px 4px;
   flex-shrink: 0;
 }
 .subtask-resume-split {
@@ -2196,7 +2254,7 @@ html.dark .cli-badge-glyph {
   flex-direction: column;
   gap: 5px;
   margin: 0;
-  padding: 3px 2px 4px 12px;
+  padding: 2px 8px 6px 12px;
   border-radius: 0;
   border: none;
   background: transparent;
@@ -2269,8 +2327,8 @@ html.dark .subtask-tree-row[data-duration-tier='critical'] .subtask-dur { color:
   justify-content: center;
   align-self: stretch;
   min-width: 24px;
-  padding: 2px 2px;
-  margin: 0 -2px 0 0;
+  padding: 2px 3px 2px 1px;
+  margin: 0;
   border: 0;
   border-radius: 5px;
   background: transparent;
