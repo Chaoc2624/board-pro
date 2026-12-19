@@ -1009,7 +1009,7 @@ html.dark .new-above-pill:active {
   contain: layout style;
 }
 
-/* Calm host parent cards (with active running descendants): keep semantic duration dot/text heat, zero outer shimmer */
+/* Calm top-level main cards (and host cards with active running descendants): keep semantic duration dot/text heat, zero outer shimmer */
 .card[data-duration-tier='normal']:not(.is-running-beam) {
   --dot-pulse-period: 1.6s;
   --heat-dot: #3b78e7;
@@ -1135,7 +1135,7 @@ html.dark .card.is-running-beam[data-duration-tier='critical'] {
   --sheen-spark: rgba(252, 165, 165, 0.155);
 }
 
-/* All running cards (main & flat subtask): ultra-subtle duration-tinted shimmer sweep with quiet rest interval */
+/* Running subtask cards (flat & standalone orphan subtasks): ultra-subtle duration-tinted shimmer sweep with quiet rest interval */
 .card.is-running-beam > * {
   position: relative;
   z-index: 1;

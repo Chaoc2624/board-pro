@@ -1445,7 +1445,7 @@ export interface WorkingCardTopStateOptions {
   isSubtask: boolean
   isStandaloneSubtask: boolean
   workingChildCount: number
-  /** Explicit count of actively running descendants (`health === 'running'`). When > 0, outer host card suppresses its own shimmer sweep. */
+  /** Explicit count of actively running descendants (`health === 'running'`). When > 0, intermediate subtask hosts suppress double shimmer. */
   runningDescendantCount?: number
   now?: number
   locale?: Locale
@@ -1510,12 +1510,14 @@ export function resolveWorkingCardTopState(
     card.activeChildCount === 0 &&
     opts.workingChildCount === 0 &&
     !hasRunningDescendants
-  // Host parent cards with actively running descendants stay completely calm (no outer shimmer sweep);
-  // standalone running main cards (and main cards whose subtasks are all finished/failed) keep their shimmer.
+  const isSubtaskCard = opts.isSubtask || opts.isStandaloneSubtask
+  // Top-level main cards never sweep shimmer (even when running standalone with zero subtasks);
+  // only actively running leaf subtask cards (sub-worker / sub-bot / subtask / sub-workflow) keep the shimmer sweep.
   const hasRunningBeam =
+    isSubtaskCard &&
     !hasRunningDescendants &&
     !isUpstreamReview &&
-    (isActuallyRunning || (isExternalWaitingOnly && !opts.isSubtask))
+    isActuallyRunning
   const hasDurationTier =
     !isUpstreamReview && (hasRunningBeam || (!opts.isSubtask && (isActuallyRunning || isWaitingOnly)))
   const durationTier = hasDurationTier

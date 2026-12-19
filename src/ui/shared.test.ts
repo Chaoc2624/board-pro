@@ -1277,7 +1277,9 @@ describe('ui/shared helpers', () => {
       now,
       locale: 'zh'
     })
-    assert.equal(standaloneItemTopState.hasRunningBeam, true, 'standalone running item card without active child keeps shimmer')
+    assert.equal(standaloneItemTopState.hasRunningBeam, false, 'standalone top-level running main card must not render shimmer')
+    assert.equal(standaloneItemTopState.durationTier, 'normal')
+    assert.ok(standaloneItemTopState.statusTagHtml.includes('data-live-since='))
 
     const workingTree = {
       roots: [activeItemCard.id],
