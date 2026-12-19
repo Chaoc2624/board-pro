@@ -52,6 +52,7 @@ class FakeEl {
   parentElement: FakeEl | null = null
   hidden = false
   disabled = false
+  scrollTop = 0
   value = ''
   textContent = ''
   content: { firstElementChild: FakeEl | null } = { firstElementChild: null }
@@ -703,8 +704,16 @@ describe('ui/panelTabPersistence — the visible tab only ever follows the user'
     })
   })
 
-  test('background refresh rotates every card through all four buckets while the user stays parked on done', async () => {
+  test('background refresh rotates non-unread cards across buckets without new unread IDs while the user stays parked on done', async () => {
     const storage = new Map<string, unknown>()
+    const NON_REVIEW_BUCKETS: ReviewBucket[] = ['working', 'snoozed', 'done']
+    const rotateNonUnread = (p: Record<string, ReviewBucket>): Record<string, ReviewBucket> => {
+      const out: Record<string, ReviewBucket> = {}
+      for (const [id, b] of Object.entries(p)) {
+        out[id] = b === 'review' ? 'review' : NON_REVIEW_BUCKETS[(NON_REVIEW_BUCKETS.indexOf(b) + 1) % NON_REVIEW_BUCKETS.length]
+      }
+      return out
+    }
     let placement = { ...SPREAD }
     const first = makeSnapshot(placement, 1)
     await withPanel({ storage, initial: first }, async (h) => {
@@ -712,27 +721,36 @@ describe('ui/panelTabPersistence — the visible tab only ever follows the user'
       h.assertParkedOn('done', first, 'initial')
       let rev = 1
       for (let round = 0; round < 5; round += 1) {
-        placement = rotate(placement)
+        placement = rotateNonUnread(placement)
         rev += 1
         const snap = makeSnapshot(placement, rev)
         await h.push(snap)
         h.assertParkedOn('done', snap, `rotation ${round + 1}`)
       }
-      const others = makeSnapshot(Object.fromEntries(Object.keys(SPREAD).map((id) => [id, 'review' as ReviewBucket])), ++rev)
-      await h.push(others)
-      h.assertParkedOn('done', others, 'this bucket empty, others busy')
       const only = makeSnapshot(Object.fromEntries(Object.keys(SPREAD).map((id) => [id, 'done' as ReviewBucket])), ++rev)
       await h.push(only)
       h.assertParkedOn('done', only, 'only this bucket populated')
       const wiped = makeSnapshot({}, ++rev)
       await h.push(wiped)
       h.assertParkedOn('done', wiped, 'board wiped')
+      // Once a genuinely NEW unread card arrives after the board was wiped, auto-switch brings Pending into view.
+      const newArrival = makeSnapshot({ 'demo-fresh': 'review', 'demo-d': 'done' }, ++rev)
+      await h.push(newArrival)
+      h.assertParkedOn('review', newArrival, 'new unread arrival auto-switches from done to review')
       assert.deepEqual(h.persistedTabWrites(), ['done'], 'only the manual click is persisted')
     })
   })
 
-  test('the last manual pick wins across a long mixed sequence of clicks and background changes', async () => {
+  test('the last manual pick wins across a long mixed sequence of clicks and background changes without new unread arrivals', async () => {
     const storage = new Map<string, unknown>()
+    const NON_REVIEW_BUCKETS: ReviewBucket[] = ['working', 'snoozed', 'done']
+    const rotateNonUnread = (p: Record<string, ReviewBucket>): Record<string, ReviewBucket> => {
+      const out: Record<string, ReviewBucket> = {}
+      for (const [id, b] of Object.entries(p)) {
+        out[id] = b === 'review' ? 'review' : NON_REVIEW_BUCKETS[(NON_REVIEW_BUCKETS.indexOf(b) + 1) % NON_REVIEW_BUCKETS.length]
+      }
+      return out
+    }
     let placement = { ...SPREAD }
     const first = makeSnapshot(placement, 1)
     await withPanel({ storage, initial: first }, async (h) => {
@@ -742,7 +760,7 @@ describe('ui/panelTabPersistence — the visible tab only ever follows the user'
       for (const pick of picks) {
         await h.clickTab(pick)
         for (let i = 0; i < 2; i += 1) {
-          placement = rotate(placement)
+          placement = rotateNonUnread(placement)
           snap = makeSnapshot(placement, ++rev)
           await h.push(snap)
         }
@@ -886,11 +904,12 @@ describe('ui/panelTabPersistence — the visible tab only ever follows the user'
     })
   })
 
-  test('sole working task completes into Unread (working 1->0, unread 0->1): auto-switches to Unread without toast, and manual return to empty Working stays put', async () => {
+  test('sole working task completes into Unread (working 1->0, unread 0->1): auto-switches to Unread without toast, manual return to empty Working stays put on unchanged unread, and re-switches when a NEW unread arrives', async () => {
     const storage = new Map<string, unknown>()
     const initial = makeSnapshot({ 'demo-w1': 'working' }, 1)
     const completed = makeSnapshot({ 'demo-w1': 'review' }, 2)
-    const nextUnread = makeSnapshot({ 'demo-w1': 'review', 'demo-r2': 'review' }, 3)
+    const unchangedPoll = makeSnapshot({ 'demo-w1': 'review' }, 3)
+    const nextUnread = makeSnapshot({ 'demo-w1': 'review', 'demo-r2': 'review' }, 4)
 
     await withPanel({ storage, initial }, async (h) => {
       await h.clickTab('working')
@@ -903,29 +922,44 @@ describe('ui/panelTabPersistence — the visible tab only ever follows the user'
       assert.equal(h.el('toast-dock').innerHTML.trim(), '', 'auto-switch must not emit a toast')
       assert.deepEqual(h.persistedTabWrites(), ['working'], 'auto-switch must not overwrite manual tab preference')
 
-      // User manually clicks back into empty Working tab while Unread has items -> MUST NOT bounce back.
+      // User manually clicks back into empty Working tab while existing Unread stays unchanged -> MUST NOT bounce back.
       await h.clickTab('working')
       h.assertParkedOn('working', completed, 'manual click back to empty Working must stick')
+      await h.push(unchangedPoll)
+      h.assertParkedOn('working', unchangedPoll, 'subsequent poll with no new unread ID must not pull user back')
+
+      // Later, a brand-new unread card (`demo-r2`) arrives -> auto-switches back to Pending so user sees it immediately.
       await h.push(nextUnread)
-      h.assertParkedOn('working', nextUnread, 'subsequent Unread arrival while already on empty Working must not bounce')
+      h.assertParkedOn('review', nextUnread, 'brand-new unread arrival must auto-switch back to Pending')
+      assert.deepEqual(h.persistedTabWrites(), ['working', 'working'], 'auto-switch must never overwrite persisted tab preference')
     })
   })
 
-  test('multiple working tasks: stays on Working while remaining tasks run (2->1), auto-switches only when the last clears into Unread (1->0)', async () => {
+  test('multiple working tasks: auto-switches to Pending immediately when a task becomes a NEW unread even while remaining tasks run (3->2)', async () => {
     const storage = new Map<string, unknown>()
-    const twoWorking = makeSnapshot({ 'demo-w1': 'working', 'demo-w2': 'working' }, 1)
-    const oneLeft = makeSnapshot({ 'demo-w1': 'review', 'demo-w2': 'working' }, 2)
-    const allDoneToUnread = makeSnapshot({ 'demo-w1': 'review', 'demo-w2': 'review' }, 3)
+    const threeWorking = makeSnapshot({ 'demo-w1': 'working', 'demo-w2': 'working', 'demo-w3': 'working' }, 1)
+    const oneUnreadTwoWorking = makeSnapshot({ 'demo-w1': 'review', 'demo-w2': 'working', 'demo-w3': 'working' }, 2)
+    const unchangedPoll = makeSnapshot({ 'demo-w1': 'review', 'demo-w2': 'working', 'demo-w3': 'working' }, 3)
+    const secondUnreadArrives = makeSnapshot({ 'demo-w1': 'review', 'demo-w2': 'review', 'demo-w3': 'working' }, 4)
 
-    await withPanel({ storage, initial: twoWorking }, async (h) => {
+    await withPanel({ storage, initial: threeWorking }, async (h) => {
       await h.clickTab('working')
-      h.assertParkedOn('working', twoWorking, 'two working tasks')
+      h.assertParkedOn('working', threeWorking, 'three working tasks')
 
-      await h.push(oneLeft)
-      h.assertParkedOn('working', oneLeft, 'must stay on Working while 1 task is still running')
+      // First task finishes into Unread while 2 tasks are still running -> immediately auto-switches to Pending.
+      await h.push(oneUnreadTwoWorking)
+      h.assertParkedOn('review', oneUnreadTwoWorking, 'new unread arrival must switch to Pending even with 2 tasks still running')
+      assert.equal(h.el('toast-dock').innerHTML.trim(), '', 'auto-switch must stay silent without toast')
 
-      await h.push(allDoneToUnread)
-      h.assertParkedOn('review', allDoneToUnread, 'must auto-switch to Unread when last working task completes')
+      // User manually switches back to Working to watch the 2 remaining tasks -> stays on Working while no new unread arrives.
+      await h.clickTab('working')
+      await h.push(unchangedPoll)
+      h.assertParkedOn('working', unchangedPoll, 'manual return to Working sticks while unread IDs are unchanged')
+
+      // Second task finishes into Unread -> switches back to Pending again.
+      await h.push(secondUnreadArrives)
+      h.assertParkedOn('review', secondUnreadArrives, 'next new unread arrival triggers auto-switch again')
+      assert.deepEqual(h.persistedTabWrites(), ['working', 'working'])
     })
   })
 
@@ -1103,8 +1137,8 @@ describe('ui/panelTabPersistence — the visible tab only ever follows the user'
     })
   })
 
-  for (const parked of ['review', 'done'] as const) {
-    test(`user parked on ${parked} is unaffected when sole working task finishes into Unread`, async () => {
+  test('user parked on done auto-switches to Pending when a working task finishes into a NEW unread, while review stays on review', async () => {
+    for (const parked of ['review', 'done'] as const) {
       const storage = new Map<string, unknown>()
       const oneWorking = makeSnapshot({ 'demo-w1': 'working', 'demo-d1': 'done', 'demo-s1': 'snoozed' }, 1)
       const movedToUnread = makeSnapshot({ 'demo-w1': 'review', 'demo-d1': 'done', 'demo-s1': 'snoozed' }, 2)
@@ -1112,10 +1146,10 @@ describe('ui/panelTabPersistence — the visible tab only ever follows the user'
       await withPanel({ storage, initial: oneWorking }, async (h) => {
         await h.clickTab(parked)
         await h.push(movedToUnread)
-        h.assertParkedOn(parked, movedToUnread, `parked on ${parked} must not switch`)
+        h.assertParkedOn('review', movedToUnread, `parked on ${parked} must land on review on new unread arrival`)
       })
-    })
-  }
+    }
+  })
 
   test('changing workspace filter on Working tab from an active workspace to an unread-only workspace does not false-trigger auto-switch', async () => {
     const storage = new Map<string, unknown>()
@@ -1796,6 +1830,194 @@ describe('ui/panelTabPersistence — unread direct reply composer lifecycle', ()
         assert.equal(doneCardEl.classes.has('is-current'), true, 'focused Done card must carry soft emerald .is-current')
         assert.equal(doneCardEl.innerHTML.includes('card-current-badge'), false, 'Done card must not render Current text badge')
         assert.equal(doneCardEl.innerHTML.includes('data-action="quote"'), false, 'focused Done card hides quote button')
+      })
+    }
+  })
+})
+
+describe('ui/panelTabPersistence — Item #411 (v0.10.6) auto-switch to visible Pending view on new unread arrival', () => {
+  const renderedHtml = (h: PanelHarness): string => {
+    const listEl = h.el('review-list')
+    return listEl.children.length > 0 ? listEl.children.map((c) => c.innerHTML).join('\n') : listEl.innerHTML
+  }
+  const renderedIds = (h: PanelHarness): string[] =>
+    h
+      .el('review-list')
+      .children.filter((c) => c.tagName === 'ARTICLE' && c.dataset.cardId)
+      .map((c) => c.dataset.cardId!)
+
+  const markCardRead = (card: ReviewCard): ReviewCard => ({
+    ...card,
+    attention: 'read',
+    reviewReadState: 'read',
+    readAt: 1_700_000_050_000
+  })
+
+  test('parked on Working (with 2 running tasks) + hidden pendingSubView (read/snoozed): new unread switches to Pending -> All and scrolls to top; preserves unread sub-view if already unread', async () => {
+    // Subcase A: pendingSubView was 'read' before leaving to Working -> resets to 'all' and scrollTop = 0.
+    {
+      const storage = new Map<string, unknown>()
+      const initial = makeSnapshot({ 'demo-read': 'review', 'demo-w1': 'working', 'demo-w2': 'working', 'demo-w3': 'working' }, 1)
+      initial.cards = initial.cards.map((c) => (c.id === 'demo-read' ? markCardRead(c) : c))
+      initial.counts = { ...initial.counts, reviewUnread: 0, reviewRead: 1 }
+
+      await withPanel({ storage, initial }, async (h) => {
+        await h.clickAction('set-pending-view', '', { view: 'read' })
+        await h.clickTab('working')
+        h.el('review-list').scrollTop = 260
+
+        const arrived = makeSnapshot({ 'demo-read': 'review', 'demo-w1': 'review', 'demo-w2': 'working', 'demo-w3': 'working' }, 2)
+        arrived.cards = arrived.cards.map((c) => (c.id === 'demo-read' ? markCardRead(c) : c))
+        arrived.counts = { ...arrived.counts, reviewUnread: 1, reviewRead: 1 }
+        await h.push(arrived)
+
+        assert.equal(h.visibleTab(), 'review', 'must auto-switch from Working to Pending even with 2 tasks still running')
+        assert.ok(renderedHtml(h).includes('data-action="set-pending-view" data-view="all" aria-selected="true"'), 'must reset hidden read sub-view back to all')
+        assert.equal(h.el('review-list').scrollTop, 0, 'must scroll list back to top so NEW card is immediately visible')
+        assert.deepEqual(renderedIds(h).sort(), ['demo-read', 'demo-w1'])
+      })
+    }
+
+    // Subcase B: pendingSubView was 'unread' before leaving to Working -> stays on 'unread' so only unread cards show.
+    {
+      const storage = new Map<string, unknown>()
+      const initial = makeSnapshot({ 'demo-u1': 'review', 'demo-read': 'review', 'demo-w1': 'working', 'demo-w2': 'working' }, 1)
+      initial.cards = initial.cards.map((c) => (c.id === 'demo-read' ? markCardRead(c) : c))
+      initial.counts = { ...initial.counts, reviewUnread: 1, reviewRead: 1 }
+
+      await withPanel({ storage, initial }, async (h) => {
+        await h.clickAction('set-pending-view', '', { view: 'unread' })
+        await h.clickTab('working')
+        h.el('review-list').scrollTop = 180
+
+        const arrived = makeSnapshot({ 'demo-u1': 'review', 'demo-read': 'review', 'demo-w1': 'review', 'demo-w2': 'working' }, 2)
+        arrived.cards = arrived.cards.map((c) => (c.id === 'demo-read' ? markCardRead(c) : c))
+        arrived.counts = { ...arrived.counts, reviewUnread: 2, reviewRead: 1 }
+        await h.push(arrived)
+
+        assert.equal(h.visibleTab(), 'review')
+        assert.ok(renderedHtml(h).includes('data-action="set-pending-view" data-view="unread" aria-selected="true"'), 'must keep visible unread sub-view intact')
+        assert.equal(h.el('review-list').scrollTop, 0)
+        assert.deepEqual(renderedIds(h).sort(), ['demo-u1', 'demo-w1'])
+      })
+    }
+  })
+
+  test('parked on Pending -> Read or Pending -> Snoozed: read/snoozed card waking on new reply auto-switches sub-view back to Pending -> All and scrolls to top', async () => {
+    // Subcase A: parked on Pending -> Read, read card receives new reply and turns unread again.
+    {
+      const storage = new Map<string, unknown>()
+      const initial = makeSnapshot({ 'demo-r1': 'review', 'demo-r2': 'review' }, 1)
+      initial.cards = initial.cards.map(markCardRead)
+      initial.counts = { ...initial.counts, reviewUnread: 0, reviewRead: 2 }
+
+      await withPanel({ storage, initial }, async (h) => {
+        await h.clickAction('set-pending-view', '', { view: 'read' })
+        h.el('review-list').scrollTop = 140
+
+        const woke = makeSnapshot({ 'demo-r1': 'review', 'demo-r2': 'review' }, 2)
+        woke.cards = woke.cards.map((c) => (c.id === 'demo-r2' ? markCardRead(c) : c))
+        woke.counts = { ...woke.counts, reviewUnread: 1, reviewRead: 1 }
+        await h.push(woke)
+
+        assert.equal(h.visibleTab(), 'review')
+        assert.ok(renderedHtml(h).includes('data-action="set-pending-view" data-view="all" aria-selected="true"'), 'must switch from Read sub-view back to All')
+        assert.equal(h.el('review-list').scrollTop, 0)
+        assert.deepEqual(renderedIds(h).sort(), ['demo-r1', 'demo-r2'])
+      })
+    }
+
+    // Subcase B: parked on Pending -> Snoozed, snoozed card wakes on new reply into unread.
+    {
+      const storage = new Map<string, unknown>()
+      const initial = makeSnapshot({ 'demo-s1': 'snoozed', 'demo-s2': 'snoozed' }, 1)
+
+      await withPanel({ storage, initial }, async (h) => {
+        await h.clickAction('toggle-pending-snoozed', '')
+        assert.deepEqual(renderedIds(h).sort(), ['demo-s1', 'demo-s2'])
+        h.el('review-list').scrollTop = 210
+
+        const woke = makeSnapshot({ 'demo-s1': 'review', 'demo-s2': 'snoozed' }, 2)
+        await h.push(woke)
+
+        assert.equal(h.visibleTab(), 'review')
+        assert.ok(renderedHtml(h).includes('data-action="set-pending-view" data-view="all" aria-selected="true"'), 'must exit Snoozed sub-view into All on new unread')
+        assert.equal(h.el('review-list').scrollTop, 0)
+        assert.deepEqual(renderedIds(h), ['demo-s1'])
+      })
+    }
+  })
+
+  test('cold-boot hydration with historical unread cards in cache and first live fetch NEVER auto-switches away from restored tab', async () => {
+    const storage = new Map<string, unknown>([[ACTIVE_TAB_PREF_KEY, 'working']])
+    const cached = makeSnapshot({ 'demo-w1': 'working', 'demo-old-1': 'review' }, 1)
+    const firstLive = makeSnapshot({ 'demo-w1': 'working', 'demo-old-1': 'review', 'demo-old-2': 'review' }, 2)
+    storage.set(VIEW_CACHE_KEY, cached)
+
+    await withPanel({ storage, initial: firstLive }, async (h) => {
+      h.assertParkedOn('working', firstLive, 'cold-boot cache -> first live fetch must establish baseline without switching')
+
+      // Subsequent unchanged poll still stays on Working.
+      await h.push(makeSnapshot({ 'demo-w1': 'working', 'demo-old-1': 'review', 'demo-old-2': 'review' }, 3))
+      assert.equal(h.visibleTab(), 'working')
+
+      // Genuine live new unread after boot DOES auto-switch to Pending.
+      const liveNew = makeSnapshot({ 'demo-w1': 'working', 'demo-old-1': 'review', 'demo-old-2': 'review', 'demo-live-new': 'review' }, 4)
+      await h.push(liveNew)
+      h.assertParkedOn('review', liveNew, 'genuine post-boot unread arrival must switch to Pending')
+    })
+  })
+
+  test('manual card.markUnread inside Pending -> Read and active non-empty search NEVER steal focus or auto-switch tabs', async () => {
+    // Subcase A: User manually clicks `mark-unread` on one of 2 read cards inside Pending -> Read -> stays on Read!
+    {
+      const storage = new Map<string, unknown>()
+      const initial = makeSnapshot({ 'demo-r1': 'review', 'demo-r2': 'review' }, 1)
+      initial.cards = initial.cards.map(markCardRead)
+      initial.counts = { ...initial.counts, reviewUnread: 0, reviewRead: 2 }
+
+      const afterMarkUnread = makeSnapshot({ 'demo-r1': 'review', 'demo-r2': 'review' }, 2)
+      afterMarkUnread.cards = afterMarkUnread.cards.map((c) => (c.id === 'demo-r2' ? markCardRead(c) : c))
+      afterMarkUnread.counts = { ...afterMarkUnread.counts, reviewUnread: 1, reviewRead: 1 }
+
+      await withPanel(
+        {
+          storage,
+          initial,
+          onMarkUnread: () => afterMarkUnread
+        },
+        async (h) => {
+          await h.clickAction('set-pending-view', '', { view: 'read' })
+          assert.deepEqual(renderedIds(h).sort(), ['demo-r1', 'demo-r2'])
+
+          await h.clickAction('mark-unread', 'demo-r1')
+          assert.ok(h.requests.includes('card.markUnread'))
+          assert.equal(h.visibleTab(), 'review')
+          assert.ok(renderedHtml(h).includes('data-action="set-pending-view" data-view="read" aria-selected="true"'), 'manual markUnread must NOT yank user out of Read sub-view')
+          assert.deepEqual(renderedIds(h), ['demo-r2'])
+        }
+      )
+    }
+
+    // Subcase B: Active non-empty search in Done tab suppresses auto-switch when a new unread card arrives.
+    {
+      const storage = new Map<string, unknown>()
+      const initial = makeSnapshot({ 'demo-d1': 'done', 'demo-w1': 'working' }, 1)
+      await withPanel({ storage, initial }, async (h) => {
+        await h.clickTab('done')
+        const searchInput = h.el('review-search')
+        searchInput.value = 'Demo task'
+        searchInput.dispatch('input')
+        await h.settle()
+
+        const arrived = makeSnapshot({ 'demo-d1': 'done', 'demo-w1': 'review' }, 2)
+        await h.push(arrived)
+        assert.equal(h.visibleTab(), 'done', 'non-empty search must NOT be interrupted by new unread arrival')
+
+        // Clear search cleanly before teardown to cancel pending debounce timer.
+        searchInput.value = ''
+        searchInput.dispatch('input')
+        await h.settle()
       })
     }
   })

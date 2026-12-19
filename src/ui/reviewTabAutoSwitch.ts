@@ -208,13 +208,42 @@ export function resolveEmptyTabAutoSwitch(input: EmptyTabAutoSwitchInput): Revie
   return null
 }
 
+export type PendingSubViewLike = 'all' | 'unread' | 'read' | 'snoozed'
+
+/** Returns true when the active Pending sub-view hides unread cards (`'read'` or `'snoozed'`). */
+export function isUnreadHiddenPendingSubView(subView: string | null | undefined): boolean {
+  return subView === 'read' || subView === 'snoozed'
+}
+
+/** Collects IDs of all unread Pending cards (`bucket === 'review'` and not marked read). */
+export function collectUnreadReviewCardIds(
+  cards: readonly Pick<ReviewCard, 'id' | 'bucket' | 'reviewReadState' | 'attention'>[]
+): string[] {
+  const ids: string[] = []
+  for (const card of cards) {
+    if (card.bucket === 'review' && card.reviewReadState !== 'read' && card.attention !== 'read') {
+      ids.push(card.id)
+    }
+  }
+  return ids
+}
+
 export interface WorkingToUnreadObservation {
   activeMode: ReviewSidebarMode | string
   activeTab: ReviewBucket
+  /** Active sub-view inside the Pending (`review`) tab (`'all' | 'unread' | 'read' | 'snoozed'`). */
+  pendingSubView?: PendingSubViewLike
   workspaceFilter: string
   searchQuery: string
   workingCount: number
   reviewCount: number
+  /**
+   * Authoritative IDs of currently unread Pending cards (`bucket === 'review' && reviewReadState !== 'read'`).
+   * When omitted, new-unread-arrival edge detection is skipped (backwards compatible with count-only callers).
+   */
+  unreadCardIds?: readonly string[] | ReadonlySet<string>
+  /** True while the user is filtering by a non-empty search query (suppresses new-unread auto-switch). */
+  isSearchFiltering?: boolean
   /** True while an optimistic UI board mutation is awaiting authoritative worker confirmation. */
   hasPendingOptimisticMutation?: boolean
   /** True during cold-boot cached snapshot hydration before the first live `board.get` resolves (never auto-switches). */
@@ -227,12 +256,17 @@ export interface WorkingToUnreadObservation {
 
 export interface WorkingToUnreadAutoSwitchTracker {
   /**
-   * Evaluates authoritative tab counts and returns the target bucket (`'review' | 'working' | 'done'`)
-   * when an active-tab `> 0 -> 0` transition fires or when a recently auto-entered `'done'` tab self-heals,
-   * otherwise `null`. Automatically scopes baselines per `(activeMode, activeTab, workspaceFilter, searchQuery)`
-   * context so filter or tab changes never false-trigger.
+   * Evaluates authoritative tab counts and unread card IDs and returns the target bucket (`'review' | 'working' | 'done'`)
+   * according to priority:
+   * 1. Strict edge-triggered new unread card arrival (when user is outside a visible unread view),
+   * 2. 10s auto-entered `'done'` self-heal bounce back to `'review'` / `'working'`,
+   * 3. Active-tab live `> 0 -> 0` empty-tab flow (`review -> working -> done`).
+   * Automatically scopes baselines per `(activeMode, workspaceFilter, searchQuery)` context so filter,
+   * mode, or cold-boot hydration never false-trigger.
    */
   observe(obs: WorkingToUnreadObservation): ReviewBucket | null
+  /** Marks user-initiated unread IDs (e.g. `card.markUnread` / `unsnooze` / `reopen`) as observed to avoid self-triggered jumps. */
+  acknowledgeUnreadIds(ids: Iterable<string>): void
   /** Clears auto-entered `'done'` self-heal state when the user explicitly clicks a tab. */
   markManualTabPick(): void
   /** Resets the stored baseline (e.g. when leaving review mode or when board snapshot is cleared). */
@@ -245,6 +279,8 @@ export function createEmptyTabAutoSwitchTracker(): WorkingToUnreadAutoSwitchTrac
   let lastReviewCount: number | null = null
   let autoEnteredDoneAt: number | null = null
   let autoEnteredDoneFilterKey: string | null = null
+  let prevUnreadIds: Set<string> | null = null
+  let lastUnreadFilterKey: string | null = null
 
   return {
     observe(obs: WorkingToUnreadObservation): ReviewBucket | null {
@@ -253,6 +289,15 @@ export function createEmptyTabAutoSwitchTracker(): WorkingToUnreadAutoSwitchTrac
       const contextKey = `${obs.activeMode}\0${obs.activeTab}\0${obs.workspaceFilter}\0${normalizedSearch}`
       const now = obs.now ?? Date.now()
       const hasPendingOptimisticMutation = Boolean(obs.hasPendingOptimisticMutation)
+      const isSearchFiltering = obs.isSearchFiltering ?? normalizedSearch.length > 0
+      const nextUnreadSet = obs.unreadCardIds !== undefined ? new Set<string>(obs.unreadCardIds) : null
+
+      const commitUnreadBaseline = (): void => {
+        if (nextUnreadSet !== null) {
+          prevUnreadIds = nextUnreadSet
+          lastUnreadFilterKey = filterKey
+        }
+      }
 
       // Never trigger auto-switches while hydrating persisted boot cache before first live snapshot.
       if (obs.isHydrating) {
@@ -261,10 +306,43 @@ export function createEmptyTabAutoSwitchTracker(): WorkingToUnreadAutoSwitchTrac
         lastReviewCount = obs.reviewCount
         autoEnteredDoneAt = null
         autoEnteredDoneFilterKey = null
+        commitUnreadBaseline()
         return null
       }
 
-      // Break one-way deadlock (Item #398 Root Cause 2): if we auto-entered `'done'` within the
+      // Priority 1 (Item #411): Strict edge-triggered new unread card arrival.
+      // Requires an established baseline in the same (mode, workspace, search) scope and suppresses while searching.
+      let hasNewUnreadArrival = false
+      if (
+        obs.activeMode === 'review' &&
+        nextUnreadSet !== null &&
+        prevUnreadIds !== null &&
+        lastUnreadFilterKey === filterKey &&
+        !isSearchFiltering
+      ) {
+        for (const id of nextUnreadSet) {
+          if (!prevUnreadIds.has(id)) {
+            hasNewUnreadArrival = true
+            break
+          }
+        }
+      }
+      commitUnreadBaseline()
+
+      if (hasNewUnreadArrival) {
+        const isUnreadCurrentlyHidden =
+          obs.activeTab !== 'review' || isUnreadHiddenPendingSubView(obs.pendingSubView)
+        if (isUnreadCurrentlyHidden) {
+          autoEnteredDoneAt = null
+          autoEnteredDoneFilterKey = null
+          lastContextKey = `${obs.activeMode}\0review\0${obs.workspaceFilter}\0${normalizedSearch}`
+          lastWorkingCount = obs.workingCount
+          lastReviewCount = obs.reviewCount
+          return 'review'
+        }
+      }
+
+      // Priority 2 (Item #398 Root Cause 2): Break one-way deadlock — if we auto-entered `'done'` within the
       // self-heal window (and user has not manually clicked a tab or changed filters), immediately
       // bounce back to `'review'` or `'working'` as soon as authoritative live items appear.
       if (autoEnteredDoneAt !== null) {
@@ -291,6 +369,7 @@ export function createEmptyTabAutoSwitchTracker(): WorkingToUnreadAutoSwitchTrac
       const prevReviewCount = contextChanged ? null : lastReviewCount
       const prevWorkingCount = contextChanged ? null : lastWorkingCount
 
+      // Priority 3: Active-tab live empty flow (review -> working -> done).
       const target = resolveEmptyTabAutoSwitch({
         activeMode: obs.activeMode,
         activeTab: obs.activeTab,
@@ -349,6 +428,12 @@ export function createEmptyTabAutoSwitchTracker(): WorkingToUnreadAutoSwitchTrac
       lastReviewCount = obs.reviewCount
       return null
     },
+    acknowledgeUnreadIds(ids: Iterable<string>): void {
+      if (!prevUnreadIds) return
+      for (const id of ids) {
+        if (id) prevUnreadIds.add(id)
+      }
+    },
     markManualTabPick(): void {
       autoEnteredDoneAt = null
       autoEnteredDoneFilterKey = null
@@ -359,6 +444,8 @@ export function createEmptyTabAutoSwitchTracker(): WorkingToUnreadAutoSwitchTrac
       lastReviewCount = null
       autoEnteredDoneAt = null
       autoEnteredDoneFilterKey = null
+      prevUnreadIds = null
+      lastUnreadFilterKey = null
     }
   }
 }

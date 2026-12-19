@@ -4,10 +4,12 @@ import { fileURLToPath } from 'node:url'
 import { assert, describe, test } from 'orca/testing'
 import {
   ACTIVE_TAB_PREF_KEY,
+  collectUnreadReviewCardIds,
   countReviewAndWorking,
   createEmptyTabAutoSwitchTracker,
   createWorkingToUnreadAutoSwitchTracker,
   isReviewConsumingAction,
+  isUnreadHiddenPendingSubView,
   normalizeSavedReviewTab,
   resolveCardListRowId,
   resolveEmptyTabAutoSwitch,
@@ -551,8 +553,11 @@ describe('ui/reviewTabAutoSwitch', () => {
     const tabAssignments = Array.from(panelSrc.matchAll(/\bactiveTab\s*=(?!=)\s*([^\n;]+)/g)).map((m) => m[1].trim())
     assert.deepEqual(tabAssignments.sort(), ['autoTargetTab', 'next', 'restoredTab.tab'])
 
-    // Transition tracker is wired to authoritative Path B tabCounts + optimistic deferral and reset on mode/empty transitions.
+    // Transition tracker is wired to authoritative Path B tabCounts + unread edge detection + optimistic deferral.
     assert.ok(panelSrc.includes('workingToUnreadTracker.observe('))
+    assert.ok(panelSrc.includes('collectUnreadReviewCardIds(filtered)'))
+    assert.ok(panelSrc.includes('isUnreadHiddenPendingSubView(pendingSubView)'))
+    assert.ok(panelSrc.includes('workingToUnreadTracker.acknowledgeUnreadIds([cardId])'))
     assert.ok(panelSrc.includes('hasPendingOptimisticMutation: boardOverlay.size() > 0'))
     assert.ok(panelSrc.includes('workingToUnreadTracker.reset()'))
 
@@ -736,6 +741,234 @@ describe('ui/reviewTabAutoSwitch', () => {
       }),
       null,
       'expired self-heal window (>10s) must not disturb user'
+    )
+  })
+
+  test('Item #411 (v0.10.6): strict edge-triggered auto-switch on new unread arrival across tabs, sub-views, hydration, markUnread, and search', () => {
+    assert.deepEqual(
+      collectUnreadReviewCardIds([
+        { id: 'u1', bucket: 'review', reviewReadState: 'unread', attention: 'unread' },
+        { id: 'u2', bucket: 'review' },
+        { id: 'r1', bucket: 'review', reviewReadState: 'read', attention: 'read' },
+        { id: 'r2', bucket: 'review', attention: 'read' },
+        { id: 'w1', bucket: 'working' },
+        { id: 's1', bucket: 'snoozed' },
+        { id: 'd1', bucket: 'done' }
+      ]),
+      ['u1', 'u2']
+    )
+    assert.equal(isUnreadHiddenPendingSubView('read'), true)
+    assert.equal(isUnreadHiddenPendingSubView('snoozed'), true)
+    assert.equal(isUnreadHiddenPendingSubView('all'), false)
+    assert.equal(isUnreadHiddenPendingSubView('unread'), false)
+    assert.equal(isUnreadHiddenPendingSubView(undefined), false)
+
+    const tracker = createEmptyTabAutoSwitchTracker()
+
+    // 1. Cold-boot hydration with historical unread cards MUST NOT trigger auto-switch.
+    assert.equal(
+      tracker.observe({
+        activeMode: 'review',
+        activeTab: 'working',
+        pendingSubView: 'all',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 2,
+        reviewCount: 1,
+        unreadCardIds: ['hist-1'],
+        isHydrating: true
+      }),
+      null
+    )
+    // First live frame after hydration with same historical unread -> still null.
+    assert.equal(
+      tracker.observe({
+        activeMode: 'review',
+        activeTab: 'working',
+        pendingSubView: 'all',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 2,
+        reviewCount: 1,
+        unreadCardIds: ['hist-1'],
+        isHydrating: false
+      }),
+      null
+    )
+
+    // 2. Parked on Working (even with 2 tasks still running) and a NEW unread arrives -> immediately switch to 'review'.
+    assert.equal(
+      tracker.observe({
+        activeMode: 'review',
+        activeTab: 'working',
+        pendingSubView: 'read',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 2,
+        reviewCount: 2,
+        unreadCardIds: ['hist-1', 'new-1']
+      }),
+      'review'
+    )
+
+    // 3. User manually switches to Done while existing unread cards remain -> NO pull-back on unchanged unread IDs.
+    tracker.markManualTabPick()
+    assert.equal(
+      tracker.observe({
+        activeMode: 'review',
+        activeTab: 'done',
+        pendingSubView: 'all',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 2,
+        reviewCount: 2,
+        unreadCardIds: ['hist-1', 'new-1']
+      }),
+      null
+    )
+    // Another NEW unread arrives while parked on Done -> switches to 'review'.
+    assert.equal(
+      tracker.observe({
+        activeMode: 'review',
+        activeTab: 'done',
+        pendingSubView: 'all',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 2,
+        reviewCount: 3,
+        unreadCardIds: ['hist-1', 'new-1', 'new-2']
+      }),
+      'review'
+    )
+
+    // 4. Parked on Pending -> Read or Pending -> Snoozed when a new unread arrives -> returns 'review' so panel resets sub-view to 'all'.
+    assert.equal(
+      tracker.observe({
+        activeMode: 'review',
+        activeTab: 'review',
+        pendingSubView: 'read',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 1,
+        reviewCount: 4,
+        unreadCardIds: ['hist-1', 'new-1', 'new-2', 'new-3']
+      }),
+      'review'
+    )
+    assert.equal(
+      tracker.observe({
+        activeMode: 'review',
+        activeTab: 'snoozed',
+        pendingSubView: 'snoozed',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 1,
+        reviewCount: 5,
+        unreadCardIds: ['hist-1', 'new-1', 'new-2', 'new-3', 'new-4']
+      }),
+      'review'
+    )
+
+    // 5. Already on Pending -> All or Pending -> Unread when a new unread arrives -> returns null (no redundant switch).
+    assert.equal(
+      tracker.observe({
+        activeMode: 'review',
+        activeTab: 'review',
+        pendingSubView: 'all',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 1,
+        reviewCount: 6,
+        unreadCardIds: ['hist-1', 'new-1', 'new-2', 'new-3', 'new-4', 'new-5']
+      }),
+      null
+    )
+    assert.equal(
+      tracker.observe({
+        activeMode: 'review',
+        activeTab: 'review',
+        pendingSubView: 'unread',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 1,
+        reviewCount: 7,
+        unreadCardIds: ['hist-1', 'new-1', 'new-2', 'new-3', 'new-4', 'new-5', 'new-6']
+      }),
+      null
+    )
+
+    // 6. Previously read card receives a new reply and becomes unread again -> triggers auto-switch.
+    // First mark 'new-6' read (leaves unreadCardIds).
+    assert.equal(
+      tracker.observe({
+        activeMode: 'review',
+        activeTab: 'done',
+        pendingSubView: 'all',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 1,
+        reviewCount: 7,
+        unreadCardIds: ['hist-1', 'new-1', 'new-2', 'new-3', 'new-4', 'new-5']
+      }),
+      null
+    )
+    // Now 'new-6' gets a new reply and re-enters unreadCardIds -> triggers switch back to 'review'!
+    assert.equal(
+      tracker.observe({
+        activeMode: 'review',
+        activeTab: 'done',
+        pendingSubView: 'all',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 1,
+        reviewCount: 7,
+        unreadCardIds: ['hist-1', 'new-1', 'new-2', 'new-3', 'new-4', 'new-5', 'new-6']
+      }),
+      'review'
+    )
+
+    // 7. User-initiated `card.markUnread` (acknowledged upfront) MUST NOT bounce user out of Pending -> Read.
+    tracker.acknowledgeUnreadIds(['manual-unread-1'])
+    assert.equal(
+      tracker.observe({
+        activeMode: 'review',
+        activeTab: 'review',
+        pendingSubView: 'read',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 1,
+        reviewCount: 8,
+        unreadCardIds: ['hist-1', 'new-1', 'new-2', 'new-3', 'new-4', 'new-5', 'new-6', 'manual-unread-1']
+      }),
+      null
+    )
+
+    // 8. Active non-empty search filtering suppresses auto-switch on new unread arrival.
+    assert.equal(
+      tracker.observe({
+        activeMode: 'review',
+        activeTab: 'done',
+        pendingSubView: 'all',
+        workspaceFilter: '__all__',
+        searchQuery: 'deploy',
+        workingCount: 1,
+        reviewCount: 8,
+        unreadCardIds: ['hist-1']
+      }),
+      null
+    )
+    assert.equal(
+      tracker.observe({
+        activeMode: 'review',
+        activeTab: 'done',
+        pendingSubView: 'all',
+        workspaceFilter: '__all__',
+        searchQuery: 'deploy',
+        workingCount: 1,
+        reviewCount: 9,
+        unreadCardIds: ['hist-1', 'new-while-searching']
+      }),
+      null
     )
   })
 })

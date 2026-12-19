@@ -220,8 +220,10 @@ import {
 } from './reviewArrivalState'
 import {
   ACTIVE_TAB_PREF_KEY,
+  collectUnreadReviewCardIds,
   createWorkingToUnreadAutoSwitchTracker,
   isReviewConsumingAction,
+  isUnreadHiddenPendingSubView,
   resolveCardListRowId,
   resolveRestoredReviewTab,
   type TopReviewTab
@@ -3642,24 +3644,38 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
   const globalWorkingCount = Math.max(board.counts.working, board.counts.workingTotal ?? 0)
   const effectiveWorkingCount = isFiltered ? tabCounts.working : globalWorkingCount
 
+  const unreadCardIds = collectUnreadReviewCardIds(filtered)
   const trackerActiveTab: ReviewBucket =
     activeTab === 'review' && pendingSubView === 'snoozed' ? 'snoozed' : activeTab
   const autoTargetTab = workingToUnreadTracker.observe({
     activeMode,
     activeTab: trackerActiveTab,
+    pendingSubView,
     workspaceFilter,
     searchQuery,
     workingCount: effectiveWorkingCount,
     reviewCount: tabCounts.review,
+    unreadCardIds,
+    isSearchFiltering: searchQuery.trim().length > 0,
     hasPendingOptimisticMutation: boardOverlay.size() > 0,
     isHydrating: isBootHydrating,
     globalWorkingCount
   })
-  if (autoTargetTab && autoTargetTab !== 'snoozed' && autoTargetTab !== activeTab) {
+  const needsPendingSubViewReset =
+    autoTargetTab === 'review' && isUnreadHiddenPendingSubView(pendingSubView)
+  if (autoTargetTab && autoTargetTab !== 'snoozed' && (autoTargetTab !== activeTab || needsPendingSubViewReset)) {
     tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
     activeTab = autoTargetTab
     if (autoTargetTab === 'review') {
-      pendingSubView = DEFAULT_PENDING_SUB_VIEW
+      if (
+        isUnreadHiddenPendingSubView(pendingSubView) ||
+        (pendingSubView === 'unread' && unreadCardIds.length === 0)
+      ) {
+        pendingSubView = DEFAULT_PENDING_SUB_VIEW
+        lastActivePendingSubView = 'all'
+        lastPendingSubViewScopeKey = null
+        lastPendingSubViewVisibleCount = null
+      }
     } else if (autoTargetTab === 'done') {
       doneSubView = DEFAULT_DONE_SUB_VIEW
     }
@@ -4630,6 +4646,9 @@ async function runOptimisticBoardAction(
   fallbackError = t('common.operationFailed')
 ): Promise<void> {
   await submitGuard.run(`card-opt:${mutation.type}:${cardId}`, async () => {
+    if (mutation.type === 'mark_unread' || mutation.type === 'unsnooze' || mutation.type === 'reopen') {
+      workingToUnreadTracker.acknowledgeUnreadIds([cardId])
+    }
     const opId = boardOverlay.add(mutation)
     reprojectBoard()
     renderReviewView()
@@ -6601,7 +6620,6 @@ async function boot(): Promise<void> {
   })
 
   orca.plugin.on('board.changed', (next: BoardSnapshot) => {
-    isBootHydrating = false
     latestRequests.invalidate('board.refresh')
     setBaseBoard(next)
     pruneStaleCollapsedWorkingParents(next)
@@ -6623,6 +6641,7 @@ async function boot(): Promise<void> {
     } else {
       updateTabOdometers(getFilteredCards())
     }
+    isBootHydrating = false
     if (searchQuery.trim()) {
       searchDebouncer.schedule(searchQuery, triggerBoardSearchRpc)
     }
