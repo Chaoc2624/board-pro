@@ -5,16 +5,18 @@ import { assert, describe, test } from 'orca/testing'
 import {
   ACTIVE_TAB_PREF_KEY,
   countReviewAndWorking,
+  createEmptyTabAutoSwitchTracker,
   createWorkingToUnreadAutoSwitchTracker,
   isReviewConsumingAction,
   normalizeSavedReviewTab,
   resolveCardListRowId,
+  resolveEmptyTabAutoSwitch,
   shouldAutoSwitchFromEmptyReview,
   shouldAutoSwitchFromWorkingToUnread
 } from './reviewTabAutoSwitch'
 
 describe('ui/reviewTabAutoSwitch', () => {
-  test('never auto-switches away from Review tab even when review empties and working tasks exist', () => {
+  test('shouldAutoSwitchFromEmptyReview fires only on live Review >0->0 while Working >0 (never on static empty or filter change)', () => {
     assert.equal(
       shouldAutoSwitchFromEmptyReview({
         activeMode: 'review',
@@ -24,7 +26,7 @@ describe('ui/reviewTabAutoSwitch', () => {
         nextReviewCount: 0,
         workingCount: 1
       }),
-      false
+      true
     )
 
     assert.equal(
@@ -37,9 +39,10 @@ describe('ui/reviewTabAutoSwitch', () => {
         workingCount: 2,
         justConsumedReviewAction: true
       }),
-      false
+      true
     )
 
+    // Static empty (prevReviewCount is null or 0) or workspace filter switch must NEVER auto-jump.
     assert.equal(
       shouldAutoSwitchFromEmptyReview({
         activeMode: 'review',
@@ -49,6 +52,29 @@ describe('ui/reviewTabAutoSwitch', () => {
         nextReviewCount: 0,
         workingCount: 4,
         justConsumedReviewAction: true
+      }),
+      false
+    )
+    assert.equal(
+      shouldAutoSwitchFromEmptyReview({
+        activeMode: 'review',
+        activeTab: 'review',
+        searchQuery: '',
+        prevReviewCount: 0,
+        nextReviewCount: 0,
+        workingCount: 2
+      }),
+      false
+    )
+    assert.equal(
+      shouldAutoSwitchFromEmptyReview({
+        activeMode: 'review',
+        activeTab: 'review',
+        searchQuery: '',
+        prevReviewCount: 1,
+        nextReviewCount: 0,
+        workingCount: 2,
+        workspaceFilterChanged: true
       }),
       false
     )
@@ -127,8 +153,157 @@ describe('ui/reviewTabAutoSwitch', () => {
     assert.deepEqual(countReviewAndWorking([]), { reviewCount: 0, workingCount: 0 })
   })
 
-  test('shouldAutoSwitchFromWorkingToUnread fires only on Working >0->0 with strictly increasing Unread', () => {
-    // 1. Sole working task completes into Unread (working 1->0, unread 0->1)
+  test('resolveEmptyTabAutoSwitch enforces full priority matrix (Unread > Working > Done) and strict >0->0 live transitions', () => {
+    // Review 1->0 with Working >0 -> 'working'
+    assert.equal(
+      resolveEmptyTabAutoSwitch({
+        activeMode: 'review',
+        activeTab: 'review',
+        prevReviewCount: 1,
+        nextReviewCount: 0,
+        prevWorkingCount: 1,
+        nextWorkingCount: 1
+      }),
+      'working'
+    )
+    // Review 1->0 with newly activated Working (0->1, e.g. inline reply) -> 'working'
+    assert.equal(
+      resolveEmptyTabAutoSwitch({
+        activeMode: 'review',
+        activeTab: 'review',
+        prevReviewCount: 1,
+        nextReviewCount: 0,
+        prevWorkingCount: 0,
+        nextWorkingCount: 1
+      }),
+      'working'
+    )
+    // Review 1->0 with Working === 0 (settled) -> 'done'
+    assert.equal(
+      resolveEmptyTabAutoSwitch({
+        activeMode: 'review',
+        activeTab: 'review',
+        prevReviewCount: 1,
+        nextReviewCount: 0,
+        prevWorkingCount: 0,
+        nextWorkingCount: 0
+      }),
+      'done'
+    )
+    // Review 1->0 with Working === 0 while optimistic mutation is still in flight -> defer (null)
+    assert.equal(
+      resolveEmptyTabAutoSwitch({
+        activeMode: 'review',
+        activeTab: 'review',
+        prevReviewCount: 1,
+        nextReviewCount: 0,
+        prevWorkingCount: 0,
+        nextWorkingCount: 0,
+        hasPendingOptimisticMutation: true
+      }),
+      null
+    )
+    // Review 1->0 with Working >0 even while optimistic mutation is in flight -> immediately 'working'
+    assert.equal(
+      resolveEmptyTabAutoSwitch({
+        activeMode: 'review',
+        activeTab: 'review',
+        prevReviewCount: 1,
+        nextReviewCount: 0,
+        prevWorkingCount: 1,
+        nextWorkingCount: 1,
+        hasPendingOptimisticMutation: true
+      }),
+      'working'
+    )
+    // Working 1->0 with Unread >0 -> 'review' (both 0->1 and existing unread 2->2)
+    assert.equal(
+      resolveEmptyTabAutoSwitch({
+        activeMode: 'review',
+        activeTab: 'working',
+        prevReviewCount: 0,
+        nextReviewCount: 1,
+        prevWorkingCount: 1,
+        nextWorkingCount: 0
+      }),
+      'review'
+    )
+    assert.equal(
+      resolveEmptyTabAutoSwitch({
+        activeMode: 'review',
+        activeTab: 'working',
+        prevReviewCount: 2,
+        nextReviewCount: 2,
+        prevWorkingCount: 1,
+        nextWorkingCount: 0
+      }),
+      'review'
+    )
+    // Working 1->0 with Unread === 0 (e.g. last running task manually stopped) -> 'done'
+    assert.equal(
+      resolveEmptyTabAutoSwitch({
+        activeMode: 'review',
+        activeTab: 'working',
+        prevReviewCount: 0,
+        nextReviewCount: 0,
+        prevWorkingCount: 1,
+        nextWorkingCount: 0
+      }),
+      'done'
+    )
+    // Static empty tabs (0->0 or null->0) -> NEVER jump
+    assert.equal(
+      resolveEmptyTabAutoSwitch({
+        activeMode: 'review',
+        activeTab: 'review',
+        prevReviewCount: 0,
+        nextReviewCount: 0,
+        prevWorkingCount: 1,
+        nextWorkingCount: 1
+      }),
+      null
+    )
+    assert.equal(
+      resolveEmptyTabAutoSwitch({
+        activeMode: 'review',
+        activeTab: 'working',
+        prevReviewCount: 2,
+        nextReviewCount: 2,
+        prevWorkingCount: 0,
+        nextWorkingCount: 0
+      }),
+      null
+    )
+    // Parked on Done / Snoozed or outside review mode -> NEVER jump
+    for (const tab of ['done', 'snoozed'] as const) {
+      assert.equal(
+        resolveEmptyTabAutoSwitch({
+          activeMode: 'review',
+          activeTab: tab,
+          prevReviewCount: 1,
+          nextReviewCount: 0,
+          prevWorkingCount: 1,
+          nextWorkingCount: 0
+        }),
+        null
+      )
+    }
+    for (const mode of ['worklog', 'todos'] as const) {
+      assert.equal(
+        resolveEmptyTabAutoSwitch({
+          activeMode: mode,
+          activeTab: 'review',
+          prevReviewCount: 1,
+          nextReviewCount: 0,
+          prevWorkingCount: 1,
+          nextWorkingCount: 1
+        }),
+        null
+      )
+    }
+  })
+
+  test('shouldAutoSwitchFromWorkingToUnread fires on Working >0->0 whenever Unread >0 (never on static empty)', () => {
     assert.equal(
       shouldAutoSwitchFromWorkingToUnread({
         activeMode: 'review',
@@ -140,21 +315,6 @@ describe('ui/reviewTabAutoSwitch', () => {
       }),
       true
     )
-
-    // 2. Multiple working tasks clear together into Unread (working 2->0, unread 0->2)
-    assert.equal(
-      shouldAutoSwitchFromWorkingToUnread({
-        activeMode: 'review',
-        activeTab: 'working',
-        prevWorkingCount: 2,
-        nextWorkingCount: 0,
-        prevReviewCount: 0,
-        nextReviewCount: 2
-      }),
-      true
-    )
-
-    // 3. Last working task completes while Unread already had existing cards (working 1->0, unread 2->3)
     assert.equal(
       shouldAutoSwitchFromWorkingToUnread({
         activeMode: 'review',
@@ -162,12 +322,10 @@ describe('ui/reviewTabAutoSwitch', () => {
         prevWorkingCount: 1,
         nextWorkingCount: 0,
         prevReviewCount: 2,
-        nextReviewCount: 3
+        nextReviewCount: 2
       }),
       true
     )
-
-    // 4. Another working task still running (working 2->1, unread 0->1) -> stay on Working
     assert.equal(
       shouldAutoSwitchFromWorkingToUnread({
         activeMode: 'review',
@@ -179,19 +337,6 @@ describe('ui/reviewTabAutoSwitch', () => {
       }),
       false
     )
-
-    // 5. Static empty Working tab (user manually entered empty Working while Unread has items) -> never bounce
-    assert.equal(
-      shouldAutoSwitchFromWorkingToUnread({
-        activeMode: 'review',
-        activeTab: 'working',
-        prevWorkingCount: 0,
-        nextWorkingCount: 0,
-        prevReviewCount: 1,
-        nextReviewCount: 1
-      }),
-      false
-    )
     assert.equal(
       shouldAutoSwitchFromWorkingToUnread({
         activeMode: 'review',
@@ -203,19 +348,6 @@ describe('ui/reviewTabAutoSwitch', () => {
       }),
       false
     )
-    assert.equal(
-      shouldAutoSwitchFromWorkingToUnread({
-        activeMode: 'review',
-        activeTab: 'working',
-        prevWorkingCount: null,
-        nextWorkingCount: 0,
-        prevReviewCount: null,
-        nextReviewCount: 1
-      }),
-      false
-    )
-
-    // 6. Working emptied without new Unread (cancelled / archived / done directly) -> stay on Working
     assert.equal(
       shouldAutoSwitchFromWorkingToUnread({
         activeMode: 'review',
@@ -233,47 +365,6 @@ describe('ui/reviewTabAutoSwitch', () => {
         activeTab: 'working',
         prevWorkingCount: 1,
         nextWorkingCount: 0,
-        prevReviewCount: 2,
-        nextReviewCount: 2
-      }),
-      false
-    )
-
-    // 7. User parked on other tabs or non-review modes -> never switch
-    for (const tab of ['review', 'done', 'snoozed'] as const) {
-      assert.equal(
-        shouldAutoSwitchFromWorkingToUnread({
-          activeMode: 'review',
-          activeTab: tab,
-          prevWorkingCount: 1,
-          nextWorkingCount: 0,
-          prevReviewCount: 0,
-          nextReviewCount: 1
-        }),
-        false
-      )
-    }
-    for (const mode of ['worklog', 'todos'] as const) {
-      assert.equal(
-        shouldAutoSwitchFromWorkingToUnread({
-          activeMode: mode,
-          activeTab: 'working',
-          prevWorkingCount: 1,
-          nextWorkingCount: 0,
-          prevReviewCount: 0,
-          nextReviewCount: 1
-        }),
-        false
-      )
-    }
-
-    // 8. Context/filter switch in the same render cycle -> never false-trigger
-    assert.equal(
-      shouldAutoSwitchFromWorkingToUnread({
-        activeMode: 'review',
-        activeTab: 'working',
-        prevWorkingCount: 1,
-        nextWorkingCount: 0,
         prevReviewCount: 0,
         nextReviewCount: 2,
         contextChanged: true
@@ -282,23 +373,48 @@ describe('ui/reviewTabAutoSwitch', () => {
     )
   })
 
-  test('createWorkingToUnreadAutoSwitchTracker tracks context-scoped transitions without bounce or oscillation', () => {
-    const tracker = createWorkingToUnreadAutoSwitchTracker()
+  test('createEmptyTabAutoSwitchTracker handles optimistic deferral, working/review/done flow, and zero bounce', () => {
+    const tracker = createEmptyTabAutoSwitchTracker()
 
-    // Initial observation on Working tab establishes baseline only.
+    // 1. Review 1->0 while optimistic mutation in flight & cached working=0 -> defer (do not prematurely jump to done),
+    //    then worker authoritative snapshot reveals working=1 -> cleanly routes to 'working'.
     assert.equal(
       tracker.observe({
         activeMode: 'review',
-        activeTab: 'working',
+        activeTab: 'review',
         workspaceFilter: '__all__',
         searchQuery: '',
-        workingCount: 1,
-        reviewCount: 0
+        workingCount: 0,
+        reviewCount: 1
       }),
       null
     )
+    assert.equal(
+      tracker.observe({
+        activeMode: 'review',
+        activeTab: 'review',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 0,
+        reviewCount: 0,
+        hasPendingOptimisticMutation: true
+      }),
+      null
+    )
+    assert.equal(
+      tracker.observe({
+        activeMode: 'review',
+        activeTab: 'review',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 1,
+        reviewCount: 0,
+        hasPendingOptimisticMutation: false
+      }),
+      'working'
+    )
 
-    // Transition working 1->0, review 0->1 switches once to 'review'.
+    // 2. Now on 'working' (1 -> 0) and unread becomes 1 -> routes to 'review'.
     assert.equal(
       tracker.observe({
         activeMode: 'review',
@@ -311,7 +427,7 @@ describe('ui/reviewTabAutoSwitch', () => {
       'review'
     )
 
-    // Subsequent poll on 'review' does not re-trigger.
+    // 3. Now on 'review' (1 -> 0) with settled working === 0 -> routes to 'done'.
     assert.equal(
       tracker.observe({
         activeMode: 'review',
@@ -319,38 +435,65 @@ describe('ui/reviewTabAutoSwitch', () => {
         workspaceFilter: '__all__',
         searchQuery: '',
         workingCount: 0,
-        reviewCount: 1
+        reviewCount: 0,
+        hasPendingOptimisticMutation: false
+      }),
+      'done'
+    )
+
+    // 4. User manually clicks back into empty 'review' or empty 'working' -> stays put forever (0->0).
+    assert.equal(
+      tracker.observe({
+        activeMode: 'review',
+        activeTab: 'review',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 0,
+        reviewCount: 0
+      }),
+      null
+    )
+    assert.equal(
+      tracker.observe({
+        activeMode: 'review',
+        activeTab: 'review',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 2,
+        reviewCount: 0
       }),
       null
     )
 
-    // Manually returning to empty Working tab establishes a new (0, 1) baseline and never bounces back.
+    // 5. Working 1->0 with Unread === 0 (last working task manually stopped) -> routes to 'done'.
+    const t2 = createWorkingToUnreadAutoSwitchTracker()
     assert.equal(
-      tracker.observe({
+      t2.observe({
+        activeMode: 'review',
+        activeTab: 'working',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 1,
+        reviewCount: 0
+      }),
+      null
+    )
+    assert.equal(
+      t2.observe({
         activeMode: 'review',
         activeTab: 'working',
         workspaceFilter: '__all__',
         searchQuery: '',
         workingCount: 0,
-        reviewCount: 1
+        reviewCount: 0
       }),
-      null
-    )
-    assert.equal(
-      tracker.observe({
-        activeMode: 'review',
-        activeTab: 'working',
-        workspaceFilter: '__all__',
-        searchQuery: '',
-        workingCount: 0,
-        reviewCount: 2
-      }),
-      null
+      'done'
     )
 
-    // Switching workspace filter or search query resets baseline and never false-triggers.
+    // 6. Filter/search changes or reset() never false-trigger.
+    t2.reset()
     assert.equal(
-      tracker.observe({
+      t2.observe({
         activeMode: 'review',
         activeTab: 'working',
         workspaceFilter: 'ws-a',
@@ -361,7 +504,7 @@ describe('ui/reviewTabAutoSwitch', () => {
       null
     )
     assert.equal(
-      tracker.observe({
+      t2.observe({
         activeMode: 'review',
         activeTab: 'working',
         workspaceFilter: 'ws-b',
@@ -371,59 +514,23 @@ describe('ui/reviewTabAutoSwitch', () => {
       }),
       null
     )
-    assert.equal(
-      tracker.observe({
-        activeMode: 'review',
-        activeTab: 'working',
-        workspaceFilter: 'ws-b',
-        searchQuery: 'demo',
-        workingCount: 0,
-        reviewCount: 4
-      }),
-      null
-    )
-
-    // Leaving review mode calls reset(), so returning to an updated snapshot never auto-jumps.
-    assert.equal(
-      tracker.observe({
-        activeMode: 'review',
-        activeTab: 'working',
-        workspaceFilter: '__all__',
-        searchQuery: '',
-        workingCount: 1,
-        reviewCount: 0
-      }),
-      null
-    )
-    tracker.reset()
-    assert.equal(
-      tracker.observe({
-        activeMode: 'review',
-        activeTab: 'working',
-        workspaceFilter: '__all__',
-        searchQuery: '',
-        workingCount: 0,
-        reviewCount: 1
-      }),
-      null
-    )
   })
 
-  test('panel.ts wiring invariants: only controlled Working->Unread transition, manual click, and boot restore assign activeTab', () => {
+  test('panel.ts wiring invariants: only controlled empty-tab transition, manual click, and boot restore assign activeTab', () => {
     const uiDir = path.dirname(fileURLToPath(import.meta.url))
     const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
 
-    // Legacy empty-review -> working jump helpers remain permanently removed.
+    // Legacy boot-time smart pickers remain permanently removed.
     assert.equal(panelSrc.includes('pickSmartReviewTab'), false, 'pickSmartReviewTab must not exist in panel.ts')
     assert.equal(panelSrc.includes('resolveInitialTabIfNeeded'), false, 'resolveInitialTabIfNeeded must not exist in panel.ts')
-    assert.equal(panelSrc.includes('shouldAutoSwitchFromEmptyReview'), false, 'shouldAutoSwitchFromEmptyReview must not auto-switch in panel.ts')
 
-    // Only manual tab click (`next`), persisted boot restore (`savedTab`), and Working->Unread transition (`autoTargetTab`) may assign activeTab.
+    // Only manual tab click (`next`), persisted boot restore (`savedTab`), and controlled empty-tab flow (`autoTargetTab`) may assign activeTab.
     const tabAssignments = Array.from(panelSrc.matchAll(/\bactiveTab\s*=(?!=)\s*([^\n;]+)/g)).map((m) => m[1].trim())
     assert.deepEqual(tabAssignments.sort(), ['autoTargetTab', 'next', 'savedTab'])
 
-    // Transition tracker is wired to authoritative Path B tabCounts and reset on mode/empty transitions.
+    // Transition tracker is wired to authoritative Path B tabCounts + optimistic deferral and reset on mode/empty transitions.
     assert.ok(panelSrc.includes('workingToUnreadTracker.observe('))
+    assert.ok(panelSrc.includes('hasPendingOptimisticMutation: boardOverlay.size() > 0'))
     assert.ok(panelSrc.includes('workingToUnreadTracker.reset()'))
 
     // Manual tab choice persists via ACTIVE_TAB_PREF_KEY so panel remounts keep the user's tab.

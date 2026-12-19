@@ -251,6 +251,8 @@ export interface LiveSession {
   activeChildSessionIds?: string[]
   /** Detected abnormal interruption (quota/network/cancelled/failed/stalled) when non-working. */
   interruption?: SessionInterruption
+  /** True when the latest turn ended via explicit user stop/cancellation (Scheme A: goes to Done, not Unread). */
+  userCancelled?: boolean
   /** Active open orchestration dispatch id for waking interrupted supervised workers. */
   openDispatchId?: string
   /** True when backfilled from `orca bot chats` (tab closed/evicted, absent from `orca agent list`). */

@@ -1,6 +1,7 @@
 // Concurrent-safe 0ms Optimistic UI overlay & surgical rollback for Board Pro reversible state transitions.
 // Keeps lightweight actions instant while isolating per-card rollbacks so concurrent clicks never clobber each other
 // and background `board.changed` pushes never flash cards back while a mutation is in flight.
+import { isRunningLiveness } from '../domain/types'
 import type { BoardSnapshot, ReviewCard, TodoItem, TodoPriority, TodoSnapshot, TodoStatus } from '../protocol'
 
 export type OptimisticBoardMutation =
@@ -108,6 +109,15 @@ function materializeLinkedSessionCard(decisionCard: ReviewCard): ReviewCard | nu
   }
 }
 
+function isCardRunningLike(c: ReviewCard): boolean {
+  if (c.bucket === 'working') return true
+  if (c.liveness && isRunningLiveness(c.liveness)) return true
+  if (c.rawState === 'working') return true
+  if (c.waitingForChildren || c.waitingForExternal) return true
+  if ((c.activeChildCount ?? 0) > 0) return true
+  return false
+}
+
 export function applyOptimisticBoardMutation(
   snapshot: BoardSnapshot,
   mutation: OptimisticBoardMutation
@@ -118,23 +128,50 @@ export function applyOptimisticBoardMutation(
   let restoredLinkedSession: ReviewCard | null = null
 
   if (mutation.type === 'complete') {
-    cards = cards.map((c) => {
-      if (c.id !== mutation.cardId) return c
+    const hasWorkingTwin = cards.some((c) => c.id === mutation.cardId && c.bucket === 'working')
+    const nextCards: ReviewCard[] = []
+    for (const c of cards) {
+      if (c.id !== mutation.cardId) {
+        nextCards.push(c)
+        continue
+      }
+      // Never mutate or erase an active `working` card when user acknowledges its parallel `review` card.
+      if (c.bucket === 'working') {
+        nextCards.push(c)
+        continue
+      }
       changed = true
       if ((c.cardType === 'decision' || c.kind === 'item') && c.linkedSessionSummary) {
         restoredLinkedSession = materializeLinkedSessionCard(c)
       }
-      return {
+      if (hasWorkingTwin) {
+        // Drop only the unread/review twin; the live working card stays intact in `working`.
+        continue
+      }
+      if (c.cardType !== 'decision' && c.kind !== 'item' && isCardRunningLike(c)) {
+        // Defensive guard: a session still running itself or waiting on children stays in `working`, never `done`.
+        nextCards.push({
+          ...c,
+          bucket: 'working',
+          needsDecision: false,
+          interruption: undefined,
+          linkedSessionSummary: null,
+          snooze: undefined
+        })
+        continue
+      }
+      nextCards.push({
         ...c,
         bucket: 'done',
         linkedSessionSummary: null,
         completedAt: mutation.at,
         snooze: undefined
-      }
-    })
+      })
+    }
+    cards = nextCards
   } else if (mutation.type === 'reopen') {
     cards = cards.map((c) => {
-      if (c.id !== mutation.cardId) return c
+      if (c.id !== mutation.cardId || c.bucket === 'working') return c
       changed = true
       return {
         ...c,
@@ -145,13 +182,21 @@ export function applyOptimisticBoardMutation(
       }
     })
   } else if (mutation.type === 'snooze') {
-    cards = cards.map((c) => {
-      if (c.id !== mutation.cardId) return c
+    const hasWorkingTwin = cards.some((c) => c.id === mutation.cardId && c.bucket === 'working')
+    const nextCards: ReviewCard[] = []
+    for (const c of cards) {
+      if (c.id !== mutation.cardId || c.bucket === 'working') {
+        nextCards.push(c)
+        continue
+      }
       changed = true
       if ((c.cardType === 'decision' || c.kind === 'item') && c.linkedSessionSummary) {
         restoredLinkedSession = materializeLinkedSessionCard(c)
       }
-      return {
+      if (hasWorkingTwin) {
+        continue
+      }
+      nextCards.push({
         ...c,
         bucket: 'snoozed',
         linkedSessionSummary: null,
@@ -160,11 +205,12 @@ export function applyOptimisticBoardMutation(
           untilAt: null,
           snoozedAt: mutation.at
         }
-      }
-    })
+      })
+    }
+    cards = nextCards
   } else if (mutation.type === 'unsnooze') {
     cards = cards.map((c) => {
-      if (c.id !== mutation.cardId) return c
+      if (c.id !== mutation.cardId || c.bucket === 'working') return c
       changed = true
       return {
         ...c,
@@ -174,13 +220,13 @@ export function applyOptimisticBoardMutation(
       }
     })
   } else if (mutation.type === 'archive') {
-    const target = cards.find((c) => c.id === mutation.cardId)
+    const target = cards.find((c) => c.id === mutation.cardId && c.bucket !== 'working')
     if (target) {
       changed = true
       if ((target.cardType === 'decision' || target.kind === 'item') && target.linkedSessionSummary) {
         restoredLinkedSession = materializeLinkedSessionCard(target)
       }
-      cards = cards.filter((c) => c.id !== mutation.cardId)
+      cards = cards.filter((c) => !(c.id === mutation.cardId && c.bucket !== 'working'))
       const archivedItem: ReviewCard = {
         ...target,
         bucket: 'done',
@@ -199,21 +245,41 @@ export function applyOptimisticBoardMutation(
         bucket: 'done',
         archivedAt: null
       }
-      cards = [restored, ...cards.filter((c) => c.id !== mutation.cardId)]
+      cards = [restored, ...cards.filter((c) => !(c.id === mutation.cardId && c.bucket !== 'working'))]
     }
   } else if (mutation.type === 'clearNonBlocking') {
     const idSet = new Set(mutation.cardIds)
     if (idSet.size > 0) {
-      cards = cards.map((c) => {
-        if (!idSet.has(c.id) || c.bucket !== 'review' || c.kind === 'item' || c.needsDecision) return c
+      const workingIdSet = new Set(cards.filter((c) => c.bucket === 'working').map((c) => c.id))
+      const nextCards: ReviewCard[] = []
+      for (const c of cards) {
+        if (!idSet.has(c.id) || c.bucket !== 'review' || c.kind === 'item' || c.needsDecision) {
+          nextCards.push(c)
+          continue
+        }
         changed = true
-        return {
+        if (workingIdSet.has(c.id)) {
+          // Drop only the unread duplicate; keep the live working card untouched.
+          continue
+        }
+        if (isCardRunningLike(c)) {
+          nextCards.push({
+            ...c,
+            bucket: 'working',
+            needsDecision: false,
+            interruption: undefined,
+            snooze: undefined
+          })
+          continue
+        }
+        nextCards.push({
           ...c,
           bucket: 'done',
           completedAt: mutation.at,
           snooze: undefined
-        }
-      })
+        })
+      }
+      cards = nextCards
     }
   }
 

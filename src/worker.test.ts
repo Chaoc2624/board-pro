@@ -5575,3 +5575,262 @@ test('startup load deduplicates semantic duplicate records in turn-history-v3 an
     await worker.deactivate()
   }
 })
+
+test('v0.9.3: card.reply keeps 20s working grace even when prompt bumps updatedAt with unchanged replyHash, then enters Unread on genuine new reply', async () => {
+  const now = Date.now()
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'chat:inline-reply-grace',
+        kind: 'chat',
+        agent: 'antigravity',
+        rawState: 'done',
+        worktreeId: 'wt-demo',
+        workspace: 'demo-app',
+        repo: 'demo-app',
+        paneKey: 'pane:demo',
+        title: 'Inline reply session',
+        prompt: '第一轮问题',
+        lastAssistantMessage: '第一轮回复内容',
+        updatedAt: now - 10_000
+      }
+    ]
+  }
+  const cli = makeMockCli(sessionsRef)
+  workerModule.__setCliAdapterForTests(cli)
+  const host = mockHost({ settings: { seedExistingDoneOnFirstRun: false } })
+  const worker = await mountWorker(workerModule, { host })
+
+  try {
+    const initial = await worker.request('board.get', { refresh: true })
+    assert.equal(initial.counts.review, 1)
+    assert.equal(initial.counts.working, 0)
+
+    const replyRes = await worker.request('card.reply', { id: 'chat:inline-reply-grace', text: '继续执行第二步' })
+    assert.equal(replyRes.ok, true)
+    assert.equal(replyRes.snapshot?.counts.review, 0)
+    assert.equal(replyRes.snapshot?.counts.working, 1)
+
+    // Next fast poll: Orca wrote the user prompt (updatedAt bumped past reply time) while agent rawState is still 'done'
+    // and lastAssistantMessage still contains the previous turn's reply -> MUST stay in Working, NEVER drop to Done!
+    sessionsRef.list = [
+      {
+        ...sessionsRef.list[0],
+        rawState: 'done',
+        prompt: '继续执行第二步',
+        lastAssistantMessage: '第一轮回复内容',
+        updatedAt: Date.now() + 200
+      }
+    ]
+    const duringGrace = await worker.request('board.get', { refresh: true, track: 'fast' })
+    assert.equal(duringGrace.counts.working, 1, 'session must stay in working during 20s grace when replyHash is unchanged')
+    assert.equal(duringGrace.counts.review, 0)
+    assert.equal(duringGrace.counts.done, 0)
+
+    // Genuine new assistant reply arrives -> immediately exits grace into Unread.
+    sessionsRef.list = [
+      {
+        ...sessionsRef.list[0],
+        rawState: 'done',
+        prompt: '继续执行第二步',
+        lastAssistantMessage: '第二步已经全部执行完毕！',
+        updatedAt: Date.now() + 1_000
+      }
+    ]
+    const finished = await worker.request('board.get', { refresh: true, track: 'fast' })
+    assert.equal(finished.counts.working, 0)
+    assert.equal(finished.counts.review, 1)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('v0.9.3: card.complete on an interrupted session with active child keeps it in Working and preserves linked doing Todo', async () => {
+  const now = Date.now()
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'chat:parent-running',
+        kind: 'chat',
+        agent: 'antigravity',
+        rawState: 'done',
+        activeChildCount: 1,
+        activeChildSessionIds: ['chat:child-running'],
+        interruption: { kind: 'quota', label: 'Quota limit', detail: '403 quota reached' },
+        worktreeId: 'wt-demo',
+        workspace: 'demo-app',
+        repo: 'demo-app',
+        paneKey: 'pane:parent',
+        title: 'Parent running subtree',
+        prompt: '派发子任务执行',
+        lastAssistantMessage: 'Individual quota reached.',
+        updatedAt: now - 5_000
+      },
+      {
+        id: 'chat:child-running',
+        kind: 'chat',
+        agent: 'codex',
+        rawState: 'working',
+        parentSessionId: 'chat:parent-running',
+        isSupervisedWorker: true,
+        worktreeId: 'wt-demo',
+        workspace: 'demo-app',
+        repo: 'demo-app',
+        paneKey: 'pane:child',
+        title: 'Child worker',
+        lastAssistantMessage: '',
+        updatedAt: now - 2_000
+      }
+    ]
+  }
+  const cli = makeMockCli(sessionsRef)
+  workerModule.__setCliAdapterForTests(cli)
+  const host = mockHost({
+    settings: { seedExistingDoneOnFirstRun: false },
+    storage: {
+      'todo-store-v1': {
+        version: 1,
+        seq: 1,
+        items: {
+          'todo-1': {
+            id: 'todo-1',
+            title: 'Live task',
+            status: 'doing',
+            priority: 'p1',
+            linkedSessionId: 'chat:parent-running',
+            createdAt: now - 10_000,
+            updatedAt: now - 10_000,
+            completedAt: null
+          }
+        }
+      }
+    }
+  })
+  const worker = await mountWorker(workerModule, { host })
+
+  try {
+    const before = await worker.request('board.get', { refresh: true })
+    assert.equal(before.counts.review, 1)
+    assert.equal(before.counts.working, 1)
+    assert.equal(before.counts.workingTotal, 2)
+
+    const doneRes = await worker.request('card.complete', { id: 'chat:parent-running' })
+    assert.equal(doneRes.ok, true)
+    assert.equal(doneRes.snapshot?.counts.review, 0, 'unread alert cleared')
+    assert.equal(doneRes.snapshot?.counts.working, 1, 'running parent must stay in working')
+    assert.equal(doneRes.snapshot?.counts.workingTotal, 2, 'subtree must remain intact in working')
+    assert.equal(doneRes.snapshot?.cards.some((c) => c.id === 'chat:parent-running' && c.bucket === 'done'), false)
+
+    const todos = await worker.request('todo.get')
+    assert.equal(todos.items.find((t) => t.id === 'todo-1')?.status, 'doing', 'linked todo must remain doing while session runs')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('v0.9.3: Scheme A manual stop transitions working->done without Unread, while item.answer relay seeds optimistic Working', async () => {
+  const now = Date.now()
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'chat:manual-cancel',
+        kind: 'chat',
+        agent: 'antigravity',
+        rawState: 'working',
+        worktreeId: 'wt-demo',
+        workspace: 'demo-app',
+        repo: 'demo-app',
+        paneKey: 'pane:mc',
+        title: 'Manual stop task',
+        prompt: '跑一次扫描',
+        lastAssistantMessage: '',
+        updatedAt: now - 1_000
+      }
+    ]
+  }
+  const itemsRef: { list: NeedsYouItem[] } = { list: [] }
+  const cli = makeMockCli(sessionsRef, itemsRef)
+  cli.listResumeAgents = async () => ({
+    ok: true,
+    agents: [
+      {
+        id: 'antigravity',
+        name: 'Antigravity',
+        isCurrent: true,
+        quota: { status: 'ok', usedPercent: 10, sessionPercent: 10, weeklyPercent: 10, resetsAt: null, exhausted: false },
+        models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', isDefault: true, efforts: [{ value: 'high', label: 'High' }] }]
+      }
+    ]
+  })
+  cli.launchAgentChat = async () => ({ ok: true, sessionId: 'chat:relay-launched-99' })
+
+  workerModule.__setCliAdapterForTests(cli)
+  const host = mockHost({ settings: { seedExistingDoneOnFirstRun: false } })
+  const worker = await mountWorker(workerModule, { host })
+
+  try {
+    const s1 = await worker.request('board.get', { refresh: true })
+    assert.equal(s1.counts.working, 1)
+    assert.equal(s1.counts.review, 0)
+
+    // User manually clicks Stop in Orca: rawState='done', userCancelled=true, partial reply present.
+    sessionsRef.list = [
+      {
+        ...sessionsRef.list[0],
+        rawState: 'done',
+        userCancelled: true,
+        lastAssistantMessage: '只输出了一半就被用户手动停止',
+        updatedAt: now
+      }
+    ]
+    const s2 = await worker.request('board.get', { refresh: true })
+    assert.equal(s2.counts.working, 0)
+    assert.equal(s2.counts.review, 0, 'Scheme A: manual stop must NOT enter Unread')
+    assert.equal(s2.counts.done, 1, 'Scheme A: manual stop goes straight to Done')
+
+    // Now test item.answer relay mode: immediately seeds launched session as working so working>=1 (no 0/0 flash to Done).
+    sessionsRef.list = [
+      {
+        id: 'chat:bot-home-1',
+        kind: 'chat',
+        agent: 'antigravity',
+        rawState: 'done',
+        isBotChat: true,
+        isHomeChat: true,
+        botName: 'DemoBot',
+        worktreeId: 'folder:bot-demo',
+        workspace: 'DemoBot',
+        repo: 'Bots',
+        paneKey: 'pane:bot',
+        title: 'DemoBot',
+        lastAssistantMessage: 'Quota reached',
+        interruption: { kind: 'quota', label: 'Quota limit', detail: '403' },
+        updatedAt: now - 2_000
+      }
+    ]
+    itemsRef.list = [
+      {
+        id: 'item:99',
+        number: 99,
+        uid: 'uid-99',
+        botName: 'DemoBot',
+        title: 'Choose rollout',
+        version: 1,
+        chatId: 'chat:bot-home-1',
+        chatTitle: 'DemoBot',
+        questions: [{ prompt: 'Which option?', options: [{ label: 'Option A' }] }],
+        updatedAt: now - 1_000
+      }
+    ]
+    await worker.request('board.get', { refresh: true })
+    const ans = await worker.request('item.answer', {
+      id: 'item:99',
+      answer: 'Option A',
+      delivery: { mode: 'relay', agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' }
+    })
+    assert.equal(ans.ok, true)
+    assert.equal(ans.snapshot?.counts.working, 1, 'relay answer must immediately populate Working with newly launched session')
+  } finally {
+    await worker.deactivate()
+  }
+})

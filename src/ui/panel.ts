@@ -3433,18 +3433,25 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
   const isFiltered = workspaceFilter !== '__all__' || searchQuery.trim().length > 0
   const filteredWorkingSummary = isFiltered ? getRunningHierarchy() : null
   const tabCounts = resolvePanelTabCounts(board, filtered, filteredWorkingSummary, isFiltered)
+  const effectiveWorkingCount = isFiltered
+    ? tabCounts.working
+    : Math.max(tabCounts.working, board.counts.workingTotal ?? 0)
 
   const autoTargetTab = workingToUnreadTracker.observe({
     activeMode,
     activeTab,
     workspaceFilter,
     searchQuery,
-    workingCount: tabCounts.working,
-    reviewCount: tabCounts.review
+    workingCount: effectiveWorkingCount,
+    reviewCount: tabCounts.review,
+    hasPendingOptimisticMutation: boardOverlay.size() > 0
   })
   if (autoTargetTab && autoTargetTab !== activeTab) {
     tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
     activeTab = autoTargetTab
+    if (autoTargetTab === 'done') {
+      doneSubView = DEFAULT_DONE_SUB_VIEW
+    }
     newPendingAboveCount = 0
     syncNewAboveBannerDom()
     pendingRestoreScrollTop = 0

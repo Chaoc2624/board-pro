@@ -353,6 +353,12 @@ interface MountOptions {
   holdTabRead?: Promise<void>
   /** Optional hook for `card.open` responses. */
   onOpen?: (id: string) => BoardSnapshot | null
+  /** Optional hook for `card.complete` responses (may be async to model optimistic deferral). */
+  onComplete?: (id: string) => Promise<BoardSnapshot | null> | BoardSnapshot | null
+  /** Optional hook for `card.reply` responses. */
+  onReply?: (id: string, text: string) => Promise<BoardSnapshot | null> | BoardSnapshot | null
+  /** Optional hook for `item.answer` responses. */
+  onAnswerItem?: (id: string, answer: string) => Promise<BoardSnapshot | null> | BoardSnapshot | null
 }
 
 class PanelHarness {
@@ -438,11 +444,23 @@ class PanelHarness {
       },
       plugin: {
         on: (event: string, fn: Listener) => self.pushHandlers.set(event, [...(self.pushHandlers.get(event) ?? []), fn]),
-        request: async (name: string, params?: { id?: string }) => {
+        request: async (name: string, params?: { id?: string; text?: string; answer?: string }) => {
           self.requests.push(name)
           if (name === 'board.get') return opts.initial
           if (name === 'card.open') {
             const snapshot = opts.onOpen?.(params?.id ?? '') ?? undefined
+            return { ok: true, snapshot }
+          }
+          if (name === 'card.complete') {
+            const snapshot = (await opts.onComplete?.(params?.id ?? '')) ?? undefined
+            return { ok: true, snapshot }
+          }
+          if (name === 'card.reply') {
+            const snapshot = (await opts.onReply?.(params?.id ?? '', params?.text ?? '')) ?? undefined
+            return { ok: true, snapshot }
+          }
+          if (name === 'item.answer') {
+            const snapshot = (await opts.onAnswerItem?.(params?.id ?? '', params?.answer ?? '')) ?? undefined
             return { ok: true, snapshot }
           }
           if (name === 'worklog.get') return { entries: [], days: [], projects: [], agents: [], refreshedAt: 1 }
@@ -455,6 +473,7 @@ class PanelHarness {
     this.setGlobal('window', win)
     this.setGlobal('orca', orcaApi)
     this.setGlobal('navigator', { clipboard: undefined })
+    this.setGlobal('CSS', { escape: (v: string) => v })
 
     this.tmpDir = copySources()
     await import(pathToFileURL(path.join(this.tmpDir, 'ui', 'panel.ts')).href)
@@ -505,6 +524,33 @@ class PanelHarness {
     }
     this.el('review-list').dispatch('click', { target, clientX: 0, clientY: 0 })
     await this.settle()
+  }
+  async clickAction(action: string, id: string, extraDataset?: Record<string, string>): Promise<void> {
+    const btn = {
+      dataset: { action, id, ...(extraDataset ?? {}) },
+      disabled: false,
+      getAttribute: () => null
+    }
+    const target = {
+      closest: (sel: string) => (sel === '[data-action]' ? btn : null)
+    }
+    this.el('review-list').dispatch('click', { target, clientX: 0, clientY: 0, stopPropagation: () => {} })
+    await this.settle()
+  }
+  async submitInlineReply(id: string, text: string): Promise<void> {
+    await this.clickAction('open-reply', id)
+    const ta = {
+      dataset: { replyInput: id },
+      value: text,
+      style: {} as Record<string, string>,
+      scrollHeight: 40,
+      closest: (sel: string) => (sel === '[data-reply-input]' ? ta : null),
+      classList: { remove: () => {}, toggle: () => {} },
+      removeAttribute: () => {}
+    }
+    this.el('review-list').dispatch('input', { target: ta })
+    await this.settle()
+    await this.clickAction('submit-reply', id)
   }
 
   /** The tab the user sees: the single highlighted tab button (class + aria-selected must agree). */
@@ -587,55 +633,60 @@ describe('ui/panelTabPersistence — the visible tab only ever follows the user'
     ['已完成 (done)', 'done'],
     ['暂缓 (snoozed)', 'snoozed']
   ] as const) {
-    test(`user parked on 待审 opens a review card that then becomes ${outcome}: review count hits 0 and the tab does not move`, async () => {
+    test(`user parked on 待审 clears the last review item (${outcome}) while working has items: auto-flows silently to 进行中 without persisting`, async () => {
       const storage = new Map<string, unknown>()
       const before = makeSnapshot({ 'demo-a': 'review', 'demo-w': 'working', 'demo-s': 'snoozed', 'demo-d': 'done' }, 1)
       const after = makeSnapshot({ 'demo-a': target, 'demo-w': 'working', 'demo-s': 'snoozed', 'demo-d': 'done' }, 2)
       assert.equal(after.cards.filter((c) => c.bucket === 'review').length, 0)
 
       await withPanel({ storage, initial: before, onOpen: () => after }, async (h) => {
-        // The user deliberately lands on 待审 (leaves and comes back), then opens the card.
         await h.clickTab('working')
         await h.clickTab('review')
         h.assertParkedOn('review', before, 'before open')
         await h.clickCard('demo-a')
         assert.ok(h.requests.includes('card.open'), 'card.open must have been requested')
 
-        // Open response already carried the new snapshot (review count 0, other buckets non-empty).
-        h.assertParkedOn('review', after, 'after card.open response')
-        // Background refreshes keep arriving, optimistic focus window expires, panel regains focus/visibility.
-        await h.push(after)
-        await h.push(makeSnapshot({ 'demo-a': target, 'demo-w': 'working', 'demo-s': 'snoozed', 'demo-d': 'done' }, 3))
-        await h.fireTimers()
-        await h.push(after)
-        h.assertParkedOn('review', after, 'after background refreshes + timers')
+        // Live review 1->0 with working >0 silently flows to Working (without toast or overwriting manual tab pref).
+        h.assertParkedOn('working', after, 'auto-flowed to working after review cleared')
+        assert.equal(h.el('toast-dock').innerHTML.trim(), '', 'auto-switch must not emit a toast')
         assert.deepEqual(h.persistedTabWrites(), ['working', 'review'], 'only manual clicks may persist the tab')
         assert.equal(storage.get(ACTIVE_TAB_PREF_KEY), 'review')
+
+        // Manually clicking back into empty Unread sticks forever (0->0 never bounces).
+        await h.clickTab('review')
+        h.assertParkedOn('review', after, 'manual return to empty review must stick')
+        await h.push(makeSnapshot({ 'demo-a': target, 'demo-w': 'working', 'demo-s': 'snoozed', 'demo-d': 'done' }, 3))
+        h.assertParkedOn('review', after, 'subsequent poll on already-empty review must not bounce')
       })
     })
   }
 
-  test('review count drops to 0 while ONLY working cards remain (the old auto-jump condition) and then board is wiped entirely', async () => {
+  test('review count drops to 0 while working remains -> auto-flows to working, then working clears to 0 -> auto-flows to done', async () => {
     const storage = new Map<string, unknown>()
     const first = makeSnapshot({ 'demo-a': 'review', 'demo-b': 'review', 'demo-w': 'working' }, 1)
     await withPanel({ storage, initial: first }, async (h) => {
-      const steps = [
-        makeSnapshot({ 'demo-a': 'working', 'demo-b': 'review', 'demo-w': 'working' }, 2),
-        makeSnapshot({ 'demo-a': 'working', 'demo-b': 'working', 'demo-w': 'working' }, 3),
-        makeSnapshot({}, 4),
-        makeSnapshot({}, 5, 'demo transient refresh error'),
-        makeSnapshot({ 'demo-a': 'review' }, 6)
-      ]
-      for (const [i, s] of steps.entries()) {
-        await h.push(s)
-        h.assertParkedOn('review', s, `step ${i + 1}`)
-      }
+      const s2 = makeSnapshot({ 'demo-a': 'working', 'demo-b': 'review', 'demo-w': 'working' }, 2)
+      await h.push(s2)
+      h.assertParkedOn('review', s2, 'still 1 unread left -> stay on review')
+
+      const s3 = makeSnapshot({ 'demo-a': 'working', 'demo-b': 'working', 'demo-w': 'working' }, 3)
+      await h.push(s3)
+      h.assertParkedOn('working', s3, 'review 1->0 with working >0 -> auto-flow to working')
+
+      const s4 = makeSnapshot({}, 4)
+      await h.push(s4)
+      h.assertParkedOn('done', s4, 'working 3->0 with review === 0 -> auto-flow to done')
+
+      // Once on Done, subsequent changes stay on Done (never jumps away from Done).
+      const s5 = makeSnapshot({ 'demo-a': 'review' }, 5)
+      await h.push(s5)
+      h.assertParkedOn('done', s5, 'parked on done never auto-jumps')
       assert.deepEqual(h.persistedTabWrites(), [], 'no manual click happened, so nothing may be persisted')
     })
   })
 
-  for (const parked of BUCKETS) {
-    test(`background refresh rotates every card through all four tabs while the user stays on ${parked}`, async () => {
+  for (const parked of ['snoozed', 'done'] as const) {
+    test(`background refresh rotates every card through all four tabs while the user stays parked on ${parked}`, async () => {
       const storage = new Map<string, unknown>()
       let placement = { ...SPREAD }
       const first = makeSnapshot(placement, 1)
@@ -650,7 +701,6 @@ describe('ui/panelTabPersistence — the visible tab only ever follows the user'
           await h.push(snap)
           h.assertParkedOn(parked, snap, `rotation ${round + 1}`)
         }
-        // Extreme shapes: this bucket empty while others are busy, all cards in this bucket, and everything gone.
         const others = makeSnapshot(Object.fromEntries(Object.keys(SPREAD).map((id) => [id, BUCKETS[(BUCKETS.indexOf(parked) + 1) % 4]])), ++rev)
         await h.push(others)
         h.assertParkedOn(parked, others, 'this bucket empty, others busy')
@@ -660,8 +710,7 @@ describe('ui/panelTabPersistence — the visible tab only ever follows the user'
         const wiped = makeSnapshot({}, ++rev)
         await h.push(wiped)
         h.assertParkedOn(parked, wiped, 'board wiped')
-        // Clicking the already-active tab is a no-op, so the default 待审 writes nothing.
-        assert.deepEqual(h.persistedTabWrites(), parked === 'review' ? [] : [parked], 'only the manual click is persisted')
+        assert.deepEqual(h.persistedTabWrites(), [parked], 'only the manual click is persisted')
       })
     })
   }
@@ -709,10 +758,10 @@ describe('ui/panelTabPersistence — the visible tab only ever follows the user'
           await h.clickMode('review')
           h.assertParkedOn(parked, snap, `back from ${mode}`)
         }
-        // Mode hopping with the review bucket empty and working non-empty used to jump to 进行中.
+        // Mode hopping while review empties in background (while user is in Worklog) must NOT jump upon return.
+        await h.clickMode('worklog')
         const reviewEmpty = makeSnapshot({ 'demo-w': 'working', 'demo-d': 'done' }, ++rev)
         await h.push(reviewEmpty)
-        await h.clickMode('worklog')
         await h.clickMode('review')
         h.assertParkedOn(parked, reviewEmpty, 'back with an empty review bucket')
         assert.deepEqual(h.persistedTabWrites(), parked === 'review' ? [] : [parked], 'mode switches must not write the tab preference')
@@ -876,7 +925,7 @@ describe('ui/panelTabPersistence — the visible tab only ever follows the user'
     })
   })
 
-  test('working empties without new Unread (cancelled/archived/done directly, working 1->0, unread 0->0) stays on Working', async () => {
+  test('working empties without new Unread (last running task manually stopped: working 1->0, unread 0->0) auto-flows silently to Done', async () => {
     const storage = new Map<string, unknown>()
     const oneWorking = makeSnapshot({ 'demo-w1': 'working' }, 1)
     const directlyDone = makeSnapshot({ 'demo-w1': 'done' }, 2)
@@ -884,7 +933,157 @@ describe('ui/panelTabPersistence — the visible tab only ever follows the user'
     await withPanel({ storage, initial: oneWorking }, async (h) => {
       await h.clickTab('working')
       await h.push(directlyDone)
-      h.assertParkedOn('working', directlyDone, 'must stay on Working when no new Unread arrived')
+      h.assertParkedOn('done', directlyDone, 'must auto-flow to Done when last working task stops and unread is 0')
+      assert.equal(h.el('toast-dock').innerHTML.trim(), '', 'auto-switch to Done must not emit a toast')
+      assert.deepEqual(h.persistedTabWrites(), ['working'], 'auto-switch must not overwrite persisted tab')
+    })
+  })
+
+  test('working empties via manual stop while Unread already has items (working 1->0, unread 1->1) auto-flows silently to Unread', async () => {
+    const storage = new Map<string, unknown>()
+    const oneWorkingAndUnread = makeSnapshot({ 'demo-w1': 'working', 'demo-r1': 'review' }, 1)
+    const stoppedToDone = makeSnapshot({ 'demo-w1': 'done', 'demo-r1': 'review' }, 2)
+
+    await withPanel({ storage, initial: oneWorkingAndUnread }, async (h) => {
+      await h.clickTab('working')
+      await h.push(stoppedToDone)
+      h.assertParkedOn('review', stoppedToDone, 'priority Unread > Done when last working task is manually stopped')
+    })
+  })
+
+  test('clicking Read/Complete on last Unread when same session is still running (dual review+working twin) keeps it in Working and auto-flows to Working (never Done)', async () => {
+    const storage = new Map<string, unknown>()
+    const dualSnap: BoardSnapshot = {
+      ...makeSnapshot({ 'demo-dual': 'working' }, 1),
+      cards: [
+        makeCard('demo-dual', 'review'),
+        makeCard('demo-dual', 'working')
+      ],
+      counts: {
+        review: 1,
+        needsDecision: 0,
+        working: 1,
+        workingRoots: 1,
+        workingSubtasks: 0,
+        workingTotal: 1,
+        snoozed: 0,
+        done: 0,
+        turnHistory: 0,
+        archived: 0
+      }
+    }
+    const settledSnap = makeSnapshot({ 'demo-dual': 'working' }, 2)
+    const rpcGate = defer<BoardSnapshot | null>()
+
+    await withPanel(
+      {
+        storage,
+        initial: dualSnap,
+        onComplete: () => rpcGate.promise
+      },
+      async (h) => {
+        h.assertParkedOn('review', dualSnap, 'starts on Unread with 1 dual-bucket card')
+        await h.clickAction('complete', 'demo-dual')
+
+        // Immediately at 0ms optimistic stage: review cleared, working twin preserved -> switches to Working, NEVER Done!
+        assert.equal(h.visibleTab(), 'working', '0ms optimistic complete on live session must switch to Working')
+        assert.deepEqual(h.listCardIds(), ['demo-dual'])
+
+        rpcGate.resolve(settledSnap)
+        await h.settle()
+        h.assertParkedOn('working', settledSnap, 'settled authoritative snapshot stays on Working')
+        assert.equal(h.el('toast-dock').innerHTML.trim(), '', 'silent auto-switch emits no toast')
+      }
+    )
+  })
+
+  test('clicking Read/Complete on last Unread when cached working=0 defers Done jump until authoritative worker snapshot confirms whether a task is running', async () => {
+    // Subcase A: Worker reveals a live running task (working=1) -> must switch to Working, NEVER flash/land on Done!
+    {
+      const storage = new Map<string, unknown>()
+      const before = makeSnapshot({ 'demo-r1': 'review' }, 1)
+      const workerRevealsRunning = makeSnapshot({ 'demo-r1': 'done', 'demo-live-other': 'working' }, 2)
+      const rpcGate = defer<BoardSnapshot | null>()
+
+      await withPanel(
+        {
+          storage,
+          initial: before,
+          onComplete: () => rpcGate.promise
+        },
+        async (h) => {
+          h.assertParkedOn('review', before, 'starts on Unread')
+          await h.clickAction('complete', 'demo-r1')
+
+          // While RPC is in flight and cached working=0, panel must NOT prematurely jump to Done!
+          assert.equal(h.visibleTab(), 'review', 'must defer Done jump while optimistic complete is in flight')
+
+          // Worker authoritative response arrives with an active running task -> routes cleanly to Working!
+          rpcGate.resolve(workerRevealsRunning)
+          await h.settle()
+          h.assertParkedOn('working', workerRevealsRunning, 'routes to Working once worker confirms live task')
+        }
+      )
+    }
+
+    // Subcase B: Worker confirms real working=0 -> smoothly auto-flows to Done!
+    {
+      const storage = new Map<string, unknown>()
+      const before = makeSnapshot({ 'demo-r1': 'review' }, 1)
+      const allEmpty = makeSnapshot({ 'demo-r1': 'done' }, 2)
+      const rpcGate = defer<BoardSnapshot | null>()
+
+      await withPanel(
+        {
+          storage,
+          initial: before,
+          onComplete: () => rpcGate.promise
+        },
+        async (h) => {
+          await h.clickAction('complete', 'demo-r1')
+          assert.equal(h.visibleTab(), 'review', 'still waits for worker confirmation before switching to Done')
+
+          rpcGate.resolve(allEmpty)
+          await h.settle()
+          h.assertParkedOn('done', allEmpty, 'switches cleanly to Done when worker confirms review=0 & working=0')
+        }
+      )
+    }
+  })
+
+  test('inline reply on last Unread card activates the session into Working and auto-flows cleanly to Working (never Done)', async () => {
+    const storage = new Map<string, unknown>()
+    const before = makeSnapshot({ 'demo-r1': 'review' }, 1)
+    const afterReply = makeSnapshot({ 'demo-r1': 'working' }, 2)
+
+    await withPanel(
+      {
+        storage,
+        initial: before,
+        onReply: () => afterReply
+      },
+      async (h) => {
+        h.assertParkedOn('review', before, 'starts on Unread with 1 card')
+        await h.submitInlineReply('demo-r1', '继续推进并跑完测试')
+        assert.ok(h.requests.includes('card.reply'), 'card.reply RPC must be invoked')
+        h.assertParkedOn('working', afterReply, 'inline reply clears Unread and flows directly to Working')
+      }
+    )
+  })
+
+  test('manually clicking an already-empty Unread or Working tab (0->0) stays put and never bounces away', async () => {
+    const storage = new Map<string, unknown>()
+    const workingOnly = makeSnapshot({ 'demo-w1': 'working' }, 1)
+    await withPanel({ storage, initial: workingOnly }, async (h) => {
+      // Starts on empty Review (boot baseline 0) -> must stay on Review even though Working has 1.
+      h.assertParkedOn('review', workingOnly, 'boot on empty review stays put')
+      await h.push(makeSnapshot({ 'demo-w1': 'working', 'demo-w2': 'working' }, 2))
+      h.assertParkedOn('review', makeSnapshot({ 'demo-w1': 'working', 'demo-w2': 'working' }, 2), '0->0 review stays put')
+
+      // Switch to Working, then manually click back into empty Review -> must stay on Review.
+      await h.clickTab('working')
+      await h.clickTab('review')
+      h.assertParkedOn('review', makeSnapshot({ 'demo-w1': 'working', 'demo-w2': 'working' }, 2), 'manual click to empty review stays put')
     })
   })
 

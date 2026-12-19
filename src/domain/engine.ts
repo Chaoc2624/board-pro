@@ -348,13 +348,24 @@ export function deriveBoardModel(
 
     effectiveBgById[raw.id] = { ownChild, bgTask, carryDescendant }
 
-    const { normalizedReplyHash } = resolveReplyHashes(raw)
+    const { normalizedReplyHash, replyHash } = resolveReplyHashes(raw)
+    const preIntent = nextLedger.sessionIntents[raw.id]
+    const preAckCursor = preIntent?.ackCursor ?? null
+    const preHasGenuineNewReply = preAckCursor
+      ? hasNewReplySince(
+          normalizedReplyHash,
+          replyHash,
+          raw.updatedAt,
+          preAckCursor.replyHash,
+          preAckCursor.rawReplyHash ?? null,
+          preAckCursor.turnAt
+        )
+      : Boolean(normalizedReplyHash)
     const hasPendingReply =
       raw.pendingReplyAt != null &&
       now - raw.pendingReplyAt < QUICK_REPLY_GRACE_MS &&
-      raw.updatedAt <= raw.pendingReplyAt &&
       !(raw.interruption && raw.interruption.hard) &&
-      !normalizedReplyHash
+      !preHasGenuineNewReply
 
     preliminaryActivityById[raw.id] = {
       isSelfRunning:
@@ -485,11 +496,23 @@ export function deriveBoardModel(
     const hasUnackedHardHealth =
       hardHealthSig !== null && !isSameAckedInterruptionSig(intent?.ackedInterruptionSig, hardHealthSig)
 
+    const ackCursor = intent?.ackCursor ?? null
+    const hasGenuineNewReply = ackCursor
+      ? hasNewReplySince(
+          normalizedReplyHash,
+          replyHash,
+          raw.updatedAt,
+          ackCursor.replyHash,
+          ackCursor.rawReplyHash ?? null,
+          ackCursor.turnAt
+        )
+      : Boolean(normalizedReplyHash)
+
     const hasPendingReply =
       raw.pendingReplyAt != null &&
       now - raw.pendingReplyAt < QUICK_REPLY_GRACE_MS &&
-      raw.updatedAt <= raw.pendingReplyAt &&
-      !hasUnackedHardHealth
+      !hasUnackedHardHealth &&
+      !hasGenuineNewReply
 
     // Axis 1: Liveness (strictly derived from live facts + DAG, never persisted).
     let liveness: SessionLiveness
@@ -530,18 +553,6 @@ export function deriveBoardModel(
     }
 
     // Axis 3: Attention (deterministic pure function of UserIntentLedger + turnKey).
-    const ackCursor = intent?.ackCursor ?? null
-    const hasGenuineNewReply = ackCursor
-      ? hasNewReplySince(
-          normalizedReplyHash,
-          replyHash,
-          raw.updatedAt,
-          ackCursor.replyHash,
-          ackCursor.rawReplyHash ?? null,
-          ackCursor.turnAt
-        )
-      : Boolean(normalizedReplyHash)
-
     const manualReopenActive =
       intent?.manualReopenAt != null && intent.manualReopenAt > (ackCursor?.turnAt ?? 0)
 
@@ -568,6 +579,10 @@ export function deriveBoardModel(
       !hasGenuineNewReply &&
       !manualReopenActive
 
+    // Scheme A: explicit user stop/cancellation is already known to the user — goes straight to Done (acked),
+    // never creating a red-dot Unread card (even if partial assistant text was streamed before Stop).
+    const isManualCancelled = Boolean(raw.userCancelled) || (health.kind === 'cancelled' && !health.hard)
+
     let attention: SessionAttention
     let hiddenInDone = false
 
@@ -578,6 +593,8 @@ export function deriveBoardModel(
     } else if (manualReopenActive) {
       attention = 'unread'
     } else if (ackCoversCurrentTurn) {
+      attention = intent?.archivedAt != null ? 'archived' : 'acked'
+    } else if (isManualCancelled) {
       attention = intent?.archivedAt != null ? 'archived' : 'acked'
     } else if (liveness === 'offline_backfill') {
       attention = intent?.archivedAt != null ? 'archived' : 'acked'
@@ -651,6 +668,7 @@ export function deriveBoardModel(
       liveness,
       health,
       attention,
+      ...(isManualCancelled ? { userCancelled: true } : {}),
       hiddenInDone,
       hasUnackedHardHealth,
       hasGenuineNewReply,

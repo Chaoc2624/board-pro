@@ -1491,6 +1491,8 @@ export interface DetectSessionInterruptionInput {
   workerLastError?: string | null
   /** Latest error/orca-stop status item text from `agent-session-domain.db` (e.g. `Antigravity stopped while this response was in progress.`). */
   statusErrorText?: string | null
+  /** True when `agent-session-domain.db` recorded an explicit user `orca:stop` cancellation status on the latest turn. */
+  manualCancelled?: boolean | null
   lastAssistantMessage?: string | null
   taskSteps?: readonly TaskStepItem[] | null
   updatedAt?: number | null
@@ -1505,8 +1507,11 @@ const NETWORK_ERROR_RE =
 const STOPPED_OR_CRASHED_ERROR_RE =
   /(?:stopped while (?:this )?response was in progress|stopped while\b[^\n]{0,40}\b(?:in progress|responding|streaming|generating)|worker lost(?: without reporting)?|process exited(?:\s+unexpectedly)?|provider\s*exited|providerexited|the worker['’]?s chat was closed|response was interrupted|you can continue in this conversation)/i
 
-const CANCELLED_ERROR_RE =
-  /(?:stopped without reporting|turn was (?:cancelled|canceled|interrupted)|interrupted by user|aborted by user|process exited unexpectedly)/i
+const MANUAL_CANCEL_ERROR_RE =
+  /(?:interrupted by user|aborted by user|cancellation requested|turn was (?:cancelled|canceled))/i
+
+const PASSIVE_CANCELLED_ERROR_RE =
+  /(?:stopped without reporting|turn was interrupted|process exited unexpectedly)/i
 
 const GENERIC_FAILURE_ERROR_RE =
   /(?:please try again(?:\s+later)?|unexpected error occurred|internal server error|an error occurred while|stopped while (?:this )?response was in progress|worker lost(?: without reporting)?|process exited|provider\s*exited)/i
@@ -1529,12 +1534,71 @@ function looksLikeErrorReply(msg: string): boolean {
 }
 
 /**
- * Pure detector for abnormal session interruptions (quota/network/cancelled/failed/stalled steps).
- * Never flags actively working sessions or normal human-decision waits (`blocked`/`waiting`).
+ * Scheme A classifier: returns true ONLY when the latest turn ended via explicit user stop / cancellation
+ * (never quota, network, crash, failure, worker exit, or passive interruption).
+ * Manual stops are already known to the user and go directly to Done rather than Unread.
+ */
+export function isUserManualCancellation(input: DetectSessionInterruptionInput): boolean {
+  if (input.rawState !== 'done') return false
+  const waitingOnOthers = (input.activeChildCount ?? 0) > 0 || Boolean(input.waitingForExternal)
+  const now = typeof input.now === 'number' && Number.isFinite(input.now) ? input.now : Date.now()
+  const updatedAt = typeof input.updatedAt === 'number' && Number.isFinite(input.updatedAt) ? input.updatedAt : 0
+
+  const msg = (input.lastAssistantMessage || '').trim()
+  const statusErr = (input.statusErrorText || '').trim()
+  const workerErr = (input.workerLastError || '').trim()
+
+  const outcomes = [input.turnOutcome, input.mainAgentOutcome, input.dbTurnOutcome]
+    .map((v) => (v || '').trim().toLowerCase())
+    .filter(Boolean)
+  const activityStatus = (input.activityStatus || '').trim().toLowerCase()
+  const workerState = (input.workerState || '').trim().toLowerCase()
+
+  const isFailedSignal =
+    outcomes.some((o) => FAILED_OUTCOME_STATES.has(o)) ||
+    FAILED_WORKER_STATES.has(activityStatus) ||
+    FAILED_WORKER_STATES.has(workerState) ||
+    Boolean(statusErr)
+  if (isFailedSignal) return false
+
+  const hasPassiveErrorText = [statusErr, workerErr, msg].some(
+    (t) =>
+      Boolean(t) &&
+      (isQuotaErrorText(t) || NETWORK_ERROR_RE.test(t) || STOPPED_OR_CRASHED_ERROR_RE.test(t))
+  )
+  if (hasPassiveErrorText) return false
+
+  const isExplicitCancelOutcome = outcomes.some((o) => CANCELLED_OUTCOME_STATES.has(o))
+  const isExplicitSuccess =
+    !isExplicitCancelOutcome && !input.manualCancelled && outcomes.some((o) => o === 'success' || o === 'succeeded')
+  if (isExplicitSuccess) return false
+
+  if (updatedAt > 0 && now - updatedAt > INTERRUPTION_RECENCY_WINDOW_MS) {
+    return false
+  }
+
+  if (isExplicitCancelOutcome || input.manualCancelled === true) {
+    return !waitingOnOthers
+  }
+
+  if (!waitingOnOthers) {
+    const textCandidates = [workerErr, msg].filter((t) => Boolean(t && looksLikeErrorReply(t)))
+    if (textCandidates.some((t) => MANUAL_CANCEL_ERROR_RE.test(t))) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Pure detector for passive/abnormal session interruptions (quota/network/cancelled/failed/stalled steps).
+ * Never flags actively working sessions, normal human-decision waits (`blocked`/`waiting`), or explicit
+ * user manual cancellations (Scheme A — handled by `isUserManualCancellation`).
  * Active children / external waits suppress heuristic `stalled` and ambiguous signals, while still preserving explicit hard failures on the parent node itself.
  */
 export function detectSessionInterruption(input: DetectSessionInterruptionInput): SessionInterruption | undefined {
   if (input.rawState !== 'done') return undefined
+  if (isUserManualCancellation(input)) return undefined
 
   const waitingOnOthers = (input.activeChildCount ?? 0) > 0 || Boolean(input.waitingForExternal)
   const now = typeof input.now === 'number' && Number.isFinite(input.now) ? input.now : Date.now()
@@ -1564,11 +1628,8 @@ export function detectSessionInterruption(input: DetectSessionInterruptionInput)
     outcomes.some((o) => INTERRUPTED_OUTCOME_STATES.has(o)) ||
     turnStates.some((s) => s === 'interrupted') ||
     activityStatus === 'interrupted'
-  const isCancelledSignal =
-    outcomes.some((o) => CANCELLED_OUTCOME_STATES.has(o)) ||
-    input.interrupted === true ||
-    isInterruptedSignal
-  const hasHardSignal = isFailedSignal || isCancelledSignal
+  const isPassiveInterruptedSignal = input.interrupted === true || isInterruptedSignal
+  const hasHardSignal = isFailedSignal || isPassiveInterruptedSignal
   const isExplicitSuccess = !hasHardSignal && outcomes.some((o) => o === 'success' || o === 'succeeded')
 
   const hasOpenDispatch = Boolean(input.openDispatchId && input.openDispatchId.trim())
@@ -1599,7 +1660,7 @@ export function detectSessionInterruption(input: DetectSessionInterruptionInput)
         ...(primaryErrorText ? { detail: compactInterruptionDetail(primaryErrorText) } : {})
       }
     }
-    if (isCancelledSignal) {
+    if (isPassiveInterruptedSignal) {
       if (waitingOnOthers) {
         const crashedText = [statusErr, workerErr, msg].find((t) => Boolean(t && STOPPED_OR_CRASHED_ERROR_RE.test(t)))
         if (crashedText) {
@@ -1629,7 +1690,7 @@ export function detectSessionInterruption(input: DetectSessionInterruptionInput)
     if (STOPPED_OR_CRASHED_ERROR_RE.test(cand)) {
       return { kind: 'failed', label: interruptionLabel('failed'), detail: compactInterruptionDetail(cand) }
     }
-    if (!waitingOnOthers && !isExplicitSuccess && CANCELLED_ERROR_RE.test(cand)) {
+    if (!waitingOnOthers && !isExplicitSuccess && PASSIVE_CANCELLED_ERROR_RE.test(cand)) {
       return { kind: 'cancelled', label: interruptionLabel('cancelled'), detail: compactInterruptionDetail(cand) }
     }
     if (!waitingOnOthers && !isExplicitSuccess && GENERIC_FAILURE_ERROR_RE.test(cand)) {
@@ -3027,7 +3088,7 @@ export function applyWorktreeHierarchy(
     const waitingForExternal = waitingExternalById.has(sid)
     const openDispatchId = openDispatchIdBySession.get(sid) || s.openDispatchId
     const failedWorker = failedWorkerBySession.get(sid)
-    const interruption = detectSessionInterruption({
+    const interruptionInput: DetectSessionInterruptionInput = {
       rawState: effectiveRawState,
       activeChildCount,
       waitingForExternal,
@@ -3043,7 +3104,9 @@ export function applyWorktreeHierarchy(
       updatedAt: s.updatedAt,
       now: nowMs,
       openDispatchId
-    })
+    }
+    const interruption = detectSessionInterruption(interruptionInput)
+    const userCancelled = isUserManualCancellation(interruptionInput)
 
     const resolvedKind = resolveAgentSessionKind({
       rawKind: s.kind,
@@ -3053,7 +3116,7 @@ export function applyWorktreeHierarchy(
       hasPtyWorkerHandle: ptyWorkerSessionIds.has(sid)
     })
 
-    const { interruption: _dropPrevInterruption, ...sessionBase } = s
+    const { interruption: _dropPrevInterruption, userCancelled: _dropPrevUserCancelled, ...sessionBase } = s
     return {
       ...sessionBase,
       rawState: effectiveRawState,
@@ -3085,7 +3148,8 @@ export function applyWorktreeHierarchy(
       ...(parentSessionTitle ? { parentSessionTitle } : {}),
       ...(activeChildSessionIds ? { activeChildSessionIds } : {}),
       ...(openDispatchId ? { openDispatchId } : {}),
-      ...(interruption ? { interruption } : {})
+      ...(interruption ? { interruption } : {}),
+      ...(userCancelled ? { userCancelled: true } : {})
     }
   }).filter((s) => !isTidyUpBotChat(s))
 }
@@ -4434,6 +4498,8 @@ export interface TaskStepsLookupEntry {
   turnState?: string | null
   /** Error/orca-stop status item text belonging to the session's latest turn (e.g. `Antigravity stopped while this response was in progress.`). */
   statusErrorText?: string | null
+  /** True when the session's latest turn has an explicit `orca:stop` user cancellation status item. */
+  manualCancelled?: boolean
   /** True when the session's latest prompt in agent-session-domain.db was triggered by an Orca automation. */
   latestPromptIsAutomation?: boolean
   /** Count of unsettled active `background-task` entries in `agent-session-domain.db` for this session. */
@@ -5015,6 +5081,7 @@ async function readTaskStepsForSessions(
     'turns_out = {}',
     'prompts_out = {}',
     'status_err_out = {}',
+    'manual_stop_out = {}',
     'auto_latest_out = []',
     'bg_rows_out = {}',
     'CHUNK = 400',
@@ -5172,6 +5239,34 @@ async function readTaskStepsForSessions(
     '    for sid, st_seq, st_ord, st_rowid, st_text, fail_kind in con.execute(status_sql, chunk):',
     '        if st_text or fail_kind:',
     '            status_err_out[sid] = [st_seq, st_ord, st_rowid, st_text, fail_kind]',
+    '    stop_sql = f"""',
+    '        WITH ranked_stop AS (',
+    '            SELECT',
+    '                ji.session_id,',
+    '                ji.sequence AS st_seq,',
+    '                ji.ordinal AS st_ord,',
+    '                ji.rowid AS st_rowid,',
+    '                ROW_NUMBER() OVER (',
+    '                    PARTITION BY ji.session_id',
+    '                    ORDER BY ji.sequence DESC, ji.sequence_index DESC, ji.ordinal DESC, ji.rowid DESC',
+    '                ) AS rn',
+    '            FROM journal_chat_state cs',
+    '            JOIN journal_items ji',
+    '              ON ji.session_id = cs.session_id',
+    '             AND ji.epoch = cs.epoch',
+    '             AND ji.hidden = 0',
+    '             AND ji.kind = \'status\'',
+    '             AND ji.item_id LIKE \'orca:stop%\'',
+    '             AND json_extract(ji.payload_json, \'$.body.tone\') IS NULL',
+    '             AND json_extract(ji.payload_json, \'$.body.failure\') IS NULL',
+    '            WHERE cs.session_id IN ({ph})',
+    '        )',
+    '        SELECT session_id, st_seq, st_ord, st_rowid',
+    '        FROM ranked_stop',
+    '        WHERE rn = 1',
+    '    """',
+    '    for sid, st_seq, st_ord, st_rowid in con.execute(stop_sql, chunk):',
+    '        manual_stop_out[sid] = [st_seq, st_ord, st_rowid]',
     '    bg_sql = f"""',
     '        SELECT ji.session_id, ji.item_id, ji.kind, ji.payload_json',
     '        FROM journal_chat_state cs',
@@ -5190,7 +5285,7 @@ async function readTaskStepsForSessions(
     '    for sid, item_id, kind, payload in con.execute(bg_sql, chunk):',
     '        if sid and payload:',
     '            bg_rows_out.setdefault(sid, []).append([item_id, kind, payload])',
-    'print(json.dumps({"steps": steps_out, "turns": turns_out, "prompts": prompts_out, "statusErrs": status_err_out, "autoLatest": auto_latest_out, "bgRows": bg_rows_out}, ensure_ascii=False))'
+    'print(json.dumps({"steps": steps_out, "turns": turns_out, "prompts": prompts_out, "statusErrs": status_err_out, "manualStops": manual_stop_out, "autoLatest": auto_latest_out, "bgRows": bg_rows_out}, ensure_ascii=False))'
   ].join('\n')
 
   return new Promise((resolve) => {
@@ -5210,6 +5305,7 @@ async function readTaskStepsForSessions(
             turns?: Record<string, [string | null, number | null, number | null, number | null, string | null, string | null]>
             prompts?: Record<string, [number | null, number | null, number | null]>
             statusErrs?: Record<string, [number | null, number | null, number | null, string | null, string | null]>
+            manualStops?: Record<string, [number | null, number | null, number | null]>
             autoLatest?: string[]
             bgRows?: Record<string, Array<[string | null, string | null, string | null]>>
           }
@@ -5217,12 +5313,14 @@ async function readTaskStepsForSessions(
           const turnsMap = parsed?.turns ?? {}
           const promptsMap = parsed?.prompts ?? {}
           const statusErrsMap = parsed?.statusErrs ?? {}
+          const manualStopsMap = parsed?.manualStops ?? {}
           const autoLatestSet = new Set<string>(Array.isArray(parsed?.autoLatest) ? parsed.autoLatest : [])
           const bgRowsMap = parsed?.bgRows ?? {}
           const allSids = new Set<string>([
             ...Object.keys(stepsMap),
             ...Object.keys(turnsMap),
             ...Object.keys(statusErrsMap),
+            ...Object.keys(manualStopsMap),
             ...autoLatestSet,
             ...Object.keys(bgRowsMap)
           ])
@@ -5231,6 +5329,7 @@ async function readTaskStepsForSessions(
             const turnTuple = turnsMap[sid]
             const promptTuple = promptsMap[sid]
             const statusErrTuple = statusErrsMap[sid]
+            const manualStopTuple = manualStopsMap[sid]
             const rawSteps = Array.isArray(tuple) && tuple.length >= 6 ? parseTaskStepsPayload(tuple[5]) : []
             const stepTurnItemId = Array.isArray(tuple) ? (tuple[0] ?? null) : null
             const derivedTurnItemId = Array.isArray(tuple) ? (tuple[1] ?? null) : null
@@ -5270,6 +5369,23 @@ async function readTaskStepsForSessions(
               }
             }
 
+            let manualCancelled = false
+            if (!statusErrorText && Array.isArray(manualStopTuple) && manualStopTuple.length >= 3) {
+              const stopPos: TaskStepTurnPosition = {
+                sequence: manualStopTuple[0],
+                ordinal: manualStopTuple[1],
+                rowId: manualStopTuple[2]
+              }
+              const cmpTurn = compareTurnPositions(stopPos, latestTurnPos)
+              const cmpPrompt = compareTurnPositions(stopPos, latestUserPromptPos)
+              const isFromLatestTurn =
+                (cmpTurn === null || cmpTurn >= 0) && (cmpPrompt === null || cmpPrompt >= 0)
+              const normOutcome = (turnOutcome || '').trim().toLowerCase()
+              if (isFromLatestTurn && normOutcome !== 'success' && normOutcome !== 'succeeded') {
+                manualCancelled = true
+              }
+            }
+
             const steps =
               rawSteps.length > 0 &&
               !shouldHideStaleTaskSteps({
@@ -5298,6 +5414,7 @@ async function readTaskStepsForSessions(
               turnOutcome ||
               turnState ||
               statusErrorText ||
+              manualCancelled ||
               latestPromptIsAutomation ||
               activeBgTaskCount > 0
             ) {
@@ -5312,6 +5429,7 @@ async function readTaskStepsForSessions(
                 turnOutcome,
                 turnState,
                 ...(statusErrorText ? { statusErrorText } : {}),
+                ...(manualCancelled ? { manualCancelled: true } : {}),
                 ...(latestPromptIsAutomation ? { latestPromptIsAutomation: true } : {}),
                 ...(activeBgTaskCount > 0 ? { activeBgTaskCount } : {}),
                 ...(activeBgTaskLabels.length > 0 ? { activeBgTaskLabels } : {})
@@ -5506,6 +5624,7 @@ export interface CollectedSessionFact {
   turnFingerprint: string
   turnCompleted: boolean
   interruption: SessionInterruption | null
+  userCancelled?: boolean
   origin: CollectedSessionOrigin
 }
 
@@ -6216,6 +6335,7 @@ export function buildCollectedWorldFacts(input: BuildCollectedWorldFactsInput): 
       turnFingerprint,
       turnCompleted,
       interruption: s.interruption ?? null,
+      ...(s.userCancelled ? { userCancelled: true } : {}),
       origin
     })
   }
@@ -6757,7 +6877,7 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
       const ps = (s.paneKey ? psByPane.get(s.paneKey) : undefined) ?? psBySid.get(bare)
       const failedWorker = failedWorkerBySession.get(bare)
       const effectiveOutcome = ps?.mainAgent?.outcome || cachedStep?.turnOutcome || null
-      const interruption = detectSessionInterruption({
+      const interruptionInput: DetectSessionInterruptionInput = {
         rawState: s.rawState,
         activeChildCount: s.activeChildCount,
         waitingForExternal: s.waitingForExternal,
@@ -6771,16 +6891,20 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
         workerState: failedWorker?.state,
         workerLastError: failedWorker?.lastError,
         statusErrorText: cachedStep?.statusErrorText,
+        manualCancelled: cachedStep?.manualCancelled,
         lastAssistantMessage: s.lastAssistantMessage,
         taskSteps: taskSteps ?? s.taskSteps,
         updatedAt: s.updatedAt,
         now: nowMs,
         openDispatchId: s.openDispatchId
-      })
+      }
+      const interruption = detectSessionInterruption(interruptionInput)
+      const userCancelled = isUserManualCancellation(interruptionInput)
       const hasQs = Boolean(qs && qs.length > 0)
       const isAutomationRun = Boolean(cachedStep?.latestPromptIsAutomation)
       const prevEnriched = s as EnrichedLiveSession
       const automationChanged = Boolean(s.isAutomationRun) !== isAutomationRun
+      const userCancelledChanged = Boolean(s.userCancelled) !== userCancelled
       const interruptionChanged =
         (interruption?.kind ?? '') !== (s.interruption?.kind ?? '') ||
         (interruption?.label ?? '') !== (s.interruption?.label ?? '') ||
@@ -6790,11 +6914,20 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
         (prevEnriched.activeBgTaskLabels?.join('\n') ?? '') !== activeBgTaskLabels.join('\n')
       const partialChanged =
         opts.partialSnapshot !== undefined && prevEnriched.partialSnapshot !== opts.partialSnapshot
-      if (!hasQs && !taskSteps && !interruptionChanged && !automationChanged && !bgChanged && !partialChanged) {
+      if (
+        !hasQs &&
+        !taskSteps &&
+        !interruptionChanged &&
+        !userCancelledChanged &&
+        !automationChanged &&
+        !bgChanged &&
+        !partialChanged
+      ) {
         return prevEnriched
       }
       const {
         interruption: _prevInt,
+        userCancelled: _prevUserCancelled,
         isAutomationRun: _prevAuto,
         activeBgTaskCount: _prevBgCount,
         activeBgTaskLabels: _prevBgLabels,
@@ -6806,6 +6939,7 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
         ...(taskSteps ? { taskSteps } : {}),
         ...(isAutomationRun ? { isAutomationRun: true } : {}),
         ...(interruption ? { interruption } : {}),
+        ...(userCancelled ? { userCancelled: true } : {}),
         ...bgFields,
         ...partialField
       }

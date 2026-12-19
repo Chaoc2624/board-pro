@@ -2160,9 +2160,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       const live = liveById.get(id)
       if (live && live.rawState !== 'working') {
         const curNorm = normalizeReplyHash(live.lastAssistantMessage)
+        // Clear pending-reply grace ONLY when an actual new assistant reply arrives (hash differs from
+        // the pre-reply snapshot). User prompt writes bump `live.updatedAt` while keeping the old reply hash,
+        // so `updatedAt` alone must NEVER prematurely drop the 20s running grace!
         const replyChanged = Boolean(curNorm && curNorm !== entry.baseReplyHash)
-        const advancedAfterSend = live.updatedAt > entry.baseUpdatedAt && curNorm !== ''
-        if (replyChanged || advancedAfterSend) {
+        if (replyChanged) {
           pendingReplyAtById.delete(id)
           continue
         }
@@ -3131,14 +3133,119 @@ export default function activate(orca: OrcaWorkerApi): void {
   ): Pick<RawSessionFact, 'id' | 'reply' | 'replyHash' | 'normalizedReplyHash' | 'prompt' | 'updatedAt' | 'interruption'> {
     const reply = (session.lastAssistantMessage || '').trim()
     const normalizedReplyHash = normalizeReplyHash(reply)
+    const modelEntity = latestBoardModel?.sessionsById[session.id]
+    const entityHardHealth =
+      modelEntity && modelEntity.health.kind !== 'ok' && modelEntity.health.hard
+        ? {
+            kind: modelEntity.health.kind,
+            sig: modelEntity.health.sig,
+            hard: true,
+            ...(modelEntity.health.detail !== undefined ? { detail: modelEntity.health.detail } : {}),
+            ...(modelEntity.health.label !== undefined ? { label: modelEntity.health.label } : {})
+          }
+        : null
     return {
       id: session.id,
       reply,
       normalizedReplyHash,
       prompt: session.prompt,
       updatedAt: session.updatedAt,
-      interruption: buildRawInterruption(session.interruption, session.updatedAt, normalizedReplyHash)
+      interruption:
+        entityHardHealth ?? buildRawInterruption(session.interruption, session.updatedAt, normalizedReplyHash)
     }
+  }
+
+  /**
+   * When a review-consuming action (`card.complete`, `card.snooze`, `board.clearNonBlocking`) drops
+   * `counts.review` to 0 and cached `counts.working` is also 0, verify live running state against Orca
+   * (bounded fast track, <= 1.5s) if the cached snapshot is stale so a newly running external session
+   * is never missed and the panel never jumps prematurely to Done.
+   */
+  async function verifyZeroWorkingSnapshotIfStale(snapshot: BoardSnapshot): Promise<BoardSnapshot> {
+    if (
+      isTestAdapter ||
+      disposed ||
+      snapshot.counts.review !== 0 ||
+      snapshot.counts.workingTotal !== 0 ||
+      Date.now() - refreshedAt <= 1200
+    ) {
+      return snapshot
+    }
+    const FRESH_VERIFY_TIMEOUT_MS = 1500
+    try {
+      const fresh = await Promise.race<BoardSnapshot | null>([
+        refreshInternal({ track: 'fast', push: true }),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), FRESH_VERIFY_TIMEOUT_MS))
+      ])
+      return fresh ?? snapshot
+    } catch {
+      return snapshot
+    }
+  }
+
+  /** Optimistically marks an existing session or injects a newly launched session into `working` with 20s grace. */
+  function markOptimisticWorkingSession(params: {
+    sessionId: string
+    agent: string
+    workspace: string
+    worktreeId: string
+    repo: string
+    title: string
+    prompt?: string
+    now: number
+    isBotChat?: boolean
+    botName?: string
+  }): void {
+    const targetBare = bareSessionId(params.sessionId)
+    const matched = liveSessions.find((s) => s.id === params.sessionId || (targetBare && bareSessionId(s.id) === targetBare))
+    if (matched) {
+      pendingReplyAtById.set(matched.id, {
+        at: params.now,
+        baseReplyHash: normalizeReplyHash(matched.lastAssistantMessage),
+        baseUpdatedAt: matched.updatedAt || 0
+      })
+      liveSessions = liveSessions.map((s) =>
+        s.id === matched.id
+          ? {
+              ...s,
+              rawState: 'working',
+              updatedAt: params.now,
+              stateStartedAt: params.now,
+              interruption: undefined,
+              userCancelled: undefined,
+              ...(params.prompt ? { prompt: params.prompt } : {})
+            }
+          : s
+      )
+    } else {
+      pendingReplyAtById.set(params.sessionId, {
+        at: params.now,
+        baseReplyHash: '',
+        baseUpdatedAt: 0
+      })
+      liveSessions = [
+        ...liveSessions,
+        {
+          id: params.sessionId,
+          kind: 'chat',
+          agent: params.agent || 'antigravity',
+          rawState: 'working',
+          worktreeId: params.worktreeId,
+          workspace: params.workspace,
+          repo: params.repo,
+          paneKey: '',
+          ...(params.isBotChat ? { isBotChat: true } : {}),
+          ...(params.botName ? { botName: params.botName } : {}),
+          title: params.title,
+          ...(params.prompt ? { prompt: params.prompt } : {}),
+          lastAssistantMessage: '',
+          updatedAt: params.now,
+          stateStartedAt: params.now
+        }
+      ]
+    }
+    lastCollectedFacts = null
+    consecutiveIdlePolls = 0
   }
 
   // --- Panel RPC handlers ---
@@ -3271,7 +3378,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       const now = Date.now()
       activeArrivalReviewMap.delete(id)
       const nextLedger = completeDecisionIntent(cachedLedger, needsYouItem, now)
-      const snapshot = await commitUserMutation(nextLedger)
+      const snapshot = await verifyZeroWorkingSnapshotIfStale(await commitUserMutation(nextLedger))
       return { ok: true, message: t('worker.ok.completed'), snapshot }
     }
     if (isTurnSnapshotId(id)) {
@@ -3288,28 +3395,35 @@ export default function activate(orca: OrcaWorkerApi): void {
     const now = Date.now()
     activeArrivalReviewMap.delete(id)
     const nextLedger = completeSessionIntent(cachedLedger, sessionFactForIntent(session), now)
-    const snapshot = await commitUserMutation(nextLedger)
-
-    // Record completion into daily worklog and auto-complete any linked dispatched todo.
-    await ensureWorklogLoaded()
-    const workspaces = await listHostWorkspaces()
-    const matchedWs = workspaces.find((w) => w.id === session.worktreeId || w.name === session.workspace)
-    const commits = await readRecentGitCommits(matchedWs?.path, now - 6 * 60 * 60 * 1000)
-    const wlRes = recordSessionToWorklog(cachedWorklog, session, 'completed', now, commits, matchedWs?.branch ?? null)
-    if (wlRes.changed) {
-      await persistWorklog(wlRes.store)
-      orca.panels.post('worklog.changed', buildWorklogSnapshot(wlRes.store, now, 14))
-    }
-
-    await ensureTodosLoaded()
-    const linkedTodo = Object.values(cachedTodos.items).find(
-      (t) => t.status === 'doing' && t.linkedSessionId && bareSessionId(t.linkedSessionId) === bareSessionId(session.id)
+    const snapshot = await verifyZeroWorkingSnapshotIfStale(await commitUserMutation(nextLedger))
+    const stillRunning = Boolean(
+      latestBoardModel?.sessionsById[id] && isRunningLiveness(latestBoardModel.sessionsById[id].liveness)
     )
-    if (linkedTodo) {
-      const tRes = updateTodo(cachedTodos, { id: linkedTodo.id, status: 'done' }, now)
-      if (tRes.item) {
-        await persistTodos(tRes.store)
-        orca.panels.post('todo.changed', await buildTodoSnapshotView())
+
+    // When the session itself or its subtree is still running, clicking Read/Done only clears its
+    // unread attention badge and keeps the task alive in Working — never mark worklog/todo as finished.
+    if (!stillRunning) {
+      // Record completion into daily worklog and auto-complete any linked dispatched todo.
+      await ensureWorklogLoaded()
+      const workspaces = await listHostWorkspaces()
+      const matchedWs = workspaces.find((w) => w.id === session.worktreeId || w.name === session.workspace)
+      const commits = await readRecentGitCommits(matchedWs?.path, now - 6 * 60 * 60 * 1000)
+      const wlRes = recordSessionToWorklog(cachedWorklog, session, 'completed', now, commits, matchedWs?.branch ?? null)
+      if (wlRes.changed) {
+        await persistWorklog(wlRes.store)
+        orca.panels.post('worklog.changed', buildWorklogSnapshot(wlRes.store, now, 14))
+      }
+
+      await ensureTodosLoaded()
+      const linkedTodo = Object.values(cachedTodos.items).find(
+        (t) => t.status === 'doing' && t.linkedSessionId && bareSessionId(t.linkedSessionId) === bareSessionId(session.id)
+      )
+      if (linkedTodo) {
+        const tRes = updateTodo(cachedTodos, { id: linkedTodo.id, status: 'done' }, now)
+        if (tRes.item) {
+          await persistTodos(tRes.store)
+          orca.panels.post('todo.changed', await buildTodoSnapshotView())
+        }
       }
     }
 
@@ -3327,7 +3441,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       const effectiveMode = mode ?? settings.defaultSnoozeMode
       activeArrivalReviewMap.delete(id)
       const nextLedger = snoozeDecisionIntent(cachedLedger, needsYouItem, effectiveMode, Date.now())
-      const snapshot = await commitUserMutation(nextLedger)
+      const snapshot = await verifyZeroWorkingSnapshotIfStale(await commitUserMutation(nextLedger))
       return { ok: true, message: t('worker.ok.snoozed'), snapshot }
     }
     const session = liveSessions.find((s) => s.id === id)
@@ -3339,7 +3453,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const effectiveMode = mode ?? settings.defaultSnoozeMode
     activeArrivalReviewMap.delete(id)
     const nextLedger = snoozeSessionIntent(cachedLedger, sessionFactForIntent(session), effectiveMode, Date.now())
-    const snapshot = await commitUserMutation(nextLedger)
+    const snapshot = await verifyZeroWorkingSnapshotIfStale(await commitUserMutation(nextLedger))
     return { ok: true, message: t('worker.ok.snoozed'), snapshot }
   })
 
@@ -3491,7 +3605,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       expiresAt
     }
 
-    const snapshot = await commitUserMutation(outcome.ledger)
+    const snapshot = await verifyZeroWorkingSnapshotIfStale(await commitUserMutation(outcome.ledger))
     return {
       ok: true,
       batchId,
@@ -4474,6 +4588,37 @@ export default function activate(orca: OrcaWorkerApi): void {
       )
     )
     const nextLedger = completeSessionIntent(cachedLedger, sessionFactForIntent(original), launched.handoffInfo.at)
+    if (launched.route === 'relay' && launched.newSessionId) {
+      markOptimisticWorkingSession({
+        sessionId: launched.newSessionId,
+        agent: checked.agent,
+        workspace: original.workspace,
+        worktreeId: original.worktreeId,
+        repo: original.repo,
+        title: original.activityTitle || original.title || original.workspace,
+        prompt: original.prompt,
+        now: launched.handoffInfo.at,
+        ...(original.isBotChat ? { isBotChat: true, botName: original.botName } : {})
+      })
+    } else if (launched.route === 'handoff' && routeInfo.coordinator) {
+      const coordLower = routeInfo.coordinator.trim().toLowerCase()
+      const coordChat =
+        liveSessions.find((s) => s.isBotChat && s.isHomeChat && (s.botName || '').trim().toLowerCase() === coordLower) ??
+        liveSessions.find((s) => s.isBotChat && (s.botName || '').trim().toLowerCase() === coordLower)
+      if (coordChat) {
+        markOptimisticWorkingSession({
+          sessionId: coordChat.id,
+          agent: coordChat.agent,
+          workspace: coordChat.workspace,
+          worktreeId: coordChat.worktreeId,
+          repo: coordChat.repo,
+          title: coordChat.title,
+          now: launched.handoffInfo.at,
+          isBotChat: true,
+          botName: coordChat.botName
+        })
+      }
+    }
     const snapshot = await commitUserMutation(nextLedger)
     return {
       ok: true,
@@ -4862,6 +5007,37 @@ export default function activate(orca: OrcaWorkerApi): void {
       for (const entry of succeededEntries) {
         nextResume = recordHandoff(nextResume, entry.session.id, entry.handoffInfo)
         nextLedger = completeSessionIntent(nextLedger, sessionFactForIntent(entry.session), entry.handoffInfo.at)
+        if (entry.handoffInfo.route === 'relay' && entry.handoffInfo.newSessionId) {
+          markOptimisticWorkingSession({
+            sessionId: entry.handoffInfo.newSessionId,
+            agent: entry.handoffInfo.toAgent,
+            workspace: entry.session.workspace,
+            worktreeId: entry.session.worktreeId,
+            repo: entry.session.repo,
+            title: entry.session.activityTitle || entry.session.title || entry.session.workspace,
+            prompt: entry.session.prompt,
+            now: entry.handoffInfo.at,
+            ...(entry.session.isBotChat ? { isBotChat: true, botName: entry.session.botName } : {})
+          })
+        } else if (entry.handoffInfo.route === 'handoff' && entry.handoffInfo.coordinator) {
+          const coordLower = entry.handoffInfo.coordinator.trim().toLowerCase()
+          const coordChat =
+            liveSessions.find((s) => s.isBotChat && s.isHomeChat && (s.botName || '').trim().toLowerCase() === coordLower) ??
+            liveSessions.find((s) => s.isBotChat && (s.botName || '').trim().toLowerCase() === coordLower)
+          if (coordChat) {
+            markOptimisticWorkingSession({
+              sessionId: coordChat.id,
+              agent: coordChat.agent,
+              workspace: coordChat.workspace,
+              worktreeId: coordChat.worktreeId,
+              repo: coordChat.repo,
+              title: coordChat.title,
+              now: entry.handoffInfo.at,
+              isBotChat: true,
+              botName: coordChat.botName
+            })
+          }
+        }
       }
       await persistResumeStore(nextResume)
       snapshot = await commitUserMutation(nextLedger)
@@ -5092,9 +5268,36 @@ export default function activate(orca: OrcaWorkerApi): void {
     consecutiveIdlePolls = 0
 
     let nextLedger = reopenDecisionIntent(cachedLedger, item.id)
-    if (optimisticTargetChatId) {
-      const targetBare = bareSessionId(optimisticTargetChatId)
-      const matched = liveSessions.find((s) => bareSessionId(s.id) === targetBare)
+    if (deliveredMode === 'relay' && newSessionId) {
+      const botWorktreeId = resolveItemBotWorktreeId(item, route) || `bot:${item.botName}`
+      markOptimisticWorkingSession({
+        sessionId: newSessionId,
+        agent: delivery?.mode === 'relay' ? delivery.agent : originSessionForHandoff?.agent || 'antigravity',
+        workspace: item.botName,
+        worktreeId: botWorktreeId,
+        repo: 'Bots',
+        title: item.chatTitle || item.title,
+        prompt: text,
+        now,
+        isBotChat: true,
+        botName: item.botName
+      })
+    } else {
+      const targetBare = optimisticTargetChatId ? bareSessionId(optimisticTargetChatId) : ''
+      const botLower = (item.botName || '').trim().toLowerCase()
+      const titleLower = (item.chatTitle || '').trim().toLowerCase()
+      const matched =
+        (targetBare ? liveSessions.find((s) => bareSessionId(s.id) === targetBare) : undefined) ??
+        (titleLower
+          ? liveSessions.find(
+              (s) =>
+                s.isBotChat &&
+                (s.botName || '').trim().toLowerCase() === botLower &&
+                ((s.title || '').trim().toLowerCase() === titleLower ||
+                  (s.activityTitle || '').trim().toLowerCase() === titleLower)
+            )
+          : undefined) ??
+        liveSessions.find((s) => s.isBotChat && s.isHomeChat && (s.botName || '').trim().toLowerCase() === botLower)
       if (matched) {
         pendingReplyAtById.set(matched.id, {
           at: now,
@@ -5103,11 +5306,26 @@ export default function activate(orca: OrcaWorkerApi): void {
         })
         nextLedger = completeSessionIntent(nextLedger, sessionFactForIntent(matched), now)
         liveSessions = liveSessions.map((s) =>
-          bareSessionId(s.id) === targetBare
-            ? { ...s, rawState: 'working', updatedAt: now, stateStartedAt: now }
+          s.id === matched.id
+            ? { ...s, rawState: 'working', updatedAt: now, stateStartedAt: now, interruption: undefined, userCancelled: undefined }
             : s
         )
         lastCollectedFacts = null
+      } else if (optimisticTargetChatId) {
+        // Session not yet in liveSessions (e.g. cold Bot topic chat): seed optimistic working entry for 20s grace
+        // so clearing the last Unread item routes cleanly to Working rather than falsely jumping to Done.
+        markOptimisticWorkingSession({
+          sessionId: optimisticTargetChatId,
+          agent: originSessionForHandoff?.agent || 'antigravity',
+          workspace: item.botName,
+          worktreeId: resolveItemBotWorktreeId(item, route) || `bot:${item.botName}`,
+          repo: 'Bots',
+          title: item.chatTitle || item.title,
+          prompt: text,
+          now,
+          isBotChat: true,
+          botName: item.botName
+        })
       }
     }
 

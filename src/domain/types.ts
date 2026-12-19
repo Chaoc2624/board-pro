@@ -49,6 +49,8 @@ export interface RawSessionFact {
   activeBgTaskCount: number
   ownActiveChildCount: number
   interruption?: RawSessionInterruption | null
+  /** True when the latest turn ended via explicit user stop/cancellation (Scheme A: goes to Done, not Unread). */
+  userCancelled?: boolean
   pendingReplyAt?: number | null
   origin: SessionOrigin
   /** Explicit collector flag when the current turn was triggered by a system/non-owner message. */
@@ -218,6 +220,8 @@ export interface SessionEntity {
   liveness: SessionLiveness
   health: SessionHealth
   attention: SessionAttention
+  /** True when the latest turn ended via explicit user stop/cancellation (Scheme A). */
+  userCancelled?: boolean
   // Derived flags & stable timestamps
   hiddenInDone: boolean
   hasUnackedHardHealth: boolean

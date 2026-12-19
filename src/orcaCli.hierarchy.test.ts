@@ -5,6 +5,7 @@ import {
   OPEN_DISPATCH_INTERRUPTION_WINDOW_MS,
   applyWorktreeHierarchy,
   detectSessionInterruption,
+  isUserManualCancellation,
   extractSessionIdFromPaneKey,
   extractStructuredFromAskText,
   findChatElementInTree,
@@ -797,7 +798,8 @@ describe('orcaCli pure hierarchy, interruption, steps & text helpers', () => {
       'Network error'
     )
 
-    // 3. Cancelled / interrupted (worktree ps interrupted, DB outcome=cancellation, DB state=interrupted, stopped without reporting)
+    // 3. Passive interrupted vs Scheme A explicit manual cancellation
+    // Passive interruption (interrupted flag without manual cancel outcome, DB state=interrupted, stopped without reporting) -> Unread ('cancelled')
     assert.equal(
       detectSessionInterruption({
         rawState: 'done',
@@ -807,12 +809,12 @@ describe('orcaCli pure hierarchy, interruption, steps & text helpers', () => {
       'cancelled'
     )
     assert.equal(
-      detectSessionInterruption({
+      isUserManualCancellation({
         rawState: 'done',
-        turnOutcome: 'cancellation',
-        lastAssistantMessage: '部分输出'
-      })?.label,
-      'Aborted'
+        interrupted: true,
+        lastAssistantMessage: ''
+      }),
+      false
     )
     assert.equal(
       detectSessionInterruption({
@@ -827,6 +829,90 @@ describe('orcaCli pure hierarchy, interruption, steps & text helpers', () => {
         lastAssistantMessage: 'Worker stopped without reporting.'
       })?.kind,
       'cancelled'
+    )
+
+    // 3b. Scheme A explicit manual stop/cancellation (outcome=cancellation/cancelled/aborted, DB orca:stop, or "interrupted by user")
+    //     -> NOT an abnormal interruption (returns undefined) and flagged via `isUserManualCancellation === true` so it goes to Done, not Unread.
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        turnOutcome: 'cancellation',
+        dbTurnOutcome: 'cancellation',
+        dbTurnState: 'interrupted',
+        interrupted: true,
+        lastAssistantMessage: '部分输出'
+      }),
+      undefined
+    )
+    assert.equal(
+      isUserManualCancellation({
+        rawState: 'done',
+        turnOutcome: 'cancellation',
+        dbTurnOutcome: 'cancellation',
+        dbTurnState: 'interrupted',
+        interrupted: true,
+        lastAssistantMessage: '部分输出'
+      }),
+      true
+    )
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        manualCancelled: true,
+        dbTurnState: 'interrupted',
+        lastAssistantMessage: '已停止生成'
+      }),
+      undefined
+    )
+    assert.equal(
+      isUserManualCancellation({
+        rawState: 'done',
+        manualCancelled: true,
+        dbTurnState: 'interrupted',
+        lastAssistantMessage: '已停止生成'
+      }),
+      true
+    )
+    assert.equal(
+      isUserManualCancellation({
+        rawState: 'done',
+        lastAssistantMessage: 'Turn was cancelled — interrupted by user.'
+      }),
+      true
+    )
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        lastAssistantMessage: 'Turn was cancelled — interrupted by user.'
+      }),
+      undefined
+    )
+
+    // 3c. Passive error/crash/quota ALWAYS overrides cancellation outcome (never misclassified as manual stop)
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        turnOutcome: 'cancellation',
+        statusErrorText: 'Antigravity stopped while this response was in progress. You can continue in this conversation.',
+        lastAssistantMessage: '部分输出'
+      })?.kind,
+      'failed'
+    )
+    assert.equal(
+      isUserManualCancellation({
+        rawState: 'done',
+        turnOutcome: 'cancellation',
+        statusErrorText: 'Antigravity stopped while this response was in progress.'
+      }),
+      false
+    )
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        turnOutcome: 'cancellation',
+        lastAssistantMessage: 'Individual quota reached. Please try again later.'
+      })?.kind,
+      'quota'
     )
 
     // 4. Generic execution failure & live Orca crash/interruption signals
@@ -1011,21 +1097,21 @@ describe('orcaCli pure hierarchy, interruption, steps & text helpers', () => {
       }),
       undefined
     )
-    // Within 12h still triggers normally
+    // Within 12h passive interruption still triggers normally
     assert.equal(
       detectSessionInterruption({
         rawState: 'done',
-        turnOutcome: 'cancellation',
+        turnState: 'interrupted',
         updatedAt: now - INTERRUPTION_RECENCY_WINDOW_MS + 60_000,
         now
       })?.kind,
       'cancelled'
     )
-    // Exception: active unclosed openDispatchId preserves interruption detection within 24h cap, then expires
+    // Exception: active unclosed openDispatchId preserves passive interruption detection within 24h cap, then expires
     assert.equal(
       detectSessionInterruption({
         rawState: 'done',
-        turnOutcome: 'cancellation',
+        turnState: 'interrupted',
         openDispatchId: 'ctx_active_worker',
         updatedAt: now - INTERRUPTION_RECENCY_WINDOW_MS - 2 * 60 * 60 * 1000,
         now

@@ -727,4 +727,134 @@ describe('Domain Engine — 12 Mandatory Invariants & 04:54:38 Incident Regressi
     assert.equal(r5.turnHistory.length, 2, 'semantic duplicate turn must not be appended')
     assert.equal(r5.turnHistoryDirty, false)
   })
+
+  test('Scheme A: manual stop (userCancelled) goes straight to Done without Unread, while passive interruption stays Unread', () => {
+    const manualStopped = makeSession({
+      id: 'chat:manual-stop',
+      rawState: 'done',
+      reply: '半截已输出内容，随后被用户手动停止。',
+      userCancelled: true,
+      interruption: null,
+      updatedAt: BASE_TS + 1_000
+    })
+    const passiveCrashed = makeSession({
+      id: 'chat:passive-crash',
+      rawState: 'done',
+      reply: '执行中发生异常中断',
+      userCancelled: false,
+      interruption: { kind: 'failed', sig: 'failed|1000|crash', hard: true, detail: 'providerExited' },
+      updatedAt: BASE_TS + 1_000
+    })
+
+    const world = makeWorld({
+      capturedAt: BASE_TS + 1_000,
+      rawSessions: [manualStopped, passiveCrashed]
+    })
+    const ledger = createEmptyLedger(true)
+    const res = deriveBoardModel(world, ledger, undefined, BASE_TS + 1_000)
+    const proj = projectBoardModel(res.model)
+
+    assertAllTwelveInvariants({ world, prevLedger: ledger, result: res, projection: proj, now: BASE_TS + 1_000, label: 'scheme-a' })
+
+    assert.equal(res.model.sessionsById['chat:manual-stop'].attention, 'acked')
+    assert.equal(proj.reviewCards.some((c) => c.id === 'chat:manual-stop'), false)
+    assert.equal(proj.doneCards.some((c) => c.id === 'chat:manual-stop'), true)
+
+    assert.equal(res.model.sessionsById['chat:passive-crash'].attention, 'unread')
+    assert.equal(proj.reviewCards.some((c) => c.id === 'chat:passive-crash'), true)
+  })
+
+  test('Acking unread alert on a session whose subtree is still running keeps it in Working (never Done)', () => {
+    const parent = makeSession({
+      id: 'chat:parent-live',
+      rawState: 'done',
+      ownActiveChildCount: 1,
+      reply: '父会话遭遇配额限制，但子任务仍在运行。',
+      interruption: { kind: 'quota', sig: 'quota|2000|p1', hard: true, detail: '403 quota' },
+      updatedAt: BASE_TS + 2_000
+    })
+    const child = makeSession({
+      id: 'chat:child-live',
+      rawState: 'working',
+      origin: 'worker',
+      hadHumanInteraction: false,
+      isSupervisedWorker: true,
+      reply: '',
+      updatedAt: BASE_TS + 2_000
+    })
+    const world = makeWorld({
+      capturedAt: BASE_TS + 2_000,
+      rawSessions: [parent, child],
+      orchestrationEdges: [{ parentId: 'chat:parent-live', childId: 'chat:child-live', active: true }]
+    })
+
+    const ledger0 = createEmptyLedger(true)
+    const before = deriveBoardModel(world, ledger0, undefined, BASE_TS + 2_000)
+    const projBefore = projectBoardModel(before.model)
+    assert.equal(projBefore.counts.unread, 1)
+    assert.equal(projBefore.counts.workingTotal, 2)
+
+    const ledger1 = ackSessionInLedger(before.ledger, parent, BASE_TS + 2_100)
+    const after = deriveBoardModel(world, ledger1, before.carryState, BASE_TS + 2_100)
+    const projAfter = projectBoardModel(after.model)
+
+    assertAllTwelveInvariants({ world, prevLedger: ledger1, prevCarry: before.carryState, result: after, projection: projAfter, now: BASE_TS + 2_100, label: 'ack-live-parent' })
+
+    assert.equal(projAfter.counts.unread, 0)
+    assert.equal(projAfter.counts.workingTotal, 2)
+    assert.equal(projAfter.workingCards.some((c) => c.id === 'chat:parent-live'), true)
+    assert.equal(projAfter.doneCards.some((c) => c.id === 'chat:parent-live'), false)
+  })
+
+  test('Inline reply pendingReplyAt 20s grace survives prompt updatedAt bump while old reply hash is unchanged, then transitions to Unread on genuine new reply', () => {
+    const replyAt = BASE_TS + 5_000
+    const prevSession = makeSession({
+      id: 'chat:reply-race',
+      rawState: 'done',
+      reply: '上一轮旧回复',
+      updatedAt: BASE_TS + 1_000
+    })
+    const ackedLedger = ackSessionInLedger(createEmptyLedger(true), prevSession, replyAt)
+
+    // Poll arrives 800ms after user sent reply: Orca updated `updatedAt` > `pendingReplyAt` for the user prompt,
+    // rawState hasn't flipped to 'working' yet, and reply text is still the previous turn's reply.
+    const duringGraceWorld = makeWorld({
+      capturedAt: replyAt + 800,
+      rawSessions: [
+        makeSession({
+          id: 'chat:reply-race',
+          rawState: 'done',
+          reply: '上一轮旧回复',
+          updatedAt: replyAt + 200,
+          pendingReplyAt: replyAt
+        })
+      ]
+    })
+    const rGrace = deriveBoardModel(duringGraceWorld, ackedLedger, undefined, replyAt + 800)
+    const pGrace = projectBoardModel(rGrace.model)
+    assertAllTwelveInvariants({ world: duringGraceWorld, prevLedger: ackedLedger, result: rGrace, projection: pGrace, now: replyAt + 800, label: 'reply-grace' })
+    assert.equal(rGrace.model.sessionsById['chat:reply-race'].liveness, 'running_self')
+    assert.equal(pGrace.counts.workingTotal, 1)
+    assert.equal(pGrace.counts.unread, 0)
+
+    // Genuine new assistant reply arrives 3s later -> immediately exits grace into Unread.
+    const repliedWorld = makeWorld({
+      capturedAt: replyAt + 3_000,
+      rawSessions: [
+        makeSession({
+          id: 'chat:reply-race',
+          rawState: 'done',
+          reply: '这一轮的全新助手回复！',
+          updatedAt: replyAt + 2_900,
+          pendingReplyAt: replyAt
+        })
+      ]
+    })
+    const rDone = deriveBoardModel(repliedWorld, rGrace.ledger, rGrace.carryState, replyAt + 3_000)
+    const pDone = projectBoardModel(rDone.model)
+    assertAllTwelveInvariants({ world: repliedWorld, prevLedger: rGrace.ledger, prevCarry: rGrace.carryState, result: rDone, projection: pDone, now: replyAt + 3_000, label: 'reply-done' })
+    assert.equal(rDone.model.sessionsById['chat:reply-race'].liveness, 'idle')
+    assert.equal(pDone.counts.workingTotal, 0)
+    assert.equal(pDone.counts.unread, 1)
+  })
 })
