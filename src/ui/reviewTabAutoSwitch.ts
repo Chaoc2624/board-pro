@@ -236,22 +236,36 @@ export interface WorkingToUnreadObservation {
   workspaceFilter: string
   searchQuery: string
   workingCount: number
+  /** Active non-snoozed Pending count (`all = unread + read`; snoozed items MUST NEVER be counted here). */
   reviewCount: number
   /**
    * Authoritative IDs of currently unread Pending cards (`bucket === 'review' && reviewReadState !== 'read'`).
    * When omitted, new-unread-arrival edge detection is skipped (backwards compatible with count-only callers).
    */
   unreadCardIds?: readonly string[] | ReadonlySet<string>
-  /** True while the user is filtering by a non-empty search query (suppresses new-unread auto-switch). */
+  /** True while the user is filtering by a non-empty search query (suppresses auto-switches). */
   isSearchFiltering?: boolean
   /** True while an optimistic UI board mutation is awaiting authoritative worker confirmation. */
   hasPendingOptimisticMutation?: boolean
   /** True during cold-boot cached snapshot hydration before the first live `board.get` resolves (never auto-switches). */
   isHydrating?: boolean
+  /**
+   * True on the first live snapshot immediately after cold-boot cache hydration:
+   * establishes the live unread baseline (so historical unread diffs never yank the user) and
+   * prevents false cache->live jumps into `'done'`, while still allowing empty regular Pending
+   * (`reviewCount === 0 && workingCount > 0`) to auto-switch into `'working'`.
+   */
+  isInitialLive?: boolean
   /** Authoritative global `workingTotal` (guards filtered views from falsely jumping to `'done'`). */
   globalWorkingCount?: number
   /** Current timestamp in ms (defaults to `Date.now()`; injectable for deterministic unit tests). */
   now?: number
+}
+
+export interface ManualTabPickOptions {
+  targetTab?: TopReviewTab
+  /** Current active non-snoozed Pending count at the moment of the manual click. */
+  reviewCount?: number
 }
 
 export interface WorkingToUnreadAutoSwitchTracker {
@@ -260,27 +274,29 @@ export interface WorkingToUnreadAutoSwitchTracker {
    * according to priority:
    * 1. Strict edge-triggered new unread card arrival (when user is outside a visible unread view),
    * 2. 10s auto-entered `'done'` self-heal bounce back to `'review'` / `'working'`,
-   * 3. Active-tab live `> 0 -> 0` empty-tab flow (`review -> working -> done`).
-   * Automatically scopes baselines per `(activeMode, workspaceFilter, searchQuery)` context so filter,
-   * mode, or cold-boot hydration never false-trigger.
+   * 3. Empty-tab flow: empty regular Pending (`reviewCount === 0`, snoozed excluded) with `workingCount > 0`
+   *    auto-switches to `'working'` (including initial open/refresh/hydration unless manually held empty),
+   *    followed by live `> 0 -> 0` flow (`review -> working -> done`).
    */
   observe(obs: WorkingToUnreadObservation): ReviewBucket | null
   /** Marks user-initiated unread IDs (e.g. `card.markUnread` / `unsnooze` / `reopen`) as observed to avoid self-triggered jumps. */
   acknowledgeUnreadIds(ids: Iterable<string>): void
-  /** Clears auto-entered `'done'` self-heal state when the user explicitly clicks a tab. */
-  markManualTabPick(): void
+  /** Clears auto-entered `'done'` self-heal state and records manual entry into an already-empty Pending tab. */
+  markManualTabPick(opts?: ManualTabPickOptions): void
   /** Resets the stored baseline (e.g. when leaving review mode or when board snapshot is cleared). */
   reset(): void
 }
 
 export function createEmptyTabAutoSwitchTracker(): WorkingToUnreadAutoSwitchTracker {
   let lastContextKey: string | null = null
+  let lastWorkspaceFilter: string | null = null
   let lastWorkingCount: number | null = null
   let lastReviewCount: number | null = null
   let autoEnteredDoneAt: number | null = null
   let autoEnteredDoneFilterKey: string | null = null
   let prevUnreadIds: Set<string> | null = null
   let lastUnreadFilterKey: string | null = null
+  let manualEmptyReviewHold = false
 
   return {
     observe(obs: WorkingToUnreadObservation): ReviewBucket | null {
@@ -290,7 +306,12 @@ export function createEmptyTabAutoSwitchTracker(): WorkingToUnreadAutoSwitchTrac
       const now = obs.now ?? Date.now()
       const hasPendingOptimisticMutation = Boolean(obs.hasPendingOptimisticMutation)
       const isSearchFiltering = obs.isSearchFiltering ?? normalizedSearch.length > 0
+      const isInitialLive = Boolean(obs.isInitialLive)
       const nextUnreadSet = obs.unreadCardIds !== undefined ? new Set<string>(obs.unreadCardIds) : null
+      const isRegularPendingView =
+        obs.activeMode === 'review' &&
+        obs.activeTab === 'review' &&
+        obs.pendingSubView !== 'snoozed'
 
       const commitUnreadBaseline = (): void => {
         if (nextUnreadSet !== null) {
@@ -302,6 +323,7 @@ export function createEmptyTabAutoSwitchTracker(): WorkingToUnreadAutoSwitchTrac
       // Never trigger auto-switches while hydrating persisted boot cache before first live snapshot.
       if (obs.isHydrating) {
         lastContextKey = contextKey
+        lastWorkspaceFilter = obs.workspaceFilter
         lastWorkingCount = obs.workingCount
         lastReviewCount = obs.reviewCount
         autoEnteredDoneAt = null
@@ -310,10 +332,24 @@ export function createEmptyTabAutoSwitchTracker(): WorkingToUnreadAutoSwitchTrac
         return null
       }
 
+      // Switching the workspace filter onto an empty Pending scope is an explicit filter inspection —
+      // hold the empty Pending tab instead of bouncing the user away.
+      const workspaceFilterChanged =
+        lastWorkspaceFilter !== null && lastWorkspaceFilter !== obs.workspaceFilter
+      if (workspaceFilterChanged && isRegularPendingView && obs.reviewCount === 0) {
+        manualEmptyReviewHold = true
+      }
+
+      // Reset manual empty-Pending hold once active Pending becomes non-empty again or user leaves regular Pending.
+      if (obs.reviewCount > 0 || !isRegularPendingView) {
+        manualEmptyReviewHold = false
+      }
+
       // Priority 1 (Item #411): Strict edge-triggered new unread card arrival.
-      // Requires an established baseline in the same (mode, workspace, search) scope and suppresses while searching.
+      // Requires an established live baseline in the same (mode, workspace, search) scope and suppresses while searching.
       let hasNewUnreadArrival = false
       if (
+        !isInitialLive &&
         obs.activeMode === 'review' &&
         nextUnreadSet !== null &&
         prevUnreadIds !== null &&
@@ -335,7 +371,9 @@ export function createEmptyTabAutoSwitchTracker(): WorkingToUnreadAutoSwitchTrac
         if (isUnreadCurrentlyHidden) {
           autoEnteredDoneAt = null
           autoEnteredDoneFilterKey = null
+          manualEmptyReviewHold = false
           lastContextKey = `${obs.activeMode}\0review\0${obs.workspaceFilter}\0${normalizedSearch}`
+          lastWorkspaceFilter = obs.workspaceFilter
           lastWorkingCount = obs.workingCount
           lastReviewCount = obs.reviewCount
           return 'review'
@@ -351,13 +389,14 @@ export function createEmptyTabAutoSwitchTracker(): WorkingToUnreadAutoSwitchTrac
         if (!withinWindow || !sameScope) {
           autoEnteredDoneAt = null
           autoEnteredDoneFilterKey = null
-        } else if (!hasPendingOptimisticMutation) {
+        } else if (!hasPendingOptimisticMutation && !isSearchFiltering) {
           const healTarget: ReviewBucket | null =
             obs.reviewCount > 0 ? 'review' : obs.workingCount > 0 ? 'working' : null
           if (healTarget) {
             autoEnteredDoneAt = null
             autoEnteredDoneFilterKey = null
             lastContextKey = `${obs.activeMode}\0${healTarget}\0${obs.workspaceFilter}\0${normalizedSearch}`
+            lastWorkspaceFilter = obs.workspaceFilter
             lastWorkingCount = obs.workingCount
             lastReviewCount = obs.reviewCount
             return healTarget
@@ -365,25 +404,49 @@ export function createEmptyTabAutoSwitchTracker(): WorkingToUnreadAutoSwitchTrac
         }
       }
 
-      const contextChanged = lastContextKey !== contextKey
+      // Priority 3A: Empty regular Pending (`reviewCount === 0`; snoozed excluded) with active Working (`workingCount > 0`)
+      // automatically switches to `'working'` — including initial open, refresh, hydration settle, live clearance,
+      // or a new task starting while parked on an empty Pending tab — unless user is inside Snoozed sub-view,
+      // actively searching, or manually clicked back into an already-empty Pending tab.
+      if (
+        isRegularPendingView &&
+        !isSearchFiltering &&
+        !manualEmptyReviewHold &&
+        obs.reviewCount === 0 &&
+        obs.workingCount > 0
+      ) {
+        autoEnteredDoneAt = null
+        autoEnteredDoneFilterKey = null
+        lastContextKey = `${obs.activeMode}\0working\0${obs.workspaceFilter}\0${normalizedSearch}`
+        lastWorkspaceFilter = obs.workspaceFilter
+        lastWorkingCount = obs.workingCount
+        lastReviewCount = obs.reviewCount
+        return 'working'
+      }
+
+      const contextChanged = isInitialLive || lastContextKey !== contextKey
       const prevReviewCount = contextChanged ? null : lastReviewCount
       const prevWorkingCount = contextChanged ? null : lastWorkingCount
 
-      // Priority 3: Active-tab live empty flow (review -> working -> done).
-      const target = resolveEmptyTabAutoSwitch({
-        activeMode: obs.activeMode,
-        activeTab: obs.activeTab,
-        prevReviewCount,
-        nextReviewCount: obs.reviewCount,
-        prevWorkingCount,
-        nextWorkingCount: obs.workingCount,
-        contextChanged,
-        hasPendingOptimisticMutation,
-        globalWorkingCount: obs.globalWorkingCount
-      })
+      // Priority 3B: Active-tab live empty flow (`review -> working -> done`).
+      // Suppressed during non-empty search filtering or on initial live hydration (never jump to `'done'` on boot).
+      const target = isSearchFiltering
+        ? null
+        : resolveEmptyTabAutoSwitch({
+            activeMode: obs.activeMode,
+            activeTab: obs.activeTab,
+            prevReviewCount,
+            nextReviewCount: obs.reviewCount,
+            prevWorkingCount,
+            nextWorkingCount: obs.workingCount,
+            contextChanged,
+            hasPendingOptimisticMutation,
+            globalWorkingCount: obs.globalWorkingCount
+          })
 
       if (target && target !== obs.activeTab) {
         lastContextKey = `${obs.activeMode}\0${target}\0${obs.workspaceFilter}\0${normalizedSearch}`
+        lastWorkspaceFilter = obs.workspaceFilter
         lastWorkingCount = obs.workingCount
         lastReviewCount = obs.reviewCount
         if (target === 'done') {
@@ -420,10 +483,12 @@ export function createEmptyTabAutoSwitchTracker(): WorkingToUnreadAutoSwitchTrac
 
       if (deferredDoneOnOptimisticReview || deferredDoneOnOptimisticWorking) {
         lastContextKey = contextKey
+        lastWorkspaceFilter = obs.workspaceFilter
         return null
       }
 
       lastContextKey = contextKey
+      lastWorkspaceFilter = obs.workspaceFilter
       lastWorkingCount = obs.workingCount
       lastReviewCount = obs.reviewCount
       return null
@@ -434,18 +499,25 @@ export function createEmptyTabAutoSwitchTracker(): WorkingToUnreadAutoSwitchTrac
         if (id) prevUnreadIds.add(id)
       }
     },
-    markManualTabPick(): void {
+    markManualTabPick(opts?: ManualTabPickOptions): void {
       autoEnteredDoneAt = null
       autoEnteredDoneFilterKey = null
+      if (opts?.targetTab === 'review') {
+        manualEmptyReviewHold = typeof opts.reviewCount === 'number' && opts.reviewCount === 0
+      } else if (opts?.targetTab !== undefined) {
+        manualEmptyReviewHold = false
+      }
     },
     reset(): void {
       lastContextKey = null
+      lastWorkspaceFilter = null
       lastWorkingCount = null
       lastReviewCount = null
       autoEnteredDoneAt = null
       autoEnteredDoneFilterKey = null
       prevUnreadIds = null
       lastUnreadFilterKey = null
+      manualEmptyReviewHold = false
     }
   }
 }

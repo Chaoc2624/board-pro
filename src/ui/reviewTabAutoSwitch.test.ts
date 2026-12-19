@@ -466,7 +466,9 @@ describe('ui/reviewTabAutoSwitch', () => {
       'done'
     )
 
-    // 4. User manually clicks back into empty 'review' or empty 'working' -> stays put forever (0->0).
+    // 4. User manually clicks back into empty 'review' -> stays put forever (0->0 and working > 0),
+    //    until active Pending receives a new item again (which resets the manual hold).
+    tracker.markManualTabPick({ targetTab: 'review', reviewCount: 0 })
     assert.equal(
       tracker.observe({
         activeMode: 'review',
@@ -970,5 +972,197 @@ describe('ui/reviewTabAutoSwitch', () => {
       }),
       null
     )
+  })
+
+  test('v0.10.11: empty regular Pending (snoozed excluded) auto-switches to Working on hydration, live clearance & new running task, with strict anti-disruption guards', () => {
+    // 1. Cold-boot hydration (cache -> initial live): cache never switches, initial live with reviewCount=0 & workingCount>0 switches to 'working'.
+    const tBoot = createEmptyTabAutoSwitchTracker()
+    assert.equal(
+      tBoot.observe({
+        activeMode: 'review',
+        activeTab: 'review',
+        pendingSubView: 'all',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 2,
+        reviewCount: 0,
+        unreadCardIds: [],
+        isHydrating: true
+      }),
+      null,
+      'persisted boot cache frame must never auto-switch'
+    )
+    assert.equal(
+      tBoot.observe({
+        activeMode: 'review',
+        activeTab: 'review',
+        pendingSubView: 'all',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 2,
+        reviewCount: 0,
+        unreadCardIds: [],
+        isHydrating: false,
+        isInitialLive: true
+      }),
+      'working',
+      'initial live snapshot on empty regular Pending with Working > 0 must auto-switch to Working'
+    )
+
+    // 2. Bidirectional loop after auto-switching to Working: a new unread arrives -> immediately switches back to 'review',
+    //    then clearing that active Pending item (e.g. snooze/complete: 1 -> 0) -> switches back to 'working'.
+    assert.equal(
+      tBoot.observe({
+        activeMode: 'review',
+        activeTab: 'working',
+        pendingSubView: 'all',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 2,
+        reviewCount: 1,
+        unreadCardIds: ['live-1']
+      }),
+      'review'
+    )
+    assert.equal(
+      tBoot.observe({
+        activeMode: 'review',
+        activeTab: 'review',
+        pendingSubView: 'all',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 2,
+        reviewCount: 0,
+        unreadCardIds: []
+      }),
+      'working'
+    )
+
+    // 3. Initial live on empty Pending with Working === 0 stays on Pending (never falsely jumps to Done),
+    //    then as soon as Working starts (0 -> 1) it auto-switches to Working.
+    const tZero = createEmptyTabAutoSwitchTracker()
+    assert.equal(
+      tZero.observe({
+        activeMode: 'review',
+        activeTab: 'review',
+        pendingSubView: 'all',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 0,
+        reviewCount: 1,
+        isHydrating: true
+      }),
+      null
+    )
+    assert.equal(
+      tZero.observe({
+        activeMode: 'review',
+        activeTab: 'review',
+        pendingSubView: 'all',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 0,
+        reviewCount: 0,
+        isHydrating: false,
+        isInitialLive: true
+      }),
+      null,
+      'initial live with review=0 & working=0 must not jump to Done'
+    )
+    assert.equal(
+      tZero.observe({
+        activeMode: 'review',
+        activeTab: 'review',
+        pendingSubView: 'all',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 1,
+        reviewCount: 0
+      }),
+      'working',
+      'empty Pending (not manually held) must switch to Working when a task starts running'
+    )
+
+    // 4. Guards: Snoozed sub-view, non-empty search query, and manual click into empty Pending MUST NOT yank the user.
+    const tGuard = createEmptyTabAutoSwitchTracker()
+    assert.equal(
+      tGuard.observe({
+        activeMode: 'review',
+        activeTab: 'snoozed',
+        pendingSubView: 'snoozed',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 3,
+        reviewCount: 0
+      }),
+      null,
+      'Snoozed sub-view must never be yanked to Working'
+    )
+    assert.equal(
+      tGuard.observe({
+        activeMode: 'review',
+        activeTab: 'review',
+        pendingSubView: 'all',
+        workspaceFilter: '__all__',
+        searchQuery: 'filter-term',
+        isSearchFiltering: true,
+        workingCount: 3,
+        reviewCount: 0
+      }),
+      null,
+      'non-empty search query must suppress empty-Pending auto-switch'
+    )
+
+    // Manual click back into empty Pending holds until Pending becomes non-empty again, then resets cleanly.
+    tGuard.markManualTabPick({ targetTab: 'review', reviewCount: 0 })
+    assert.equal(
+      tGuard.observe({
+        activeMode: 'review',
+        activeTab: 'review',
+        pendingSubView: 'all',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 3,
+        reviewCount: 0
+      }),
+      null,
+      'manual click into empty Pending must stay put'
+    )
+    // Active Pending becomes non-empty (e.g. 1 read/unread item arrives) -> resets manual hold.
+    assert.equal(
+      tGuard.observe({
+        activeMode: 'review',
+        activeTab: 'review',
+        pendingSubView: 'all',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 3,
+        reviewCount: 1,
+        unreadCardIds: []
+      }),
+      null,
+      'unread === 0 with read > 0 (reviewCount === 1) must NOT switch to Working'
+    )
+    // Now user clears that active item (1 -> 0) -> manual hold was reset, so auto-switches to Working!
+    assert.equal(
+      tGuard.observe({
+        activeMode: 'review',
+        activeTab: 'review',
+        pendingSubView: 'all',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 3,
+        reviewCount: 0,
+        unreadCardIds: []
+      }),
+      'working',
+      'clearing active Pending after manual hold reset must auto-switch to Working'
+    )
+
+    // 5. Parity check: Hub (`hub.ts`) has no 3-tab Review switcher and binds its Review badge solely to `board.counts.review` (excluding snoozed).
+    const uiDir = path.dirname(fileURLToPath(import.meta.url))
+    const hubSrc = readFileSync(path.join(uiDir, 'hub.ts'), 'utf8')
+    assert.ok(hubSrc.includes('updateOdometerEl(hubOdoReviewHost.querySelector(\'.odometer\'), board.counts.review)'))
+    assert.equal(hubSrc.includes('counts.snoozed'), false, 'Hub review stat must not mix snoozed into active pending count')
   })
 })

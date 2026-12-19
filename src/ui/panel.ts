@@ -571,6 +571,7 @@ function pruneStaleWorkingProgressStates(snapshot: BoardSnapshot): void {
 }
 let userPickedTabManually = false
 let isBootHydrating = true
+let isInitialLiveRender = false
 let detailCache = new Map<string, { hash: string; text: string; prompt?: string; loading?: boolean }>()
 let detailCacheVersion = 0
 let openReplyCardId: string | null = null
@@ -1042,6 +1043,13 @@ function resolveEffectiveTabCounts(
     }
   }
   return base
+}
+
+function getCurrentActivePendingCount(): number | undefined {
+  if (!board) return undefined
+  const filtered = getFilteredCards()
+  const isFiltered = workspaceFilter !== '__all__' || searchQuery.trim().length > 0
+  return resolveEffectiveTabCounts(filtered, null, isFiltered).review
 }
 
 function updateTabOdometers(filtered: ReviewCard[], precomputedCounts?: Record<ReviewBucket, number>): void {
@@ -3806,6 +3814,7 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
     isSearchFiltering: searchQuery.trim().length > 0,
     hasPendingOptimisticMutation: boardOverlay.size() > 0,
     isHydrating: isBootHydrating,
+    isInitialLive: isInitialLiveRender,
     globalWorkingCount
   })
   const needsPendingSubViewReset =
@@ -5581,6 +5590,10 @@ document.querySelectorAll<HTMLButtonElement>('.tab-btn').forEach((btn) => {
     if (next === activeTab) {
       if (next === 'review' && pendingSubView === 'snoozed') {
         tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
+        workingToUnreadTracker.markManualTabPick({
+          targetTab: 'review',
+          reviewCount: getCurrentActivePendingCount()
+        })
         pendingSubView = lastActivePendingSubView
         lastPendingSubViewScopeKey = null
         lastPendingSubViewVisibleCount = null
@@ -5593,7 +5606,10 @@ document.querySelectorAll<HTMLButtonElement>('.tab-btn').forEach((btn) => {
     }
     tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
     userPickedTabManually = true
-    workingToUnreadTracker.markManualTabPick()
+    workingToUnreadTracker.markManualTabPick({
+      targetTab: next,
+      reviewCount: next === 'review' ? getCurrentActivePendingCount() : undefined
+    })
     activeTab = next
     doneSubView = DEFAULT_DONE_SUB_VIEW
     newPendingAboveCount = 0
@@ -5943,7 +5959,14 @@ function handleReviewSubbarAction(action: string | undefined, btn: HTMLElement, 
       lastActivePendingSubView = nextView
     }
     if (nextView !== pendingSubView) {
+      const leavingSnoozed = pendingSubView === 'snoozed' && nextView !== 'snoozed'
       tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
+      if (leavingSnoozed) {
+        workingToUnreadTracker.markManualTabPick({
+          targetTab: 'review',
+          reviewCount: getCurrentActivePendingCount()
+        })
+      }
       pendingSubView = nextView
       lastPendingSubViewScopeKey = null
       lastPendingSubViewVisibleCount = null
@@ -5958,6 +5981,10 @@ function handleReviewSubbarAction(action: string | undefined, btn: HTMLElement, 
     ev.stopPropagation()
     tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
     if (pendingSubView === 'snoozed') {
+      workingToUnreadTracker.markManualTabPick({
+        targetTab: 'review',
+        reviewCount: getCurrentActivePendingCount()
+      })
       pendingSubView = lastActivePendingSubView
     } else {
       lastActivePendingSubView = pendingSubView
@@ -6840,12 +6867,22 @@ async function boot(): Promise<void> {
     } else {
       dismissToast('board-err')
     }
-    if (activeMode === 'review') {
-      renderReviewView()
-    } else {
-      updateTabOdometers(getFilteredCards())
+    const wasBootHydrating = isBootHydrating
+    if (wasBootHydrating) {
+      isBootHydrating = false
+      isInitialLiveRender = true
     }
-    isBootHydrating = false
+    try {
+      if (activeMode === 'review') {
+        renderReviewView()
+      } else {
+        updateTabOdometers(getFilteredCards())
+      }
+    } finally {
+      if (wasBootHydrating) {
+        isInitialLiveRender = false
+      }
+    }
     if (searchQuery.trim()) {
       searchDebouncer.schedule(searchQuery, triggerBoardSearchRpc)
     }
@@ -6946,8 +6983,9 @@ async function boot(): Promise<void> {
     const req = latestRequests.next('board.refresh')
     const snap = await orca.plugin.request('board.get', { refresh: false })
     if (req.isCurrent()) {
-      // Keep `isBootHydrating = true` through the initial live snapshot baseline establishment
-      // so cold-boot cache -> live diff never falsely auto-jumps into Done (Item #398 Root Cause 2).
+      // Transition from cached boot hydration to the initial live snapshot:
+      // `isInitialLiveRender` keeps historical unread diffs & cache->live Done jumps suppressed
+      // while allowing empty regular Pending (`review === 0 && working > 0`) to auto-switch to Working.
       setBaseBoard(snap)
       if (snap.settings?.language) {
         applyLocale(normalizeLocale(snap.settings.language))
@@ -6956,11 +6994,22 @@ async function boot(): Promise<void> {
       if (snap.settings.workspaceScope === 'focused' && snap.focusedWorkspace && workspaceFilter === '__all__') {
         workspaceFilter = snap.focusedWorkspace
       }
-      renderActiveMode()
-      isBootHydrating = false
+      const wasBootHydrating = isBootHydrating
+      if (wasBootHydrating) {
+        isBootHydrating = false
+        isInitialLiveRender = true
+      }
+      try {
+        renderActiveMode()
+      } finally {
+        if (wasBootHydrating) {
+          isInitialLiveRender = false
+        }
+      }
     }
   } catch (err) {
     isBootHydrating = false
+    isInitialLiveRender = false
     pushToast(t('panel.review.initFailed', { error: (err as Error).message }), { tone: 'danger' })
   }
 
