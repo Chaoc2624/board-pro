@@ -167,14 +167,12 @@ describe('ui/cardOpenInteraction — 点击卡片空白处打开 & 防误跳', (
     const rsRow = makeChild(rsPanel, { tag: 'button', classes: ['rs-row'], attrs: { role: 'option' }, dataset: { action: 'rs-model' } })
     const rsNote = makeChild(rsPanel, { tag: 'span', classes: ['rs-note'] })
 
-    // 4. 回复输入框与回复框区域（含未读卡常驻回复框大按钮底栏与最右竖排引用/暂缓栈）
+    // 4. 回复输入框与回复框区域（含未读卡常驻回复框大按钮底栏与最右单个暂缓按钮）
     const replyBox = makeChild(card, { tag: 'div', classes: ['reply-box', 'reply-box-direct'] })
     const replyTa = makeChild(replyBox, { tag: 'textarea', classes: ['textarea-input', 'reply-direct-input'], dataset: { replyInput: 'chat:interactive-1', replyDirect: '1' } })
     const replyDirectBar = makeChild(replyBox, { tag: 'div', classes: ['reply-direct-bar'] })
     const replySubmitWrap = makeChild(replyDirectBar, { tag: 'span', classes: ['reply-submit-wrap'] })
-    const replySideStack = makeChild(replyDirectBar, { tag: 'div', classes: ['reply-side-stack'] })
-    const replyStackQuote = makeChild(replySideStack, { tag: 'button', classes: ['reply-stack-btn', 'reply-stack-quote'], dataset: { action: 'quote', quoteBtn: '1', id: 'chat:interactive-1' } })
-    const replyStackSnooze = makeChild(replySideStack, { tag: 'button', classes: ['reply-stack-btn', 'reply-stack-snooze'], dataset: { action: 'snooze', id: 'chat:interactive-1' } })
+    const replySnoozeBtn = makeChild(replyDirectBar, { tag: 'button', classes: ['icon-btn', 'reply-snooze-btn'], dataset: { action: 'snooze', id: 'chat:interactive-1' } })
 
     // 5. 单选 / 多选项 & 提交按钮 &「其他」行与输入框
     const optList = makeChild(card, { tag: 'div', classes: ['option-list'] })
@@ -299,9 +297,7 @@ describe('ui/cardOpenInteraction — 点击卡片空白处打开 & 防误跳', (
       ['reply textarea', replyTa],
       ['reply direct bar gap', replyDirectBar],
       ['reply submit wrap', replySubmitWrap],
-      ['reply side stack container', replySideStack],
-      ['reply stack quote button', replyStackQuote],
-      ['reply stack snooze button', replyStackSnooze],
+      ['reply snooze button', replySnoozeBtn],
       ['option-list gap', optList],
       ['radio option', radioOpt],
       ['radio option label', radioLabel],
@@ -432,7 +428,7 @@ describe('ui/cardOpenInteraction — 点击卡片空白处打开 & 防误跳', (
 })
 
 describe('ui/cardOpenInteraction — 待审卡片不再渲染查看按钮且剩余按钮均分宽度', () => {
-  test('普通待审卡（含离线补回卡/旧回合快照卡）：常驻内联回复框 + 大号左已读/中发送 + 最右竖排上引用下暂缓，无常驻快捷键文字与回复/取消按钮', () => {
+  test('普通待审卡（含离线补回卡/旧回合快照卡）：常驻内联回复框 + 大号左已读/中发送 + 最右单个暂缓按钮，底栏无引用与回复/取消按钮', () => {
     const html = renderReviewCardActionRow(
       { id: 'chat:normal', needsDecision: false },
       { isCurrent: false, busy: false, hasPendingQuestions: false, hasInterruption: false }
@@ -442,6 +438,9 @@ describe('ui/cardOpenInteraction — 待审卡片不再渲染查看按钮且剩�
     assert.equal(html.includes('data-action="open-reply"'), false)
     assert.equal(html.includes('data-action="close-reply"'), false)
     assert.equal(html.includes('reply-shortcut-hint'), false)
+    assert.equal(html.includes('reply-side-stack'), false)
+    assert.equal(html.includes('reply-stack-btn'), false)
+    assert.equal(html.includes('data-action="quote"'), false)
     assert.ok(html.includes('class="reply-box reply-box-direct"'))
     assert.ok(html.includes('class="reply-direct-bar"'))
     assert.ok(html.includes('data-reply-input="chat:normal"'))
@@ -450,24 +449,23 @@ describe('ui/cardOpenInteraction — 待审卡片不再渲染查看按钮且剩�
     assert.ok(html.includes('data-action="submit-reply"'))
     assert.ok(html.includes('data-reply-submit="chat:normal"'))
     assert.ok(html.includes('disabled>Send</button>') || html.includes('disabled>发送</button>'))
-    assert.ok(html.includes('class="reply-side-stack"'))
-    assert.ok(html.includes('data-action="quote"'))
-    assert.ok(html.includes('data-action="snooze"'))
-    // Order: complete (left) -> submit-reply (middle) -> quote (right top) -> snooze (right bottom)
+    assert.ok(html.includes('class="icon-btn reply-snooze-btn"'))
+    assert.equal((html.match(/data-action="snooze"/g) ?? []).length, 1)
+    // Order: complete (left) -> submit-reply (middle) -> single snooze (right)
     const idxComplete = html.indexOf('data-action="complete"')
     const idxSubmit = html.indexOf('data-action="submit-reply"')
-    const idxQuote = html.indexOf('data-action="quote"')
     const idxSnooze = html.indexOf('data-action="snooze"')
-    assert.ok(idxComplete < idxSubmit && idxSubmit < idxQuote && idxQuote < idxSnooze)
+    assert.ok(idxComplete < idxSubmit && idxSubmit < idxSnooze)
 
-    // Current card degrades right stack cleanly to single full-height snooze (zero duplicate/stale quote button)
+    // Current card renders the exact same clean single snooze button on the right (no quote in footer)
     const currentHtml = renderReviewCardActionRow(
       { id: 'chat:current', needsDecision: false },
       { isCurrent: true, busy: false, hasPendingQuestions: false, hasInterruption: false }
     )
-    assert.ok(currentHtml.includes('class="reply-side-stack is-single"'))
+    assert.equal(currentHtml.includes('reply-side-stack'), false)
     assert.equal(currentHtml.includes('data-action="quote"'), false)
-    assert.ok(currentHtml.includes('data-action="snooze"'))
+    assert.ok(currentHtml.includes('class="icon-btn reply-snooze-btn"'))
+    assert.equal((currentHtml.match(/data-action="snooze"/g) ?? []).length, 1)
   })
 
   test('中断待审卡：继续 / 完成 / 回复，无查看按钮且 cols-2 均分', () => {
@@ -826,7 +824,7 @@ describe('ui/cardOpenInteraction — 已完成与暂缓卡片按钮精简', () =
 })
 
 describe('ui/cardOpenInteraction — 非阻塞未读「已读」按钮与阻塞决策卡置顶分层', () => {
-  test('非阻塞未读卡渲染常驻回复框大号「✓ 已读 / ✓ Mark read」、hover 快捷键「发送 / Send」与右侧竖排引用/暂缓，配额三列仍保留紧凑短文案', () => {
+  test('非阻塞未读卡渲染常驻回复框大号「✓ 已读 / ✓ Mark read」、hover 快捷键「发送 / Send」与右侧单个暂缓按钮，配额三列仍保留紧凑短文案', () => {
     const zhNormal = renderReviewCardActionRow(
       { id: 'chat:unread-1', needsDecision: false },
       { isCurrent: false, busy: false, hasPendingQuestions: false, hasInterruption: false, locale: 'zh' }
@@ -839,8 +837,9 @@ describe('ui/cardOpenInteraction — 非阻塞未读「已读」按钮与阻塞�
     assert.equal(zhNormal.includes('reply-shortcut-hint'), false)
     assert.ok(zhNormal.includes('data-reply-submit="chat:unread-1" title="⌘/Ctrl + Enter 发送" disabled'))
     assert.ok(zhNormal.includes('>发送</button>'))
-    assert.ok(zhNormal.includes('reply-stack-quote'))
-    assert.ok(zhNormal.includes('reply-stack-snooze'))
+    assert.equal(zhNormal.includes('data-action="quote"'), false)
+    assert.equal(zhNormal.includes('reply-side-stack'), false)
+    assert.ok(zhNormal.includes('class="icon-btn reply-snooze-btn"'))
     assert.equal(zhNormal.includes('>✓ 完成<'), false)
 
     const enNormal = renderReviewCardActionRow(
@@ -854,6 +853,8 @@ describe('ui/cardOpenInteraction — 非阻塞未读「已读」按钮与阻塞�
     assert.ok(enNormal.includes('data-hover-tooltip="⌘/Ctrl + Enter to send"'))
     assert.ok(enNormal.includes('data-reply-submit="chat:unread-1" title="⌘/Ctrl + Enter to send" disabled'))
     assert.ok(enNormal.includes('>Send</button>'))
+    assert.equal(enNormal.includes('data-action="quote"'), false)
+    assert.ok(enNormal.includes('class="icon-btn reply-snooze-btn"'))
 
     // Non-empty draft enables Send primary CTA and transitions Read button to secondary confirmation tone
     const zhTyped = renderDirectReplyComposer('chat:unread-1', { draft: '继续补齐单测', busy: false, locale: 'zh' })
@@ -864,14 +865,7 @@ describe('ui/cardOpenInteraction — 非阻塞未读「已读」按钮与阻塞�
     assert.equal(zhTyped.includes('disabled>发送</button>'), false)
     assert.ok(zhTyped.includes('继续补齐单测</textarea>'))
 
-    // Quote state feedback (quoting / inserted / copied) renders inside top stack cell
-    const zhQuoting = renderDirectReplyComposer('chat:unread-1', { quoteState: 'quoting', locale: 'zh' })
-    assert.ok(zhQuoting.includes('reply-stack-quote is-quoting'))
-    assert.ok(zhQuoting.includes('aria-busy="true"'))
-    const zhQuoted = renderDirectReplyComposer('chat:unread-1', { quoteState: 'inserted', locale: 'zh' })
-    assert.ok(zhQuoted.includes('reply-stack-quote is-quoted'))
-
-    // Busy sending state disables textarea, quote, snooze, read, and submit with localized sending label
+    // Busy sending state disables textarea, snooze, read, and submit with localized sending label
     const zhBusy = renderDirectReplyComposer('chat:unread-1', { draft: 'hi', busy: true, locale: 'zh' })
     assert.ok(zhBusy.includes('>发送中…</button>'))
     assert.ok(zhBusy.includes('data-reply-submit="chat:unread-1" title="⌘/Ctrl + Enter 发送" disabled'))

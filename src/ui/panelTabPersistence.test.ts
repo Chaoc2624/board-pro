@@ -1420,21 +1420,34 @@ describe('ui/panelTabPersistence — unread direct reply composer lifecycle', ()
         assert.equal(initialHtml.includes('data-action="open-reply"'), false)
         assert.equal(initialHtml.includes('data-action="close-reply"'), false)
 
-        // Exactly 1 quote button per non-current unread card (moved to right stack top, never duplicated in header)
+        // Non-current unread card: top-right header renders quote button, footer has NO quote and only a single snooze button
         const cardAHtml = h.el('review-list').children.find((c) => c.dataset.cardId === 'demo-a')?.innerHTML ?? ''
+        const footerStart = cardAHtml.indexOf('class="reply-direct-bar"')
+        assert.ok(footerStart > 0, 'unread card must render reply-direct-bar')
+        const headerPart = cardAHtml.slice(0, footerStart)
+        const footerPart = cardAHtml.slice(footerStart)
         assert.equal((cardAHtml.match(/data-action="quote"/g) ?? []).length, 1, 'non-current unread card must have exactly one quote button')
-        assert.equal(cardAHtml.includes('class="card-quote-btn"'), false, 'header duplicate quote button must be removed on direct-reply unread cards')
-        assert.ok(cardAHtml.includes('class="reply-side-stack"'))
-        assert.ok(cardAHtml.indexOf('data-action="quote"') < cardAHtml.indexOf('data-action="snooze"'))
+        assert.ok(headerPart.includes('class="card-quote-btn"'), 'non-current unread card must render quote button in top-right header')
+        assert.equal(footerPart.includes('data-action="quote"'), false, 'footer bar must not render quote button')
+        assert.equal(footerPart.includes('reply-side-stack'), false, 'footer bar must not render vertical stacked container')
+        assert.equal((footerPart.match(/data-action="snooze"/g) ?? []).length, 1, 'footer bar must render exactly one snooze button')
+        assert.ok(footerPart.includes('class="icon-btn reply-snooze-btn"'))
 
-        // When card becomes current conversation, quote button is omitted cleanly and stack becomes single full-height snooze
+        // Current unread card: top-right header shows Current badge (no quote), footer keeps single snooze button
         const snapCurrent = makeSnapshot({ 'demo-a': 'review', 'demo-b': 'review' }, 10)
         snapCurrent.focusedSessionId = 'demo-a'
         await h.push(snapCurrent)
         const currentCardAHtml = h.el('review-list').children.find((c) => c.dataset.cardId === 'demo-a')?.innerHTML ?? ''
+        const currentFooterStart = currentCardAHtml.indexOf('class="reply-direct-bar"')
+        assert.ok(currentFooterStart > 0)
+        const currentHeaderPart = currentCardAHtml.slice(0, currentFooterStart)
+        const currentFooterPart = currentCardAHtml.slice(currentFooterStart)
+        assert.ok(currentHeaderPart.includes('card-current-badge'), 'current unread card must render Current badge in top-right header')
         assert.equal((currentCardAHtml.match(/data-action="quote"/g) ?? []).length, 0, 'current unread card must hide quote button')
-        assert.ok(currentCardAHtml.includes('class="reply-side-stack is-single"'))
-        assert.ok(currentCardAHtml.includes('data-action="snooze" data-id="demo-a"'))
+        assert.equal(currentFooterPart.includes('reply-side-stack'), false)
+        assert.equal((currentFooterPart.match(/data-action="snooze"/g) ?? []).length, 1)
+        assert.ok(currentFooterPart.includes('class="icon-btn reply-snooze-btn"'))
+        assert.ok(currentFooterPart.includes('data-action="snooze" data-id="demo-a"'))
 
         // Restore non-current snapshot before continuing draft tests
         const snapNonCurrent = makeSnapshot({ 'demo-a': 'review', 'demo-b': 'review' }, 11)

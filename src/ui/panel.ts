@@ -3016,7 +3016,6 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
   const pendingQuestionsBlock = hasPendingQuestions ? renderPendingQuestionsBlock(card, compact, isCurrent) : ''
   const previewBlock = hasPendingQuestions ? '' : renderReplyPreviewBlock(card, compact)
 
-  const showDirectQuote = isDirectReplyCard && !isCurrent && !isCardCurrentConversation(card, board, optimisticFocus)
   const actionsHtml = renderReviewCardActionRow(card, {
     isCurrent,
     busy,
@@ -3025,9 +3024,7 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
     resumeButtonHtml: hasInterruption ? renderResumeButton(card, busy) : '',
     quotaSwitchHtml: hasInterruption ? renderQuotaButton(card, busy) : '',
     replyDraft: replyDrafts.get(card.id) || '',
-    replyFieldError: replyFieldErrors.get(card.id) || '',
-    showQuote: showDirectQuote,
-    quoteState: resolveCardQuoteState(card.id)
+    replyFieldError: replyFieldErrors.get(card.id) || ''
   })
 
   const reviewTs = card.reviewSinceAt || card.updatedAt
@@ -3053,7 +3050,7 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
           ${
             isCurrent
               ? `<span class="badge badge-success card-current-badge"><span>${esc(t('card.badge.current'))}</span></span>`
-              : isDirectReplyCard || isCardCurrentConversation(card, board, optimisticFocus)
+              : isCardCurrentConversation(card, board, optimisticFocus)
                 ? ''
                 : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })
           }

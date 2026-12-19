@@ -4513,118 +4513,58 @@ html.dark .reply-submit-btn:disabled:active {
   transform: none;
 }
 
-/* Right-aligned compact 2-row utility stack (top: Quote, bottom: Snooze; single full-height Snooze when current) */
-.reply-side-stack {
-  flex: 0 0 28px;
-  width: 28px;
+/* Right-aligned single full-height Snooze icon button */
+.reply-direct-bar .reply-snooze-btn {
+  flex: 0 0 32px;
+  width: 32px;
   height: 100%;
-  display: flex;
-  flex-direction: column;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-sm);
   background: var(--bg);
-  overflow: hidden;
+  color: var(--text-2);
   box-sizing: border-box;
+  transition:
+    background-color 130ms var(--ease-out),
+    border-color 130ms var(--ease-out),
+    color 130ms var(--ease-out);
 }
-html.dark .reply-side-stack {
+.card.compact .reply-direct-bar .reply-snooze-btn {
+  flex: 0 0 28px;
+  width: 28px;
+}
+html.dark .reply-direct-bar .reply-snooze-btn {
   background: rgba(15, 17, 22, 0.45);
   border-color: rgba(255, 255, 255, 0.13);
 }
-
-.reply-stack-btn {
-  flex: 1 1 0;
-  min-height: 0;
-  width: 100%;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0;
-  margin: 0;
-  border: none;
-  border-radius: 0;
-  background: transparent;
-  color: var(--text-2);
-  cursor: pointer;
-  transition:
-    background-color 130ms var(--ease-out),
-    color 130ms var(--ease-out);
+.reply-direct-bar .reply-snooze-btn svg {
+  width: 14px;
+  height: 14px;
 }
-.reply-stack-btn + .reply-stack-btn {
-  border-top: 1px solid var(--border);
-}
-html.dark .reply-stack-btn + .reply-stack-btn {
-  border-top-color: rgba(255, 255, 255, 0.1);
-}
-.reply-stack-btn svg {
-  width: 11px;
-  height: 11px;
-  flex-shrink: 0;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.75;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-.reply-side-stack.is-single .reply-stack-btn svg {
+.card.compact .reply-direct-bar .reply-snooze-btn svg {
   width: 13px;
   height: 13px;
 }
-.card.compact .reply-stack-btn svg {
-  width: 10px;
-  height: 10px;
-}
-.card.compact .reply-side-stack.is-single .reply-stack-btn svg {
-  width: 12px;
-  height: 12px;
-}
-.reply-stack-btn:hover:not(:disabled) {
+.reply-direct-bar .reply-snooze-btn:hover:not(:disabled) {
   background: var(--hover);
+  border-color: var(--border-strong);
   color: var(--text);
 }
-.reply-stack-btn:active:not(:disabled) {
+.reply-direct-bar .reply-snooze-btn:active:not(:disabled) {
   background: var(--active);
   color: var(--text);
 }
-.reply-stack-btn:focus:not(:focus-visible) {
+.reply-direct-bar .reply-snooze-btn:focus:not(:focus-visible) {
   outline: none;
   box-shadow: none;
 }
-.reply-stack-btn:focus-visible {
+.reply-direct-bar .reply-snooze-btn:focus-visible {
   outline: none;
   box-shadow: inset 0 0 0 1px var(--focus-ring);
 }
-.reply-stack-btn:disabled {
+.reply-direct-bar .reply-snooze-btn:disabled {
   opacity: 0.45;
   cursor: default;
   background: transparent;
-}
-.reply-stack-quote .quote-spin {
-  animation: quote-spin 700ms linear infinite;
-}
-.reply-stack-quote .quote-spin-track {
-  opacity: 0.25;
-}
-.reply-stack-quote .quote-spin-arc {
-  opacity: 1;
-}
-@media (prefers-reduced-motion: reduce) {
-  .reply-stack-quote .quote-spin {
-    animation: none;
-  }
-}
-.reply-stack-quote.is-quoting {
-  color: var(--accent);
-  background: var(--accent-soft);
-  opacity: 1;
-  cursor: progress;
-}
-.reply-stack-quote.is-quoted {
-  color: var(--active-emerald-text);
-  background: var(--active-emerald-badge-bg);
-}
-.reply-stack-quote.is-copied {
-  color: var(--accent);
-  background: var(--accent-soft);
 }
 
 /* --- Empty state --- */

@@ -66,10 +66,7 @@ export const CARD_OPEN_INTERACTIVE_SELECTOR = [
   '.reply-footer',
   '.reply-direct-bar',
   '.reply-submit-wrap',
-  '.reply-side-stack',
-  '.reply-stack-btn',
-  '.reply-stack-quote',
-  '.reply-stack-snooze',
+  '.reply-snooze-btn',
   '.task-steps-box',
   '.option-list',
   '.option-choice',
@@ -406,8 +403,6 @@ export interface DirectReplyComposerOptions {
   draft?: string
   busy?: boolean
   fieldError?: string
-  showQuote?: boolean
-  quoteState?: CardQuoteButtonState
   locale?: Locale
 }
 
@@ -415,41 +410,11 @@ export function hasNonEmptyReplyDraft(draft: string | null | undefined): boolean
   return Boolean(draft && draft.trim().length > 0)
 }
 
-function renderDirectStackQuoteButton(
-  cardId: string,
-  opts: { state: CardQuoteButtonState; busy: boolean; locale: Locale }
-): string {
-  const { state, busy, locale } = opts
-  const idAttr = esc(cardId)
-  const disabledAttr = busy || state === 'quoting' ? 'disabled' : ''
-  const quoteLabel = t('card.action.quote', undefined, locale)
-  const quoteTitle = t('card.action.quoteTitle', undefined, locale)
-  const classes = ['reply-stack-btn', 'reply-stack-quote']
-  if (state === 'quoting') classes.push('is-quoting')
-  else if (state === 'inserted') classes.push('is-quoted')
-  else if (state === 'copied') classes.push('is-copied')
-
-  if (state === 'quoting') {
-    const quotingText = t('card.action.quoting', undefined, locale)
-    return `<button class="${classes.join(' ')}" type="button" data-action="quote" data-quote-btn="1" data-id="${idAttr}" data-hover-tooltip="${esc(quotingText)}" title="${esc(quotingText)}" aria-label="${esc(quotingText)}" aria-busy="true" ${disabledAttr}><svg class="quote-spin" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.5" class="quote-spin-track" /><path d="M8 2.5a5.5 5.5 0 0 1 5.5 5.5" class="quote-spin-arc" /></svg></button>`
-  }
-  if (state === 'inserted' || state === 'copied') {
-    const feedbackText =
-      state === 'inserted'
-        ? t('card.action.quoted', undefined, locale)
-        : t('card.action.quoteCopied', undefined, locale)
-    return `<button class="${classes.join(' ')}" type="button" data-action="quote" data-quote-btn="1" data-id="${idAttr}" data-hover-tooltip="${esc(feedbackText)}" title="${esc(feedbackText)}" aria-label="${esc(feedbackText)}" ${disabledAttr}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4 6.4 11.6 12.8 4.8" /></svg></button>`
-  }
-  return `<button class="${classes.join(' ')}" type="button" data-action="quote" data-quote-btn="1" data-id="${idAttr}" data-hover-tooltip="${esc(quoteTitle)}" title="${esc(quoteTitle)}" aria-label="${esc(quoteLabel)}" ${disabledAttr}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 7.8h3.4v3.8H3.2V7.8Zm0 0c0-2.1 1.1-3.4 2.9-3.9M9.4 7.8h3.4v3.8H9.4V7.8Zm0 0c0-2.1 1.1-3.4 2.9-3.9" /></svg></button>`
-}
-
 export function renderDirectReplyComposer(cardId: string, opts: DirectReplyComposerOptions = {}): string {
   const locale = opts.locale ?? getLocale()
   const draft = opts.draft ?? ''
   const busy = Boolean(opts.busy)
   const fieldErr = opts.fieldError ?? ''
-  const showQuote = opts.showQuote !== false
-  const quoteState = opts.quoteState ?? 'idle'
   const hasText = hasNonEmptyReplyDraft(draft)
   const submitDisabled = busy || !hasText
   const idAttr = esc(cardId)
@@ -466,8 +431,6 @@ export function renderDirectReplyComposer(cardId: string, opts: DirectReplyCompo
     ? 'btn btn-mark-read reply-read-btn is-secondary'
     : 'btn btn-solid-success btn-mark-read reply-read-btn'
   const submitLabel = busy ? t('card.replySending', undefined, locale) : t('card.replySend', undefined, locale)
-  const quoteBtnHtml = showQuote ? renderDirectStackQuoteButton(cardId, { state: quoteState, busy, locale }) : ''
-  const stackClass = showQuote ? 'reply-side-stack' : 'reply-side-stack is-single'
   return `<div class="reply-box reply-box-direct">
       <textarea
         class="textarea-input reply-direct-input${fieldErr ? ' is-field-invalid' : ''}"
@@ -484,10 +447,7 @@ export function renderDirectReplyComposer(cardId: string, opts: DirectReplyCompo
         <span class="reply-submit-wrap" data-hover-tooltip="${shortcutAttr}" title="${shortcutAttr}">
           <button class="btn btn-solid-accent reply-submit-btn" type="button" data-action="submit-reply" data-id="${idAttr}" data-reply-submit="${idAttr}" title="${shortcutAttr}" ${submitDisabled ? 'disabled' : ''}>${esc(submitLabel)}</button>
         </span>
-        <div class="${stackClass}">
-          ${quoteBtnHtml}
-          <button class="reply-stack-btn reply-stack-snooze" type="button" data-action="snooze" data-id="${idAttr}" data-hover-tooltip="${snoozeLbl}" title="${snoozeLbl}" aria-label="${snoozeLbl}" ${disabledAttr}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4v8M10 4v8" /></svg></button>
-        </div>
+        <button class="icon-btn reply-snooze-btn" type="button" data-action="snooze" data-id="${idAttr}" data-hover-tooltip="${snoozeLbl}" title="${snoozeLbl}" aria-label="${snoozeLbl}" ${disabledAttr}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4v8M10 4v8" /></svg></button>
       </div>
     </div>`
 }
@@ -502,8 +462,6 @@ export interface ReviewCardActionRowOptions {
   quotaSwitchHtml?: string
   replyDraft?: string
   replyFieldError?: string
-  showQuote?: boolean
-  quoteState?: CardQuoteButtonState
   locale?: Locale
 }
 
@@ -552,8 +510,6 @@ export function renderReviewCardActionRow(
     draft: opts.replyDraft,
     busy,
     fieldError: opts.replyFieldError,
-    showQuote: opts.showQuote ?? !isCurrent,
-    quoteState: opts.quoteState,
     locale
   })
 }
