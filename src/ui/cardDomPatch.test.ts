@@ -509,16 +509,16 @@ describe('ui/cardDomPatch — 流光 CSS 0% 零瞬闪与 panel.ts 接入不变�
     assert.ok(Number(restLead[1]) >= 60, '静默前段需占 >= 60% 周期以留出充足间隔')
     assert.ok(Number(restLead[2]) <= -100)
 
-    // 2. 绿色当前卡上的流光必须覆盖柔和绿色系变量（亮/暗主题均覆盖）
-    assert.ok(css.includes('.card.is-subtask.is-running-beam.is-current {'))
-    assert.ok(css.includes('html.dark .card.is-subtask.is-running-beam.is-current {'))
+    // 2. 柔和翠绿当前卡上的流光必须覆盖柔和翠绿色系变量（亮/暗主题均覆盖）
+    assert.ok(css.includes('.card.is-running-beam.is-current:not('))
+    assert.ok(css.includes('html.dark .card.is-running-beam.is-current:not('))
 
-    // 3. 绿色当前卡 hover 不得被普通蓝框灰底规则覆写闪色
+    // 3. 柔和翠绿当前卡 hover 不得被普通悬停规则覆写闪色
     assert.ok(css.includes('.card.is-clickable:not(.is-current):hover'))
     assert.ok(css.includes('.card.is-current.is-clickable:hover'))
 
     // 4. 遵守 reduced-motion 且零 transition: all
-    assert.ok(css.includes('.card.is-subtask.is-running-beam::before { animation: none; opacity: 0; }'))
+    assert.ok(css.includes('.card.is-running-beam::before,\n  .card.is-subtask.is-running-beam::before { animation: none; opacity: 0; }'))
     assert.equal(/transition:\s*all\b/i.test(css), false)
   })
 
@@ -533,9 +533,13 @@ describe('ui/cardDomPatch — 流光 CSS 0% 零瞬闪与 panel.ts 接入不变�
   test('光标诚实（Cursor Honesty）不变量：当前卡主体、激活态 Tab/分段/日期、静态徽标、只读步骤与禁用按钮均为 default/not-allowed，内部真按钮保持 pointer', () => {
     const css = readFileSync(path.join(UI_DIR, 'app.css'), 'utf8')
 
-    // 1. 当前卡与当前子任务行主体为 default 且 hover 不变蓝/不亮框
+    // 1. 当前卡与当前子任务行主体为 default 且 hover 不变蓝/不亮框（柔和翠绿独占聚焦）
     assert.ok(css.includes('.card.is-clickable.is-current { cursor: default; }'))
-    assert.ok(css.includes('.card.is-current.is-clickable:hover { border-color: var(--green-border); background: var(--green-soft); }'))
+    assert.ok(
+      css.includes(
+        '.card.is-current.is-clickable:hover { border-color: var(--active-emerald-border); background: var(--active-emerald-bg); }'
+      )
+    )
     const curSubRowRule = css.match(/\.subtask-tree-row\.is-current \.subtask-tree-main\s*\{[\s\S]*?\}/)?.[0] ?? ''
     assert.ok(curSubRowRule.includes('cursor: default;'), '当前态子任务行主体必须为 cursor: default')
     assert.ok(css.includes('.subtask-tree-row.is-current .subtask-tree-main:hover'))

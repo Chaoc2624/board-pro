@@ -21,9 +21,12 @@
   --green: #229a57;
   --green-soft: rgba(34, 154, 87, 0.12);
   --green-border: rgba(34, 154, 87, 0.45);
-  --green-faint: rgba(34, 154, 87, 0.045);
-  --green-faint-hover: rgba(34, 154, 87, 0.085);
-  --green-border-soft: rgba(34, 154, 87, 0.28);
+  --active-emerald: #10b981;
+  --active-emerald-text: #066e4e;
+  --active-emerald-border: rgba(16, 185, 129, 0.52);
+  --active-emerald-bg: rgba(16, 185, 129, 0.085);
+  --active-emerald-badge-bg: rgba(16, 185, 129, 0.14);
+  --active-emerald-badge-border: rgba(16, 185, 129, 0.30);
   --amber: #c98512;
   --amber-soft: rgba(201, 133, 18, 0.13);
   --amber-border: rgba(201, 133, 18, 0.42);
@@ -83,9 +86,12 @@ html.dark {
   --green: #45c47c;
   --green-soft: rgba(69, 196, 124, 0.13);
   --green-border: rgba(69, 196, 124, 0.48);
-  --green-faint: rgba(69, 196, 124, 0.055);
-  --green-faint-hover: rgba(69, 196, 124, 0.095);
-  --green-border-soft: rgba(69, 196, 124, 0.3);
+  --active-emerald: #34d399;
+  --active-emerald-text: #86efac;
+  --active-emerald-border: rgba(52, 211, 153, 0.55);
+  --active-emerald-bg: rgba(52, 211, 153, 0.10);
+  --active-emerald-badge-bg: rgba(52, 211, 153, 0.16);
+  --active-emerald-badge-border: rgba(52, 211, 153, 0.30);
   --amber: #eab349;
   --amber-soft: rgba(234, 179, 73, 0.15);
   --amber-border: rgba(234, 179, 73, 0.45);
@@ -905,41 +911,40 @@ html.dark .new-above-pill:active {
 }
 .badge-neutral { background: var(--hover); color: var(--text-2); border-color: var(--border); }
 .badge-accent { background: var(--accent-soft); color: var(--accent); }
-.badge-success { background: var(--green-soft); color: var(--green); border-color: var(--green-border); }
-/* Right-most card-tags slot: matches .card-quote-btn dimensions 1:1 for zero-shift swap between Quote and Current */
+.badge-success { background: var(--active-emerald-badge-bg); color: var(--active-emerald-text); border-color: var(--active-emerald-badge-border); }
+/* Clean minimalist active indicator for the currently focused card (soft emerald, compact width) */
 .badge.card-current-badge {
-  width: var(--card-right-slot-w);
-  min-width: var(--card-right-slot-w);
-  height: 20px;
-  min-height: 20px;
-  max-height: 20px;
+  height: 18px;
+  min-height: 18px;
+  max-height: 18px;
   padding: 0 6px;
   border-radius: 5px;
   justify-content: center;
+  background: var(--active-emerald-badge-bg);
+  color: var(--active-emerald-text);
+  border-color: var(--active-emerald-badge-border);
   font-size: 10.5px;
-  line-height: 18px;
+  font-weight: 600;
+  line-height: 16px;
   box-sizing: border-box;
   flex-shrink: 0;
 }
-/* Subtle parent badge when one of its subtasks/descendants is currently open (distinct from strong .card-current-badge) */
-.badge.card-child-current-badge {
-  height: 20px;
-  min-height: 20px;
-  max-height: 20px;
-  padding: 0 6px;
-  border-radius: 5px;
-  background: var(--green-faint);
-  color: var(--green);
-  border-color: var(--green-border-soft);
-  font-size: 10.5px;
-  line-height: 18px;
-  box-sizing: border-box;
+.subtask-current-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--active-emerald-badge-bg);
+  color: var(--active-emerald-text);
+  border: 1px solid var(--active-emerald-badge-border);
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
   flex-shrink: 0;
-}
-.badge.card-child-current-badge .dot {
-  width: 5px;
-  height: 5px;
-  opacity: 0.85;
+  cursor: default;
 }
 .badge-warning { background: var(--amber-soft); color: var(--amber); border-color: var(--amber-border); }
 .badge-danger { background: var(--danger-soft); color: var(--danger); border-color: var(--danger-border); }
@@ -995,7 +1000,7 @@ html.dark .new-above-pill:active {
   gap: 6px;
   padding: 9px 10px;
   border-radius: var(--radius-md);
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border);
   background: var(--surface);
   overflow: visible;
   transition: border-color 160ms, background 160ms;
@@ -1005,125 +1010,113 @@ html.dark .new-above-pill:active {
 }
 
 .card.is-running-beam {
+  overflow: hidden;
+  isolation: isolate;
   --dot-pulse-period: 1.6s;
-  --heat-dot-glow: rgba(59, 120, 231, 0.45);
+  --heat-dot: #3b78e7;
+  --heat-dot-glow: rgba(59, 120, 231, 0.36);
+  --heat-text: #475569;
   --sheen-period: 5.4s;
-  --sheen-tint: rgba(59, 120, 231, 0.045);
-  --sheen-edge: rgba(59, 120, 231, 0.08);
-  --sheen-core: rgba(59, 120, 231, 0.14);
-  --sheen-spark: rgba(147, 197, 253, 0.24);
-  --heat-badge-bg: var(--accent-soft);
-  --heat-badge-text: var(--accent);
-  --heat-badge-border: transparent;
+  --sheen-edge: rgba(59, 120, 231, 0.04);
+  --sheen-core: rgba(59, 120, 231, 0.095);
+  --sheen-spark: rgba(147, 197, 253, 0.155);
 }
 html.dark .card.is-running-beam {
-  --heat-dot-glow: rgba(108, 158, 248, 0.54);
-  --sheen-tint: rgba(108, 158, 248, 0.06);
-  --sheen-edge: rgba(108, 158, 248, 0.08);
-  --sheen-core: rgba(108, 158, 248, 0.16);
-  --sheen-spark: rgba(147, 197, 253, 0.22);
+  --heat-dot: #7aa7f7;
+  --heat-dot-glow: rgba(122, 167, 247, 0.44);
+  --heat-text: #9aa4b8;
+  --sheen-edge: rgba(148, 184, 245, 0.032);
+  --sheen-core: rgba(148, 184, 245, 0.078);
+  --sheen-spark: rgba(186, 214, 255, 0.12);
 }
 
 /* Duration heat tiers: normal (<5m) -> warm (5-12m) -> warn (12-25m) -> critical (>=25m) */
+/* Quiet neutral card borders across all tiers; duration is conveyed via low-opacity spaced shimmer + muted tabular text & 6px dot */
 .card.is-running-beam[data-duration-tier='warm'] {
   --dot-pulse-period: 2.2s;
-  --heat-dot-glow: rgba(217, 119, 6, 0.45);
+  --heat-dot: #d97706;
+  --heat-dot-glow: rgba(217, 119, 6, 0.38);
+  --heat-text: #a16207;
   --sheen-period: 8.4s;
-  --sheen-tint: rgba(245, 158, 11, 0.055);
-  --sheen-edge: rgba(217, 119, 6, 0.09);
-  --sheen-core: rgba(245, 158, 11, 0.16);
-  --sheen-spark: rgba(251, 191, 36, 0.25);
-  --heat-badge-bg: rgba(245, 158, 11, 0.13);
-  --heat-badge-text: #b45309;
-  --heat-badge-border: rgba(217, 119, 6, 0.34);
+  --sheen-edge: rgba(217, 138, 16, 0.045);
+  --sheen-core: rgba(234, 158, 22, 0.105);
+  --sheen-spark: rgba(251, 191, 36, 0.165);
 }
 html.dark .card.is-running-beam[data-duration-tier='warm'] {
-  --heat-dot-glow: rgba(251, 191, 36, 0.56);
-  --sheen-tint: rgba(245, 158, 11, 0.075);
-  --sheen-edge: rgba(245, 158, 11, 0.11);
-  --sheen-core: rgba(251, 191, 36, 0.18);
-  --sheen-spark: rgba(251, 191, 36, 0.24);
-  --heat-badge-bg: rgba(245, 158, 11, 0.15);
-  --heat-badge-text: #fbbf24;
-  --heat-badge-border: rgba(245, 158, 11, 0.38);
+  --heat-dot: #eab349;
+  --heat-dot-glow: rgba(234, 179, 73, 0.46);
+  --heat-text: #e5bd6e;
+  --sheen-edge: rgba(245, 185, 66, 0.038);
+  --sheen-core: rgba(245, 185, 66, 0.088);
+  --sheen-spark: rgba(252, 211, 77, 0.135);
 }
 
 .card.is-running-beam[data-duration-tier='warn'] {
   --dot-pulse-period: 2.8s;
-  --heat-dot-glow: rgba(234, 88, 12, 0.5);
+  --heat-dot: #ea580c;
+  --heat-dot-glow: rgba(234, 88, 12, 0.40);
+  --heat-text: #c2410c;
   --sheen-period: 12.6s;
-  --sheen-tint: rgba(249, 115, 22, 0.065);
-  --sheen-edge: rgba(234, 88, 12, 0.1);
-  --sheen-core: rgba(249, 115, 22, 0.18);
-  --sheen-spark: rgba(251, 146, 60, 0.26);
-  --heat-badge-bg: rgba(249, 115, 22, 0.13);
-  --heat-badge-text: #c2410c;
-  --heat-badge-border: rgba(234, 88, 12, 0.38);
+  --sheen-edge: rgba(234, 102, 24, 0.05);
+  --sheen-core: rgba(249, 115, 22, 0.115);
+  --sheen-spark: rgba(251, 146, 60, 0.175);
 }
 html.dark .card.is-running-beam[data-duration-tier='warn'] {
-  --heat-dot-glow: rgba(251, 146, 60, 0.6);
-  --sheen-tint: rgba(249, 115, 22, 0.085);
-  --sheen-edge: rgba(249, 115, 22, 0.12);
-  --sheen-core: rgba(251, 146, 60, 0.2);
-  --sheen-spark: rgba(251, 146, 60, 0.25);
-  --heat-badge-bg: rgba(249, 115, 22, 0.16);
-  --heat-badge-text: #fb923c;
-  --heat-badge-border: rgba(249, 115, 22, 0.42);
+  --heat-dot: #f5924c;
+  --heat-dot-glow: rgba(245, 146, 76, 0.48);
+  --heat-text: #f0a36e;
+  --sheen-edge: rgba(249, 138, 60, 0.042);
+  --sheen-core: rgba(249, 138, 60, 0.098);
+  --sheen-spark: rgba(253, 174, 107, 0.145);
 }
 
 .card.is-running-beam[data-duration-tier='critical'] {
   --dot-pulse-period: 3.6s;
-  --heat-dot-glow: rgba(220, 38, 38, 0.55);
+  --heat-dot: #dc2626;
+  --heat-dot-glow: rgba(220, 38, 38, 0.42);
+  --heat-text: #b91c1c;
   --sheen-period: 19.5s;
-  --sheen-tint: rgba(239, 68, 68, 0.075);
-  --sheen-edge: rgba(220, 38, 38, 0.11);
-  --sheen-core: rgba(239, 68, 68, 0.19);
-  --sheen-spark: rgba(248, 113, 113, 0.27);
-  --heat-badge-bg: rgba(239, 68, 68, 0.13);
-  --heat-badge-text: #dc2626;
-  --heat-badge-border: rgba(220, 38, 38, 0.42);
+  --sheen-edge: rgba(220, 68, 68, 0.052);
+  --sheen-core: rgba(239, 68, 68, 0.12);
+  --sheen-spark: rgba(248, 113, 113, 0.18);
 }
 html.dark .card.is-running-beam[data-duration-tier='critical'] {
-  --heat-dot-glow: rgba(248, 113, 113, 0.64);
-  --sheen-tint: rgba(239, 68, 68, 0.095);
-  --sheen-edge: rgba(239, 68, 68, 0.14);
-  --sheen-core: rgba(248, 113, 113, 0.21);
-  --sheen-spark: rgba(248, 113, 113, 0.26);
-  --heat-badge-bg: rgba(239, 68, 68, 0.17);
-  --heat-badge-text: #f87171;
-  --heat-badge-border: rgba(239, 68, 68, 0.46);
+  --heat-dot: #f07171;
+  --heat-dot-glow: rgba(240, 113, 113, 0.50);
+  --heat-text: #f29090;
+  --sheen-edge: rgba(248, 113, 113, 0.045);
+  --sheen-core: rgba(248, 113, 113, 0.105);
+  --sheen-spark: rgba(252, 165, 165, 0.155);
 }
 
-/* Subtask running cards: heat shimmer sweep across the surface with neutral border */
-.card.is-subtask.is-running-beam {
-  overflow: hidden;
-  isolation: isolate;
-}
-.card.is-subtask.is-running-beam > * {
+/* All running cards (main & flat subtask): ultra-subtle duration-tinted shimmer sweep with quiet rest interval */
+.card.is-running-beam > * {
   position: relative;
   z-index: 1;
 }
 .card.is-subtask.is-running-beam:not(.is-current) {
   border-color: var(--border);
   box-shadow: none;
-  background: linear-gradient(135deg, var(--sheen-tint), transparent 68%), var(--surface-sub);
+  background: var(--surface-sub);
 }
 .card.is-subtask.is-running-beam.is-clickable:not(.is-current):hover {
   border-color: var(--border-strong);
-  background: linear-gradient(135deg, var(--sheen-tint), transparent 68%), var(--hover);
+  background: var(--hover);
 }
-/* Harmonize running sheen on current green cards so the sweep matches the green theme softly without harsh white glare */
-.card.is-subtask.is-running-beam.is-current {
-  --sheen-edge: rgba(34, 154, 87, 0.06);
-  --sheen-core: rgba(34, 154, 87, 0.12);
-  --sheen-spark: rgba(74, 222, 128, 0.18);
+/* On active emerald cards (normal tier), harmonize the shimmer sweep in soft emerald */
+.card.is-running-beam.is-current:not([data-duration-tier='warm']):not([data-duration-tier='warn']):not([data-duration-tier='critical']),
+.card.is-subtask.is-running-beam.is-current:not([data-duration-tier='warm']):not([data-duration-tier='warn']):not([data-duration-tier='critical']) {
+  --sheen-edge: rgba(16, 185, 129, 0.03);
+  --sheen-core: rgba(16, 185, 129, 0.07);
+  --sheen-spark: rgba(52, 211, 153, 0.11);
 }
-html.dark .card.is-subtask.is-running-beam.is-current {
-  --sheen-edge: rgba(69, 196, 124, 0.07);
-  --sheen-core: rgba(69, 196, 124, 0.14);
-  --sheen-spark: rgba(110, 231, 183, 0.2);
+html.dark .card.is-running-beam.is-current:not([data-duration-tier='warm']):not([data-duration-tier='warn']):not([data-duration-tier='critical']),
+html.dark .card.is-subtask.is-running-beam.is-current:not([data-duration-tier='warm']):not([data-duration-tier='warn']):not([data-duration-tier='critical']) {
+  --sheen-edge: rgba(52, 211, 153, 0.035);
+  --sheen-core: rgba(52, 211, 153, 0.08);
+  --sheen-spark: rgba(134, 239, 172, 0.12);
 }
-.card.is-subtask.is-running-beam::before {
+.card.is-running-beam::before {
   content: '';
   position: absolute;
   inset: 0;
@@ -1143,16 +1136,26 @@ html.dark .card.is-subtask.is-running-beam.is-current {
     transparent 80%,
     transparent 100%
   );
-  will-change: transform;
+  will-change: transform, opacity;
   /* Duration equals --sheen-period so the panel's wall-clock phase lock (nowPerf % period) keeps sibling cards synchronized. */
   animation: subtask-sheen-sweep var(--sheen-period) linear var(--beam-delay, 0ms) infinite;
 }
 
-.badge-running {
-  background: var(--heat-badge-bg, var(--accent-soft));
-  color: var(--heat-badge-text, var(--accent));
-  border-color: var(--heat-badge-border, transparent);
+/* Lightweight duration display: borderless transparent tabular-nums text + 6px semantic dot */
+.badge.badge-running {
+  background: transparent;
+  color: var(--heat-text, var(--text-2));
+  border-color: transparent;
+  padding: 0 2px;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
+}
+.badge.badge-running .dot {
+  width: 6px;
+  height: 6px;
+  background: var(--heat-dot, var(--accent));
 }
 .badge-running .dot,
 .badge-accent .dot {
@@ -1163,6 +1166,7 @@ html.dark .card.is-subtask.is-running-beam.is-current {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .card.is-running-beam::before,
   .card.is-subtask.is-running-beam::before { animation: none; opacity: 0; }
   .badge-running .dot, .badge-accent .dot { animation: none; }
 }
@@ -1170,7 +1174,7 @@ html.dark .card.is-subtask.is-running-beam.is-current {
 .card.compact { padding: 7px 9px; gap: 4px; }
 .card.is-danger { border-color: var(--danger-border); }
 .card.is-interrupted { border-color: var(--amber-border); }
-.card.is-new { border-color: var(--amber-border); }
+.card.is-new { border-color: var(--border-strong); }
 .card.is-new-review,
 .card.is-card-draw-enter {
   overflow: visible;
@@ -1320,47 +1324,45 @@ html.dark .card.is-subtask.is-running-beam.is-current {
   .card-new-badge-3d::after { animation: none; }
   .card-new-badge-3d::after { opacity: 0; }
 }
+/* Soft emerald focus exclusively on the currently active card (symmetric 1px border, zero thick left bar) */
 .card.is-current {
-  border-color: var(--green-border);
-  background: var(--green-soft);
+  border-color: var(--active-emerald-border);
+  background: var(--active-emerald-bg);
   cursor: default;
 }
 .card.is-subtask { background: var(--surface-sub); }
-.card.is-subtask.is-current { background: var(--green-soft); }
+.card.is-subtask.is-current { border-color: var(--active-emerald-border); background: var(--active-emerald-bg); }
 .card.is-snoozed { background: var(--surface-sub); }
-.card.is-snoozed.is-current { background: var(--green-soft); }
+.card.is-snoozed.is-current { border-color: var(--active-emerald-border); background: var(--active-emerald-bg); }
 .card.is-clickable { cursor: pointer; }
 .card.is-clickable.is-current { cursor: default; }
-.card.is-clickable:not(.is-current):hover { border-color: var(--accent); background: var(--hover); }
-.card.is-current.is-clickable:hover { border-color: var(--green-border); background: var(--green-soft); }
-/* Subtle parent highlight when a child/descendant subtask is currently focused (0px shift, clearly lighter than .is-current) */
+.card.is-clickable:not(.is-current):hover { border-color: var(--border-strong); background: var(--hover); }
+.card.is-current.is-clickable:hover { border-color: var(--active-emerald-border); background: var(--active-emerald-bg); }
+/* Host parent shell stays strictly neutral when a child subtask is active (never competes with the child's emerald focus) */
 .card.has-current-child:not(.is-current) {
-  border-color: var(--green-border-soft);
-  background: var(--green-faint);
+  border-color: var(--border-strong);
+  background: var(--surface);
 }
 .card.has-current-child.is-clickable:not(.is-current):hover {
-  border-color: var(--green-border);
-  background: var(--green-faint-hover);
+  border-color: var(--border-strong);
+  background: var(--hover);
 }
-/* Restrained 2px alert bar on parent working cards when any node in the tree is interrupted */
+/* Degraded tree host keeps symmetric 1px neutral border (no thick left bar); alerts live on inline health badges */
 .card.has-tree-alert:not(.is-current) {
-  border-left: 2px solid var(--amber);
-}
-.card.has-tree-alert.is-clickable:not(.is-current):hover {
-  border-left-color: var(--danger);
+  border-color: var(--border-strong);
 }
 .working-self-rescue-row {
   margin-top: 2px;
 }
 .card.is-subtask.has-current-child:not(.is-current),
 .card.is-flat-subtask.has-current-child:not(.is-current) {
-  border-color: var(--green-border-soft);
-  background: var(--green-faint);
+  border-color: var(--border-strong);
+  background: var(--surface-sub);
 }
 .card.is-subtask.has-current-child.is-clickable:not(.is-current):hover,
 .card.is-flat-subtask.has-current-child.is-clickable:not(.is-current):hover {
-  border-color: var(--green-border);
-  background: var(--green-faint-hover);
+  border-color: var(--border-strong);
+  background: var(--hover);
 }
 .card.is-clickable:focus:not(:focus-visible) { outline: none; box-shadow: none; }
 .card.is-clickable:focus-visible { outline: none; border-color: var(--focus-ring); box-shadow: 0 0 0 1px var(--focus-ring); }
@@ -1419,16 +1421,6 @@ html.dark .card.is-subtask.is-running-beam.is-current {
   color: var(--danger);
   font-weight: 600;
 }
-.btn-nav-chip.has-failed-subtasks {
-  border-color: var(--danger-border);
-}
-.subtasks-current-dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--green);
-  flex-shrink: 0;
-}
 .running-view-switch {
   display: inline-flex;
   align-items: center;
@@ -1460,14 +1452,20 @@ html.dark .card.is-subtask.is-running-beam.is-current {
   cursor: default;
 }
 
-/* Parent card subtask toggle chip expanded hit zone + active highlight */
+/* Parent card subtask toggle: borderless lightweight text control (no nested button box or green tint) */
+.subtask-toggle-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  margin-top: 1px;
+}
 .btn-nav-chip-hit {
   position: relative;
   display: inline-flex;
   align-items: center;
-  justify-content: flex-end;
+  justify-content: flex-start;
   margin: 0;
-  padding: 0;
+  padding: 2px 0;
   border: 0;
   background: transparent;
   cursor: pointer;
@@ -1481,53 +1479,51 @@ html.dark .card.is-subtask.is-running-beam.is-current {
   outline: none;
 }
 .btn-nav-chip-hit:focus-visible .btn-nav-chip {
-  border-color: var(--focus-ring);
   box-shadow: 0 0 0 1px var(--focus-ring);
 }
 .btn-nav-chip-hit > .btn-nav-chip {
   pointer-events: none;
 }
+.btn-nav-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 5px;
+  margin-left: -5px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 20px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out), transform 140ms var(--ease-out);
+}
 .btn-nav-chip.is-expanded {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-  color: var(--accent);
+  background: transparent;
+  color: var(--text-2);
 }
-.btn-nav-chip-hit:hover:not(:disabled) .btn-nav-chip {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-  color: var(--accent);
-}
+.btn-nav-chip-hit:hover:not(:disabled) .btn-nav-chip,
 .btn-nav-chip-hit:hover:not(:disabled) .btn-nav-chip.is-expanded {
-  background: var(--accent-soft-hover);
-  border-color: var(--accent);
-  color: var(--accent);
-}
-.btn-nav-chip.has-current-child,
-.btn-nav-chip.is-expanded.has-current-child {
-  border-color: var(--green-border-soft);
-  background: var(--green-faint);
-  color: var(--green);
-}
-.btn-nav-chip-hit:hover:not(:disabled) .btn-nav-chip.has-current-child,
-.btn-nav-chip-hit:hover:not(:disabled) .btn-nav-chip.is-expanded.has-current-child {
-  border-color: var(--green-border);
-  background: var(--green-faint-hover);
-  color: var(--green);
+  background: var(--hover);
+  color: var(--text);
 }
 .btn-nav-chip-hit:active:not(:disabled) .btn-nav-chip {
   transform: scale(0.97);
 }
 .nav-chip-bar {
-  justify-content: flex-end;
+  justify-content: flex-start;
 }
 .nav-chip-bar .btn-nav-chip-hit {
-  flex: 1 1 auto;
-  padding: 4px 0 4px 44px;
-  margin: -4px 0;
+  padding: 3px 0;
+  margin: -3px 0;
 }
 .card-prompt-row .btn-nav-chip-hit {
-  padding: 4px 4px 4px 16px;
-  margin: -4px -4px -4px -8px;
+  padding: 3px 4px 3px 10px;
+  margin: -3px -4px -3px -6px;
 }
 
 /* Indented compact tree drawer inside an expanded parent working card */
@@ -1547,7 +1543,7 @@ html.dark .card.is-subtask.is-running-beam.is-current {
   gap: 2px;
   margin-top: 2px;
   padding-top: 6px;
-  border-top: 1px dashed var(--border);
+  border-top: 1px solid var(--border);
 }
 .subtask-drawer.is-animating {
   animation: subtask-drawer-expand 150ms var(--ease);
@@ -1561,8 +1557,8 @@ html.dark .card.is-subtask.is-running-beam.is-current {
   display: flex;
   flex-direction: column;
   align-items: stretch;
-  gap: 4px;
-  padding-left: 18px;
+  gap: 2px;
+  padding-left: 16px;
   min-width: 0;
 }
 .subtask-tree-top {
@@ -1571,15 +1567,15 @@ html.dark .card.is-subtask.is-running-beam.is-current {
   gap: 0;
   min-width: 0;
 }
-/* Vertical & horizontal tree guide lines */
+/* Subtle 1px tree guide lines */
 .subtask-tree-row::before {
   content: '';
   position: absolute;
-  left: 7px;
+  left: 6px;
   top: -2px;
   bottom: -2px;
   width: 1px;
-  background: var(--border-strong);
+  background: var(--border);
   pointer-events: none;
 }
 .subtask-tree-row.is-last::before {
@@ -1589,11 +1585,11 @@ html.dark .card.is-subtask.is-running-beam.is-current {
 .subtask-tree-row::after {
   content: '';
   position: absolute;
-  left: 7px;
+  left: 6px;
   top: 12px;
-  width: 9px;
+  width: 8px;
   height: 1px;
-  background: var(--border-strong);
+  background: var(--border);
   pointer-events: none;
 }
 /* Level-2 nested subtasks (L3: 36px step with distinct inner trunk) */
@@ -1623,17 +1619,17 @@ html.dark .card.is-subtask.is-running-beam.is-current {
 }
 .subtask-outer-trunk {
   position: absolute;
-  left: 7px;
+  left: 6px;
   top: -2px;
   bottom: -2px;
   width: 1px;
-  background: var(--border-strong);
-  opacity: 0.62;
+  background: var(--border);
+  opacity: 0.72;
   pointer-events: none;
 }
 .subtask-outer-trunk.is-depth-2 {
   left: 25px;
-  opacity: 0.72;
+  opacity: 0.8;
 }
 .subtask-tree-row.has-interrupted-descendant::before {
   background: var(--amber-border);
@@ -1641,42 +1637,42 @@ html.dark .card.is-subtask.is-running-beam.is-current {
 .subtask-tree-row.is-bot-subtask .subtask-name {
   font-weight: 600;
 }
+/* Borderless monospace role labels (Worker / Bot) — zero nested boxes */
 .subtask-role-badge {
   display: inline-flex;
   align-items: center;
-  height: 16px;
-  padding: 0 4.5px;
-  border-radius: 4px;
+  height: 15px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  font-family: var(--mono);
   font-size: 9.5px;
-  font-weight: 600;
+  font-weight: 500;
   line-height: 1;
   letter-spacing: 0.01em;
+  color: var(--text-3);
   flex-shrink: 0;
   white-space: nowrap;
 }
 .subtask-role-badge.is-bot {
   color: var(--accent);
-  background: var(--accent-soft);
-  border: 1px solid var(--accent-border);
+  opacity: 0.86;
 }
 .subtask-role-badge.is-worker {
-  color: var(--text-2);
-  background: var(--surface-sub);
-  border: 1px solid var(--border);
+  color: var(--text-3);
 }
 .subtask-depth-badge {
   display: inline-flex;
   align-items: center;
   height: 15px;
-  padding: 0 3.5px;
-  border-radius: 3px;
+  padding: 0;
+  border: none;
+  background: transparent;
   font-family: var(--mono);
   font-size: 9px;
   font-weight: 600;
   line-height: 1;
   color: var(--text-3);
-  background: var(--surface-sub);
-  border: 1px solid var(--border);
   flex-shrink: 0;
   white-space: nowrap;
 }
@@ -1684,9 +1680,10 @@ html.dark .card.is-subtask.is-running-beam.is-current {
   display: inline-flex;
   align-items: center;
   height: 15px;
-  padding: 0 4.5px;
-  border-radius: 4px;
-  font-size: 9.5px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  font-size: 10px;
   font-weight: 500;
   line-height: 1;
   flex-shrink: 0;
@@ -1694,8 +1691,6 @@ html.dark .card.is-subtask.is-running-beam.is-current {
 }
 .subtask-state-tag.is-waiting {
   color: var(--text-3);
-  background: var(--surface-sub);
-  border: 1px solid var(--border);
 }
 
 .subtask-tree-main {
@@ -1704,15 +1699,16 @@ html.dark .card.is-subtask.is-running-beam.is-current {
   display: flex;
   flex-direction: column;
   gap: 1px;
-  padding: 3px 6px;
+  padding: 4px 6px;
   border-radius: 6px;
   border: 1px solid transparent;
+  background: transparent;
   cursor: pointer;
   transition: background 120ms var(--ease), border-color 120ms var(--ease);
 }
 .subtask-tree-main:hover:not(:has(.subtask-steps-hit:hover)) {
   background: var(--hover);
-  border-color: var(--border);
+  border-color: transparent;
 }
 .subtask-tree-main:focus:not(:focus-visible) {
   outline: none;
@@ -1723,14 +1719,15 @@ html.dark .card.is-subtask.is-running-beam.is-current {
   border-color: var(--focus-ring);
   box-shadow: 0 0 0 1px var(--focus-ring);
 }
+/* Exclusive soft emerald highlight when this subtask row is the active conversation */
 .subtask-tree-row.is-current .subtask-tree-main {
-  background: var(--green-soft);
-  border-color: var(--green-border);
+  background: var(--active-emerald-bg);
+  border-color: var(--active-emerald-border);
   cursor: default;
 }
 .subtask-tree-row.is-current .subtask-tree-main:hover {
-  background: var(--green-soft);
-  border-color: var(--green-border);
+  background: var(--active-emerald-bg);
+  border-color: var(--active-emerald-border);
 }
 .subtask-tree-row.is-busy .subtask-tree-main {
   opacity: 0.72;
@@ -1740,42 +1737,42 @@ html.dark .card.is-subtask.is-running-beam.is-current {
 /* Grouped running subtask rows: subtle low-saturation sheen sharing 0%->66% quiet-rest sweep & staggered delay */
 .subtask-tree-row[data-subtask-sheen='1'] {
   --sub-sheen-period: 5.4s;
-  --sub-sheen-edge: rgba(59, 120, 231, 0.035);
-  --sub-sheen-core: rgba(59, 120, 231, 0.08);
-  --sub-sheen-spark: rgba(147, 197, 253, 0.14);
+  --sub-sheen-edge: rgba(59, 120, 231, 0.028);
+  --sub-sheen-core: rgba(59, 120, 231, 0.068);
+  --sub-sheen-spark: rgba(147, 197, 253, 0.11);
 }
 html.dark .subtask-tree-row[data-subtask-sheen='1'] {
-  --sub-sheen-edge: rgba(108, 158, 248, 0.04);
-  --sub-sheen-core: rgba(108, 158, 248, 0.09);
-  --sub-sheen-spark: rgba(147, 197, 253, 0.14);
+  --sub-sheen-edge: rgba(148, 184, 245, 0.032);
+  --sub-sheen-core: rgba(148, 184, 245, 0.075);
+  --sub-sheen-spark: rgba(186, 214, 255, 0.115);
 }
 .subtask-tree-row[data-subtask-sheen='1'][data-duration-tier='warm'] {
   --sub-sheen-period: 8.4s;
-  --sub-sheen-edge: rgba(217, 119, 6, 0.04);
-  --sub-sheen-core: rgba(245, 158, 11, 0.09);
-  --sub-sheen-spark: rgba(251, 191, 36, 0.15);
+  --sub-sheen-edge: rgba(217, 138, 16, 0.035);
+  --sub-sheen-core: rgba(234, 158, 22, 0.08);
+  --sub-sheen-spark: rgba(251, 191, 36, 0.125);
 }
 .subtask-tree-row[data-subtask-sheen='1'][data-duration-tier='warn'] {
   --sub-sheen-period: 12.6s;
-  --sub-sheen-edge: rgba(234, 88, 12, 0.045);
-  --sub-sheen-core: rgba(249, 115, 22, 0.1);
-  --sub-sheen-spark: rgba(251, 146, 60, 0.16);
+  --sub-sheen-edge: rgba(234, 102, 24, 0.038);
+  --sub-sheen-core: rgba(249, 115, 22, 0.088);
+  --sub-sheen-spark: rgba(251, 146, 60, 0.135);
 }
 .subtask-tree-row[data-subtask-sheen='1'][data-duration-tier='critical'] {
   --sub-sheen-period: 19.5s;
-  --sub-sheen-edge: rgba(220, 38, 38, 0.05);
-  --sub-sheen-core: rgba(239, 68, 68, 0.11);
-  --sub-sheen-spark: rgba(248, 113, 113, 0.17);
+  --sub-sheen-edge: rgba(220, 68, 68, 0.04);
+  --sub-sheen-core: rgba(239, 68, 68, 0.095);
+  --sub-sheen-spark: rgba(248, 113, 113, 0.14);
 }
 .subtask-tree-row[data-subtask-sheen='1'].is-current {
-  --sub-sheen-edge: rgba(34, 154, 87, 0.035);
-  --sub-sheen-core: rgba(34, 154, 87, 0.08);
-  --sub-sheen-spark: rgba(74, 222, 128, 0.13);
+  --sub-sheen-edge: rgba(16, 185, 129, 0.03);
+  --sub-sheen-core: rgba(16, 185, 129, 0.07);
+  --sub-sheen-spark: rgba(52, 211, 153, 0.11);
 }
 html.dark .subtask-tree-row[data-subtask-sheen='1'].is-current {
-  --sub-sheen-edge: rgba(69, 196, 124, 0.04);
-  --sub-sheen-core: rgba(69, 196, 124, 0.09);
-  --sub-sheen-spark: rgba(110, 231, 183, 0.14);
+  --sub-sheen-edge: rgba(52, 211, 153, 0.035);
+  --sub-sheen-core: rgba(52, 211, 153, 0.08);
+  --sub-sheen-spark: rgba(134, 239, 172, 0.12);
 }
 .subtask-tree-row[data-subtask-sheen='1'] .subtask-tree-main {
   position: relative;
@@ -1819,7 +1816,7 @@ html.dark .subtask-tree-row[data-subtask-sheen='1'].is-current {
 .subtask-tree-line {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   min-width: 0;
 }
 .subtask-dot {
@@ -1844,18 +1841,25 @@ html.dark .subtask-tree-row[data-subtask-sheen='1'].is-current {
   box-shadow: 0 0 0 1.5px var(--danger-soft);
 }
 .subtask-tree-row.is-failed .subtask-tree-main {
-  border-color: var(--danger-border);
+  border-color: transparent;
   background: var(--danger-soft);
+  padding: 4px 5px;
+}
+.subtask-tree-row.is-failed .subtask-tree-line {
+  gap: 3px;
+}
+.subtask-tree-row.is-failed .subtask-dur.is-failed-time {
+  font-size: 10px;
 }
 .subtask-tree-row.is-failed .subtask-tree-main:hover:not(:has(.subtask-steps-hit:hover)) {
-  border-color: var(--danger);
+  border-color: var(--danger-border);
   background: var(--danger-soft);
 }
 .subtask-failed-badge {
   display: inline-flex;
   align-items: center;
   height: 15px;
-  padding: 0 4.5px;
+  padding: 0 4px;
   border-radius: 4px;
   font-size: 9.5px;
   font-weight: 600;
@@ -1959,7 +1963,7 @@ html.dark .subtask-tree-row[data-subtask-sheen='1'].is-current {
   transform: rotate(180deg);
 }
 .subtask-detail-panel.is-failed {
-  border-color: var(--danger-border);
+  border-color: transparent;
 }
 .subtask-detail-error,
 .interruption-detail-banner {
@@ -2007,7 +2011,7 @@ html.dark .subtask-tree-row[data-subtask-sheen='1'].is-current {
   margin: 2px 2px 4px;
 }
 .card.is-flat-subtask.is-failed-subtask {
-  border-left-color: var(--danger);
+  border-color: var(--danger-border);
 }
 .subtask-tree-row[data-duration-tier='warm'] .subtask-dot.is-running { background: #d97706; }
 .subtask-tree-row[data-duration-tier='warn'] .subtask-dot.is-running { background: #ea580c; }
@@ -2022,12 +2026,20 @@ html.dark .subtask-tree-row[data-duration-tier='critical'] .subtask-dot.is-runni
 .subtask-open-head {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   flex: 1 1 auto;
   min-width: 0;
+  overflow: hidden;
 }
 .subtask-tree-main.has-steps-hit .subtask-open-head {
   flex: 0 1 auto;
+}
+.subtask-tree-row.is-failed .subtask-open-head {
+  flex: 1 1 auto;
+  gap: 3px;
+}
+.subtask-tree-row.is-failed .subtask-role-badge.is-worker {
+  display: none;
 }
 .subtask-name {
   flex: 0 1 auto;
@@ -2098,11 +2110,15 @@ html.dark .cli-badge-glyph {
   flex: 1 0 auto;
   min-width: fit-content;
   margin: -4px 0 -3px 0;
-  padding: 4px 2px 3px 10px;
+  padding: 4px 2px 3px 4px;
   border: 0;
   border-radius: 5px;
   background: transparent;
   cursor: pointer;
+}
+.subtask-tree-row.is-failed .subtask-steps-hit {
+  flex: 0 0 auto;
+  padding-left: 2px;
 }
 .subtask-tree-main:not(:has(.subtask-sub)) .subtask-steps-hit {
   margin-bottom: -4px;
@@ -2121,39 +2137,40 @@ html.dark .cli-badge-glyph {
 }
 .subtask-steps {
   flex-shrink: 0;
-  padding: 0 4px;
+  padding: 0 3px;
   border-radius: 4px;
-  background: var(--hover);
-  border: 1px solid var(--border);
+  background: transparent;
+  border: 1px solid transparent;
   font-family: var(--mono);
   font-size: 10px;
   font-variant-numeric: tabular-nums;
   line-height: 15px;
-  color: var(--text-2);
+  color: var(--text-3);
 }
 .subtask-steps-btn {
   display: inline-flex;
   align-items: center;
   gap: 2px;
   height: 17px;
-  padding: 0 4px 0 5px;
+  padding: 0 3px 0 4px;
   margin: 0;
   pointer-events: none;
   transition:
     background-color 140ms var(--ease-out),
-    border-color 140ms var(--ease-out),
     color 140ms var(--ease-out),
     transform 140ms var(--ease-out);
 }
-.subtask-steps-hit:hover .subtask-steps-btn,
+.subtask-steps-hit:hover .subtask-steps-btn {
+  background: var(--hover);
+  color: var(--text);
+}
 .subtask-steps-btn.is-expanded {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-  color: var(--accent);
+  background: transparent;
+  color: var(--text-2);
 }
 .subtask-steps-hit:hover .subtask-steps-btn.is-expanded {
-  background: var(--accent-soft-hover);
-  border-color: var(--accent);
+  background: var(--hover);
+  color: var(--text);
 }
 .subtask-steps-hit:hover .subtask-detail-chevron {
   transform: translateY(0.5px);
@@ -2173,21 +2190,22 @@ html.dark .cli-badge-glyph {
   height: 10px;
   flex-shrink: 0;
 }
+/* Borderless indented inline detail panel inside subtask tree (zero nested card shell) */
 .subtask-detail-panel {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  margin: 0 2px 3px 2px;
-  padding: 6px 8px;
-  border-radius: 6px;
-  border: 1px solid var(--border);
-  background: var(--surface-sub);
+  gap: 5px;
+  margin: 0;
+  padding: 3px 2px 4px 12px;
+  border-radius: 0;
+  border: none;
+  background: transparent;
   cursor: default;
 }
 .subtask-detail-steps {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 3px;
 }
 .subtask-detail-steps-head {
   display: flex;
@@ -2199,8 +2217,8 @@ html.dark .cli-badge-glyph {
 }
 .subtask-detail-steps-list {
   margin: 0;
-  padding: 2px 0 0;
-  border-top: 1px dashed var(--border);
+  padding: 2px 0 0 4px;
+  border-top: none;
 }
 .subtask-detail-prompt {
   font-size: 11px;
@@ -2243,35 +2261,46 @@ html.dark .subtask-tree-row[data-duration-tier='critical'] .subtask-dur { color:
   white-space: nowrap;
 }
 
-/* Full-height right-column quote hit zone (`[❝]`) with top-anchored compact visual icon box (0px vertical drift) */
+/* Ghost borderless quote icon for subtask rows (faint at rest, reveals cleanly on row hover/focus/feedback) */
 .subtask-quote-btn {
   position: relative;
   display: inline-flex;
   align-items: flex-start;
   justify-content: center;
   align-self: stretch;
-  min-width: 38px;
-  padding: 2px 8px;
-  margin: 0 -8px 0 0;
+  min-width: 24px;
+  padding: 2px 2px;
+  margin: 0 -2px 0 0;
   border: 0;
-  border-radius: 6px;
+  border-radius: 5px;
   background: transparent;
   flex-shrink: 0;
   cursor: pointer;
   box-sizing: border-box;
+  opacity: 0.28;
+  transition: opacity 140ms var(--ease-out);
+}
+.subtask-tree-row:hover .subtask-quote-btn,
+.subtask-tree-row.is-current .subtask-quote-btn,
+.subtask-quote-btn:hover,
+.subtask-quote-btn:focus-visible,
+.subtask-quote-btn.is-quoting,
+.subtask-quote-btn.is-quoted,
+.subtask-quote-btn.is-copied {
+  opacity: 1;
 }
 .subtask-quote-box {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
+  width: 20px;
   height: 20px;
-  min-width: 22px;
+  min-width: 20px;
   min-height: 20px;
   max-height: 20px;
-  border: 1px solid var(--border);
+  border: 1px solid transparent;
   border-radius: 5px;
-  background: var(--quote-btn-bg);
+  background: transparent;
   color: var(--text-3);
   box-sizing: border-box;
   pointer-events: none;
@@ -2300,12 +2329,12 @@ html.dark .subtask-tree-row[data-duration-tier='critical'] .subtask-dur { color:
   .subtask-quote-btn .quote-spin { animation: none; }
 }
 .subtask-quote-btn:hover:not(:disabled) .subtask-quote-box {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-  color: var(--accent);
+  background: var(--hover);
+  border-color: transparent;
+  color: var(--text);
 }
 .subtask-quote-btn:active:not(:disabled) .subtask-quote-box {
-  transform: scale(0.97);
+  transform: scale(0.95);
 }
 .subtask-quote-btn:focus:not(:focus-visible) {
   outline: none;
@@ -2324,36 +2353,26 @@ html.dark .subtask-tree-row[data-duration-tier='critical'] .subtask-dur { color:
 .subtask-quote-btn.is-quoting .subtask-quote-box {
   color: var(--accent);
   background: var(--accent-soft);
-  border-color: var(--accent-border);
+  border-color: transparent;
 }
 .subtask-quote-btn.is-quoted .subtask-quote-box {
-  color: var(--green);
-  background: var(--green-soft);
-  border-color: var(--green-border);
+  color: var(--active-emerald-text);
+  background: var(--active-emerald-badge-bg);
+  border-color: transparent;
 }
 .subtask-quote-btn.is-copied .subtask-quote-box {
   color: var(--accent);
   background: var(--accent-soft);
-  border-color: var(--accent-border);
+  border-color: transparent;
 }
 
-/* Flat mode: subtle left hierarchy rail + parent attribution eyebrow on subtask cards */
+/* Flat mode: symmetric 1px border (no thick left bar); hierarchy is expressed by parent eyebrow + subtle surface shift */
 .card.is-flat-subtask {
-  border-left-width: 2.5px;
-  border-left-color: var(--border-strong);
-  padding-left: 9px;
-}
-.card.is-flat-subtask.is-running-beam:not(.is-current) {
-  border-left-color: rgba(59, 120, 231, 0.36);
-}
-html.dark .card.is-flat-subtask.is-running-beam:not(.is-current) {
-  border-left-color: rgba(108, 158, 248, 0.42);
+  border-color: var(--border);
 }
 .card.is-flat-subtask.is-current {
-  border-left-color: var(--green);
-}
-.card.is-flat-subtask.has-current-child:not(.is-current) {
-  border-left-color: var(--green-border-soft);
+  border-color: var(--active-emerald-border);
+  background: var(--active-emerald-bg);
 }
 .subtask-parent-eyebrow {
   font-size: 10.5px;
@@ -2867,6 +2886,18 @@ html.dark .card.is-flat-subtask.is-running-beam:not(.is-current) {
 .card-prompt-prefix {
   color: var(--text-3);
 }
+/* Borderless inline task summary for working cards (max 1 visible card shell) */
+.card-task-summary {
+  font-size: 11.5px;
+  line-height: 1.48;
+  color: var(--text-2);
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
 .card-prompt-row {
   display: flex;
   align-items: center;
@@ -2898,33 +2929,26 @@ html.dark .card.is-flat-subtask.is-running-beam:not(.is-current) {
   .chevron-icon { transition: none; }
 }
 
-.btn-nav-chip {
-  gap: 3px;
-  flex-shrink: 0;
-}
-
-/* --- Card inline real-time task checklist --- */
+/* --- Card inline real-time task checklist (borderless indented list + 2px restrained progress track) --- */
 .task-steps-box {
   display: flex;
   flex-direction: column;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border);
-  background: var(--bg);
-  overflow: hidden;
-  transition: border-color 140ms var(--ease);
-}
-.task-steps-box:hover {
-  border-color: var(--border-strong);
+  border-radius: 0;
+  border: none;
+  background: transparent;
+  overflow: visible;
 }
 .task-steps-toggle {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  width: 100%;
-  min-height: 26px;
-  padding: 4px 7px;
-  font-size: 11.5px;
+  width: calc(100% + 8px);
+  min-height: 22px;
+  padding: 2px 4px;
+  margin: 0 -4px;
+  border-radius: 5px;
+  font-size: 11px;
   color: var(--text-2);
   text-align: left;
   cursor: pointer;
@@ -2941,8 +2965,8 @@ html.dark .card.is-flat-subtask.is-running-beam:not(.is-current) {
   flex-shrink: 0;
 }
 .task-steps-ico {
-  width: 12px;
-  height: 12px;
+  width: 11px;
+  height: 11px;
   flex-shrink: 0;
   fill: none;
   stroke: var(--text-3);
@@ -2979,34 +3003,34 @@ html.dark .card.is-flat-subtask.is-running-beam:not(.is-current) {
 }
 .task-steps-track {
   display: block;
-  width: 68px;
-  height: 4px;
+  width: 60px;
+  height: 2px;
   border-radius: 999px;
-  background: var(--hover);
+  background: var(--border-strong);
   overflow: hidden;
   flex-shrink: 0;
 }
 .task-steps-track.is-compact {
-  width: 34px;
+  width: 32px;
 }
 .task-steps-fill {
   display: block;
   height: 100%;
   border-radius: inherit;
-  background: var(--accent);
+  background: var(--text-2);
   transition: width 220ms var(--ease);
 }
 .task-steps-chevron {
-  color: var(--text-2);
+  color: var(--text-3);
 }
 
 .task-steps-box.is-all-done .task-steps-ico,
 .task-steps-box.is-all-done .task-steps-num {
-  color: var(--green);
-  stroke: var(--green);
+  color: var(--text-2);
+  stroke: var(--text-3);
 }
 .task-steps-box.is-all-done .task-steps-fill {
-  background: var(--green);
+  background: var(--text-3);
 }
 .task-steps-box.is-has-failed .task-steps-ico,
 .task-steps-box.is-has-failed .task-steps-num {
@@ -3020,26 +3044,26 @@ html.dark .card.is-flat-subtask.is-running-beam:not(.is-current) {
 .task-steps-list {
   list-style: none;
   margin: 0;
-  padding: 5px 8px 6px;
-  border-top: 1px solid var(--border);
+  padding: 3px 0 2px 6px;
+  border-top: none;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 3px;
   cursor: default;
 }
 .task-step-row {
   display: flex;
   align-items: flex-start;
   gap: 6px;
-  font-size: 11.5px;
+  font-size: 11px;
   line-height: 1.42;
   min-width: 0;
   cursor: default;
 }
 .task-step-ico {
-  width: 13px;
-  height: 13px;
-  margin-top: 1.5px;
+  width: 12px;
+  height: 12px;
+  margin-top: 2px;
   flex-shrink: 0;
   fill: none;
   stroke: currentColor;
@@ -3047,7 +3071,7 @@ html.dark .card.is-flat-subtask.is-running-beam:not(.is-current) {
   stroke-linecap: round;
   stroke-linejoin: round;
 }
-.task-step-ico.is-done { color: var(--green); }
+.task-step-ico.is-done { color: var(--text-3); }
 .task-step-ico.is-in_progress { color: var(--accent); }
 .task-step-ico.is-in_progress .ring { opacity: 0.45; stroke-width: 1.4; }
 .task-step-ico.is-in_progress .core { fill: currentColor; stroke: none; animation: pulse-dot 1.4s ease-in-out infinite; }
@@ -5733,36 +5757,41 @@ body.mode-hub .hub-header {
 .rs-handoff-line { font-size: 11px; color: var(--green); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rs-native-hint { font-size: 10.5px; color: var(--text-3); line-height: 1.4; }
 
-/* Inline one-click card quote button (secondary button style, locked slot width & 20px height -> 0px layout shift) */
+/* Ghost borderless card quote icon button (reclaims top header width; reveals cleanly on card hover/active/focus) */
 .card-quote-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 3.5px;
-  width: var(--card-right-slot-w);
-  min-width: var(--card-right-slot-w);
+  width: 22px;
+  min-width: 22px;
   height: 20px;
   min-height: 20px;
   max-height: 20px;
-  padding: 0 6px;
+  padding: 0;
   margin: 0;
-  border: 1px solid var(--border-strong);
+  border: 1px solid transparent;
   border-radius: 5px;
-  background: var(--quote-btn-bg);
-  color: var(--text-2);
-  font-family: inherit;
-  font-size: 10.5px;
-  font-weight: 500;
-  line-height: 18px;
-  white-space: nowrap;
+  background: transparent;
+  color: var(--text-3);
+  opacity: 0.36;
   flex-shrink: 0;
   cursor: pointer;
   box-sizing: border-box;
-  transition: background 120ms, border-color 120ms, color 120ms, transform 80ms;
+  transition: opacity 140ms var(--ease-out), background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out), transform 140ms var(--ease-out);
+}
+.card:hover .card-quote-btn,
+.archived-item:hover .card-quote-btn,
+.card.is-current .card-quote-btn,
+.card-quote-btn:hover,
+.card-quote-btn:focus-visible,
+.card-quote-btn.is-quoting,
+.card-quote-btn.is-quoted,
+.card-quote-btn.is-copied {
+  opacity: 1;
 }
 .card-quote-btn svg {
-  width: 11px;
-  height: 11px;
+  width: 12px;
+  height: 12px;
   flex-shrink: 0;
   fill: none;
   stroke: currentColor;
@@ -5789,15 +5818,15 @@ body.mode-hub .hub-header {
   }
 }
 .card-quote-btn:hover:not(:disabled) {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-  color: var(--accent);
+  background: var(--hover);
+  border-color: transparent;
+  color: var(--text);
 }
 .card-quote-btn:active:not(:disabled) {
-  background: var(--accent-soft);
-  border-color: var(--accent);
-  color: var(--accent);
-  transform: scale(0.97);
+  background: var(--active);
+  border-color: transparent;
+  color: var(--text);
+  transform: scale(0.95);
 }
 .card-quote-btn:focus:not(:focus-visible) {
   outline: none;
@@ -5809,33 +5838,30 @@ body.mode-hub .hub-header {
   box-shadow: 0 0 0 1px var(--focus-ring);
 }
 .card-quote-btn.is-quoting {
-  width: auto;
-  min-width: var(--card-right-slot-w);
-  padding: 0 5px;
+  width: 22px;
+  min-width: 22px;
+  padding: 0;
   color: var(--accent);
   background: var(--accent-soft);
-  border-color: var(--accent-border);
-  font-weight: 600;
+  border-color: transparent;
   opacity: 1;
   cursor: progress;
 }
 .card-quote-btn.is-quoted {
-  width: var(--card-right-slot-w);
-  min-width: var(--card-right-slot-w);
-  padding: 0 5px;
-  color: var(--green);
-  background: var(--green-soft);
-  border-color: var(--green-border);
-  font-weight: 600;
+  width: 22px;
+  min-width: 22px;
+  padding: 0;
+  color: var(--active-emerald-text);
+  background: var(--active-emerald-badge-bg);
+  border-color: transparent;
 }
 .card-quote-btn.is-copied {
-  width: var(--card-right-slot-w);
-  min-width: var(--card-right-slot-w);
-  padding: 0 5px;
+  width: 22px;
+  min-width: 22px;
+  padding: 0;
   color: var(--accent);
   background: var(--accent-soft);
-  border-color: var(--accent-border);
-  font-weight: 600;
+  border-color: transparent;
 }
 
 /* ============================================================================
@@ -5910,12 +5936,11 @@ body.mode-hub .hub-header {
   font-variant-numeric: tabular-nums;
 }
 
-.badge.card-current-badge,
 .card-quote-btn,
 .card-quote-btn.is-quoting,
 .card-quote-btn.is-quoted,
 .card-quote-btn.is-copied {
-  min-width: var(--card-right-slot-w);
+  min-width: 22px;
 }
 .reply-submit-btn {
   min-width: 62px;

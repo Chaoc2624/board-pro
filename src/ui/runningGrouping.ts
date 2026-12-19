@@ -266,7 +266,6 @@ export function renderTreeHealthChipInner(
   opts?: { hasCurrentChild?: boolean; locale?: Locale }
 ): string {
   const locale = opts?.locale ?? getLocale()
-  const currentDotHtml = opts?.hasCurrentChild ? '<i class="subtasks-current-dot" aria-hidden="true"></i>' : ''
   const prefix = esc(t('card.subtasksChip', undefined, locale))
   const normalParts: string[] = []
   if (treeHealth.activeRunningCount > 0) {
@@ -283,7 +282,7 @@ export function renderTreeHealthChipInner(
     treeHealth.interruptedCount > 0
       ? `<span class="subtasks-failed-pill">· ⚠ ${esc(t('card.treeHealth.failed', { count: treeHealth.interruptedCount }, locale))}</span>`
       : ''
-  return `${currentDotHtml}${normalHtml}${failedHtml}`
+  return `${normalHtml}${failedHtml}`
 }
 
 export function shortSubtaskInterruptionLabel(kind: InterruptionKind, locale: Locale = getLocale()): string {
@@ -1781,6 +1780,9 @@ export function renderSubtaskTreeDrawer(
 
       const isInterruptedRef = isFailed && child.bucket === 'review'
       const hasStepsHit = Boolean(stepsHtml)
+      const currentBadgeHtml = isCurrent
+        ? `<span class="subtask-current-badge">${esc(t('card.badge.current', undefined, locale))}</span>`
+        : ''
       return `
         <div class="${rowClasses.join(' ')}" data-subtask-row="1" data-subtask-depth="${visualDepth}" data-subtask-real-depth="${node.depth}" data-subtask-health="${health}" data-subtask-role="${role}"${isFailed ? ' data-subtask-failed="1"' : ''}${isInterruptedRef ? ' data-subtask-interrupted-ref="1"' : ''} data-duration-tier="${durationTier}"${sheenAttrs}>
           ${outerTrunkHtml}
@@ -1793,10 +1795,11 @@ export function renderSubtaskTreeDrawer(
                   ${roleBadgeHtml}
                   ${depthBadgeHtml}
                   <span class="subtask-name">${esc(displayName)}</span>
-                  ${stateTagHtml}
                 </span>
+                ${stateTagHtml}
                 ${stepsHtml}
                 ${durHtml}
+                ${currentBadgeHtml}
               </div>
               ${secondaryLabel && !isDetailExpanded ? `<div class="subtask-sub">${esc(secondaryLabel)}</div>` : ''}
             </div>

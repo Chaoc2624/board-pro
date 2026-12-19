@@ -387,14 +387,15 @@ describe('ui/cardOpenInteraction — 点击「引用」按钮防误触与 0px �
     assert.equal(resolveCardOpenIdOnKeydown({ key: ' ', target: quoteBtn }), null)
   })
 
-  test('renderCardQuoteButton 覆盖 idle / quoting / inserted / copied 状态且带图标+文字与中英文零裸 key', () => {
+  test('renderCardQuoteButton 覆盖 idle / quoting / inserted / copied 幽灵纯图标状态且保留完整双语 title/aria-label 零裸 key', () => {
     for (const locale of ['en', 'zh'] as const) {
       const idleHtml = renderCardQuoteButton('chat:1', { state: 'idle', locale })
       assert.ok(idleHtml.includes('data-action="quote"'))
       assert.ok(idleHtml.includes('data-quote-btn="1"'))
       assert.ok(idleHtml.includes('class="card-quote-btn"'))
       assert.ok(idleHtml.includes('<svg '))
-      assert.ok(idleHtml.includes(`<span>${locale === 'zh' ? '引用' : 'Quote'}</span>`))
+      assert.equal(idleHtml.includes('<span>'), false, 'ghost icon quote button must not render persistent text label')
+      assert.ok(idleHtml.includes(`aria-label="${locale === 'zh' ? '引用' : 'Quote'}"`))
       assert.equal(idleHtml.includes('disabled'), false)
       assert.equal(RAW_KEY_PATTERN.test(idleHtml), false)
 
@@ -403,7 +404,7 @@ describe('ui/cardOpenInteraction — 点击「引用」按钮防误触与 0px �
       assert.ok(quotingHtml.includes('disabled'))
       assert.ok(quotingHtml.includes('aria-busy="true"'))
       assert.ok(quotingHtml.includes('class="quote-spin"'))
-      assert.ok(quotingHtml.includes(`<span>${locale === 'zh' ? '插入中…' : 'Inserting…'}</span>`))
+      assert.ok(quotingHtml.includes(`aria-label="${locale === 'zh' ? '插入中…' : 'Inserting…'}"`))
       assert.equal(RAW_KEY_PATTERN.test(quotingHtml), false)
 
       const insertedHtml = renderCardQuoteButton('chat:1', { state: 'inserted', locale })
@@ -418,7 +419,7 @@ describe('ui/cardOpenInteraction — 点击「引用」按钮防误触与 0px �
     }
   })
 
-  test('panel.ts 与 app.css 不变量：全 6 类卡片均接入当前会话隐藏+引用按钮，按钮具备明确描边底色且严格锁定 20px 高度', () => {
+  test('panel.ts 与 app.css 不变量：全 6 类卡片均接入当前会话隐藏+幽灵引用图标，无常驻粗边框且严格锁定 20px 高度', () => {
     const panelSrc = readFileSync(path.join(SRC_DIR, 'ui', 'panel.ts'), 'utf8')
     const cssSrc = readFileSync(path.join(SRC_DIR, 'ui', 'app.css'), 'utf8')
 
@@ -447,12 +448,14 @@ describe('ui/cardOpenInteraction — 点击「引用」按钮防误触与 0px �
     assert.ok(handleIdx >= 0 && addQuotingIdx > handleIdx && renderLoadingIdx > addQuotingIdx && reqIdx > renderLoadingIdx)
 
     const quoteRule = cssSrc.match(/\.card-quote-btn\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(quoteRule.includes('width: 22px;'))
     assert.ok(quoteRule.includes('height: 20px;'))
     assert.ok(quoteRule.includes('min-height: 20px;'))
     assert.ok(quoteRule.includes('max-height: 20px;'))
-    assert.ok(quoteRule.includes('white-space: nowrap;'))
-    assert.ok(quoteRule.includes('border: 1px solid var(--border-strong);'))
-    assert.ok(quoteRule.includes('background: var(--quote-btn-bg);'))
+    assert.ok(quoteRule.includes('border: 1px solid transparent;'))
+    assert.ok(quoteRule.includes('background: transparent;'))
+    assert.ok(quoteRule.includes('opacity: 0.36;'))
+    assert.ok(cssSrc.includes('.card:hover .card-quote-btn,'))
     assert.equal(/linear-gradient|radial-gradient/.test(quoteRule), false, 'no cheap AI-slop gradients')
   })
 })

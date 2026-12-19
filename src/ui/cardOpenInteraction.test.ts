@@ -596,24 +596,25 @@ describe('ui/cardOpenInteraction — 待审卡片不再渲染查看按钮且剩�
     assert.ok(archivedTags.indexOf('card.badge.pastTurn') < archivedTags.indexOf('card-current-badge'))
     assert.ok(archivedTags.indexOf('card-current-badge') < archivedTags.indexOf('renderCardQuoteButton('))
 
-    // 4. CSS 锁死同一变量 --card-right-slot-w（en: 70px / zh: 62px）与 20px 固定高度、居中对齐、同圆角
-    assert.ok(cssSrc.includes('--card-right-slot-w: 70px;'))
-    assert.ok(cssSrc.includes('html:lang(zh) {\n  --card-right-slot-w: 62px;\n}'))
+    // 4. 顶行最右槽位：柔和翠绿极简「当前」微标与 22px 幽灵引用图标互斥，锁定高度（0px 垂直位移）并释放顶部横向空间
     const currentBadgeRule = cssSrc.match(/\.badge\.card-current-badge\s*\{[\s\S]*?\}/)?.[0] ?? ''
     const quoteBtnRule = cssSrc.match(/\.card-quote-btn\s*\{[\s\S]*?\}/)?.[0] ?? ''
-    for (const [name, rule] of [
-      ['.badge.card-current-badge', currentBadgeRule],
-      ['.card-quote-btn', quoteBtnRule]
-    ] as const) {
-      assert.ok(rule.includes('width: var(--card-right-slot-w);'), `${name} must lock width to --card-right-slot-w`)
-      assert.ok(rule.includes('min-width: var(--card-right-slot-w);'), `${name} must lock min-width to --card-right-slot-w`)
-      assert.ok(rule.includes('height: 20px;'), `${name} must lock height to 20px`)
-      assert.ok(rule.includes('min-height: 20px;'), `${name} must lock min-height to 20px`)
-      assert.ok(rule.includes('max-height: 20px;'), `${name} must lock max-height to 20px`)
-      assert.ok(rule.includes('justify-content: center;'), `${name} must center content`)
-      assert.ok(rule.includes('border-radius: 5px;'), `${name} must share matching 5px radius`)
-      assert.ok(rule.includes('box-sizing: border-box;'), `${name} must use border-box`)
-    }
+    assert.ok(currentBadgeRule.includes('height: 18px;'), '.badge.card-current-badge must lock height to 18px')
+    assert.ok(currentBadgeRule.includes('background: var(--active-emerald-badge-bg);'))
+    assert.ok(currentBadgeRule.includes('color: var(--active-emerald-text);'))
+    assert.ok(currentBadgeRule.includes('justify-content: center;'))
+    assert.ok(currentBadgeRule.includes('border-radius: 5px;'))
+    assert.ok(currentBadgeRule.includes('box-sizing: border-box;'))
+
+    assert.ok(quoteBtnRule.includes('width: 22px;'), '.card-quote-btn must shrink to compact 22px ghost icon')
+    assert.ok(quoteBtnRule.includes('height: 20px;'), '.card-quote-btn must lock height to 20px')
+    assert.ok(quoteBtnRule.includes('min-height: 20px;'))
+    assert.ok(quoteBtnRule.includes('max-height: 20px;'))
+    assert.ok(quoteBtnRule.includes('border: 1px solid transparent;'))
+    assert.ok(quoteBtnRule.includes('background: transparent;'))
+    assert.ok(quoteBtnRule.includes('justify-content: center;'))
+    assert.ok(quoteBtnRule.includes('border-radius: 5px;'))
+    assert.ok(quoteBtnRule.includes('box-sizing: border-box;'))
   })
 })
 

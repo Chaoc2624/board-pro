@@ -232,7 +232,6 @@ import {
   normalizeRunningViewMode,
   pruneCollapsedWorkingParentIds,
   pruneCollapsedWorkingProgressIds,
-  renderActiveChildBadge,
   renderFlatSubtaskEyebrow,
   renderRunningSubbar,
   renderSubtaskTreeDrawer,
@@ -2440,7 +2439,7 @@ function renderNeedsYouCard(card: ReviewCard, currentId: string | null): string 
           ${card.itemNumber ? `<span class="badge badge-neutral">#${card.itemNumber}</span>` : ''}
           ${
             isCurrent
-              ? `<span class="badge badge-success card-current-badge"><i class="dot"></i><span>${esc(t('card.badge.current'))}</span></span>`
+              ? `<span class="badge badge-success card-current-badge"><span>${esc(t('card.badge.current'))}</span></span>`
               : isCardCurrentConversation(card, board, optimisticFocus)
                 ? ''
                 : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })
@@ -2948,7 +2947,7 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
           ${card.needsDecision ? `<span class="badge badge-danger card-decision-badge"><i class="dot"></i>${esc(t('card.badge.needsDecision'))}</span>` : renderInterruptionBadge(card)}
           ${
             isCurrent
-              ? `<span class="badge badge-success card-current-badge"><i class="dot"></i><span>${esc(t('card.badge.current'))}</span></span>`
+              ? `<span class="badge badge-success card-current-badge"><span>${esc(t('card.badge.current'))}</span></span>`
               : isCardCurrentConversation(card, board, optimisticFocus)
                 ? ''
                 : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })
@@ -2997,7 +2996,6 @@ function renderWorkingCard(
   const isCurrent = currentId === card.id
   const activeChildHighlight = !isCurrent ? (opts.activeChildHighlight ?? null) : null
   const hasCurrentChild = Boolean(activeChildHighlight)
-  const isNew = isRecentNew(card.id, 'working')
   const compact = getDensity() === 'compact'
   const busy = busyIds.has(card.id)
   const flatItem = opts.flatItem
@@ -3036,18 +3034,15 @@ function renderWorkingCard(
   else if (hasCurrentChild) classes.push('has-current-child')
   else if (isFailedFlatSubtask || isSelfInterruptedWorking) {
     classes.push(selfInterruption && isDangerInterruption(selfInterruption.kind) ? 'is-danger' : 'is-interrupted')
-  } else if (isNew) classes.push('is-new')
+  }
   if (!isFailedFlatSubtask && !isSelfInterruptedWorking && topState.hasRunningBeam) {
     classes.push('is-running-beam')
   }
   if (busy) classes.push('is-busy')
 
   const statusTag = isFailedFlatSubtask || isSelfInterruptedWorking ? renderInterruptionBadge(card) : topState.statusTagHtml
-  const activeChildBadgeHtml = renderActiveChildBadge(activeChildHighlight)
 
   let navBtnHtml = ''
-  let navInlineSpacerHtml = ''
-  let navInlineHitBtnHtml = ''
   if (workingChildCount > 0) {
     const chevron = renderChevronSvg(isExpanded)
     const label = esc(isExpanded ? t('card.subtasksCollapseAria') : t('card.subtasksExpandAria'))
@@ -3055,9 +3050,6 @@ function renderWorkingCard(
     const autoAttr = opts.autoExpandForFilter ? '1' : '0'
     const expCls = isExpanded ? ' is-expanded' : ''
     const failCls = failedChildCount > 0 ? ' has-failed-subtasks' : ''
-    const childCurCls = hasCurrentChild ? ' has-current-child' : ''
-    const chipTitleAttr = activeChildHighlight ? ` title="${esc(activeChildHighlight.tooltip)}"` : ''
-    const currentDotHtml = hasCurrentChild ? '<i class="subtasks-current-dot" aria-hidden="true"></i>' : ''
     const chipBodyHtml = treeHealth
       ? renderTreeHealthChipInner(treeHealth)
       : (() => {
@@ -3068,10 +3060,8 @@ function renderWorkingCard(
           const baseChipText = runningChildCount > 0 ? `${chipLabel} (${runningChildCount})` : chipLabel
           return `<span>${baseChipText}</span>${failedPillHtml}`
         })()
-    const chipInnerHtml = `${currentDotHtml}${chipBodyHtml}${chevron}`
-    navBtnHtml = `<button class="btn-nav-chip-hit${expCls}${failCls}${childCurCls}" type="button" data-action="toggle-working-children" data-id="${esc(card.id)}" data-auto-expand="${autoAttr}" aria-expanded="${isExpanded}" aria-label="${label}"${chipTitleAttr}><span class="btn btn-xs btn-nav-chip${expCls}${failCls}${childCurCls}">${chipInnerHtml}</span></button>`
-    navInlineSpacerHtml = `<span class="preview-inline-spacer" aria-hidden="true">${chipInnerHtml}</span>`
-    navInlineHitBtnHtml = `<button class="btn-nav-chip-hit preview-inline-hit${expCls}${failCls}${childCurCls}" type="button" data-action="toggle-working-children" data-id="${esc(card.id)}" data-auto-expand="${autoAttr}" aria-expanded="${isExpanded}" aria-label="${label}"${chipTitleAttr}><span class="btn btn-xs btn-nav-chip preview-inline-btn${expCls}${failCls}${childCurCls}">${chipInnerHtml}</span></button>`
+    const chipInnerHtml = `${chipBodyHtml}${chevron}`
+    navBtnHtml = `<button class="btn-nav-chip-hit${expCls}${failCls}" type="button" data-action="toggle-working-children" data-id="${esc(card.id)}" data-auto-expand="${autoAttr}" aria-expanded="${isExpanded}" aria-label="${label}"><span class="btn-nav-chip${expCls}${failCls}">${chipInnerHtml}</span></button>`
   }
 
   const workingSearchSnippetHtml = renderCardSearchSnippetRow(getActiveSearchHit(card.id))
@@ -3104,29 +3094,20 @@ function renderWorkingCard(
       }`
   } else {
     const taskPrefix = esc(t('card.taskPrefix'))
+    const navBarHtml = navBtnHtml ? `<div class="subtask-toggle-bar">${navBtnHtml}</div>` : ''
     let promptAndNavHtml = ''
     if (workingSearchSnippetHtml) {
-      promptAndNavHtml = navBtnHtml
-        ? `${workingSearchSnippetHtml}<div class="btn-row nav-chip-bar">${navBtnHtml}</div>`
-        : workingSearchSnippetHtml
+      promptAndNavHtml = `${workingSearchSnippetHtml}${navBarHtml}`
     } else if (promptText) {
       if (compact) {
         promptAndNavHtml = navBtnHtml
           ? `<div class="card-prompt-row"><div class="card-prompt">${taskPrefix}${esc(compactSnippet(promptText, 84))}</div>${navBtnHtml}</div>`
           : `<div class="card-prompt is-single-line">${taskPrefix}${esc(compactSnippet(promptText, 84))}</div>`
-      } else if (navInlineHitBtnHtml) {
-        promptAndNavHtml = `
-        <div class="preview-box has-inline-action">
-          <div class="preview-float-wrap">
-            <div class="preview-float-text">${navInlineSpacerHtml}${taskPrefix}${esc(compactSnippet(promptText, 180))}</div>
-          </div>
-          ${navInlineHitBtnHtml}
-        </div>`
       } else {
-        promptAndNavHtml = `<div class="preview-box"><div class="preview-text clamp-3">${taskPrefix}${esc(compactSnippet(promptText, 180))}</div></div>`
+        promptAndNavHtml = `<div class="card-task-summary"><span class="card-prompt-prefix">${taskPrefix}</span>${esc(compactSnippet(promptText, 180))}</div>${navBarHtml}`
       }
-    } else if (navBtnHtml) {
-      promptAndNavHtml = `<div class="btn-row nav-chip-bar">${navBtnHtml}</div>`
+    } else if (navBarHtml) {
+      promptAndNavHtml = navBarHtml
     }
 
     const selfInterruptionHtml = isSelfInterruptedWorking
@@ -3170,11 +3151,10 @@ function renderWorkingCard(
         </div>
         <div class="card-tags">
           ${card.itemNumber ? `<span class="badge badge-neutral">#${card.itemNumber}</span>` : ''}
-          ${activeChildBadgeHtml}
           ${statusTag}
           ${
             isCurrent
-              ? `<span class="badge badge-success card-current-badge"><i class="dot"></i><span>${esc(t('card.badge.current'))}</span></span>`
+              ? `<span class="badge badge-success card-current-badge"><span>${esc(t('card.badge.current'))}</span></span>`
               : isCardCurrentConversation(card, board, optimisticFocus)
                 ? ''
                 : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })
@@ -3315,7 +3295,7 @@ function renderArchivedCardItem(card: ReviewCard, currentId: string | null): str
           ${isTurnSnap ? `<span class="badge badge-neutral">${esc(t('card.badge.pastTurn'))}</span>` : ''}
           ${
             isCurrent
-              ? `<span class="badge badge-success card-current-badge"><i class="dot"></i><span>${esc(t('card.badge.current'))}</span></span>`
+              ? `<span class="badge badge-success card-current-badge"><span>${esc(t('card.badge.current'))}</span></span>`
               : isCardCurrentConversation(card, board, optimisticFocus)
                 ? ''
                 : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })
@@ -3340,7 +3320,7 @@ function hasWorkingBeamDelay(el: HTMLElement): boolean {
 }
 
 function syncWorkingBeamPhase(el: HTMLElement, nowPerf = performance.now()): void {
-  const period = resolveWorkingAnimationPeriodMs(el.dataset.durationTier, el.classList.contains('is-subtask'))
+  const period = resolveWorkingAnimationPeriodMs(el.dataset.durationTier, true)
   el.style.setProperty('--beam-delay', `${(-(nowPerf % period)).toFixed(1)}ms`)
 }
 

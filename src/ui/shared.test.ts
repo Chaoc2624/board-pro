@@ -704,17 +704,16 @@ describe('ui/shared helpers', () => {
       assert.ok(cssSheenPeriods[i] > cssSheenPeriods[i - 1], 'CSS --sheen-period must strictly increase across tiers')
     }
 
-    // 5. Parent running cards keep quiet pulsing status dot + heat timer; subtask running cards keep GPU heat shimmer sweep with neutral border
+    // 5. All running cards (main & flat subtask) share low-opacity duration-tinted spaced shimmer sweep with quiet neutral border
     assert.ok(beamSection.includes('.card:not(.is-subtask).is-running-beam .badge-running .dot'))
     assert.ok(beamSection.includes('pulse-dot var(--dot-pulse-period'))
-    assert.ok(beamSection.includes('.card.is-subtask.is-running-beam {'))
     assert.ok(beamSection.includes('overflow: hidden;'))
-    assert.ok(beamSection.includes('.card.is-subtask.is-running-beam > *'))
-    assert.ok(beamSection.includes('.card.is-subtask.is-running-beam::before'))
+    assert.ok(beamSection.includes('.card.is-running-beam > *'))
+    assert.ok(beamSection.includes('.card.is-running-beam::before'))
     assert.ok(beamSection.includes('subtask-sheen-sweep'))
     assert.ok(cssSrc.includes('@keyframes subtask-sheen-sweep'))
     // Single-band sweep + rest: inset: 0 single sheen band, sweeps completely off-card before resting outside for >= 60% of the period.
-    const sheenBlockStart = beamSection.indexOf('.card.is-subtask.is-running-beam::before')
+    const sheenBlockStart = beamSection.indexOf('.card.is-running-beam::before')
     const sheenBlockEnd = beamSection.indexOf('}', sheenBlockStart)
     const sheenBlock = beamSection.slice(sheenBlockStart, sheenBlockEnd + 1)
     assert.ok(/inset:\s*0;/.test(sheenBlock), 'single-band sheen should use inset: 0')
@@ -756,7 +755,7 @@ describe('ui/shared helpers', () => {
     assert.ok(beamSection.includes('.card.is-subtask.is-running-beam:not(.is-current)'))
     assert.ok(beamSection.includes('border-color: var(--border);'))
     assert.ok(beamSection.includes('@media (prefers-reduced-motion: reduce)'))
-    assert.ok(beamSection.includes('.card.is-subtask.is-running-beam::before { animation: none; opacity: 0; }'))
+    assert.ok(beamSection.includes('.card.is-running-beam::before,\n  .card.is-subtask.is-running-beam::before { animation: none; opacity: 0; }'))
   })
 
   test('unread review tab tiered borderless feathered strobe invariants: zero border/box-shadow/rect fill, green-slow 2.4s breathe vs red-fast 0.34s burst, reduced-motion fallback, panel wiring', () => {
@@ -983,7 +982,8 @@ describe('ui/shared helpers', () => {
 
     assert.ok(workingCardSrc.includes('if (workingChildCount > 0)'))
     assert.ok(workingCardSrc.includes('data-action="toggle-working-children"'))
-    assert.ok(workingCardSrc.includes('btn-nav-chip preview-inline-btn'))
+    assert.ok(workingCardSrc.includes('class="subtask-toggle-bar"'))
+    assert.ok(workingCardSrc.includes('class="btn-nav-chip'))
     assert.equal(workingCardSrc.includes('renderCardOpenButton('), false)
     assert.equal(workingCardSrc.includes('parentSessionId'), false)
   })
@@ -1135,12 +1135,15 @@ describe('ui/shared helpers', () => {
     assert.ok(badgeClampRule.includes('line-height: 16px;'))
     assert.ok(badgeClampRule.includes('box-sizing: border-box;'))
 
-    // 4. Dead bare-timer heat rules are removed; running heat-tier coloring lives strictly on `.badge-running` while top-left `.card-meta-time` stays neutral.
+    // 4. Lightweight borderless running duration display: transparent pill with muted tabular-nums text + 6px semantic dot (zero opaque color pills)
     assert.equal(cssSrc.includes('.card-time:not(.card-meta-time)'), false, 'dead bare-duration heat CSS should be removed')
     assert.equal(cssSrc.includes('--heat-time-color'), false, 'unused --heat-time-color variable should be removed')
-    assert.ok(cssSrc.includes('--heat-badge-bg:'))
-    assert.ok(cssSrc.includes('--heat-badge-text:'))
-    assert.ok(cssSrc.includes('--heat-badge-border:'))
+    assert.ok(cssSrc.includes('--heat-dot:'))
+    assert.ok(cssSrc.includes('--heat-text:'))
+    const runningBadgeRule = cssSrc.match(/\.badge\.badge-running\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(runningBadgeRule.includes('background: transparent;'))
+    assert.ok(runningBadgeRule.includes('border-color: transparent;'))
+    assert.ok(runningBadgeRule.includes('font-variant-numeric: tabular-nums;'))
   })
 
   test('isCliTerminalCard and renderCliSessionBadge mark flat/standalone CLI cards in titles without mislabeling chat, Bot, or item cards', () => {

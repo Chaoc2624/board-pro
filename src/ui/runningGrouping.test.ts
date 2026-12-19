@@ -1039,27 +1039,25 @@ describe('ui/runningGrouping — cardOpenInteraction 防冒泡白名单与 panel
     const cssSrc = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
     const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
 
-    // 红框 1：主卡内子任务展开按钮外置透明宽热区 + 仅缩内部胶囊 + 保留环绕占位防遮字
-    assert.ok(panelSrc.includes('class="preview-inline-spacer"'))
-    assert.ok(panelSrc.includes('class="btn-nav-chip-hit preview-inline-hit'))
-    assert.ok(cssSrc.includes('.preview-inline-hit {'))
-    assert.ok(cssSrc.includes('padding: 7px 8px 6px 44px;'))
+    // 1：主卡内去套娃无框摘要 + 无边框轻量纯文字子任务切换控件
+    assert.ok(panelSrc.includes('class="card-task-summary"'))
+    assert.ok(panelSrc.includes('class="subtask-toggle-bar"'))
     assert.ok(cssSrc.includes('.btn-nav-chip-hit:hover:not(:disabled) .btn-nav-chip'))
     assert.ok(cssSrc.includes('.btn-nav-chip-hit:active:not(:disabled) .btn-nav-chip'))
 
-    // 红框 2：子行弹性步骤展开热区吃满中间空白 + hover 隔离防整行误导 + 仅缩内部胶囊
+    // 2：子行弹性步骤展开热区吃满中间空白 + hover 隔离防整行误导 + 仅缩内部控件
     assert.ok(cssSrc.includes('.subtask-tree-main:hover:not(:has(.subtask-steps-hit:hover))'))
     assert.ok(cssSrc.includes('.subtask-steps-hit {'))
     assert.ok(cssSrc.includes('flex: 1 0 auto;'))
     assert.ok(cssSrc.includes('.subtask-steps-hit:hover .subtask-steps-btn'))
     assert.ok(cssSrc.includes('.subtask-steps-hit:active .subtask-steps-btn'))
 
-    // 红框 3：右侧全高宽列引用热区（align-self: stretch + min-width: 38px + align-items: flex-start 顶部锚定不漂移）+ 仅缩内部图标盒 + 横向零重叠
+    // 3：右侧紧凑幽灵引用图标（默认淡隐、hover/激活浮现、顶部锚定不漂移、无常驻边框）
     const quoteRule = cssSrc.match(/\.subtask-quote-btn\s*\{[\s\S]*?\}/)?.[0] ?? ''
     assert.ok(quoteRule.includes('align-self: stretch;'))
     assert.ok(quoteRule.includes('align-items: flex-start;'))
-    assert.ok(quoteRule.includes('padding: 2px 8px;'))
-    assert.ok(quoteRule.includes('min-width: 38px;'))
+    assert.ok(quoteRule.includes('opacity: 0.28;'))
+    assert.ok(cssSrc.includes('.subtask-tree-row:hover .subtask-quote-btn,'))
     assert.ok(cssSrc.includes('.subtask-quote-btn:hover:not(:disabled) .subtask-quote-box'))
     assert.ok(cssSrc.includes('.subtask-quote-btn:active:not(:disabled) .subtask-quote-box'))
     assert.ok(cssSrc.includes('.subtask-quote-btn::after {\n  content: \'\';\n  position: absolute;\n  inset: -1px 0;\n}'))
@@ -1865,19 +1863,34 @@ describe('ui/runningGrouping — 打开子任务时父级浅高亮、提示徽�
     assert.ok(panelSrc.includes('collapsedDetailIds: collapsedWorkingProgressIds'))
     assert.equal(panelSrc.includes('expandedSubtaskDetailIds'), false)
 
-    // Working card applies subtle `has-current-child` mutually exclusively with `is-current` and marks drawer chip.
+    // Working card keeps host parent strictly neutral when a child is active (no green pill, no green border/bg, no green chip)
     assert.ok(panelSrc.includes("else if (hasCurrentChild) classes.push('has-current-child')"))
-    assert.ok(panelSrc.includes('subtasks-current-dot'))
-    assert.ok(panelSrc.includes('renderActiveChildBadge(activeChildHighlight)'))
+    assert.equal(panelSrc.includes('subtasks-current-dot'), false, 'parent subtask chip must not tint green or show green dot')
+    assert.equal(panelSrc.includes('renderActiveChildBadge('), false, 'parent card must not render noisy active-child green pill')
+    const workingStart = panelSrc.indexOf('function renderWorkingCard(')
+    const workingEnd = panelSrc.indexOf('function renderSnoozedCard(')
+    const workingSrc = panelSrc.slice(workingStart, workingEnd)
+    assert.equal(workingSrc.includes("classes.push('is-new')"), false, 'working cards must never get opaque yellow is-new border')
 
-    // Light & dark theme subtle highlight tokens and rules exist without breaking strong `.card.is-current`.
-    assert.ok(cssSrc.includes('--green-faint: rgba(34, 154, 87, 0.045);'))
-    assert.ok(cssSrc.includes('--green-faint: rgba(69, 196, 124, 0.055);'))
-    assert.ok(cssSrc.includes('--green-border-soft: rgba(34, 154, 87, 0.28);'))
-    assert.ok(cssSrc.includes('--green-border-soft: rgba(69, 196, 124, 0.3);'))
-    assert.ok(cssSrc.includes('.card.has-current-child:not(.is-current)'))
-    assert.ok(cssSrc.includes('.badge.card-child-current-badge'))
-    assert.ok(cssSrc.includes('.btn-nav-chip.has-current-child'))
+    // Soft emerald active tokens for both light & dark themes; parent host stays neutral; zero thick left bars; max 1 card shell
+    assert.ok(cssSrc.includes('--active-emerald-border: rgba(16, 185, 129, 0.52);'))
+    assert.ok(cssSrc.includes('--active-emerald-border: rgba(52, 211, 153, 0.55);'))
+    assert.ok(cssSrc.includes('--active-emerald-bg: rgba(52, 211, 153, 0.10);'))
+    assert.ok(cssSrc.includes('--active-emerald-text: #86efac;'))
+    assert.ok(cssSrc.includes('.subtask-current-badge {'))
+    const hostParentRule = cssSrc.match(/\.card\.has-current-child:not\(\.is-current\)\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(hostParentRule.includes('background: var(--surface);'), 'parent with active child must keep neutral surface')
+    assert.equal(/green|emerald/.test(hostParentRule), false, 'parent with active child must never tint green')
+    const treeAlertRule = cssSrc.match(/\.card\.has-tree-alert:not\(\.is-current\)\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.equal(/border-left/.test(treeAlertRule), false, 'degraded parent must not render a thick left bar')
+    const flatSubRule = cssSrc.match(/\.card\.is-flat-subtask\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.equal(/border-left/.test(flatSubRule), false, 'flat subtask card must use symmetric 1px border')
+    const stepsBoxRule = cssSrc.match(/\.task-steps-box\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(stepsBoxRule.includes('border: none;'), 'task-steps-box must drop nested card border')
+    const stepsTrackRule = cssSrc.match(/\.task-steps-track\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(stepsTrackRule.includes('height: 2px;'), 'task-steps-track must be thin 2px bar')
+    const detailPanelRule = cssSrc.match(/\.subtask-detail-panel\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(detailPanelRule.includes('border: none;'), 'subtask-detail-panel must drop nested card border')
     assert.ok(cssSrc.includes('.card.is-clickable.is-current { cursor: default; }'))
   })
 
@@ -2146,7 +2159,7 @@ describe('ui/runningGrouping — 多层任务树健康态模型、3 层异常中
     for (const loc of ['zh', 'en'] as const) {
       const chipHtml = renderTreeHealthChipInner(degradedHealth, { hasCurrentChild: true, locale: loc })
       assert.equal(RAW_KEY_PATTERN.test(chipHtml), false)
-      assert.ok(chipHtml.includes('subtasks-current-dot'))
+      assert.equal(chipHtml.includes('subtasks-current-dot'), false, 'subtask toggle chip must not show green active-child dot')
       assert.ok(chipHtml.includes('subtasks-failed-pill'))
     }
   })
