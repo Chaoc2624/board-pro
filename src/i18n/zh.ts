@@ -160,6 +160,9 @@ export const zh: Record<MessageKey, string> = {
   'panel.review.archivedBackBtn': '返回已完成',
   'panel.review.unarchive': '还原',
   'panel.review.loadMoreDone': '加载更多（剩余 {remaining} 条）',
+  'panel.review.donePagination.loading': '正在加载更多…',
+  'panel.review.donePagination.retry': '加载失败，点击重试',
+  'panel.review.donePagination.allLoaded': '已加载全部 {total} 条',
 
   // Card badges, metadata & actions
   'card.badge.needsYou': '待决策',

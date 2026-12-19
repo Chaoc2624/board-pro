@@ -30,6 +30,8 @@ export interface OptimisticBoardOverlay {
   clear(): void
   /** Returns count of pending optimistic mutations. */
   size(): number
+  /** Returns a read-only snapshot of pending optimistic mutations (for paging caches). */
+  list(): readonly OptimisticBoardEntry[]
   /** Purely projects `base` with all pending optimistic mutations applied in order. */
   project(base: BoardSnapshot | null): BoardSnapshot | null
 }
@@ -41,7 +43,9 @@ function isReviewCardReadPending(c: Pick<ReviewCard, 'reviewReadState' | 'attent
 function recomputeCounts(
   cards: readonly ReviewCard[],
   archivedCount: number,
-  baseCounts?: BoardSnapshot['counts']
+  baseCounts?: BoardSnapshot['counts'],
+  prevCardsDone = 0,
+  prevArchivedCount = 0
 ): BoardSnapshot['counts'] {
   let review = 0
   let reviewUnread = 0
@@ -70,6 +74,20 @@ function recomputeCounts(
   const sameWorking = baseCounts && baseCounts.workingTotal === workingTotal
   const workingRoots = sameWorking ? baseCounts.workingRoots : workingTotal
   const workingSubtasks = sameWorking ? baseCounts.workingSubtasks : 0
+  const doneDelta = done - prevCardsDone
+  const archivedDelta = archivedCount - prevArchivedCount
+  const preservedDone =
+    typeof baseCounts?.done === 'number' && baseCounts.done > prevCardsDone
+      ? Math.max(done, baseCounts.done + doneDelta)
+      : done
+  const preservedArchived =
+    typeof baseCounts?.archived === 'number' && baseCounts.archived > prevArchivedCount
+      ? Math.max(archivedCount, baseCounts.archived + archivedDelta)
+      : archivedCount
+  const preservedDoneAll =
+    typeof baseCounts?.doneAll === 'number'
+      ? Math.max(preservedDone, baseCounts.doneAll + doneDelta)
+      : undefined
   return {
     review,
     reviewUnread,
@@ -80,9 +98,10 @@ function recomputeCounts(
     workingSubtasks,
     workingTotal,
     snoozed,
-    done,
+    done: preservedDone,
+    ...(preservedDoneAll !== undefined ? { doneAll: preservedDoneAll } : {}),
     turnHistory: baseCounts?.turnHistory ?? 0,
-    archived: archivedCount
+    archived: preservedArchived
   }
 }
 
@@ -421,11 +440,14 @@ export function applyOptimisticBoardMutation(
     cards = [...review, ...rest]
   }
 
+  const prevCardsDone = snapshot.cards.reduce((acc, c) => acc + (c.bucket === 'done' ? 1 : 0), 0)
+  const prevArchivedCount = snapshot.archivedCards?.length ?? 0
+
   return {
     ...snapshot,
     cards,
     archivedCards,
-    counts: recomputeCounts(cards, archivedCards.length, snapshot.counts)
+    counts: recomputeCounts(cards, archivedCards.length, snapshot.counts, prevCardsDone, prevArchivedCount)
   }
 }
 
@@ -453,6 +475,10 @@ export function createOptimisticBoardOverlay(): OptimisticBoardOverlay {
 
     size(): number {
       return entries.length
+    },
+
+    list(): readonly OptimisticBoardEntry[] {
+      return entries.slice()
     },
 
     project(base: BoardSnapshot | null): BoardSnapshot | null {

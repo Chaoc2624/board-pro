@@ -158,6 +158,9 @@ export const en = {
   'panel.review.archivedBackBtn': 'Back to Done',
   'panel.review.unarchive': 'Restore',
   'panel.review.loadMoreDone': 'Load more ({remaining} left)',
+  'panel.review.donePagination.loading': 'Loading more…',
+  'panel.review.donePagination.retry': 'Failed to load, click to retry',
+  'panel.review.donePagination.allLoaded': 'All {total} items loaded',
 
   // Card badges, metadata & actions
   'card.badge.needsYou': 'Needs you',

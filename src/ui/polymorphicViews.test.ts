@@ -558,7 +558,8 @@ describe('Path B Wave 2B UI — 统一计数口径、多态决策卡、硬异常
     )
     assert.equal(dedupeTurnHistoryCards([runningTurn, duplicateRunningTurn, idleTurn]).length, 2)
 
-    // Top Done tab count stays aligned with loaded done cards when 220KiB IPC guard trims tail done cards.
+    // Top Done tab always preserves authoritative backend total even when 220KiB IPC guard trims tail done cards
+    // (backend pagination loads remaining pages seamlessly on scroll).
     const ipcTrimmedSnap = makeSnapshot({
       cards: [doneNewest, doneOlder],
       turnHistoryCards: [runningTurn, duplicateRunningTurn],
@@ -571,14 +572,15 @@ describe('Path B Wave 2B UI — 统一计数口径、多态决策卡、硬异常
         workingTotal: 0,
         snoozed: 0,
         done: 188,
+        doneAll: 188,
         turnHistory: 117,
-        archived: 0
+        archived: 12
       }
     })
     const trimmedTabCounts = resolvePanelTabCounts(ipcTrimmedSnap, ipcTrimmedSnap.cards, null, false)
-    assert.equal(trimmedTabCounts.done, 2, 'top Done tab aligns with loaded done cards when IPC budget trims tail')
-    assert.equal(formatDoneTabTooltip(ipcTrimmedSnap, false, 'zh'), '已完成：188（当前展示最近 2 条）')
-    assert.equal(formatDoneTabTooltip(ipcTrimmedSnap, false, 'en'), 'Done: 188 (showing latest 2)')
+    assert.equal(trimmedTabCounts.done, 188, 'top Done tab restores authoritative total even when IPC budget trims tail')
+    assert.equal(formatDoneTabTooltip(ipcTrimmedSnap, false, 'zh'), '')
+    assert.equal(formatDoneTabTooltip(ipcTrimmedSnap, false, 'en'), '')
     assert.equal(formatDoneTabTooltip(ipcTrimmedSnap, true, 'zh'), '')
 
     // Search & workspace filtering on TurnHistoryCard[] (also dedupes & excludes archived turns)

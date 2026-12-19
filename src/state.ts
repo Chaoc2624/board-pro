@@ -70,6 +70,7 @@ import type {
   WorkspaceOption
 } from './protocol'
 import { normalizeQuotaInterruption } from './quotaErrors'
+import { computeDoneAuthoritativeCounts } from './donePagination'
 import { classifyResumeSwitch } from './resumeSwitch'
 import {
   computeHomeChatTurnFingerprint,
@@ -1545,6 +1546,7 @@ export function projectBoardSnapshotData(
   // Unified authoritative counts directly from `projection.counts`:
   // `review === reviewUnread + reviewRead` (total Pending tab count), and
   // `working === workingRoots` so status bar and grouped panel header always agree.
+  const doneCounts = computeDoneAuthoritativeCounts(doneCards, projection.turnHistoryCards, archivedCards)
   const counts: BoardSnapshotCounts = {
     review: projection.counts.pending,
     reviewUnread: projection.counts.unread,
@@ -1555,9 +1557,10 @@ export function projectBoardSnapshotData(
     workingSubtasks: projection.counts.workingSubtasks,
     workingTotal: projection.counts.workingTotal,
     snoozed: projection.counts.snoozed,
-    done: projection.counts.done,
-    turnHistory: projection.counts.turnHistory,
-    archived: projection.counts.archived
+    done: doneCounts.done,
+    doneAll: doneCounts.all,
+    turnHistory: doneCounts.turnHistory,
+    archived: doneCounts.archived
   }
 
   return {

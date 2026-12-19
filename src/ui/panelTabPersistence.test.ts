@@ -11,7 +11,17 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, wr
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { assert, describe, test } from 'orca/testing'
-import type { BoardSnapshot, ReviewBucket, ReviewCard } from '../protocol'
+import type {
+  BoardQueryDoneInput,
+  BoardQueryDoneResult,
+  BoardSearchResult,
+  BoardSnapshot,
+  ReviewBucket,
+  ReviewCard,
+  TurnHistoryCard
+} from '../protocol'
+import { computeDoneAuthoritativeCounts, queryDonePage } from '../donePagination'
+import { DONE_PAGE_SAFE_BUDGET_BYTES, fitBoardViewCacheForStorage, measureJsonBytes, PANEL_MESSAGE_SAFE_BUDGET_BYTES } from '../storageBudget'
 import { ACTIVE_TAB_PREF_KEY, type TopReviewTab } from './reviewTabAutoSwitch'
 
 const BUCKETS: ReviewBucket[] = ['review', 'working', 'snoozed', 'done']
@@ -53,8 +63,19 @@ class FakeEl {
   hidden = false
   disabled = false
   scrollTop = 0
+  clientHeight = 640
+  clientWidth = 300
+  scrollHeight = 640
   value = ''
-  textContent = ''
+  private _textContent = ''
+  get textContent(): string {
+    return this._textContent
+  }
+  set textContent(v: string) {
+    this._textContent = v
+    this.html = v
+    this.children.length = 0
+  }
   content: { firstElementChild: FakeEl | null } = { firstElementChild: null }
   html = ''
 
@@ -365,6 +386,14 @@ interface MountOptions {
   onReply?: (id: string, text: string) => Promise<BoardSnapshot | null> | BoardSnapshot | null
   /** Optional hook for `item.answer` responses. */
   onAnswerItem?: (id: string, answer: string) => Promise<BoardSnapshot | null> | BoardSnapshot | null
+  /** Optional hook for `board.queryDone` pagination/search RPC. */
+  onQueryDone?: (input: BoardQueryDoneInput) => Promise<BoardQueryDoneResult> | BoardQueryDoneResult
+  /** Optional hook for `board.search` RPC. */
+  onSearch?: (input: { query: string; workspace?: string; includeArchived?: boolean }) => Promise<BoardSearchResult> | BoardSearchResult
+  /** Optional hooks for `card.reopen` / `card.archive` / `card.unarchive`. */
+  onReopen?: (id: string) => Promise<BoardSnapshot | null> | BoardSnapshot | null
+  onArchive?: (id: string) => Promise<BoardSnapshot | null> | BoardSnapshot | null
+  onUnarchive?: (id: string) => Promise<BoardSnapshot | null> | BoardSnapshot | null
   /** Optional hook for `todo.get` responses. */
   todos?: {
     items: Array<{
@@ -440,6 +469,12 @@ class PanelHarness {
       innerHeight: 640,
       getSelection: () => null,
       addEventListener: () => {},
+      requestAnimationFrame: (fn: () => void) => {
+        const id = ++self.timerSeq
+        self.pendingTimeouts.set(id, fn)
+        return id
+      },
+      cancelAnimationFrame: (id: number) => void self.pendingTimeouts.delete(id),
       setTimeout: (fn: () => void) => {
         const id = ++self.timerSeq
         self.pendingTimeouts.set(id, fn)
@@ -467,8 +502,29 @@ class PanelHarness {
         request: async (name: string, params?: { id?: string; text?: string; answer?: string }) => {
           self.requests.push(name)
           if (name === 'board.get') return opts.initial
+          if (name === 'board.queryDone') {
+            if (opts.onQueryDone) {
+              return await opts.onQueryDone(params as unknown as BoardQueryDoneInput)
+            }
+            return queryDonePage(opts.initial, (params ?? { subView: 'all', offset: 0 }) as unknown as BoardQueryDoneInput)
+          }
+          if (name === 'board.search' && opts.onSearch) {
+            return await opts.onSearch(params as unknown as { query: string; workspace?: string; includeArchived?: boolean })
+          }
           if (name === 'card.open') {
             const snapshot = opts.onOpen?.(params?.id ?? '') ?? undefined
+            return { ok: true, snapshot }
+          }
+          if (name === 'card.reopen') {
+            const snapshot = (await opts.onReopen?.(params?.id ?? '')) ?? undefined
+            return { ok: true, snapshot }
+          }
+          if (name === 'card.archive') {
+            const snapshot = (await opts.onArchive?.(params?.id ?? '')) ?? undefined
+            return { ok: true, snapshot }
+          }
+          if (name === 'card.unarchive') {
+            const snapshot = (await opts.onUnarchive?.(params?.id ?? '')) ?? undefined
             return { ok: true, snapshot }
           }
           if (name === 'card.markRead') {
@@ -2303,5 +2359,226 @@ describe('ui/panelTabPersistence — v0.10.7 pinned secondary subbar & scroll co
     assert.ok(/\.hub-main\s*\{[\s\S]*?overflow:\s*hidden;/.test(css), '.hub-main must not double-scroll')
     assert.ok(/\.hub-view-header\s*\{[\s\S]*?flex-shrink:\s*0;[\s\S]*?background:\s*var\(--bg\);/.test(css))
     assert.ok(/\.hub-view-scroll\s*\{[\s\S]*?flex:\s*1 1 auto;[\s\S]*?min-height:\s*0;[\s\S]*?overflow-y:\s*auto;/.test(css))
+  })
+})
+
+describe('ui/panelTabPersistence — Done backend pagination, real totals, scroll-to-bottom & full historical search', () => {
+  test('222 done + 120 past turns + 15 archived under 220 KiB primary budget: shows real totals, infinite-scrolls to 12-03, auto-fetches archived, searches deep history & opens/archives paged cards', async () => {
+    const DAY_MS = 24 * 3600 * 1000
+    const BASE_TS = Date.UTC(2026, 11, 19, 18, 0, 0)
+
+    let fullDone: ReviewCard[] = Array.from({ length: 222 }, (_, i) => {
+      const ts = BASE_TS - i * Math.floor((17 * DAY_MS) / 222)
+      const day = new Date(ts).toISOString().slice(5, 10)
+      return {
+        ...makeCard(`done-${String(i).padStart(3, '0')}`, 'done', i % 2 === 0 ? 'ws-alpha' : 'ws-beta'),
+        title: `[${day}] Completed #${i}${i === 195 ? ' — 极光历史关键词' : ''}`,
+        promptPreview: `提问正文 #${i} `.repeat(12),
+        replyPreview: `完成回复正文 #${i} `.repeat(24),
+        updatedAt: ts,
+        completedAt: ts
+      }
+    })
+    const fullTurns: TurnHistoryCard[] = Array.from({ length: 120 }, (_, i) => {
+      const ts = BASE_TS - i * Math.floor((17 * DAY_MS) / 120) - 20_000
+      return {
+        cardType: 'turn_history',
+        id: `turn:chat:hist-${i}:fp-${i}`,
+        turn: {
+          id: `turn:chat:hist-${i}:fp-${i}`,
+          sessionId: `chat:hist-${i}`,
+          turnFingerprint: `fp-${i}`,
+          title: `Historical turn #${i}${i === 105 ? ' — 旧回合历史词' : ''}`,
+          prompt: `旧回合问题 #${i}`.repeat(8),
+          reply: `旧回合答复 #${i}`.repeat(16),
+          replyHash: `th-${i}`,
+          completedAt: ts,
+          archivedAt: null,
+          workspace: i % 2 === 0 ? 'ws-alpha' : 'ws-beta',
+          agent: 'claude'
+        },
+        sourceSessionLiveness: 'idle',
+        sourceSessionRunning: false
+      }
+    })
+    let fullArchived: ReviewCard[] = Array.from({ length: 15 }, (_, i) => {
+      const ts = BASE_TS - (i + 1) * DAY_MS
+      return {
+        ...makeCard(`arch-${String(i).padStart(2, '0')}`, 'done', 'ws-alpha'),
+        title: `Archived session #${i}`,
+        archivedAt: ts,
+        completedAt: ts - 1000,
+        updatedAt: ts
+      }
+    })
+
+    let revision = 1
+    const buildFull = (): BoardSnapshot => {
+      const counts = computeDoneAuthoritativeCounts(fullDone, fullTurns, fullArchived)
+      return {
+        cards: fullDone,
+        archivedCards: fullArchived,
+        turnHistoryCards: fullTurns,
+        workspaces: [
+          { name: 'ws-alpha', repo: 'demo-repo', reviewCount: 0, workingCount: 0, snoozedCount: 0 },
+          { name: 'ws-beta', repo: 'demo-repo', reviewCount: 0, workingCount: 0, snoozedCount: 0 }
+        ],
+        focusedWorkspace: null,
+        focusedSessionId: null,
+        settings: {
+          language: 'zh',
+          workspaceScope: 'all',
+          defaultDensity: 'standard',
+          defaultSnoozeMode: 'until_new_reply',
+          showLastReply: true,
+          notifyOnReviewReady: false,
+          hiddenWorkspaces: []
+        },
+        counts: {
+          review: 0,
+          reviewUnread: 0,
+          reviewRead: 0,
+          needsDecision: 0,
+          working: 0,
+          workingRoots: 0,
+          workingSubtasks: 0,
+          workingTotal: 0,
+          snoozed: 0,
+          done: counts.done,
+          doneAll: counts.all,
+          turnHistory: counts.turnHistory,
+          archived: counts.archived
+        },
+        revision,
+        refreshedAt: BASE_TS + revision,
+        error: null
+      }
+    }
+
+    const wireInitial = fitBoardViewCacheForStorage(buildFull(), PANEL_MESSAGE_SAFE_BUDGET_BYTES)
+    assert.ok(measureJsonBytes(wireInitial) <= PANEL_MESSAGE_SAFE_BUDGET_BYTES)
+    assert.ok(wireInitial.cards.length < 222, 'primary snapshot must be trimmed under 220 KiB')
+    assert.equal(wireInitial.archivedCards?.length, 0)
+
+    const queryCalls: BoardQueryDoneInput[] = []
+    const openedIds: string[] = []
+    const archivedIds: string[] = []
+
+    const storage = new Map<string, unknown>([[ACTIVE_TAB_PREF_KEY, 'done']])
+
+    await withPanel(
+      {
+        storage,
+        initial: wireInitial,
+        onQueryDone: (input) => {
+          queryCalls.push(input)
+          const page = queryDonePage(buildFull(), input)
+          assert.ok(measureJsonBytes(page) <= DONE_PAGE_SAFE_BUDGET_BYTES, 'every board.queryDone response must stay <= 180 KiB')
+          return page
+        },
+        onOpen: (id) => {
+          openedIds.push(id)
+          return null
+        },
+        onArchive: (id) => {
+          archivedIds.push(id)
+          const hit = fullDone.find((c) => c.id === id)
+          if (hit) {
+            fullDone = fullDone.filter((c) => c.id !== id)
+            fullArchived = [{ ...hit, archivedAt: BASE_TS + 9999 }, ...fullArchived]
+            revision += 1
+          }
+          return fitBoardViewCacheForStorage(buildFull(), PANEL_MESSAGE_SAFE_BUDGET_BYTES)
+        }
+      },
+      async (h) => {
+        const extractSubBtn = (view: string): { selected: string; count: string } => {
+          const html = h.subbarHtml()
+          const re = new RegExp(
+            `<button[^>]*data-action="set-done-view"[^>]*data-view="${view}"[^>]*aria-selected="(true|false)"[^>]*>[\\s\\S]*?<span class="subbar-toggle-num">(\\d+)<\\/span>`,
+            'i'
+          )
+          const m = html.match(re)
+          assert.ok(m, `sub-view "${view}" must be pinned inside #review-subbar-host`)
+          return { selected: m[1], count: m[2] }
+        }
+
+        // 1. Pinned #review-subbar-host shows authoritative real totals (NOT clipped 40 / 0)!
+        assert.equal(h.visibleTab(), 'done')
+        assert.equal(h.el('review-subbar-host').hidden, false)
+        assert.deepEqual(extractSubBtn('all'), { selected: 'true', count: '342' })
+        assert.deepEqual(extractSubBtn('done'), { selected: 'false', count: '222' })
+        assert.deepEqual(extractSubBtn('turn_history'), { selected: 'false', count: '120' })
+        assert.deepEqual(extractSubBtn('archived'), { selected: 'false', count: '15' })
+
+        // 2. Switch to "Done" sub-view and scroll to bottom repeatedly until all 222 items are loaded
+        await h.clickDoneSubView('done')
+        const listEl = h.el('review-list')
+        for (let step = 0; step < 6; step += 1) {
+          listEl.clientHeight = 640
+          listEl.scrollHeight = 10_000
+          listEl.scrollTop = 9_200 // distanceToBottom = 160px <= 320px
+          listEl.dispatch('scroll')
+          await h.fireTimers()
+          await h.settle()
+          const tailHtml = listEl.querySelector('.vlist-tail')?.innerHTML ?? ''
+          if (tailHtml.includes('data-done-footer="complete"')) break
+        }
+        const doneQueries = queryCalls.filter((q) => q.subView === 'done' && !q.searchQuery)
+        assert.ok(doneQueries.length >= 2, `expected >= 2 backend page fetches for 222 items, got ${doneQueries.length}`)
+        const tailAfterAll = listEl.querySelector('.vlist-tail')?.innerHTML ?? ''
+        assert.ok(tailAfterAll.includes('data-done-footer="complete"'), 'must display all-loaded footer after reaching item 222')
+        assert.ok(tailAfterAll.includes('222'))
+
+        // Scroll to the very bottom of the virtual viewport and confirm oldest 12-03 card `done-221` renders & opens!
+        listEl.scrollTop = 40_000
+        listEl.dispatch('scroll')
+        await h.fireTimers()
+        await h.settle()
+        const virtualItemsEl = listEl.querySelector('.vlist-items')
+        const virtualCardIds = (virtualItemsEl?.children ?? []).map((c) => c.dataset.cardId).filter(Boolean)
+        assert.ok(virtualCardIds.length > 0 && virtualCardIds.length < 30, 'virtual list must mount only visible + overscan window')
+        assert.equal(new Set(virtualCardIds).size, virtualCardIds.length, 'virtual window must contain 0 duplicate cards')
+        assert.ok(virtualCardIds.includes('done-221'), 'oldest 12-03 card done-221 must render in virtual list at bottom')
+        await h.clickCard('done-221')
+        assert.ok(openedIds.includes('done-221'), 'clicking paged old card done-221 must trigger card.open')
+
+        // Archive paged old card `done-221` -> updates authoritative counts cleanly (222 -> 221, archived 15 -> 16)
+        await h.clickAction('archive', 'done-221')
+        assert.ok(archivedIds.includes('done-221'))
+        assert.deepEqual(extractSubBtn('done'), { selected: 'true', count: '221' })
+        assert.deepEqual(extractSubBtn('archived'), { selected: 'false', count: '16' })
+
+        // 3. Switch to "Archived" sub-view (primary packet had 0 archivedCards) -> auto-fetches all 16 from backend!
+        await h.clickDoneSubView('archived')
+        await h.settle()
+        assert.ok(
+          queryCalls.some((q) => q.subView === 'archived' && q.offset === 0),
+          'switching to Archived when primary packet dropped archivedCards must auto-fetch page 0'
+        )
+        const archHtml = listEl.children.map((c) => c.innerHTML).join('\n')
+        assert.ok(archHtml.includes('arch-00'), 'archived items must render after auto-fetch')
+
+        // 4. Deep historical search hits card #195 (outside first-packet 40-card window) & opens directly
+        await h.clickDoneSubView('all')
+        const searchEl = h.el('review-search')
+        searchEl.value = '极光历史关键词'
+        searchEl.dispatch('input')
+        // Verify debounce does not fire synchronously on keystroke, then resolves after 120ms debounce window
+        await new Promise<void>((r) => setTimeout(r, 160))
+        await h.fireTimers()
+        await h.settle()
+        assert.ok(
+          queryCalls.some((q) => q.searchQuery === '极光历史关键词'),
+          'debounced search in Done tab must query backend full snapshot via board.queryDone'
+        )
+        assert.deepEqual(extractSubBtn('all'), { selected: 'true', count: '1' })
+        assert.deepEqual(extractSubBtn('done'), { selected: 'false', count: '1' })
+        assert.deepEqual(extractSubBtn('turn_history'), { selected: 'false', count: '0' })
+        assert.ok(listEl.children.map((c) => c.innerHTML).join('\n').includes('done-195'))
+        await h.clickCard('done-195')
+        assert.ok(openedIds.includes('done-195'), 'clicking searched deep historical card done-195 must trigger card.open')
+      }
+    )
   })
 })

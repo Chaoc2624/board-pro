@@ -16,6 +16,7 @@ import type {
   BatchRelayItemResult,
   BatchRelayOptionsResult,
   BatchRelayResult,
+  BoardQueryDoneResult,
   BoardSearchResult,
   BoardSettingsView,
   BoardSnapshot,
@@ -53,6 +54,7 @@ import type {
 import { LANGUAGE_STORAGE_KEY, getLocale, localizeSentinelText, normalizeLocale, setLocale, t, type Locale } from './i18n/index'
 import { createUtteranceIndexStore } from './utteranceIndex'
 import { searchBoardCards } from './utteranceSearch'
+import { computeDoneAuthoritativeCounts, queryDonePage } from './donePagination'
 import { buildCommandRoomSnapshot, type BotCatalogRow } from './commandRoom'
 import {
   RESUME_SWITCH_STORE_KEY,
@@ -496,6 +498,7 @@ function sanitizeHydratedViewCache(raw: BoardSnapshot): BoardSnapshot {
   ).length
   const reviewUnreadCount = Math.max(0, reviewCards.length - reviewReadCount)
   const cleanDoneCount = cleanCards.filter((c) => c.bucket === 'done').length
+  const strippedArchivedTurnCount = (raw.archivedCards ?? []).filter((c) => c && c.isTurnSnapshot).length
   const preservedDoneCount =
     typeof raw.counts?.done === 'number'
       ? Math.max(cleanDoneCount, raw.counts.done - strippedDoneTurnCount)
@@ -504,6 +507,15 @@ function sanitizeHydratedViewCache(raw: BoardSnapshot): BoardSnapshot {
     typeof raw.counts?.turnHistory === 'number'
       ? Math.max(turnHistoryCards.length, raw.counts.turnHistory)
       : turnHistoryCards.length
+  const preservedArchivedCount =
+    typeof raw.counts?.archived === 'number'
+      ? Math.max(cleanArchived.length, raw.counts.archived - strippedArchivedTurnCount)
+      : cleanArchived.length
+  const localDoneCounts = computeDoneAuthoritativeCounts(cleanCards, turnHistoryCards, cleanArchived)
+  const preservedDoneAllCount =
+    typeof raw.counts?.doneAll === 'number'
+      ? Math.max(localDoneCounts.all, raw.counts.doneAll)
+      : Math.max(localDoneCounts.all, preservedDoneCount)
   const counts: BoardSnapshotCounts = {
     review: reviewCards.length,
     reviewUnread: reviewUnreadCount,
@@ -515,8 +527,9 @@ function sanitizeHydratedViewCache(raw: BoardSnapshot): BoardSnapshot {
     workingTotal,
     snoozed: cleanCards.filter((c) => c.bucket === 'snoozed').length,
     done: preservedDoneCount,
+    doneAll: preservedDoneAllCount,
     turnHistory: preservedTurnHistoryCount,
-    archived: cleanArchived.length
+    archived: preservedArchivedCount
   }
   return {
     ...raw,
@@ -2367,7 +2380,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       turnHistory: turnsChanged || derived.turnHistoryDirty ? cachedTurnHistory : null,
       snapshotToCache: snapshot
     })
-    return snapshot
+    return toPanelWireSnapshot(snapshot)
   }
 
   async function copyLegacySettingsReadOnly(legacySettingsPath: string, keys: readonly string[]): Promise<number> {
@@ -3548,7 +3561,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         refreshInternal({ track: 'fast', push: true }),
         new Promise<null>((resolve) => setTimeout(() => resolve(null), FRESH_VERIFY_TIMEOUT_MS))
       ])
-      return fresh ?? snapshot
+      return fresh ? toPanelWireSnapshot(fresh) : snapshot
     } catch {
       return snapshot
     }
@@ -3702,6 +3715,41 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
+  orca.panels.handle('board.queryDone', async (input): Promise<BoardQueryDoneResult> => {
+    let snap = latestSnapshot
+    if (!snap) {
+      await ensureStoreLoaded()
+      if (refreshedAt === 0 && liveSessions.length === 0 && liveNeedsYouItems.length === 0) {
+        const cachedView = (await orca.storage.get(VIEW_CACHE_KEY)) as BoardSnapshot | null
+        if (cachedView && Array.isArray(cachedView.cards)) {
+          snap = sanitizeHydratedViewCache(cachedView)
+        } else {
+          snap = await buildSnapshot()
+        }
+      } else {
+        snap = await buildSnapshot()
+      }
+    }
+    const trimmedQuery = typeof input?.searchQuery === 'string' ? input.searchQuery.trim() : ''
+    if (trimmedQuery) {
+      await syncUtteranceIndex({ force: !utteranceIndex.ready })
+    }
+    const locale = getLocale()
+    return queryDonePage(snap, input, {
+      utteranceIndex,
+      resolveDisplayTitle: (card) => {
+        const clean = card.title
+          .replace(
+            /^(?:\d{4}\s*[|｜]\s*)?(?:探索|优化|修复|新建|文档|重构|调研|测试|部署|排查|设计|开发|配置|讨论|咨询|分析|总结)\s*[|｜]\s*/,
+            ''
+          )
+          .replace(/^\d{4}\s*[|｜]\s*/, '')
+          .trim()
+        return localizeSentinelText(clean || card.title, locale) || t('common.untitledChat', undefined, locale)
+      }
+    })
+  })
+
   orca.panels.handle('panel.visibility', async ({ visible, forceRefresh }) => {
     const nextVisible = Boolean(visible)
     const becameVisible = nextVisible && !panelVisible
@@ -3838,7 +3886,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         const snapshot = await commitUserMutation(cachedLedger)
         return { ok: true, snapshot }
       }
-      return { ok: true, snapshot: latestSnapshot ?? (await buildSnapshot()) }
+      return { ok: true, snapshot: toPanelWireSnapshot(latestSnapshot ?? (await buildSnapshot())) }
     }
     activeArrivalReviewMap.delete(id)
     const nextLedger = markSessionReadIntent(cachedLedger, sessionFactForIntent(refreshedSession), now)
@@ -3857,7 +3905,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       return { ok: true, snapshot }
     }
     if (liveNeedsYouItems.some((item) => item.id === id)) {
-      return { ok: true, snapshot: latestSnapshot ?? (await buildSnapshot()) }
+      return { ok: true, snapshot: toPanelWireSnapshot(latestSnapshot ?? (await buildSnapshot())) }
     }
     const session = liveSessions.find((s) => s.id === id)
     if (!session) return { ok: false, message: t('worker.err.chatMissing') }
@@ -4027,7 +4075,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           totalSkippedDecision > 0
             ? t('worker.clear.skippedOnly', { skipped: totalSkippedDecision })
             : t('worker.clear.none'),
-        snapshot: latestSnapshot ?? (await buildSnapshot())
+        snapshot: toPanelWireSnapshot(latestSnapshot ?? (await buildSnapshot()))
       }
     }
 
@@ -4074,7 +4122,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           totalSkippedDecision > 0
             ? t('worker.clear.skippedOnly', { skipped: totalSkippedDecision })
             : t('worker.clear.none'),
-        snapshot: latestSnapshot ?? (await buildSnapshot())
+        snapshot: toPanelWireSnapshot(latestSnapshot ?? (await buildSnapshot()))
       }
     }
 
@@ -4125,7 +4173,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     opts?: { autoMarkRead?: boolean }
   ): Promise<BoardSnapshot> {
     if (reqSeq !== undefined && reqSeq !== openFocusSeq) {
-      return latestSnapshot ?? buildSnapshot()
+      return toPanelWireSnapshot(latestSnapshot ?? (await buildSnapshot()))
     }
     pendingOpenFocus = null
     focusedSessionId = session.id
@@ -4165,7 +4213,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       lastPublishedDigest = digest
       postBoardChanged(snapshot)
     }
-    return snapshot
+    return toPanelWireSnapshot(snapshot)
   }
 
   const isRealBotSession = (
@@ -4316,7 +4364,7 @@ export default function activate(orca: OrcaWorkerApi): void {
               lastPublishedDigest = digest
               postBoardChanged(snapshot)
             }
-            return { ok: true, snapshot }
+            return { ok: true, snapshot: toPanelWireSnapshot(snapshot) }
           }
           orca.log(`focusBotChat for item #${needsYouItem.number} failed: ${focused.error || 'failed'}`)
         }
@@ -4337,7 +4385,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             latestSnapshot = snapshot
             return {
               ok: true,
-              snapshot
+              snapshot: toPanelWireSnapshot(snapshot)
             }
           }
         } catch (err) {
@@ -6369,7 +6417,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     await ensureStoreLoaded()
     const normalized = normalizeLocale(language)
     const snapshot = await applyLanguageChange(normalized)
-    return { ok: true, language: normalized, snapshot }
+    return { ok: true, language: normalized, snapshot: toPanelWireSnapshot(snapshot) }
   })
 
   orca.commands.register('retitle-active', async () => {

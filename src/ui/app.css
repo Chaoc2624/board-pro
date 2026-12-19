@@ -983,6 +983,49 @@ html.dark .new-above-pill:active {
 .vlist-items[data-gap='6'] {
   gap: 6px;
 }
+.vlist-tail {
+  flex-shrink: 0;
+  min-width: 0;
+  margin-top: 8px;
+}
+.vlist-tail[hidden] {
+  display: none;
+}
+
+.done-page-footer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 6px 8px;
+  flex-shrink: 0;
+  font-size: 11.5px;
+  color: var(--text-3);
+  user-select: none;
+}
+.done-page-footer.is-complete {
+  opacity: 0.78;
+}
+.done-page-spinner {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-3);
+  opacity: 0.7;
+  animation: done-page-pulse 1.1s ease-in-out infinite;
+}
+@keyframes done-page-pulse {
+  0%, 100% { opacity: 0.35; transform: scale(0.85); }
+  50% { opacity: 0.95; transform: scale(1.1); }
+}
+.done-load-more-btn {
+  color: var(--text-2);
+  font-size: 11.5px;
+}
+.done-load-more-btn:hover {
+  color: var(--text-1);
+}
 
 .subbar {
   display: flex;

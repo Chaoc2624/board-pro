@@ -244,7 +244,10 @@ describe('ui/currentOpenGuard', () => {
 
     // 4. No raw `<button ... data-action="open" ...>查看` remains outside renderCardOpenButton.
     assert.equal(/<button[^>]*data-action="open"[^>]*>查看/.test(panelSrc), false)
-    assert.ok(panelSrc.includes('renderArchivedCardsList(filteredArchived, currentId)'))
+    assert.ok(
+      panelSrc.includes('renderArchivedCardItem(item.card, currentId)') &&
+        panelSrc.includes('renderArchivedCardsList([], currentId)')
+    )
 
     // 5. Legitimate actions on current cards stay enabled (only disabled when `busy`, never by `isCurrent`).
     const cardOpenSrc = readFileSync(path.join(uiDir, 'cardOpenInteraction.ts'), 'utf8')

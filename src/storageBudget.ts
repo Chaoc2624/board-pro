@@ -9,7 +9,7 @@
 //   3. catches any `storage.set` rejection, retries once with an aggressive 128 KiB fit;
 //   4. on a second failure only `console.warn`s — it NEVER throws.
 import type { JsonValue } from 'orca'
-import type { BoardSnapshot, ReviewCard } from './protocol'
+import type { BoardSnapshot, ReviewCard, TurnHistoryCard } from './protocol'
 
 /** Orca's hard per-key limit for plugin storage values (UTF-8 bytes of the JSON encoding). */
 export const STORAGE_HARD_LIMIT_BYTES = 262_144
@@ -17,6 +17,8 @@ export const STORAGE_HARD_LIMIT_BYTES = 262_144
 export const STORAGE_SAFE_BUDGET_BYTES = 200 * 1024
 /** Safe red line for panel IPC messages (`orca.panels.post` / RPC responses, hard host limit 256 KiB). */
 export const PANEL_MESSAGE_SAFE_BUDGET_BYTES = 220 * 1024
+/** Safe red line for a single `board.queryDone` paginated RPC page (well below 200 KiB). */
+export const DONE_PAGE_SAFE_BUDGET_BYTES = 180 * 1024
 /** Budget used for the single retry after `storage.set` failed. */
 export const STORAGE_AGGRESSIVE_BUDGET_BYTES = 128 * 1024
 
@@ -267,6 +269,36 @@ function slimText(text: string | undefined, maxChars: number): string | undefine
   return text.slice(0, maxChars)
 }
 
+export function slimTurnHistoryCardForWire(tc: TurnHistoryCard): TurnHistoryCard {
+  return {
+    ...tc,
+    turn: {
+      ...tc.turn,
+      prompt: slimText(tc.turn.prompt, 140) ?? '',
+      reply: slimText(tc.turn.reply, 200) ?? ''
+    }
+  }
+}
+
+export function slimDoneCardForWire(c: ReviewCard): ReviewCard {
+  const next: Record<string, unknown> = { ...c }
+  delete next.taskSteps
+  delete next.reviewReadState
+  delete next.activeBgTaskCount
+  delete next.activeBgTaskLabels
+  if (next.workingSinceAt === null) delete next.workingSinceAt
+  if (next.reviewSinceAt === null) delete next.reviewSinceAt
+  if (next.readAt === null) delete next.readAt
+  if (next.snooze === null) delete next.snooze
+  if (typeof next.promptPreview === 'string' && next.promptPreview.length > 140) {
+    next.promptPreview = slimText(next.promptPreview, 140)
+  }
+  if (typeof next.replyPreview === 'string' && next.replyPreview.length > 220) {
+    next.replyPreview = slimText(next.replyPreview, 220)
+  }
+  return next as unknown as ReviewCard
+}
+
 /**
  * Lossless wire/cache slimming: removes UI-unused heavy payloads from `workingTree` nodes
  * (`session.meta`, long raw `prompt`/`reply`), trims `turnHistoryCards` previews to display
@@ -300,35 +332,10 @@ function slimBoardSnapshotForWire(snapshot: BoardSnapshot): BoardSnapshot {
   }
 
   const turnHistoryCards = Array.isArray(snapshot.turnHistoryCards)
-    ? snapshot.turnHistoryCards.map((tc) => ({
-        ...tc,
-        turn: {
-          ...tc.turn,
-          prompt: slimText(tc.turn.prompt, 140) ?? '',
-          reply: slimText(tc.turn.reply, 200) ?? ''
-        }
-      }))
+    ? snapshot.turnHistoryCards.map(slimTurnHistoryCardForWire)
     : snapshot.turnHistoryCards
 
-  const cards = snapshot.cards.map((c) => {
-    if (c.bucket !== 'done') return c
-    const next: Record<string, unknown> = { ...c }
-    delete next.taskSteps
-    delete next.reviewReadState
-    delete next.activeBgTaskCount
-    delete next.activeBgTaskLabels
-    if (next.workingSinceAt === null) delete next.workingSinceAt
-    if (next.reviewSinceAt === null) delete next.reviewSinceAt
-    if (next.readAt === null) delete next.readAt
-    if (next.snooze === null) delete next.snooze
-    if (typeof next.promptPreview === 'string' && next.promptPreview.length > 140) {
-      next.promptPreview = slimText(next.promptPreview, 140)
-    }
-    if (typeof next.replyPreview === 'string' && next.replyPreview.length > 220) {
-      next.replyPreview = slimText(next.replyPreview, 220)
-    }
-    return next as unknown as ReviewCard
-  })
+  const cards = snapshot.cards.map((c) => (c.bucket === 'done' ? slimDoneCardForWire(c) : c))
 
   return {
     ...snapshot,

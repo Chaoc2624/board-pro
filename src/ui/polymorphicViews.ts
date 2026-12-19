@@ -3,7 +3,13 @@
 // - First-frame view cache sanitization (prevents legacy `isTurnSnapshot` leaks into Done)
 // - Polymorphic DecisionCard collapsed `linkedSessionSummary` renderer
 // - Independent "Past Turns" (`TurnHistoryCard`) sub-view filter, subbar, and card renderer
-import { isDuplicateHistoricalTurn, isRunningLiveness } from '../domain/types'
+import {
+  buildDoneUnifiedListShared,
+  computeDoneAuthoritativeCounts,
+  dedupeTurnHistoryCardsShared,
+  filterTurnHistoryCardsShared,
+  isTurnHistorySourceRunning
+} from '../donePagination'
 import type {
   BoardSnapshot,
   LinkedSessionSummary,
@@ -104,38 +110,7 @@ export function normalizePersistedDoneSubView(raw: unknown): DoneSubView {
 export function dedupeTurnHistoryCards(
   turnHistoryCards: readonly TurnHistoryCard[] | undefined
 ): TurnHistoryCard[] {
-  if (!turnHistoryCards || turnHistoryCards.length === 0) return []
-  const bySession = new Map<string, TurnHistoryCard[]>()
-  for (const tc of turnHistoryCards) {
-    if (!tc || !tc.turn || !tc.turn.sessionId) continue
-    const bucket = bySession.get(tc.turn.sessionId)
-    if (!bucket) {
-      bySession.set(tc.turn.sessionId, [tc])
-      continue
-    }
-    const dupIdx = bucket.findIndex((prev) => isDuplicateHistoricalTurn(prev.turn, tc.turn))
-    if (dupIdx >= 0) {
-      const prev = bucket[dupIdx]
-      const prevScore =
-        prev.turn.reply.length + prev.turn.prompt.length + prev.turn.title.length + (prev.sourceSessionRunning ? 4 : 0)
-      const nextScore =
-        tc.turn.reply.length + tc.turn.prompt.length + tc.turn.title.length + (tc.sourceSessionRunning ? 4 : 0)
-      if (nextScore > prevScore || (nextScore === prevScore && tc.id < prev.id)) {
-        bucket[dupIdx] = tc
-      }
-    } else {
-      bucket.push(tc)
-    }
-  }
-  const out: TurnHistoryCard[] = []
-  for (const bucket of bySession.values()) {
-    for (const item of bucket) out.push(item)
-  }
-  out.sort((a, b) => {
-    if (a.turn.completedAt !== b.turn.completedAt) return b.turn.completedAt - a.turn.completedAt
-    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
-  })
-  return out
+  return dedupeTurnHistoryCardsShared(turnHistoryCards)
 }
 
 /**
@@ -147,41 +122,7 @@ export function buildDoneUnifiedList(
   doneCards: readonly ReviewCard[],
   turnHistoryCards: readonly TurnHistoryCard[]
 ): DoneUnifiedListItem[] {
-  const items: DoneUnifiedListItem[] = []
-  const seenIds = new Set<string>()
-
-  for (const card of doneCards) {
-    if (!card || card.isTurnSnapshot || card.archivedAt != null || seenIds.has(card.id)) continue
-    seenIds.add(card.id)
-    items.push({
-      kind: 'done',
-      id: card.id,
-      sortTs: card.completedAt || card.updatedAt || 0,
-      card
-    })
-  }
-
-  for (const turnCard of dedupeTurnHistoryCards(turnHistoryCards)) {
-    if (turnCard.turn.archivedAt != null || seenIds.has(turnCard.id)) continue
-    // Item #398 Root Cause 1: exclude historical turns whose source session is currently active/running
-    // from the default "Done -> All" feed so they never mislead users into thinking an active task was completed.
-    // Users can still inspect them in the dedicated "Past Turns" (`turn_history`) sub-view.
-    if (isTurnHistorySourceActive(turnCard)) continue
-    seenIds.add(turnCard.id)
-    items.push({
-      kind: 'turn_history',
-      id: turnCard.id,
-      sortTs: turnCard.turn.completedAt || 0,
-      turnCard
-    })
-  }
-
-  items.sort((a, b) => {
-    if (a.sortTs !== b.sortTs) return b.sortTs - a.sortTs
-    if (a.kind !== b.kind) return a.kind === 'done' ? -1 : 1
-    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
-  })
-  return items
+  return buildDoneUnifiedListShared(doneCards, turnHistoryCards)
 }
 
 /**
@@ -222,7 +163,28 @@ export function sanitizeCachedBoardSnapshot(
     typeof rawCounts?.snoozed === 'number'
       ? rawCounts.snoozed
       : cleanCards.filter((c) => c.bucket === 'snoozed').length
+  const strippedDoneTurnCount = raw.cards.filter((c) => c && c.bucket === 'done' && c.isTurnSnapshot).length
+  const strippedArchivedTurnCount = Array.isArray(raw.archivedCards)
+    ? raw.archivedCards.filter((c) => c && c.isTurnSnapshot).length
+    : 0
   const doneCount = cleanCards.filter((c) => c.bucket === 'done').length
+  const preservedDoneCount =
+    typeof rawCounts?.done === 'number'
+      ? Math.max(doneCount, rawCounts.done - strippedDoneTurnCount)
+      : doneCount
+  const preservedTurnHistoryCount =
+    typeof rawCounts?.turnHistory === 'number'
+      ? Math.max(turnHistoryCards.length, rawCounts.turnHistory)
+      : turnHistoryCards.length
+  const preservedArchivedCount =
+    typeof rawCounts?.archived === 'number'
+      ? Math.max(cleanArchived.length, rawCounts.archived - strippedArchivedTurnCount)
+      : cleanArchived.length
+  const localDoneCounts = computeDoneAuthoritativeCounts(cleanCards, turnHistoryCards, cleanArchived)
+  const preservedDoneAllCount =
+    typeof rawCounts?.doneAll === 'number'
+      ? Math.max(localDoneCounts.all, rawCounts.doneAll)
+      : Math.max(localDoneCounts.all, preservedDoneCount)
 
   const treeCounts = raw.workingTree?.counts
   const fallbackWorkingTotal = cleanCards.filter((c) => c.bucket === 'working').length
@@ -262,9 +224,10 @@ export function sanitizeCachedBoardSnapshot(
       workingSubtasks,
       workingTotal,
       snoozed: snoozedCount,
-      done: doneCount,
-      turnHistory: turnHistoryCards.length,
-      archived: cleanArchived.length
+      done: preservedDoneCount,
+      doneAll: preservedDoneAllCount,
+      turnHistory: preservedTurnHistoryCount,
+      archived: preservedArchivedCount
     }
   }
 }
@@ -286,17 +249,11 @@ export function resolvePanelTabCounts(
     return { review: 0, working: 0, snoozed: 0, done: 0 }
   }
   if (!isFiltered) {
-    const loadedDone = board.cards.reduce(
-      (acc, c) => acc + (c.bucket === 'done' && !c.isTurnSnapshot && c.archivedAt == null ? 1 : 0),
-      0
-    )
-    // Keep top Done tab aligned with the Done sub-bar when IPC 220KiB budget trims tail done cards.
-    const effectiveDone = loadedDone > 0 && loadedDone < board.counts.done ? loadedDone : board.counts.done
     return {
       review: board.counts.review,
       working: board.counts.working,
       snoozed: board.counts.snoozed,
-      done: effectiveDone
+      done: board.counts.done
     }
   }
   let review = 0
@@ -318,18 +275,11 @@ export function resolvePanelTabCounts(
 }
 
 export function formatDoneTabTooltip(
-  board: BoardSnapshot | null,
-  isFiltered: boolean,
-  locale: Locale = getLocale()
+  _board: BoardSnapshot | null,
+  _isFiltered: boolean,
+  _locale: Locale = getLocale()
 ): string {
-  if (!board || isFiltered) return ''
-  const loadedDone = board.cards.reduce(
-    (acc, c) => acc + (c.bucket === 'done' && !c.isTurnSnapshot && c.archivedAt == null ? 1 : 0),
-    0
-  )
-  if (loadedDone > 0 && loadedDone < board.counts.done) {
-    return t('panel.tab.doneTooltipTruncated', { total: board.counts.done, loaded: loadedDone }, locale)
-  }
+  // Backend pagination loads the full Done dataset seamlessly on demand; no truncation warning needed.
   return ''
 }
 
@@ -384,8 +334,7 @@ export function renderDecisionLinkedSessionBlock(
  * True when a `TurnHistoryCard`'s underlying source session is currently live/running/waiting.
  */
 export function isTurnHistorySourceActive(card: Pick<TurnHistoryCard, 'sourceSessionRunning' | 'sourceSessionLiveness'>): boolean {
-  if (card.sourceSessionRunning) return true
-  return card.sourceSessionLiveness != null && isRunningLiveness(card.sourceSessionLiveness)
+  return isTurnHistorySourceRunning(card)
 }
 
 /**
@@ -397,31 +346,7 @@ export function filterTurnHistoryCards(
   query: string,
   workspaceFilter: string
 ): TurnHistoryCard[] {
-  const deduped = dedupeTurnHistoryCards(turnHistoryCards).filter((tc) => tc.turn.archivedAt == null)
-  if (deduped.length === 0) return []
-  const wsFiltered =
-    workspaceFilter === '__all__'
-      ? deduped
-      : deduped.filter(
-          (tc) => tc.turn.workspace === workspaceFilter || tc.turn.botName === workspaceFilter
-        )
-  const q = query.trim().toLowerCase()
-  if (!q) return wsFiltered
-  const tokens = q.split(/\s+/).filter(Boolean)
-  if (tokens.length === 0) return wsFiltered
-  return wsFiltered.filter((tc) => {
-    const haystack = [
-      tc.turn.title,
-      tc.turn.prompt,
-      tc.turn.reply,
-      tc.turn.workspace,
-      tc.turn.botName ?? '',
-      tc.turn.agent
-    ]
-      .join('\n')
-      .toLowerCase()
-    return tokens.every((tok) => haystack.includes(tok))
-  })
+  return filterTurnHistoryCardsShared(turnHistoryCards, query, workspaceFilter)
 }
 
 /**

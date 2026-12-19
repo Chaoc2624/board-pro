@@ -401,6 +401,8 @@ export interface BoardSnapshotCounts {
   snoozed: number
   /** Pure completed sessions and decisions (NEVER includes historical turns). */
   done: number
+  /** Authoritative deduplicated total for Done -> "All" (`done` + non-archived non-running `turnHistory`). */
+  doneAll?: number
   /** Number of independent historical turns in `turnHistoryCards`. */
   turnHistory: number
   /** Number of archived sessions and decisions in `archivedCards`. */
@@ -955,6 +957,46 @@ export interface BoardSearchResult {
   utteranceIndexReady: boolean
 }
 
+export type DoneQuerySubView = 'all' | 'done' | 'turn_history' | 'archived'
+
+export type DonePageItem =
+  | { kind: 'done'; id: string; sortTs: number; card: ReviewCard }
+  | { kind: 'turn_history'; id: string; sortTs: number; turnCard: TurnHistoryCard }
+  | { kind: 'archived'; id: string; sortTs: number; card: ReviewCard }
+
+export interface DoneQueryCounts {
+  all: number
+  done: number
+  turnHistory: number
+  archived: number
+}
+
+export interface BoardQueryDoneInput {
+  subView: DoneQuerySubView
+  offset: number
+  /** Default 50, hard-clamped to [1, 80]. */
+  limit?: number
+  searchQuery?: string
+  workspaceFilter?: string
+}
+
+export interface BoardQueryDoneResult {
+  subView: DoneQuerySubView
+  offset: number
+  limit: number
+  items: DonePageItem[]
+  /** Matching search hits for returned cards when `searchQuery` is non-empty. */
+  searchHits?: Record<string, BoardSearchCardHit>
+  total: number
+  hasMore: boolean
+  nextOffset: number
+  revision: number
+  /** Counts for the 4 Done sub-views under the active filter (`workspaceFilter` + `searchQuery`). */
+  counts: DoneQueryCounts
+  /** Authoritative unfiltered global counts for the 4 Done sub-views. */
+  globalCounts: DoneQueryCounts
+}
+
 export interface IndexedUtterance {
   itemId: string
   text: string
@@ -986,6 +1028,10 @@ declare module 'orca' {
     'board.search': {
       input: { query: string; workspace?: string; includeArchived?: boolean }
       output: BoardSearchResult
+    }
+    'board.queryDone': {
+      input: BoardQueryDoneInput
+      output: BoardQueryDoneResult
     }
     'panel.visibility': {
       input: { visible: boolean; forceRefresh?: boolean }

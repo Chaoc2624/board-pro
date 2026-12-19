@@ -6,6 +6,7 @@ import type {
   BoardSearchCardHit,
   BoardSnapshot,
   DensityMode,
+  DonePageItem,
   NeedsYouReplyDelivery,
   NeedsYouReplyRoute,
   ResumeAgentOption,
@@ -266,7 +267,6 @@ import {
 import {
   DEFAULT_DONE_SUB_VIEW,
   DEFAULT_PENDING_SUB_VIEW,
-  buildDoneUnifiedList,
   filterPendingCardsBySubView,
   filterTurnHistoryCards,
   formatDoneTabTooltip,
@@ -282,9 +282,15 @@ import {
   resolvePendingSubViewFallback,
   sanitizeCachedBoardSnapshot,
   type DoneSubView,
-  type DoneUnifiedListItem,
   type PendingSubView
 } from './polymorphicViews'
+import { DONE_PAGE_DEFAULT_LIMIT, DONE_PAGE_MAX_LIMIT } from '../donePagination'
+import {
+  createDonePaginationStore,
+  renderDonePaginationFooter,
+  shouldTriggerDoneInfiniteScroll,
+  type DoneDisplayView
+} from './donePaginationState'
 import {
   hydrateCollapsedWorkingTaskSteps,
   isTaskStepsDefaultOpen,
@@ -405,6 +411,11 @@ let remoteSearchHitsById: Map<string, BoardSearchCardHit> | null = null
 let remoteSearchQuery = ''
 let remoteSearchWorkspace = '__all__'
 let activeSearchHitsById = new Map<string, BoardSearchCardHit>()
+const donePagination = createDonePaginationStore()
+let donePaginationSearchHitsById = new Map<string, BoardSearchCardHit>()
+let lastDoneDisplayView: DoneDisplayView | null = null
+let doneAutoFetchScheduledKey = ''
+let pendingDebouncedSearchQuery = ''
 const cardExitController = createCardExitController()
 let lastExitContext: CardExitContext | null = null
 
@@ -429,8 +440,17 @@ const todoDispatchErrors = new Map<string, string>()
 const reviewArrivalTracker = createReviewArrivalTracker()
 const workingToUnreadTracker = createWorkingToUnreadAutoSwitchTracker()
 
+function findBoardCardById(cardId: string): ReviewCard | undefined {
+  return donePagination.findCardById(board, cardId)
+}
+
+function findBoardTurnHistoryById(turnId: string): import('../protocol').TurnHistoryCard | undefined {
+  return donePagination.findTurnHistoryById(board, turnId)
+}
+
 function setBaseBoard(next: BoardSnapshot | null): void {
   baseBoard = next
+  donePagination.reconcileWithBoardSnapshot(baseBoard)
   board = boardOverlay.project(baseBoard)
   reviewArrivalTracker.syncBoard(board)
   syncNeedsYouRoutesFromBoard(board)
@@ -584,6 +604,7 @@ interface VirtualListSession {
   topSpacerEl: HTMLElement
   itemsEl: HTMLElement
   bottomSpacerEl: HTMLElement
+  tailEl: HTMLElement
   lastRangeKey: string
 }
 
@@ -782,11 +803,101 @@ function recomputeActiveSearchHits(): void {
 
 function getActiveSearchHit(cardId: string): BoardSearchCardHit | undefined {
   if (!searchQuery.trim()) return undefined
-  return activeSearchHitsById.get(cardId)
+  return activeSearchHitsById.get(cardId) ?? donePaginationSearchHitsById.get(cardId)
+}
+
+function requestDonePage(opts: {
+  subView?: DoneSubView
+  offset?: number
+  limit?: number
+  replace?: boolean
+  workspace?: string
+  query?: string
+}): void {
+  if (!board) return
+  const subView = opts.subView ?? doneSubView
+  const ws = opts.workspace ?? workspaceFilter
+  const q = (opts.query ?? searchQuery).trim()
+  const existing = donePagination.getPage(subView, ws, q)
+  if (!opts.replace && existing?.loading) return
+
+  const offset = Math.max(0, Math.floor(opts.offset ?? 0))
+  const limit = Math.min(DONE_PAGE_MAX_LIMIT, Math.max(1, Math.floor(opts.limit ?? DONE_PAGE_DEFAULT_LIMIT)))
+  const scopeKey = `${subView}\0${ws}\0${q}`
+  const channel = `done-page:${scopeKey}`
+  const req = latestRequests.next(channel)
+
+  donePagination.markLoading(subView, ws, q, true)
+  if (
+    activeMode === 'review' &&
+    activeTab === 'done' &&
+    doneSubView === subView &&
+    workspaceFilter === ws &&
+    searchQuery.trim() === q
+  ) {
+    renderReviewView()
+  }
+
+  void orca.plugin
+    .request('board.queryDone', {
+      subView,
+      offset,
+      limit,
+      ...(q ? { searchQuery: q } : {}),
+      ...(ws !== '__all__' ? { workspaceFilter: ws } : {})
+    })
+    .then((res) => {
+      if (!req.isCurrent()) return
+      donePagination.applyPageResponse(ws, q, res, { replace: opts.replace })
+      if (activeMode === 'review') {
+        if (activeTab === 'done') {
+          renderReviewView()
+        } else {
+          updateTabOdometers(getFilteredCards())
+        }
+      } else {
+        updateTabOdometers(getFilteredCards())
+      }
+    })
+    .catch((err) => {
+      if (!req.isCurrent()) return
+      donePagination.markError(subView, ws, q, (err as Error)?.message || t('common.requestFailed'))
+      if (activeMode === 'review' && activeTab === 'done') {
+        renderReviewView()
+      }
+    })
+}
+
+function loadNextDonePage(opts?: { allowRetry?: boolean }): void {
+  if (!board || activeMode !== 'review' || activeTab !== 'done' || !lastDoneDisplayView) return
+  if (lastDoneDisplayView.loading) return
+  if (lastDoneDisplayView.error && !opts?.allowRetry) return
+  if (!lastDoneDisplayView.hasMore && !lastDoneDisplayView.error) return
+  requestDonePage({
+    subView: lastDoneDisplayView.subView,
+    offset: lastDoneDisplayView.nextRequestOffset,
+    replace: lastDoneDisplayView.isFiltered && !lastDoneDisplayView.fetchedFromServer
+  })
+}
+
+function maybeAutoLoadMoreDone(): void {
+  if (!board || activeMode !== 'review' || activeTab !== 'done' || !lastDoneDisplayView) return
+  if (lastDoneDisplayView.loading || lastDoneDisplayView.error || !lastDoneDisplayView.hasMore) return
+  const hitBottom = shouldTriggerDoneInfiniteScroll({
+    scrollTop: reviewListEl.scrollTop,
+    clientHeight: reviewListEl.clientHeight,
+    scrollHeight: reviewListEl.scrollHeight
+  })
+  if (hitBottom) {
+    loadNextDonePage()
+  }
 }
 
 function triggerBoardSearchRpc(rawQuery: string): void {
   const trimmed = rawQuery.trim()
+  if (pendingDebouncedSearchQuery === trimmed) {
+    pendingDebouncedSearchQuery = ''
+  }
   const ws = workspaceFilter
   const seq = ++searchRpcSeq
   if (!trimmed) {
@@ -794,6 +905,9 @@ function triggerBoardSearchRpc(rawQuery: string): void {
     remoteSearchQuery = ''
     recomputeActiveSearchHits()
     return
+  }
+  if (activeMode === 'review' && activeTab === 'done') {
+    requestDonePage({ subView: doneSubView, offset: 0, replace: true, workspace: ws, query: trimmed })
   }
   void orca.plugin
     .request('board.search', { query: trimmed, workspace: ws, includeArchived: true })
@@ -906,10 +1020,34 @@ function syncWorkspaceSelect(): void {
   workspaceSelect.value = workspaceFilter === prev ? prev : '__all__'
 }
 
+function resolveEffectiveTabCounts(
+  filtered: readonly ReviewCard[],
+  filteredWorkingSummary: Pick<RunningHierarchySummary, 'mainCount'> | null,
+  isFiltered: boolean
+): Record<ReviewBucket, number> {
+  const base = resolvePanelTabCounts(board, filtered, filteredWorkingSummary, isFiltered)
+  if (!isFiltered || !board) return base
+  const serverFilteredDone = donePagination.getFilteredCounts(workspaceFilter, searchQuery)
+  if (serverFilteredDone) {
+    return { ...base, done: serverFilteredDone.done }
+  }
+  const trimmed = searchQuery.trim()
+  if (trimmed && remoteSearchHitsById && remoteSearchQuery === trimmed && remoteSearchWorkspace === workspaceFilter) {
+    let remoteDoneHits = 0
+    for (const hit of remoteSearchHitsById.values()) {
+      if (hit.bucket === 'done' && !hit.archived) remoteDoneHits += 1
+    }
+    if (remoteDoneHits > base.done) {
+      return { ...base, done: remoteDoneHits }
+    }
+  }
+  return base
+}
+
 function updateTabOdometers(filtered: ReviewCard[], precomputedCounts?: Record<ReviewBucket, number>): void {
   const isFiltered = workspaceFilter !== '__all__' || searchQuery.trim().length > 0
   const counts =
-    precomputedCounts ?? resolvePanelTabCounts(board, filtered, isFiltered ? getRunningHierarchy() : null, isFiltered)
+    precomputedCounts ?? resolveEffectiveTabCounts(filtered, isFiltered ? getRunningHierarchy() : null, isFiltered)
   const reviewCards = filtered.filter((c) => c.bucket === 'review')
   const unreadCards = reviewCards.filter((c) => !isCardReadPending(c))
   const reviewUnreadCount = !isFiltered && board && typeof board.counts.reviewUnread === 'number'
@@ -1651,8 +1789,9 @@ function buildCardListFingerprint(
 function buildDoneUnifiedListFingerprint(
   listKey: string,
   subbarHtml: string,
-  items: readonly DoneUnifiedListItem[],
-  currentId: string | null
+  items: readonly DonePageItem[],
+  currentId: string | null,
+  extra = ''
 ): string {
   const density = getDensity()
   const locale = getLocale()
@@ -1669,11 +1808,11 @@ function buildDoneUnifiedListFingerprint(
   let h = 0x811c9dc5
   h = hashFingerprintStep(
     h,
-    `${listKey}|${density}|${locale}|${showLastReply}|${currentId || ''}|${activeTurnHistoryId || ''}|${minuteBucket}|${detailCacheVersion}|${optSig}|${switcherSig}|${quotaSig}|${titlingSig}|${renameSig}|${searchSig}|${subbarHtml}|`
+    `${listKey}|${density}|${locale}|${showLastReply}|${currentId || ''}|${activeTurnHistoryId || ''}|${minuteBucket}|${detailCacheVersion}|${optSig}|${switcherSig}|${quotaSig}|${titlingSig}|${renameSig}|${searchSig}|${subbarHtml}|${extra}|`
   )
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i]
-    if (item.kind === 'done') {
+    if (item.kind === 'done' || item.kind === 'archived') {
       const c = item.card
       const quoteState = resolveCardQuoteState(c.id)
       const isExp = expandedDetailIds.has(c.id) ? '1' : '0'
@@ -1682,7 +1821,7 @@ function buildDoneUnifiedListFingerprint(
       const isCurConv = isCardCurrentConversation(c, board, optimisticFocus) ? '1' : '0'
       const hitSig = searchSig ? buildSearchHitFingerprint(searchSig, getActiveSearchHit(c.id)) : ''
       const healthSig = c.health && c.health.kind !== 'ok' ? `${c.health.kind}:${c.health.hard ? 1 : 0}` : ''
-      const rowSig = `d\x1f${c.id}\x1f${c.updatedAt}\x1f${c.completedAt || 0}\x1f${c.title}\x1f${c.replyHash || ''}\x1f${c.promptPreview?.length || 0}\x1f${c.replyPreview?.length || 0}\x1f${c.interruption?.kind || ''}\x1f${healthSig}\x1f${c.handoff?.toAgent || ''}\x1f${isExp}${isBusy}${isResuming}${isCurConv}${quoteState}\x1f${hitSig}\x1e`
+      const rowSig = `${item.kind === 'archived' ? 'a' : 'd'}\x1f${c.id}\x1f${c.updatedAt}\x1f${c.completedAt || 0}\x1f${c.archivedAt || 0}\x1f${c.title}\x1f${c.replyHash || ''}\x1f${c.promptPreview?.length || 0}\x1f${c.replyPreview?.length || 0}\x1f${c.interruption?.kind || ''}\x1f${healthSig}\x1f${c.handoff?.toAgent || ''}\x1f${isExp}${isBusy}${isResuming}${isCurConv}${quoteState}\x1f${hitSig}\x1e`
       h = hashFingerprintStep(h, rowSig)
     } else {
       const tc = item.turnCard
@@ -1867,7 +2006,7 @@ function syncCardListDom<T extends VirtualListRowLike = ReviewCard>(
   syncReviewSubbarDom(subbarHtml)
   lastStaticListHtml = ''
   const allowExitAnimation = Boolean(listOpts?.allowExitAnimation)
-  const useVirtual = Boolean(listOpts?.virtualize && cards.length > VIRTUAL_LIST_THRESHOLD && !tailHtml)
+  const useVirtual = Boolean(listOpts?.virtualize && cards.length > VIRTUAL_LIST_THRESHOLD)
   const fp = listOpts?.renderFingerprint || ''
 
   if (useVirtual) {
@@ -1940,6 +2079,7 @@ function syncCardListDom<T extends VirtualListRowLike = ReviewCard>(
     let topSpacerEl: HTMLElement
     let itemsEl: HTMLElement
     let bottomSpacerEl: HTMLElement
+    let tailEl: HTMLElement
 
     const reusingVirtualSession = Boolean(
       activeVirtualSession &&
@@ -1952,6 +2092,7 @@ function syncCardListDom<T extends VirtualListRowLike = ReviewCard>(
       topSpacerEl = activeVirtualSession.topSpacerEl
       itemsEl = activeVirtualSession.itemsEl
       bottomSpacerEl = activeVirtualSession.bottomSpacerEl
+      tailEl = activeVirtualSession.tailEl
     } else {
       cardExitController.cancelAll()
       lastListTailHtml = ''
@@ -1967,12 +2108,22 @@ function syncCardListDom<T extends VirtualListRowLike = ReviewCard>(
       bottomSpacerEl = document.createElement('div')
       bottomSpacerEl.className = 'vlist-spacer vlist-spacer-bottom'
       bottomSpacerEl.setAttribute('aria-hidden', 'true')
+      tailEl = document.createElement('div')
+      tailEl.className = 'vlist-tail'
+      tailEl.hidden = true
       viewportEl.appendChild(topSpacerEl)
       viewportEl.appendChild(itemsEl)
       viewportEl.appendChild(bottomSpacerEl)
+      viewportEl.appendChild(tailEl)
 
       reviewListEl.textContent = ''
       reviewListEl.appendChild(viewportEl)
+    }
+
+    if (lastListTailHtml !== tailHtml) {
+      lastListTailHtml = tailHtml
+      tailEl.innerHTML = tailHtml
+      tailEl.hidden = !tailHtml
     }
 
     const session: VirtualListSession = {
@@ -1987,6 +2138,7 @@ function syncCardListDom<T extends VirtualListRowLike = ReviewCard>(
       topSpacerEl,
       itemsEl,
       bottomSpacerEl,
+      tailEl,
       lastRangeKey: ''
     }
     activeVirtualSession = session
@@ -2020,7 +2172,7 @@ function syncCardListDom<T extends VirtualListRowLike = ReviewCard>(
   const existingCards = new Map<string, HTMLElement>()
   for (const child of Array.from(reviewListEl.children) as HTMLElement[]) {
     if (cardExitController.isExitingElement(child)) continue
-    if (child.dataset.action === 'load-more-done' && !existingTail) {
+    if ((child.dataset.action === 'load-more-done' || Boolean(child.dataset.doneFooter)) && !existingTail) {
       existingTail = child
     } else {
       const rowCardId = resolveCardListRowId(child)
@@ -2864,7 +3016,7 @@ function renderCardMetaTimeEl(timestampMs: number): string {
 }
 
 function startCardTitleRename(cardId: string): void {
-  const card = board?.cards.find((c) => c.id === cardId)
+  const card = findBoardCardById(cardId)
   if (!card || !canRenameCardTitle(card)) return
   const prevId = editingTitleCardId
   const initial = resolvePanelDisplayTitle(card)
@@ -3629,13 +3781,13 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
     return
   }
 
-  if (switcher && !board.cards.some((c) => c.id === switcher!.cardId)) switcher = null
-  if (quotaSwitch && !board.cards.some((c) => c.id === quotaSwitch!.cardId)) quotaSwitch = null
+  if (switcher && !findBoardCardById(switcher.cardId)) switcher = null
+  if (quotaSwitch && !findBoardCardById(quotaSwitch.cardId)) quotaSwitch = null
   syncWorkspaceSelect()
   const filtered = getFilteredCards()
   const isFiltered = workspaceFilter !== '__all__' || searchQuery.trim().length > 0
   const filteredWorkingSummary = isFiltered ? getRunningHierarchy() : null
-  const tabCounts = resolvePanelTabCounts(board, filtered, filteredWorkingSummary, isFiltered)
+  const tabCounts = resolveEffectiveTabCounts(filtered, filteredWorkingSummary, isFiltered)
   const globalWorkingCount = Math.max(board.counts.working, board.counts.workingTotal ?? 0)
   const effectiveWorkingCount = isFiltered ? tabCounts.working : globalWorkingCount
 
@@ -3946,154 +4098,178 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
 
   const pureDoneCards = bucketCards.filter((c) => !c.isTurnSnapshot && c.archivedAt == null)
   const filteredTurnHistory = filterTurnHistoryCards(board.turnHistoryCards, searchQuery, workspaceFilter)
-  const unifiedAllItems = buildDoneUnifiedList(pureDoneCards, filteredTurnHistory)
-  const archivedCount = filteredArchived.length
-  const turnHistoryCount = filteredTurnHistory.length
+  const pendingBoardMutations = boardOverlay.list().map((entry) => entry.mutation)
+  const doneSubbarCounts = donePagination.resolveSubbarCounts(board, {
+    workspaceFilter,
+    searchQuery,
+    localFilteredDone: pureDoneCards,
+    localFilteredTurns: filteredTurnHistory,
+    localFilteredArchived: filteredArchived
+  })
+  const doneDisplayView = donePagination.resolveDisplayView(board, {
+    subView: doneSubView,
+    workspaceFilter,
+    searchQuery,
+    localFilteredDone: pureDoneCards,
+    localFilteredTurns: filteredTurnHistory,
+    localFilteredArchived: filteredArchived,
+    pendingMutations: pendingBoardMutations,
+    activeSearchHitsById
+  })
+  donePaginationSearchHitsById = doneDisplayView.searchHits
+  lastDoneDisplayView = doneDisplayView
+
   const doneSubbar = renderDoneSubbar({
     subView: doneSubView,
-    allCount: unifiedAllItems.length,
-    doneCount: pureDoneCards.length,
-    turnHistoryCount,
-    archivedCount
+    allCount: doneSubbarCounts.all,
+    doneCount: doneSubbarCounts.done,
+    turnHistoryCount: doneSubbarCounts.turnHistory,
+    archivedCount: doneSubbarCounts.archived
   })
   const compact = getDensity() === 'compact'
+  const footerHtml = renderDonePaginationFooter(doneDisplayView)
 
-  if (doneSubView === 'all') {
-    if (unifiedAllItems.length === 0) {
-      deactivateVirtualList()
-      lastListTailHtml = ''
-      const desc =
-        archivedCount > 0
-          ? t('panel.review.empty.doneAllWithArchivedDesc', { count: archivedCount })
-          : t('panel.review.empty.done.desc')
-      const emptyBodyHtml = `<div class="empty-state">
-          <div class="empty-title">${esc(t('panel.review.empty.done.title'))}</div>
-          <div class="empty-desc">${esc(desc)}</div>
-        </div>`
-      transitionReviewListToEmpty(emptyBodyHtml, allowExitAnimation, doneSubbar)
+  const scheduleDoneFollowUp = (): void => {
+    const trimmedQ = searchQuery.trim()
+    if (doneDisplayView.needsImmediateFetch) {
+      if (trimmedQ && pendingDebouncedSearchQuery === trimmedQ) return
+      const key = `imm:${doneDisplayView.scopeKey}:${doneDisplayView.nextRequestOffset}:${board?.revision ?? 0}`
+      if (doneAutoFetchScheduledKey === key) return
+      doneAutoFetchScheduledKey = key
+      queueMicrotask(() => {
+        if (doneAutoFetchScheduledKey === key) doneAutoFetchScheduledKey = ''
+        if (!board || activeMode !== 'review' || activeTab !== 'done') return
+        if (doneSubView !== doneDisplayView.subView || searchQuery.trim() !== trimmedQ) return
+        requestDonePage({
+          subView: doneDisplayView.subView,
+          offset: doneDisplayView.nextRequestOffset,
+          replace: doneDisplayView.isFiltered
+        })
+      })
       return
     }
-    syncCardListDom<DoneUnifiedListItem>(
-      doneSubbar,
-      unifiedAllItems,
-      (item) =>
-        item.kind === 'done'
-          ? renderDoneCard(item.card, currentId)
-          : renderTurnHistoryCard(item.turnCard, {
-              compact,
-              searchQuery,
-              isCurrent: activeTurnHistoryId === item.turnCard.id
-            }),
-      '',
-      undefined,
-      {
-        virtualize: true,
-        estimatedItemHeight: compact ? 96 : 164,
-        listKey: 'done:all',
-        renderFingerprint: buildDoneUnifiedListFingerprint('done:all', doneSubbar, unifiedAllItems, currentId),
-        force: Boolean(opts?.forceCardId),
-        allowExitAnimation,
-        resolveSessionKey: (item) => (item.kind === 'done' ? resolveCardSessionKey(item.card) : '')
-      }
-    )
-    return
+    if (doneDisplayView.needsBackgroundRevalidate) {
+      const key = `rev:${doneDisplayView.scopeKey}:${board?.revision ?? 0}`
+      if (doneAutoFetchScheduledKey === key) return
+      doneAutoFetchScheduledKey = key
+      queueMicrotask(() => {
+        if (doneAutoFetchScheduledKey === key) doneAutoFetchScheduledKey = ''
+        if (!board || activeMode !== 'review' || activeTab !== 'done') return
+        if (doneSubView !== doneDisplayView.subView || searchQuery.trim() !== trimmedQ) return
+        requestDonePage({
+          subView: doneDisplayView.subView,
+          offset: 0,
+          limit: Math.min(DONE_PAGE_MAX_LIMIT, Math.max(DONE_PAGE_DEFAULT_LIMIT, doneDisplayView.items.length)),
+          replace: true
+        })
+      })
+      return
+    }
+    if (doneDisplayView.hasMore && !doneDisplayView.loading && !doneDisplayView.error) {
+      queueMicrotask(() => {
+        maybeAutoLoadMoreDone()
+      })
+    }
   }
 
-  if (doneSubView === 'turn_history') {
+  if (doneDisplayView.items.length === 0) {
     deactivateVirtualList()
     lastListTailHtml = ''
-    syncReviewSubbarDom(doneSubbar)
-    const turnBodyHtml =
-      filteredTurnHistory.length === 0
-        ? renderTurnHistoryEmptyState()
-        : `<div class="turn-history-list">${filteredTurnHistory
-            .map((tc) =>
-              renderTurnHistoryCard(tc, {
-                compact,
-                searchQuery,
-                isCurrent: activeTurnHistoryId === tc.id
-              })
-            )
-            .join('')}</div>`
-    if (lastStaticListHtml !== turnBodyHtml) {
-      lastStaticListHtml = turnBodyHtml
-      reviewListEl.innerHTML = turnBodyHtml
-    }
-    if (pendingRestoreScrollTop !== null) {
-      reviewListEl.scrollTop = pendingRestoreScrollTop
-      pendingRestoreScrollTop = null
-    }
-    return
-  }
-
-  if (doneSubView === 'archived') {
-    if (filteredArchived.length <= VIRTUAL_LIST_THRESHOLD) {
-      deactivateVirtualList()
-      lastListTailHtml = ''
+    if (doneDisplayView.loading || doneDisplayView.needsImmediateFetch) {
       syncReviewSubbarDom(doneSubbar)
-      const archivedHtml = renderArchivedCardsList(filteredArchived, currentId)
-      if (lastStaticListHtml !== archivedHtml) {
-        lastStaticListHtml = archivedHtml
-        reviewListEl.innerHTML = archivedHtml
+      const loadingHtml = renderDonePaginationFooter({ ...doneDisplayView, loading: true })
+      if (lastStaticListHtml !== loadingHtml) {
+        lastStaticListHtml = loadingHtml
+        reviewListEl.innerHTML = loadingHtml
       }
       if (pendingRestoreScrollTop !== null) {
         reviewListEl.scrollTop = pendingRestoreScrollTop
         pendingRestoreScrollTop = null
       }
+      scheduleDoneFollowUp()
       return
     }
-    syncCardListDom(
-      doneSubbar,
-      filteredArchived,
-      (c) => renderArchivedCardItem(c, currentId),
-      '',
-      undefined,
-      {
-        virtualize: true,
-        estimatedItemHeight: 96,
-        gap: 6,
-        listKey: 'done:archived',
-        renderFingerprint: buildCardListFingerprint('done:archived', doneSubbar, filteredArchived, currentId),
-        force: Boolean(opts?.forceCardId),
-        allowExitAnimation
+    if (doneDisplayView.error) {
+      syncReviewSubbarDom(doneSubbar)
+      if (lastStaticListHtml !== footerHtml) {
+        lastStaticListHtml = footerHtml
+        reviewListEl.innerHTML = footerHtml
       }
-    )
-    return
-  }
-
-  if (pureDoneCards.length === 0) {
-    deactivateVirtualList()
-    lastListTailHtml = ''
-    const desc =
-      turnHistoryCount > 0 && archivedCount > 0
-        ? t('panel.review.empty.doneWithExtraDesc', { turns: turnHistoryCount, archived: archivedCount })
-        : turnHistoryCount > 0
-          ? t('panel.review.empty.doneWithTurnHistoryDesc', { count: turnHistoryCount })
-          : archivedCount > 0
-            ? t('panel.review.empty.doneWithArchivedDesc', { count: archivedCount })
-            : t('panel.review.empty.done.desc')
-    const emptyBodyHtml = `<div class="empty-state">
-        <div class="empty-title">${esc(t('panel.review.empty.done.title'))}</div>
-        <div class="empty-desc">${esc(desc)}</div>
-      </div>`
+      return
+    }
+    let emptyBodyHtml: string
+    if (doneSubView === 'turn_history') {
+      emptyBodyHtml = renderTurnHistoryEmptyState()
+    } else if (doneSubView === 'archived') {
+      emptyBodyHtml = renderArchivedCardsList([], currentId)
+    } else if (doneSubView === 'all') {
+      const desc =
+        doneSubbarCounts.archived > 0
+          ? t('panel.review.empty.doneAllWithArchivedDesc', { count: doneSubbarCounts.archived })
+          : t('panel.review.empty.done.desc')
+      emptyBodyHtml = `<div class="empty-state">
+          <div class="empty-title">${esc(t('panel.review.empty.done.title'))}</div>
+          <div class="empty-desc">${esc(desc)}</div>
+        </div>`
+    } else {
+      const desc =
+        doneSubbarCounts.turnHistory > 0 && doneSubbarCounts.archived > 0
+          ? t('panel.review.empty.doneWithExtraDesc', {
+              turns: doneSubbarCounts.turnHistory,
+              archived: doneSubbarCounts.archived
+            })
+          : doneSubbarCounts.turnHistory > 0
+            ? t('panel.review.empty.doneWithTurnHistoryDesc', { count: doneSubbarCounts.turnHistory })
+            : doneSubbarCounts.archived > 0
+              ? t('panel.review.empty.doneWithArchivedDesc', { count: doneSubbarCounts.archived })
+              : t('panel.review.empty.done.desc')
+      emptyBodyHtml = `<div class="empty-state">
+          <div class="empty-title">${esc(t('panel.review.empty.done.title'))}</div>
+          <div class="empty-desc">${esc(desc)}</div>
+        </div>`
+    }
     transitionReviewListToEmpty(emptyBodyHtml, allowExitAnimation, doneSubbar)
     return
   }
-  syncCardListDom(
+
+  const listKey = `done:${doneSubView}`
+  const estimatedItemHeight =
+    doneSubView === 'archived' ? 96 : compact ? 96 : doneSubView === 'done' ? 168 : 164
+  const gap = doneSubView === 'archived' ? 6 : undefined
+
+  syncCardListDom<DonePageItem>(
     doneSubbar,
-    pureDoneCards,
-    (c) => renderDoneCard(c, currentId),
-    '',
+    doneDisplayView.items,
+    (item) => {
+      if (item.kind === 'done') return renderDoneCard(item.card, currentId)
+      if (item.kind === 'archived') return renderArchivedCardItem(item.card, currentId)
+      return renderTurnHistoryCard(item.turnCard, {
+        compact,
+        searchQuery,
+        isCurrent: activeTurnHistoryId === item.turnCard.id
+      })
+    },
+    footerHtml,
     undefined,
     {
       virtualize: true,
-      estimatedItemHeight: compact ? 96 : 168,
-      listKey: 'done:done',
-      renderFingerprint: buildCardListFingerprint('done:done', doneSubbar, pureDoneCards, currentId),
+      estimatedItemHeight,
+      ...(gap !== undefined ? { gap } : {}),
+      listKey,
+      renderFingerprint: buildDoneUnifiedListFingerprint(
+        listKey,
+        doneSubbar,
+        doneDisplayView.items,
+        currentId,
+        footerHtml
+      ),
       force: Boolean(opts?.forceCardId),
-      allowExitAnimation
+      allowExitAnimation,
+      resolveSessionKey: (item) =>
+        item.kind === 'turn_history' ? '' : resolveCardSessionKey(item.card)
     }
   )
+  scheduleDoneFollowUp()
 }
 
 // --- Worklog Mini View ---
@@ -4389,10 +4565,14 @@ function clearOptimisticFocus(): void {
 function setOptimisticFocus(openId: string): void {
   let targetId = openId
   if (openId.startsWith('turn:')) {
-    const snapCard =
-      board?.cards.find((c) => c.id === openId) ?? board?.archivedCards?.find((c) => c.id === openId)
-    if (!snapCard?.sourceSessionId) return
-    targetId = snapCard.sourceSessionId
+    const turnCard = findBoardTurnHistoryById(openId)
+    if (turnCard?.turn.sessionId) {
+      targetId = turnCard.turn.sessionId
+    } else {
+      const snapCard = findBoardCardById(openId)
+      if (!snapCard?.sourceSessionId) return
+      targetId = snapCard.sourceSessionId
+    }
   }
   const next = createOptimisticFocus(targetId, Date.now(), OPTIMISTIC_FOCUS_WINDOW_MS)
   if (!next) return
@@ -4452,7 +4632,7 @@ async function openCardFromPanel(
   }
   if (isTurnOpen) {
     activeTurnHistoryId = openId
-    const turnCard = board?.turnHistoryCards?.find((tc) => tc.id === openId)
+    const turnCard = findBoardTurnHistoryById(openId)
     if (turnCard) {
       const source =
         turnCard.turn.botName || localizeSentinelText(turnCard.turn.workspace) || turnCard.turn.workspace
@@ -4640,6 +4820,15 @@ async function runOptimisticBoardAction(
     try {
       const res = await fn()
       boardOverlay.remove(opId)
+      if (
+        res.ok &&
+        (mutation.type === 'reopen' ||
+          mutation.type === 'archive' ||
+          mutation.type === 'unarchive' ||
+          mutation.type === 'complete')
+      ) {
+        donePagination.applyLocalMutationEffect(mutation.type, cardId)
+      }
       if (res.snapshot) {
         setBaseBoard(res.snapshot)
       } else {
@@ -4753,7 +4942,7 @@ function updateCachedResumeCatalog(
 }
 
 function buildSwitcherCardMeta(cardId: string): SwitcherCardMeta {
-  const card = board?.cards.find((c) => c.id === cardId)
+  const card = findBoardCardById(cardId)
   if (!card) return { title: t('resume.modalTitle') }
   const title = resolvePanelDisplayTitle(card) || card.workspace || t('resume.modalTitle')
   const workspace = cardSourceLabel(card)
@@ -4874,7 +5063,7 @@ async function toggleSwitcher(cardId: string): Promise<void> {
   if (prevId) latestRequests.invalidate(`switcher:${prevId}`)
   if (openReplyCardId === cardId) openReplyCardId = null
 
-  const card = board?.cards.find((c) => c.id === cardId)
+  const card = findBoardCardById(cardId)
   const cardHints: SwitcherCardHints = card
     ? {
         currentAgent: card.agent,
@@ -4948,7 +5137,7 @@ async function runQuotaSwitch(cardId: string, key: string, confirmedCrossAgent =
   await submitGuard.run(`quota-with:${cardId}`, async () => {
     const state = quotaSwitch
     if (!state || state.cardId !== cardId) return
-    const card = board?.cards.find((c) => c.id === cardId)
+    const card = findBoardCardById(cardId)
     const reviewIndex = getOrderedReviewCards(getFilteredCards()).findIndex((c) => c.id === cardId)
     quotaSwitch = beginQuotaSubmit(state, key)
     busyIds.add(cardId)
@@ -5016,7 +5205,7 @@ async function confirmSwitcher(cardId: string): Promise<void> {
   await submitGuard.run(`resume-with:${cardId}`, async () => {
     const state = switcher
     if (!state || state.cardId !== cardId || !canConfirmSwitcher(state)) return
-    const card = board?.cards.find((c) => c.id === cardId)
+    const card = findBoardCardById(cardId)
     const reviewIndex = getOrderedReviewCards(getFilteredCards()).findIndex((c) => c.id === cardId)
     switcher = { ...state, phase: 'submitting', error: null }
     busyIds.add(cardId)
@@ -5136,7 +5325,7 @@ async function toggleDetail(cardId: string): Promise<void> {
     return
   }
   expandedDetailIds.add(cardId)
-  const card = board?.cards.find((c) => c.id === cardId)
+  const card = findBoardCardById(cardId)
   const hash = card?.replyHash || (card?.promptPreview ? `p:${card.promptPreview.length}` : '')
   const cached = detailCache.get(cardId)
   if (cached && cached.hash === hash && !cached.loading) {
@@ -5353,7 +5542,9 @@ refreshBtn.addEventListener('click', async () => {
 const applyImmediateReviewSearch = (nextQuery: string): void => {
   if (searchQuery === nextQuery) return
   searchQuery = nextQuery
-  if (!nextQuery.trim()) {
+  const trimmed = nextQuery.trim()
+  pendingDebouncedSearchQuery = trimmed
+  if (!trimmed) {
     searchRpcSeq += 1
     remoteSearchHitsById = null
     remoteSearchQuery = ''
@@ -5426,6 +5617,8 @@ reviewListEl.addEventListener(
       if (activeTab === 'review' && newPendingAboveCount > 0 && reviewListEl.scrollTop <= SCROLL_TOP_PIN_THRESHOLD_PX) {
         newPendingAboveCount = 0
         syncNewAboveBannerDom()
+      } else if (activeTab === 'done') {
+        maybeAutoLoadMoreDone()
       }
     }
     if (!activeVirtualSession || virtualScrollRaf) return
@@ -5687,7 +5880,7 @@ reviewListEl.addEventListener('keydown', (ev) => {
   else replyDrafts.delete(id)
   if (busyIds.has(id) || !hasNonEmptyReplyDraft(ta.value)) return
   ackReviewCardInteraction(id, { patchDom: true })
-  const card = board?.cards.find((c) => c.id === id)
+  const card = findBoardCardById(id)
   submitReplyComposer(id, card?.kind === 'item' ? 'decision' : 'reply')
 })
 
@@ -5901,6 +6094,11 @@ reviewListEl.addEventListener('click', (ev) => {
   }
   if (action === 'scroll-review-top') {
     activateNewAboveBanner(ev)
+    return
+  }
+  if (action === 'load-more-done') {
+    ev.stopPropagation()
+    loadNextDonePage({ allowRetry: true })
     return
   }
   if (action === 'ny-route-chat' || action === 'ny-relay-agent' || action === 'ny-relay-model') {
