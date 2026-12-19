@@ -689,7 +689,7 @@ describe('ui/runningGrouping — 子行工作区名优先提取、树形抽屉�
     assert.ok(htmlZh.includes('>2/4</span>'))
     assert.ok(htmlZh.includes('data-live-since="1700000000000"'))
     assert.ok(htmlZh.includes('>14分钟</span>'))
-    assert.ok(htmlZh.includes('data-action="open" data-id="chat:sub-1" data-subtask-open="chat:sub-1"'))
+    assert.ok(htmlZh.includes('class="subtask-block is-clickable" role="button" tabindex="0" data-subtask-open="chat:sub-1"'))
     assert.ok(htmlZh.includes('class="subtask-quote-btn is-quoting"'))
     assert.ok(htmlZh.includes('aria-busy="true"'))
     // c2 is current conversation -> highlighted as is-current and its `[❝]` quote button is automatically hidden!
@@ -1026,15 +1026,15 @@ describe('ui/runningGrouping — cardOpenInteraction 防冒泡白名单与 panel
       assert.ok(rowWithSteps.includes('class="subtask-quote-btn"'))
       assert.ok(rowWithSteps.includes('class="subtask-quote-box"'))
 
-      // 无步骤且无详情正文子行：绝不渲染空展开热区，整行左侧正常跳转
+      // 无步骤且无详情正文子行：绝不渲染空展开热区，整块 .subtask-block 正常跳转
       assert.equal(rowNoSteps.includes('has-steps-hit'), false)
       assert.equal(rowNoSteps.includes('subtask-steps-hit'), false)
       assert.equal(rowNoSteps.includes('toggle-subtask-detail'), false)
-      assert.ok(rowNoSteps.includes('data-action="open" data-id="chat:sub-no-steps" data-subtask-open="chat:sub-no-steps"'))
+      assert.ok(rowNoSteps.includes('class="subtask-block is-clickable" role="button" tabindex="0" data-subtask-open="chat:sub-no-steps"'))
       assert.ok(rowNoSteps.includes('class="subtask-quote-box"'))
     }
 
-    // 校验 app.css 与 panel.ts 的 3 处红框关键样式与零重叠不变量
+    // 校验 app.css 与 panel.ts 的整块子任务热区、紧致详情按钮与零重叠不变量
     const uiDir = path.dirname(fileURLToPath(import.meta.url))
     const cssSrc = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
     const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
@@ -1045,10 +1045,12 @@ describe('ui/runningGrouping — cardOpenInteraction 防冒泡白名单与 panel
     assert.ok(cssSrc.includes('.btn-nav-chip-hit:hover:not(:disabled) .btn-nav-chip'))
     assert.ok(cssSrc.includes('.btn-nav-chip-hit:active:not(:disabled) .btn-nav-chip'))
 
-    // 2：子行弹性步骤展开热区吃满中间空白 + hover 隔离防整行误导 + 仅缩内部控件
-    assert.ok(cssSrc.includes('.subtask-tree-main:hover:not(:has(.subtask-steps-hit:hover))'))
-    assert.ok(cssSrc.includes('.subtask-steps-hit {'))
-    assert.ok(cssSrc.includes('flex: 1 0 auto;'))
+    // 2：整块 .subtask-block[data-subtask-open] 承载整块 pointer 与克制 hover，首行空白归还整块跳转，步骤/详情按钮紧致贴身
+    assert.ok(cssSrc.includes('.subtask-block[data-subtask-open] {\n  cursor: pointer;\n}'))
+    assert.ok(cssSrc.includes('.subtask-tree-row:not(.is-current):not(.is-failed) .subtask-block[data-subtask-open]:hover:not(:has(.subtask-steps-hit:hover'))
+    assert.ok(cssSrc.includes('.subtask-block[data-subtask-open] .subtask-detail-panel,'))
+    const stepsHitRule = cssSrc.match(/\.subtask-steps-hit\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(stepsHitRule.includes('flex: 0 0 auto;'), '.subtask-steps-hit 不得用 flex: 1 吞噬标题右侧空白区')
     assert.ok(cssSrc.includes('.subtask-steps-hit:hover .subtask-steps-btn'))
     assert.ok(cssSrc.includes('.subtask-steps-hit:active .subtask-steps-btn'))
 
@@ -2239,12 +2241,13 @@ describe('ui/runningGrouping — 打开子任务时父级浅高亮、提示徽�
     assert.ok(rowBot.includes('data-subtask-sheen="1"'), '末端在跑子 Bot 必须挂载整块流光')
     assert.ok(rowWorkflow.includes('data-subtask-sheen="1"'), '末端在跑子任务/子 Workflow 必须挂载整块流光')
     assert.ok(rowWorker.includes('is-current'), '激活态挂在叶子子行上驱动整块 .subtask-block 翠绿聚焦')
-    // 验证 .subtask-block 同时包住 .subtask-tree-top 与 .subtask-detail-panel
-    const blockStart = rowWorker.indexOf('<div class="subtask-block">')
+    // 验证 .subtask-block 同时包住 .subtask-tree-top 与 .subtask-detail-panel，并承载整块 data-subtask-open
+    const blockStart = rowWorker.indexOf('<div class="subtask-block is-clickable"')
     const topIdx = rowWorker.indexOf('<div class="subtask-tree-top">')
     const detailIdx = rowWorker.indexOf('<div class="subtask-detail-panel"')
     const blockEnd = rowWorker.lastIndexOf('</div>\n        </div>')
     assert.ok(blockStart >= 0 && topIdx > blockStart && detailIdx > topIdx && blockEnd > detailIdx, '.subtask-block 必须完整包裹 .subtask-tree-top 与 .subtask-detail-panel')
+    assert.ok(rowWorker.slice(blockStart, topIdx).includes('data-subtask-open="chat:v096-leaf-worker"'))
 
     // 7. CSS 门禁：.subtask-quote-btn 无负右边距防裁切
     const uiDir = path.dirname(fileURLToPath(import.meta.url))
@@ -2647,5 +2650,72 @@ describe('ui/runningGrouping — 多层任务树健康态模型、3 层异常中
     assert.ok(html.includes('has-interrupted-descendant'))
     assert.ok(html.includes('<span class="subtask-state-tag is-waiting">等协同</span>'))
     assert.ok(html.includes('⚠ 配额不足'))
+  })
+
+  test('v0.9.8 整块子节点热区与静态节点边界：可跳转子 Bot/子任务/子 Workflow 整块挂载 data-subtask-open，静态无目标节点严禁可点击标记', () => {
+    const now = 1_700_000_240_000
+    const subBot = makeWorkingCard({
+      id: 'chat:sub-bot-chaobao',
+      isBotChat: true,
+      botName: '潮宝',
+      workspace: 'Bots',
+      title: '潮宝',
+      promptPreview: '同步新站雷达升级、RackNerd Magpie 多账号与 Halo Board 代理配置至设备知识库',
+      workingSinceAt: now - 4 * 60_000
+    })
+    const subWorkflow = makeWorkingCard({
+      id: 'chat:sub-wf-release',
+      workspace: 'release-workflow',
+      title: '自动发布子工作流',
+      promptPreview: '构建并验证 release artifacts',
+      taskSteps: [
+        { title: '构建产物', status: 'done' },
+        { title: '推送校验', status: 'in_progress' }
+      ],
+      workingSinceAt: now - 90_000
+    })
+    const staticRow = makeWorkingCard({
+      id: '   ',
+      workspace: 'static-placeholder',
+      title: '只读静态占位节点',
+      promptPreview: '无对应可聚焦会话的纯展示摘要',
+      workingSinceAt: now - 30_000
+    })
+
+    const html = renderSubtaskTreeDrawer('chat:parent-root', [subBot, subWorkflow, staticRow], {
+      currentId: null,
+      compact: false,
+      now,
+      locale: 'zh',
+      collapsedDetailIds: new Set<string>(),
+      isBusy: () => false,
+      resolveQuoteState: () => 'idle',
+      isCurrentConversation: () => false
+    })
+
+    const rows = html.split('<div class="subtask-tree-row')
+    assert.equal(rows.length, 4)
+
+    // 1. 子 Bot 整块 .subtask-block 承载 data-subtask-open，且完整包裹首行与「任务：…」摘要正文
+    const botRow = rows[1]
+    const botBlockStart = botRow.indexOf('<div class="subtask-block is-clickable" role="button" tabindex="0" data-subtask-open="chat:sub-bot-chaobao"')
+    const botPromptIdx = botRow.indexOf('同步新站雷达升级')
+    assert.ok(botBlockStart >= 0, '子 Bot 整块 .subtask-block 必须挂载 data-subtask-open 与可点击语义')
+    assert.ok(botPromptIdx > botBlockStart, '「任务：…」摘要正文必须位于可跳转 .subtask-block 内部')
+    assert.equal(botRow.includes('<div class="subtask-tree-main has-steps-hit" role="button"'), false, '不再把点击热区局限在首行 .subtask-tree-main')
+
+    // 2. 子 Workflow 整块 .subtask-block 包裹步骤列表与摘要，且内部「2/2」按钮保持独立 data-action="toggle-subtask-detail"
+    const wfRow = rows[2]
+    assert.ok(wfRow.includes('<div class="subtask-block is-clickable" role="button" tabindex="0" data-subtask-open="chat:sub-wf-release"'))
+    assert.ok(wfRow.includes('data-action="toggle-subtask-detail" data-id="chat:sub-wf-release"'))
+    assert.ok(wfRow.includes('class="subtask-detail-panel"'))
+
+    // 3. 静态无目标节点绝不渲染 is-clickable / data-subtask-open / role="button" / tabindex
+    const staticHtml = rows[3]
+    assert.ok(staticHtml.includes('<div class="subtask-block">'))
+    assert.equal(staticHtml.includes('subtask-block is-clickable'), false)
+    assert.equal(staticHtml.includes('data-subtask-open'), false)
+    assert.equal(staticHtml.includes('role="button"'), false)
+    assert.equal(staticHtml.includes('tabindex="0"'), false)
   })
 })

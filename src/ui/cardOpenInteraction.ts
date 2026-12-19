@@ -77,8 +77,46 @@ export const CARD_OPEN_INTERACTIVE_SELECTOR = [
   '[role="slider"]'
 ].join(', ')
 
+/**
+ * Interactive descendants inside a clickable subtask block (`[data-subtask-open]`) whose clicks
+ * must never trigger whole-subtask-block navigation.
+ */
+export const SUBTASK_OPEN_INTERACTIVE_SELECTOR = [
+  'button',
+  'a',
+  'input',
+  'textarea',
+  'select',
+  'label',
+  '[contenteditable=""]',
+  '[contenteditable="true"]',
+  '[data-action]',
+  '[data-quote-btn]',
+  '[data-copy-path]',
+  '[data-rs-card]',
+  '[data-rs-search]',
+  '[data-rs-slider]',
+  '.subtask-steps-hit',
+  '.subtask-steps-btn',
+  '.subtask-quote-btn',
+  '.subtask-quote-box',
+  '.subtask-actions',
+  '.subtask-resume-split',
+  '.subtask-resume-btn',
+  '.subtask-resume-caret',
+  '.subtask-detail-actions',
+  '.subtask-switcher-wrap',
+  '[role="button"]:not([data-subtask-open]):not([data-card-open])',
+  '[role="radio"]',
+  '[role="checkbox"]',
+  '[role="option"]',
+  '[role="slider"]'
+].join(', ')
+
 export interface ClosestCapableElement {
   closest(selector: string): unknown
+  matches?(selector: string): boolean
+  parentElement?: ClosestCapableElement | null
   dataset?: Record<string, string | undefined>
 }
 
@@ -132,10 +170,51 @@ export function isCardOpenInteractiveTarget(target: unknown): boolean {
   return Boolean(el.closest(CARD_OPEN_INTERACTIVE_SELECTOR))
 }
 
+export function findClosestSubtaskOpenEl(target: unknown): ClosestCapableElement | null {
+  const el = asClosestElement(target)
+  if (!el) return null
+  const found = el.closest('[data-subtask-open]')
+  return found && typeof found === 'object' ? (found as ClosestCapableElement) : null
+}
+
+/**
+ * Returns true when `target` lies inside an independent interactive control strictly within
+ * `boundaryEl` (defaults to the nearest `[data-subtask-open]` ancestor). Never leaks out to
+ * outer `[data-card-open]` or ancestor `[data-subtask-open]` containers.
+ */
+export function isSubtaskOpenInteractiveTarget(
+  target: unknown,
+  boundaryEl?: ClosestCapableElement | null
+): boolean {
+  const el = asClosestElement(target)
+  if (!el) return false
+  const boundary = boundaryEl === undefined ? findClosestSubtaskOpenEl(el) : boundaryEl
+  if (boundary && el === boundary) return false
+
+  if (boundary && typeof el.matches === 'function') {
+    let cur: ClosestCapableElement | null = el
+    while (cur && cur !== boundary) {
+      if (cur.matches?.(SUBTASK_OPEN_INTERACTIVE_SELECTOR)) return true
+      cur = cur.parentElement ?? null
+    }
+    return false
+  }
+
+  const hit = el.closest(SUBTASK_OPEN_INTERACTIVE_SELECTOR)
+  if (!hit || typeof hit !== 'object') return false
+  const hitEl = hit as ClosestCapableElement
+  if (boundary) {
+    if (hitEl === boundary) return false
+    const hitBoundary = typeof hitEl.closest === 'function' ? hitEl.closest('[data-subtask-open]') : null
+    if (hitBoundary && hitBoundary !== boundary) return false
+  }
+  return true
+}
+
 export function hasNonEmptySelection(selection: { toString(): string } | string | null | undefined): boolean {
   if (!selection) return false
   const text = typeof selection === 'string' ? selection : selection.toString()
-  return text.length > 0
+  return text.trim().length > 0
 }
 
 export interface CardPointerDownInput {
@@ -161,11 +240,18 @@ export interface CardClickCheckInput {
   shiftKey?: boolean
 }
 
+export interface ResolvedClickOpenTarget {
+  kind: 'subtask' | 'card'
+  id: string
+}
+
 export interface CardPointerGestureTracker {
   onPointerDown(ev: CardPointerDownInput): void
   onPointerMove(ev: CardPointerMoveInput): void
   onPointerCancel(): void
   shouldOpenOnClick(ev: CardClickCheckInput): boolean
+  shouldOpenSubtaskOnClick(ev: CardClickCheckInput): string | null
+  resolveOpenTargetOnClick(ev: CardClickCheckInput): ResolvedClickOpenTarget | null
 }
 
 export function createCardPointerGestureTracker(
@@ -176,10 +262,46 @@ export function createCardPointerGestureTracker(
     startY: number
     dragged: boolean
     startedInInteractive: boolean
+    startedSubtaskEl: ClosestCapableElement | null
+    startedInSubtaskInteractive: boolean
   } | null = null
 
   const exceedsThreshold = (x1: number, y1: number, x2: number, y2: number): boolean =>
     Math.hypot(x2 - x1, y2 - y1) >= thresholdPx
+
+  const evaluateSubtaskClick = (
+    ev: CardClickCheckInput,
+    prev: typeof down
+  ): string | null => {
+    const subtaskEl = findClosestSubtaskOpenEl(ev.target)
+    const openId = (subtaskEl?.dataset?.subtaskOpen || '').trim()
+    if (!subtaskEl || !openId) return null
+    if (ev.metaKey || ev.ctrlKey || ev.altKey || ev.shiftKey) return null
+    if (isSubtaskOpenInteractiveTarget(ev.target, subtaskEl)) return null
+    if (hasNonEmptySelection(ev.selection)) return null
+    if (prev) {
+      if (prev.startedInSubtaskInteractive) return null
+      if (prev.startedSubtaskEl && prev.startedSubtaskEl !== subtaskEl) return null
+      if (prev.dragged) return null
+      if (exceedsThreshold(prev.startX, prev.startY, ev.clientX, ev.clientY)) return null
+    }
+    return openId
+  }
+
+  const evaluateCardClick = (
+    ev: CardClickCheckInput,
+    prev: typeof down
+  ): boolean => {
+    if (ev.metaKey || ev.ctrlKey || ev.altKey || ev.shiftKey) return false
+    if (isCardOpenInteractiveTarget(ev.target)) return false
+    if (hasNonEmptySelection(ev.selection)) return false
+    if (prev) {
+      if (prev.startedInInteractive) return false
+      if (prev.dragged) return false
+      if (exceedsThreshold(prev.startX, prev.startY, ev.clientX, ev.clientY)) return false
+    }
+    return true
+  }
 
   return {
     onPointerDown(ev) {
@@ -187,11 +309,16 @@ export function createCardPointerGestureTracker(
         down = null
         return
       }
+      const startedSubtaskEl = findClosestSubtaskOpenEl(ev.target)
       down = {
         startX: ev.clientX,
         startY: ev.clientY,
         dragged: false,
-        startedInInteractive: isCardOpenInteractiveTarget(ev.target)
+        startedInInteractive: isCardOpenInteractiveTarget(ev.target),
+        startedSubtaskEl,
+        startedInSubtaskInteractive: startedSubtaskEl
+          ? isSubtaskOpenInteractiveTarget(ev.target, startedSubtaskEl)
+          : false
       }
     },
 
@@ -209,15 +336,27 @@ export function createCardPointerGestureTracker(
     shouldOpenOnClick(ev) {
       const prev = down
       down = null
-      if (ev.metaKey || ev.ctrlKey || ev.altKey || ev.shiftKey) return false
-      if (isCardOpenInteractiveTarget(ev.target)) return false
-      if (hasNonEmptySelection(ev.selection)) return false
-      if (prev) {
-        if (prev.startedInInteractive) return false
-        if (prev.dragged) return false
-        if (exceedsThreshold(prev.startX, prev.startY, ev.clientX, ev.clientY)) return false
+      return evaluateCardClick(ev, prev)
+    },
+
+    shouldOpenSubtaskOnClick(ev) {
+      const prev = down
+      down = null
+      return evaluateSubtaskClick(ev, prev)
+    },
+
+    resolveOpenTargetOnClick(ev) {
+      const prev = down
+      down = null
+      if (findClosestSubtaskOpenEl(ev.target)) {
+        const subtaskId = evaluateSubtaskClick(ev, prev)
+        return subtaskId ? { kind: 'subtask', id: subtaskId } : null
       }
-      return true
+      if (!evaluateCardClick(ev, prev)) return null
+      const el = asClosestElement(ev.target)
+      const cardEl = el?.closest('[data-card-open]') as ClosestCapableElement | null
+      const cardId = (cardEl?.dataset?.cardOpen || '').trim()
+      return cardId ? { kind: 'card', id: cardId } : null
     }
   }
 }
@@ -240,6 +379,18 @@ export function resolveCardOpenIdOnKeydown(ev: CardKeydownInput): string | null 
   if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return null
   const el = ev.target as ClosestCapableElement | null
   const openId = el?.dataset?.cardOpen
+  return openId || null
+}
+
+/**
+ * Keyboard open only triggers when focus is directly on a clickable subtask block (`[data-subtask-open]`),
+ * never when Enter/Space bubbles from inner buttons, links, or inputs.
+ */
+export function resolveSubtaskOpenIdOnKeydown(ev: CardKeydownInput): string | null {
+  if (ev.key !== 'Enter' && ev.key !== ' ') return null
+  if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return null
+  const el = ev.target as ClosestCapableElement | null
+  const openId = (el?.dataset?.subtaskOpen || '').trim()
   return openId || null
 }
 

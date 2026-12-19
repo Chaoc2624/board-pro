@@ -1566,6 +1566,16 @@ export function resolveWorkingCardTopState(
   }
 }
 
+/**
+ * Resolves the focusable session target ID for a subtask row.
+ * Returns `null` for purely static/non-navigable placeholder rows so they never render
+ * clickable attributes or `cursor: pointer`.
+ */
+export function resolveSubtaskOpenTargetId(card: Pick<ReviewCard, 'id'> | null | undefined): string | null {
+  const id = (card?.id || '').trim()
+  return id || null
+}
+
 function renderSubtaskRoleBadge(role: RunningNodeRole, locale: Locale): string {
   if (role === 'bot') {
     return `<span class="subtask-role-badge is-bot">${esc(t('card.subtaskRole.bot', undefined, locale))}</span>`
@@ -1816,15 +1826,20 @@ export function renderSubtaskTreeDrawer(
 
       const isInterruptedRef = isFailed && child.bucket === 'review'
       const hasStepsHit = Boolean(stepsHtml)
+      const openTargetId = resolveSubtaskOpenTargetId(child)
+      const blockOpenAttrs = openTargetId
+        ? ` role="button" tabindex="0" data-subtask-open="${esc(openTargetId)}" title="${esc(openTitle)}" aria-label="${esc(openTitle)}"`
+        : ''
+      const blockClass = openTargetId ? 'subtask-block is-clickable' : 'subtask-block'
       const currentBadgeHtml = isCurrent
         ? `<span class="subtask-current-badge">${esc(t('card.badge.current', undefined, locale))}</span>`
         : ''
       return `
         <div class="${rowClasses.join(' ')}" data-subtask-row="1" data-subtask-depth="${visualDepth}" data-subtask-real-depth="${node.depth}" data-subtask-health="${health}" data-subtask-role="${role}"${isFailed ? ' data-subtask-failed="1"' : ''}${isInterruptedRef ? ' data-subtask-interrupted-ref="1"' : ''} data-duration-tier="${durationTier}"${sheenAttrs}>
           ${outerTrunkHtml}
-          <div class="subtask-block">
+          <div class="${blockClass}"${blockOpenAttrs}>
             <div class="subtask-tree-top">
-              <div class="subtask-tree-main${hasStepsHit ? ' has-steps-hit' : ''}" role="button" tabindex="0" data-action="open" data-id="${esc(child.id)}" data-subtask-open="${esc(child.id)}" title="${esc(openTitle)}" aria-label="${esc(openTitle)}">
+              <div class="subtask-tree-main${hasStepsHit ? ' has-steps-hit' : ''}">
                 <div class="subtask-tree-line">
                   <span class="subtask-open-head">
                     <i class="${dotClass}" aria-hidden="true"></i>

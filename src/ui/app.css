@@ -1740,7 +1740,7 @@ html.dark .card.is-subtask.is-running-beam.is-current:not([data-duration-tier='w
 }
 
 /* Whole subtask content block (header + summary + expanded steps/detail): borderless at rest,
-   carries both the full-block duration shimmer and the active soft-emerald focus shell in exact alignment. */
+   carries the whole-block click affordance, duration shimmer, and active soft-emerald focus shell in exact alignment. */
 .subtask-block {
   position: relative;
   display: flex;
@@ -1750,7 +1750,22 @@ html.dark .card.is-subtask.is-running-beam.is-current:not([data-duration-tier='w
   border-radius: 7px;
   border: 1px solid transparent;
   background: transparent;
+  cursor: default;
   transition: background 120ms var(--ease), border-color 120ms var(--ease);
+}
+.subtask-block[data-subtask-open] {
+  cursor: pointer;
+}
+.subtask-tree-row:not(.is-current):not(.is-failed) .subtask-block[data-subtask-open]:hover:not(:has(.subtask-steps-hit:hover, .subtask-quote-btn:hover, .subtask-actions:hover, .subtask-detail-actions:hover, button:hover, a:hover)) {
+  background: var(--hover);
+}
+.subtask-block[data-subtask-open]:focus:not(:focus-visible) {
+  outline: none;
+  box-shadow: none;
+}
+.subtask-block[data-subtask-open]:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1px var(--focus-ring);
 }
 
 .subtask-tree-main {
@@ -1763,33 +1778,18 @@ html.dark .card.is-subtask.is-running-beam.is-current:not([data-duration-tier='w
   border-radius: 6px;
   border: none;
   background: transparent;
-  cursor: pointer;
-  transition: background 120ms var(--ease);
-}
-.subtask-tree-main:hover:not(:has(.subtask-steps-hit:hover)) {
-  background: var(--hover);
-}
-.subtask-tree-main:focus:not(:focus-visible) {
-  outline: none;
-  box-shadow: none;
-}
-.subtask-tree-main:focus-visible {
-  outline: none;
-  box-shadow: inset 0 0 0 1px var(--focus-ring);
 }
 /* Exclusive soft emerald highlight wraps the entire subtask block (header + summary + expanded steps) */
 .subtask-tree-row.is-current .subtask-block {
   background: var(--active-emerald-bg);
   border-color: var(--active-emerald-border);
-}
-.subtask-tree-row.is-current .subtask-tree-main {
-  background: transparent;
   cursor: default;
 }
-.subtask-tree-row.is-current .subtask-tree-main:hover {
-  background: transparent;
+.subtask-tree-row.is-current .subtask-block:hover {
+  background: var(--active-emerald-bg);
+  border-color: var(--active-emerald-border);
 }
-.subtask-tree-row.is-busy .subtask-tree-main {
+.subtask-tree-row.is-busy .subtask-block[data-subtask-open] {
   opacity: 0.72;
   cursor: progress;
 }
@@ -1899,8 +1899,10 @@ html.dark .subtask-tree-row[data-subtask-sheen='1'].is-current:not([data-duratio
   background: var(--danger);
   box-shadow: 0 0 0 1.5px var(--danger-soft);
 }
-.subtask-tree-row.is-failed:not(.is-current) .subtask-tree-main {
+.subtask-tree-row.is-failed:not(.is-current) .subtask-block {
   background: var(--danger-soft);
+}
+.subtask-tree-row.is-failed .subtask-tree-main {
   padding: 4px 5px;
 }
 .subtask-tree-row.is-failed .subtask-tree-line {
@@ -1909,9 +1911,9 @@ html.dark .subtask-tree-row[data-subtask-sheen='1'].is-current:not([data-duratio
 .subtask-tree-row.is-failed .subtask-dur.is-failed-time {
   font-size: 10px;
 }
-.subtask-tree-row.is-failed:not(.is-current) .subtask-tree-main:hover:not(:has(.subtask-steps-hit:hover)) {
+.subtask-tree-row.is-failed:not(.is-current) .subtask-block[data-subtask-open]:hover:not(:has(.subtask-steps-hit:hover, .subtask-actions:hover, .subtask-detail-actions:hover, button:hover, a:hover)) {
   background: var(--danger-soft);
-  box-shadow: inset 0 0 0 1px var(--danger-border);
+  border-color: var(--danger-border);
 }
 .subtask-failed-badge {
   display: inline-flex;
@@ -2089,9 +2091,6 @@ html.dark .subtask-tree-row[data-duration-tier='critical'] .subtask-dot.is-runni
   min-width: 0;
   overflow: hidden;
 }
-.subtask-tree-main.has-steps-hit .subtask-open-head {
-  flex: 0 1 auto;
-}
 .subtask-tree-row.is-failed .subtask-open-head {
   flex: 1 1 auto;
   gap: 3px;
@@ -2159,16 +2158,16 @@ html.dark .cli-badge-glyph {
 .card-title.is-retitling .cli-badge {
   vertical-align: middle;
 }
-/* Expanded step-toggle hit zone: fills blank space between subtask name & elapsed time without overlapping either */
+/* Compact step/detail toggle button: stays scoped to the pill itself so empty space right of the title opens the subtask */
 .subtask-steps-hit {
   position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: flex-end;
-  flex: 1 0 auto;
+  flex: 0 0 auto;
   min-width: fit-content;
   margin: -4px 0 -3px 0;
-  padding: 4px 2px 3px 4px;
+  padding: 4px 3px 3px 4px;
   border: 0;
   border-radius: 5px;
   background: transparent;
@@ -2259,6 +2258,10 @@ html.dark .cli-badge-glyph {
   border: none;
   background: transparent;
   cursor: default;
+}
+.subtask-block[data-subtask-open] .subtask-detail-panel,
+.subtask-block[data-subtask-open] .subtask-detail-steps-list {
+  cursor: inherit;
 }
 .subtask-detail-steps {
   display: flex;
@@ -3117,6 +3120,9 @@ html.dark .subtask-tree-row[data-duration-tier='critical'] .subtask-dur { color:
   line-height: 1.42;
   min-width: 0;
   cursor: default;
+}
+.subtask-block[data-subtask-open] .subtask-detail-steps-list .task-step-row {
+  cursor: inherit;
 }
 .task-step-ico {
   width: 12px;
@@ -4680,6 +4686,23 @@ html.dark .toast {
   border-radius: var(--radius-sm);
   background: var(--bg);
   border: 1px solid var(--border);
+  cursor: default;
+  transition: background 120ms var(--ease), border-color 120ms var(--ease);
+}
+.wl-sub-item.is-clickable {
+  cursor: pointer;
+}
+.wl-sub-item.is-clickable:hover {
+  background: var(--hover);
+  border-color: var(--border-strong);
+}
+.wl-sub-item.is-clickable:focus:not(:focus-visible) {
+  outline: none;
+}
+.wl-sub-item.is-clickable:focus-visible {
+  outline: none;
+  border-color: var(--focus-ring);
+  box-shadow: 0 0 0 1px var(--focus-ring);
 }
 
 .wl-sub-glyph {
@@ -6142,7 +6165,7 @@ body.mode-hub .hub-header {
     border-bottom-width 200ms var(--ease-out);
 }
 .card.is-card-exiting::before,
-.card.is-card-exiting .subtask-tree-main::before,
+.card.is-card-exiting .subtask-block::before,
 .card.is-card-exiting .dot {
   animation: none !important;
 }

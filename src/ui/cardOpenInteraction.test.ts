@@ -6,9 +6,11 @@ import {
   CARD_CLICK_DRAG_THRESHOLD_PX,
   canRenameCardTitle,
   createCardPointerGestureTracker,
+  findClosestSubtaskOpenEl,
   hasNonEmptySelection,
   isBlockingReviewCard,
   isCardOpenInteractiveTarget,
+  isSubtaskOpenInteractiveTarget,
   prioritizeBlockingReviewCards,
   renderDoneArchiveIconButton,
   renderDoneCardFooter,
@@ -18,7 +20,8 @@ import {
   renderNeedsYouComposerTriageRow,
   renderReviewCardActionRow,
   renderSnoozedCardActionRow,
-  resolveCardOpenIdOnKeydown
+  resolveCardOpenIdOnKeydown,
+  resolveSubtaskOpenIdOnKeydown
 } from './cardOpenInteraction'
 import { renderSplitResume } from './resumeSwitcher'
 
@@ -235,11 +238,16 @@ describe('ui/cardOpenInteraction — 点击卡片空白处打开 & 防误跳', (
       classes: ['subtask-tree-row'],
       dataset: { subtaskRow: '1' }
     })
-    const subtaskMain = makeChild(subtaskRow, {
+    const subtaskBlock = makeChild(subtaskRow, {
       tag: 'div',
-      classes: ['subtask-tree-main', 'has-steps-hit'],
+      classes: ['subtask-block', 'is-clickable'],
       attrs: { role: 'button', tabindex: '0' },
-      dataset: { action: 'open', id: 'chat:sub-1', subtaskOpen: 'chat:sub-1' }
+      dataset: { subtaskOpen: 'chat:sub-1' }
+    })
+    const subtaskTop = makeChild(subtaskBlock, { tag: 'div', classes: ['subtask-tree-top'] })
+    const subtaskMain = makeChild(subtaskTop, {
+      tag: 'div',
+      classes: ['subtask-tree-main', 'has-steps-hit']
     })
     const subtaskLine = makeChild(subtaskMain, { tag: 'div', classes: ['subtask-tree-line'] })
     const subtaskOpenHead = makeChild(subtaskLine, { tag: 'span', classes: ['subtask-open-head'] })
@@ -255,7 +263,7 @@ describe('ui/cardOpenInteraction — 点击卡片空白处打开 & 防误跳', (
     })
     const subtaskStepsCount = makeChild(subtaskStepsPill, { tag: 'span' })
     const subtaskDesc = makeChild(subtaskMain, { tag: 'div', classes: ['subtask-sub'] })
-    const subtaskQuoteHit = makeChild(subtaskRow, {
+    const subtaskQuoteHit = makeChild(subtaskTop, {
       tag: 'button',
       classes: ['subtask-quote-btn'],
       dataset: { action: 'quote', quoteBtn: '1', id: 'chat:sub-1' }
@@ -327,16 +335,14 @@ describe('ui/cardOpenInteraction — 点击卡片空白处打开 & 防误跳', (
       ['zone 3 subtask quote svg', subtaskQuoteSvg]
     ]
 
-    // 精准分区验证：红框 1/2/3 与左侧名称/描述各归其位，互不抢点击
+    // 精准分区验证：详情按钮/引用按钮归各自独立 action，其余整块子节点归 data-subtask-open
     assert.equal(navChipHit.closest('[data-action]')?.dataset.action, 'toggle-working-children')
     assert.equal(navChipText.closest('[data-action]')?.dataset.action, 'toggle-working-children')
     assert.equal(subtaskStepsHit.closest('[data-action]')?.dataset.action, 'toggle-subtask-detail')
     assert.equal(subtaskStepsCount.closest('[data-action]')?.dataset.action, 'toggle-subtask-detail')
-    assert.equal(subtaskOpenHead.closest('[data-action]')?.dataset.action, 'open')
-    assert.equal(subtaskName.closest('[data-action]')?.dataset.action, 'open')
-    assert.equal(subtaskDesc.closest('[data-action]')?.dataset.action, 'open')
-    assert.equal(subtaskName.closest('[data-action]')?.dataset.id, 'chat:sub-1')
-    assert.equal(subtaskDesc.closest('[data-action]')?.dataset.id, 'chat:sub-1')
+    assert.equal(subtaskOpenHead.closest('[data-subtask-open]')?.dataset.subtaskOpen, 'chat:sub-1')
+    assert.equal(subtaskName.closest('[data-subtask-open]')?.dataset.subtaskOpen, 'chat:sub-1')
+    assert.equal(subtaskDesc.closest('[data-subtask-open]')?.dataset.subtaskOpen, 'chat:sub-1')
     assert.equal(subtaskQuoteHit.closest('[data-action]')?.dataset.action, 'quote')
     assert.equal(subtaskQuoteBox.closest('[data-action]')?.dataset.action, 'quote')
     assert.equal(subtaskQuoteSvg.closest('[data-action]')?.dataset.action, 'quote')
@@ -704,7 +710,7 @@ describe('ui/cardOpenInteraction — 已完成与暂缓卡片按钮精简', () =
       true
     )
 
-    // 归组子行里的 CLI 徽标位于 .subtask-open-head 内，点击命中该子任务的 data-action="open"，不误触发父卡或步骤/引用
+    // 归组子行里的 CLI 徽标位于 .subtask-block[data-subtask-open] 内，点击直达该子任务且不误触发父卡
     const parentCard = makeClickableCard('chat:parent-1')
     const drawer = makeChild(parentCard, {
       tag: 'div',
@@ -716,10 +722,16 @@ describe('ui/cardOpenInteraction — 已完成与暂缓卡片按钮精简', () =
       classes: ['subtask-tree-row'],
       dataset: { subtaskRow: '1' }
     })
-    const main = makeChild(row, {
+    const block = makeChild(row, {
       tag: 'div',
-      classes: ['subtask-tree-main', 'has-steps-hit'],
-      dataset: { action: 'open', id: 'term:sub-cli-1', subtaskOpen: 'term:sub-cli-1' }
+      classes: ['subtask-block', 'is-clickable'],
+      attrs: { role: 'button', tabindex: '0' },
+      dataset: { subtaskOpen: 'term:sub-cli-1' }
+    })
+    const top = makeChild(block, { tag: 'div', classes: ['subtask-tree-top'] })
+    const main = makeChild(top, {
+      tag: 'div',
+      classes: ['subtask-tree-main', 'has-steps-hit']
     })
     const line = makeChild(main, { tag: 'div', classes: ['subtask-tree-line'] })
     const openHead = makeChild(line, { tag: 'span', classes: ['subtask-open-head'] })
@@ -729,10 +741,15 @@ describe('ui/cardOpenInteraction — 已完成与暂缓卡片按钮精简', () =
       dataset: { cliBadge: '1' }
     })
 
-    // 不误冒泡打开父卡，精准归属子任务 open
+    // 不误冒泡打开父卡，精准归属整块子任务 open
     assert.equal(isCardOpenInteractiveTarget(subCliBadge), true)
-    assert.equal(subCliBadge.closest('[data-action]')?.dataset.action, 'open')
-    assert.equal(subCliBadge.closest('[data-action]')?.dataset.id, 'term:sub-cli-1')
+    assert.equal(isSubtaskOpenInteractiveTarget(subCliBadge, block), false)
+    const subTracker = createCardPointerGestureTracker()
+    subTracker.onPointerDown({ button: 0, clientX: 30, clientY: 20, target: subCliBadge })
+    assert.deepEqual(
+      subTracker.resolveOpenTargetOnClick({ clientX: 30, clientY: 20, target: subCliBadge, selection: '' }),
+      { kind: 'subtask', id: 'term:sub-cli-1' }
+    )
   })
 
   test('inline title rename pencil button and input never trigger card.open, and item cards stay read-only', () => {
@@ -860,5 +877,365 @@ describe('ui/cardOpenInteraction — 非阻塞未读「已读」按钮与阻塞�
     assert.ok(cssSrc.includes('.btn-mark-read {'))
     assert.ok(cssSrc.includes('.subbar-clear-btn {'))
     assert.ok(cssSrc.includes('.badge.card-decision-badge {'))
+  })
+})
+
+describe('ui/cardOpenInteraction — 整块子节点点击直达、冒泡隔离与独立控件/划选/静态节点保护 (v0.9.8)', () => {
+  function buildSubtaskBlockFixture(
+    parent: MockEl,
+    subtaskId: string | null,
+    opts?: { withFailedControls?: boolean }
+  ) {
+    const row = makeChild(parent, {
+      tag: 'div',
+      classes: ['subtask-tree-row'],
+      dataset: { subtaskRow: '1' }
+    })
+    const block = makeChild(row, {
+      tag: 'div',
+      classes: subtaskId ? ['subtask-block', 'is-clickable'] : ['subtask-block'],
+      attrs: subtaskId ? { role: 'button', tabindex: '0' } : {},
+      dataset: subtaskId ? { subtaskOpen: subtaskId } : {}
+    })
+    const top = makeChild(block, { tag: 'div', classes: ['subtask-tree-top'] })
+    const main = makeChild(top, { tag: 'div', classes: ['subtask-tree-main', 'has-steps-hit'] })
+    const line = makeChild(main, { tag: 'div', classes: ['subtask-tree-line'] })
+    const openHead = makeChild(line, { tag: 'span', classes: ['subtask-open-head'] })
+    const roleBadge = makeChild(openHead, { tag: 'span', classes: ['subtask-role-badge', 'is-bot'] })
+    const nameEl = makeChild(openHead, { tag: 'span', classes: ['subtask-name'] })
+    const stepsHit = makeChild(line, {
+      tag: 'button',
+      classes: ['subtask-steps-hit', 'is-info-only', 'is-expanded'],
+      dataset: { action: 'toggle-subtask-detail', id: subtaskId ?? '' }
+    })
+    const stepsBtn = makeChild(stepsHit, { tag: 'span', classes: ['subtask-steps', 'subtask-steps-btn'] })
+    const stepsLabel = makeChild(stepsBtn, { tag: 'span' })
+    const durEl = makeChild(line, { tag: 'span', classes: ['subtask-dur'] })
+    const currentBadge = makeChild(line, { tag: 'span', classes: ['subtask-current-badge'] })
+    const quoteBtn = makeChild(top, {
+      tag: 'button',
+      classes: ['subtask-quote-btn'],
+      dataset: { action: 'quote', quoteBtn: '1', id: subtaskId ?? '' }
+    })
+    const quoteBox = makeChild(quoteBtn, { tag: 'span', classes: ['subtask-quote-box'] })
+    const quoteSvg = makeChild(quoteBox, { tag: 'svg' })
+
+    const detailPanel = makeChild(block, {
+      tag: 'div',
+      classes: ['subtask-detail-panel'],
+      dataset: subtaskId ? { subtaskDetail: subtaskId } : {}
+    })
+    const detailSteps = makeChild(detailPanel, { tag: 'div', classes: ['subtask-detail-steps'] })
+    const detailStepsList = makeChild(detailSteps, { tag: 'ul', classes: ['task-steps-list', 'subtask-detail-steps-list'] })
+    const detailStepRow = makeChild(detailStepsList, { tag: 'li', classes: ['task-step-row', 'is-in_progress'] })
+    const detailStepTitle = makeChild(detailStepRow, { tag: 'span', classes: ['task-step-title'] })
+    const promptBox = makeChild(detailPanel, { tag: 'div', classes: ['subtask-detail-prompt'] })
+    const promptPrefix = makeChild(promptBox, { tag: 'span', classes: ['subtask-detail-prompt-prefix'] })
+    const promptTextNodeLike = { parentElement: promptBox }
+    const innerLink = makeChild(promptBox, { tag: 'a', classes: ['md-link'], attrs: { href: 'https://example.com' } })
+    const innerInput = makeChild(detailPanel, { tag: 'input' })
+
+    const resumeBtn = opts?.withFailedControls
+      ? makeChild(
+          makeChild(top, { tag: 'div', classes: ['subtask-actions'] }),
+          { tag: 'button', classes: ['subtask-resume-btn'], dataset: { action: 'resume', id: subtaskId ?? '' } }
+        )
+      : null
+    const caretBtn = opts?.withFailedControls
+      ? makeChild(
+          makeChild(detailPanel, { tag: 'div', classes: ['subtask-detail-actions'] }),
+          { tag: 'button', classes: ['subtask-resume-caret'], dataset: { action: 'rs-toggle', id: subtaskId ?? '' } }
+        )
+      : null
+
+    return {
+      row,
+      block,
+      top,
+      main,
+      line,
+      openHead,
+      roleBadge,
+      nameEl,
+      stepsHit,
+      stepsBtn,
+      stepsLabel,
+      durEl,
+      currentBadge,
+      quoteBtn,
+      quoteBox,
+      quoteSvg,
+      detailPanel,
+      detailSteps,
+      detailStepsList,
+      detailStepRow,
+      detailStepTitle,
+      promptBox,
+      promptPrefix,
+      promptTextNodeLike,
+      innerLink,
+      innerInput,
+      resumeBtn,
+      caretBtn
+    }
+  }
+
+  test('点击子 Bot / 子任务 / 子 Workflow 的摘要正文、空白区、耗时区与步骤清单均精准直达子会话，绝不触发父卡', () => {
+    const parentCard = makeClickableCard('chat:parent-main')
+    const drawer = makeChild(parentCard, {
+      tag: 'div',
+      classes: ['subtask-drawer'],
+      dataset: { subtaskDrawer: 'chat:parent-main' }
+    })
+
+    for (const subtaskId of ['chat:sub-bot-chaobao', 'term:sub-worker-1', 'chat:sub-workflow-2']) {
+      const f = buildSubtaskBlockFixture(drawer, subtaskId)
+      const clickableZones: Array<[string, unknown]> = [
+        ['整块容器空白区 .subtask-block', f.block],
+        ['首行右侧空白 .subtask-tree-top', f.top],
+        ['首行主区域 .subtask-tree-main', f.main],
+        ['首行标题右侧空白 .subtask-open-head', f.openHead],
+        ['角色徽标 Bot', f.roleBadge],
+        ['标题文字', f.nameEl],
+        ['耗时区 4分钟', f.durEl],
+        ['当前微标', f.currentBadge],
+        ['展开摘要空白区 .subtask-detail-panel', f.detailPanel],
+        ['「任务：」前缀', f.promptPrefix],
+        ['「任务：…」摘要正文', f.promptBox],
+        ['正文文本节点', f.promptTextNodeLike],
+        ['步骤进度区域', f.detailSteps],
+        ['步骤列表项', f.detailStepRow],
+        ['步骤标题文字', f.detailStepTitle]
+      ]
+
+      for (const [label, target] of clickableZones) {
+        assert.equal(
+          isCardOpenInteractiveTarget(target),
+          true,
+          `${label} 必须保持在父卡拦截白名单内，绝不冒泡触发父卡`
+        )
+        const tracker = createCardPointerGestureTracker()
+        tracker.onPointerDown({ button: 0, clientX: 80, clientY: 120, target })
+        tracker.onPointerMove({ clientX: 81, clientY: 121 })
+        assert.deepEqual(
+          tracker.resolveOpenTargetOnClick({ clientX: 81, clientY: 121, target, selection: '' }),
+          { kind: 'subtask', id: subtaskId },
+          `点击 ${subtaskId} 的 ${label} 必须精准切到该子会话`
+        )
+      }
+    }
+
+    // 点击父卡自身标题依然打开父卡
+    const parentTitle = makeChild(parentCard, { tag: 'div', classes: ['card-title'] })
+    const parentTracker = createCardPointerGestureTracker()
+    parentTracker.onPointerDown({ button: 0, clientX: 40, clientY: 20, target: parentTitle })
+    assert.deepEqual(
+      parentTracker.resolveOpenTargetOnClick({ clientX: 40, clientY: 20, target: parentTitle, selection: '' }),
+      { kind: 'card', id: 'chat:parent-main' }
+    )
+  })
+
+  test('多层嵌套（父 → 子 → 孙，同时覆盖扁平树形行与嵌套 DOM）：点孙节点正文切孙节点，点中层正文切中层，绝不误跳祖先或父卡', () => {
+    const parentCard = makeClickableCard('chat:root-parent')
+    const drawer = makeChild(parentCard, {
+      tag: 'div',
+      classes: ['subtask-drawer'],
+      dataset: { subtaskDrawer: 'chat:root-parent' }
+    })
+
+    // 1. 扁平树形行（实际渲染结构）：L2 子 Bot 与 L3 孙 Worker 同在抽屉内
+    const midFlat = buildSubtaskBlockFixture(drawer, 'chat:mid-bot')
+    const grandFlat = buildSubtaskBlockFixture(drawer, 'chat:grand-worker')
+
+    const tFlatGrand = createCardPointerGestureTracker()
+    tFlatGrand.onPointerDown({ button: 0, clientX: 90, clientY: 200, target: grandFlat.promptBox })
+    assert.deepEqual(
+      tFlatGrand.resolveOpenTargetOnClick({ clientX: 90, clientY: 200, target: grandFlat.promptBox, selection: '' }),
+      { kind: 'subtask', id: 'chat:grand-worker' }
+    )
+
+    const tFlatMid = createCardPointerGestureTracker()
+    tFlatMid.onPointerDown({ button: 0, clientX: 90, clientY: 140, target: midFlat.promptBox })
+    assert.deepEqual(
+      tFlatMid.resolveOpenTargetOnClick({ clientX: 90, clientY: 140, target: midFlat.promptBox, selection: '' }),
+      { kind: 'subtask', id: 'chat:mid-bot' }
+    )
+
+    // 2. 真实 DOM 嵌套（中层 [data-subtask-open] 内部直接嵌套孙层 [data-subtask-open]）
+    const nestedGrand = buildSubtaskBlockFixture(midFlat.detailPanel, 'chat:nested-grandchild')
+    assert.equal(findClosestSubtaskOpenEl(nestedGrand.promptBox)?.dataset?.subtaskOpen, 'chat:nested-grandchild')
+    assert.equal(findClosestSubtaskOpenEl(midFlat.promptBox)?.dataset?.subtaskOpen, 'chat:mid-bot')
+
+    const tNestedGrand = createCardPointerGestureTracker()
+    tNestedGrand.onPointerDown({ button: 0, clientX: 110, clientY: 260, target: nestedGrand.promptTextNodeLike })
+    assert.deepEqual(
+      tNestedGrand.resolveOpenTargetOnClick({
+        clientX: 110,
+        clientY: 260,
+        target: nestedGrand.promptTextNodeLike,
+        selection: ''
+      }),
+      { kind: 'subtask', id: 'chat:nested-grandchild' }
+    )
+
+    // 孙层内部独立按钮不误触发孙层或中层或父卡跳转
+    const tNestedBtn = createCardPointerGestureTracker()
+    tNestedBtn.onPointerDown({ button: 0, clientX: 110, clientY: 240, target: nestedGrand.stepsLabel })
+    assert.equal(
+      tNestedBtn.resolveOpenTargetOnClick({ clientX: 110, clientY: 240, target: nestedGrand.stepsLabel, selection: '' }),
+      null
+    )
+    assert.equal(nestedGrand.stepsLabel.closest('[data-action]')?.dataset.action, 'toggle-subtask-detail')
+  })
+
+  test('子节点内部独立控件（详情按钮、引号按钮、继续/切模型、链接、输入框）仅执行自身动作，绝不触发整块跳转', () => {
+    const parentCard = makeClickableCard('chat:parent-controls')
+    const drawer = makeChild(parentCard, {
+      tag: 'div',
+      classes: ['subtask-drawer'],
+      dataset: { subtaskDrawer: 'chat:parent-controls' }
+    })
+    const f = buildSubtaskBlockFixture(drawer, 'chat:sub-with-controls', { withFailedControls: true })
+
+    const isolatedControls: Array<[string, MockEl]> = [
+      ['详情 ^ 按钮', f.stepsHit],
+      ['详情 ^ 内部胶囊', f.stepsBtn],
+      ['详情 ^ 文案 span', f.stepsLabel],
+      ['引号按钮', f.quoteBtn],
+      ['引号图标盒', f.quoteBox],
+      ['引号 SVG', f.quoteSvg],
+      ['续跑按钮', f.resumeBtn!],
+      ['切换模型箭头按钮', f.caretBtn!],
+      ['正文内链接', f.innerLink],
+      ['面板内输入框', f.innerInput]
+    ]
+
+    for (const [label, el] of isolatedControls) {
+      assert.equal(isSubtaskOpenInteractiveTarget(el, f.block), true, `${label} 必须被子节点交互隔离拦截`)
+      const tracker = createCardPointerGestureTracker()
+      tracker.onPointerDown({ button: 0, clientX: 60, clientY: 60, target: el })
+      assert.equal(
+        tracker.resolveOpenTargetOnClick({ clientX: 60, clientY: 60, target: el, selection: '' }),
+        null,
+        `点击 ${label} 绝不得触发子节点整块跳转或父卡跳转`
+      )
+    }
+
+    assert.equal(f.stepsLabel.closest('[data-action]')?.dataset.action, 'toggle-subtask-detail')
+    assert.equal(f.quoteSvg.closest('[data-action]')?.dataset.action, 'quote')
+    assert.equal(f.resumeBtn!.closest('[data-action]')?.dataset.action, 'resume')
+    assert.equal(f.caretBtn!.closest('[data-action]')?.dataset.action, 'rs-toggle')
+  })
+
+  test('文本划选复制、指针拖动、修饰键与跨子节点拖拽均不误触发整块跳转；纯空白选区不误拦截', () => {
+    const parentCard = makeClickableCard('chat:parent-sel')
+    const drawer = makeChild(parentCard, {
+      tag: 'div',
+      classes: ['subtask-drawer'],
+      dataset: { subtaskDrawer: 'chat:parent-sel' }
+    })
+    const subA = buildSubtaskBlockFixture(drawer, 'chat:sub-a')
+    const subB = buildSubtaskBlockFixture(drawer, 'chat:sub-b')
+
+    // 1. 存在非空文本划选 -> 不误跳转
+    const tSel = createCardPointerGestureTracker()
+    tSel.onPointerDown({ button: 0, clientX: 50, clientY: 50, target: subA.promptBox })
+    assert.equal(
+      tSel.resolveOpenTargetOnClick({
+        clientX: 51,
+        clientY: 50,
+        target: subA.promptBox,
+        selection: { toString: () => '同步新站雷达升级' }
+      }),
+      null
+    )
+    assert.equal(hasNonEmptySelection({ toString: () => '   \n\t  ' }), false)
+
+    // 2. 纯空白选区不算有效划选 -> 正常跳转
+    const tBlankSel = createCardPointerGestureTracker()
+    tBlankSel.onPointerDown({ button: 0, clientX: 50, clientY: 50, target: subA.promptBox })
+    assert.deepEqual(
+      tBlankSel.resolveOpenTargetOnClick({
+        clientX: 50,
+        clientY: 50,
+        target: subA.promptBox,
+        selection: { toString: () => '   ' }
+      }),
+      { kind: 'subtask', id: 'chat:sub-a' }
+    )
+
+    // 3. 拖动距离 >= 阈值（即使未产生选区）-> 不误跳转
+    const tDrag = createCardPointerGestureTracker()
+    tDrag.onPointerDown({ button: 0, clientX: 50, clientY: 50, target: subA.promptBox })
+    tDrag.onPointerMove({ clientX: 50 + CARD_CLICK_DRAG_THRESHOLD_PX, clientY: 50 })
+    assert.equal(
+      tDrag.resolveOpenTargetOnClick({
+        clientX: 50 + CARD_CLICK_DRAG_THRESHOLD_PX,
+        clientY: 50,
+        target: subA.promptBox,
+        selection: ''
+      }),
+      null
+    )
+
+    // 4. 在独立控件上按下、拖到正文松手 -> 不误跳转
+    const tFromBtn = createCardPointerGestureTracker()
+    tFromBtn.onPointerDown({ button: 0, clientX: 50, clientY: 50, target: subA.quoteBtn })
+    assert.equal(
+      tFromBtn.resolveOpenTargetOnClick({ clientX: 51, clientY: 50, target: subA.promptBox, selection: '' }),
+      null
+    )
+
+    // 5. 从子节点 A 按下、移到子节点 B 松手 -> 不误跳转
+    const tCross = createCardPointerGestureTracker()
+    tCross.onPointerDown({ button: 0, clientX: 50, clientY: 50, target: subA.promptBox })
+    assert.equal(
+      tCross.resolveOpenTargetOnClick({ clientX: 51, clientY: 51, target: subB.promptBox, selection: '' }),
+      null
+    )
+
+    // 6. 修饰键点击 -> 不误跳转
+    const tMeta = createCardPointerGestureTracker()
+    tMeta.onPointerDown({ button: 0, clientX: 50, clientY: 50, target: subA.promptBox })
+    assert.equal(
+      tMeta.resolveOpenTargetOnClick({ clientX: 50, clientY: 50, target: subA.promptBox, metaKey: true, selection: '' }),
+      null
+    )
+  })
+
+  test('不可跳转静态子节点点击不误跳转也不冒泡父卡，且键盘聚焦仅在可跳转节点自身触发', () => {
+    const parentCard = makeClickableCard('chat:parent-static')
+    const drawer = makeChild(parentCard, {
+      tag: 'div',
+      classes: ['subtask-drawer'],
+      dataset: { subtaskDrawer: 'chat:parent-static' }
+    })
+    const staticNode = buildSubtaskBlockFixture(drawer, null)
+    const liveNode = buildSubtaskBlockFixture(drawer, 'chat:live-sub')
+
+    for (const target of [staticNode.block, staticNode.nameEl, staticNode.promptBox, staticNode.detailPanel]) {
+      const tracker = createCardPointerGestureTracker()
+      tracker.onPointerDown({ button: 0, clientX: 40, clientY: 40, target })
+      assert.equal(
+        tracker.resolveOpenTargetOnClick({ clientX: 40, clientY: 40, target, selection: '' }),
+        null,
+        '不可跳转静态子节点点击不得触发自身跳转也不得冒泡父卡'
+      )
+    }
+
+    assert.equal(resolveSubtaskOpenIdOnKeydown({ key: 'Enter', target: liveNode.block }), 'chat:live-sub')
+    assert.equal(resolveSubtaskOpenIdOnKeydown({ key: ' ', target: liveNode.block }), 'chat:live-sub')
+    assert.equal(resolveSubtaskOpenIdOnKeydown({ key: 'Enter', target: liveNode.stepsHit }), null)
+    assert.equal(resolveSubtaskOpenIdOnKeydown({ key: ' ', target: liveNode.quoteBtn }), null)
+    assert.equal(resolveSubtaskOpenIdOnKeydown({ key: 'Enter', target: staticNode.block }), null)
+
+    // Worklog 侧栏与 Hub 子行整块点击接线与无 id 静态保护
+    const uiDir = path.dirname(fileURLToPath(import.meta.url))
+    const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
+    const hubSrc = readFileSync(path.join(uiDir, 'hub.ts'), 'utf8')
+    const cssSrc = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
+    assert.ok(panelSrc.includes('data-wl-sub-open='))
+    assert.ok(hubSrc.includes('data-wl-sub-open='))
+    assert.ok(cssSrc.includes('.wl-sub-item.is-clickable {\n  cursor: pointer;\n}'))
   })
 })

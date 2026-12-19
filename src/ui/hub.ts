@@ -649,13 +649,18 @@ function renderWorklogView(): void {
                               if (ch.branch && ch.branch !== 'HEAD') chMeta.push(t('hub.worklog.branch', { branch: ch.branch }))
                               if (ch.messageCount) chMeta.push(t('hub.worklog.messagesShort', { count: ch.messageCount }))
                               if (ch.totalTokens) chMeta.push(`${Math.round(ch.totalTokens / 1000)}k tokens`)
+                              const chOpenId = (ch.id || '').trim()
+                              const itemClass = chOpenId ? 'wl-sub-item is-clickable' : 'wl-sub-item'
+                              const itemOpenAttrs = chOpenId
+                                ? ` data-wl-sub-open="${esc(chOpenId)}" role="button" tabindex="0"`
+                                : ''
                               return `
-                                <div class="wl-sub-item">
+                                <div class="${itemClass}"${itemOpenAttrs}>
                                   <span class="wl-sub-glyph">${glyph}</span>
                                   <div class="wl-sub-body">
                                     <div class="wl-sub-head">
                                       <span>${esc(chMeta.join(' · '))}</span>
-                                      <button class="btn btn-xs btn-ghost" style="height:20px;padding:0 6px;" type="button" data-wl-open="${esc(ch.id)}">${esc(t('hub.worklog.openChild'))}</button>
+                                      ${chOpenId ? `<button class="btn btn-xs btn-ghost" style="height:20px;padding:0 6px;" type="button" data-wl-open="${esc(chOpenId)}">${esc(t('hub.worklog.openChild'))}</button>` : ''}
                                     </div>
                                     <div class="wl-sub-title">${esc(ch.title)}</div>
                                   </div>
@@ -1325,10 +1330,35 @@ hubWorklogBodyEl.addEventListener('click', async (ev) => {
     return
   }
   const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('[data-wl-open]')
-  if (!btn?.dataset.wlOpen) return
-  const res = await orca.plugin.request('worklog.openSession', { entryId: btn.dataset.wlOpen })
+  if (btn?.dataset.wlOpen) {
+    ev.stopPropagation()
+    const res = await orca.plugin.request('worklog.openSession', { entryId: btn.dataset.wlOpen })
+    if (!res.ok) pushToast(res.message || t('toast.openSessionFailed'), 'danger')
+    else if (res.message) pushToast(res.message, 'success', 2200)
+    return
+  }
+  const subRow = (ev.target as HTMLElement).closest<HTMLElement>('[data-wl-sub-open]')
+  const subId = (subRow?.dataset.wlSubOpen || '').trim()
+  if (!subRow || !subId) return
+  if ((ev.target as HTMLElement).closest('button, a, input, textarea, select')) return
+  if ((window.getSelection()?.toString() || '').trim().length > 0) return
+  ev.stopPropagation()
+  const res = await orca.plugin.request('worklog.openSession', { entryId: subId })
   if (!res.ok) pushToast(res.message || t('toast.openSessionFailed'), 'danger')
   else if (res.message) pushToast(res.message, 'success', 2200)
+})
+
+hubWorklogBodyEl.addEventListener('keydown', (ev) => {
+  if ((ev.key !== 'Enter' && ev.key !== ' ') || ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return
+  const target = ev.target as HTMLElement | null
+  const subId = (target?.dataset?.wlSubOpen || '').trim()
+  if (!subId) return
+  ev.preventDefault()
+  ev.stopPropagation()
+  void orca.plugin.request('worklog.openSession', { entryId: subId }).then((res) => {
+    if (!res.ok) pushToast(res.message || t('toast.openSessionFailed'), 'danger')
+    else if (res.message) pushToast(res.message, 'success', 2200)
+  })
 })
 
 async function runOptimisticHubTodoAction(

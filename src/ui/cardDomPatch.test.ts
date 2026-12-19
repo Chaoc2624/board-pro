@@ -540,9 +540,13 @@ describe('ui/cardDomPatch — 流光 CSS 0% 零瞬闪与 panel.ts 接入不变�
         '.card.is-current.is-clickable:hover { border-color: var(--active-emerald-border); background: var(--active-emerald-bg); }'
       )
     )
-    const curSubRowRule = css.match(/\.subtask-tree-row\.is-current \.subtask-tree-main\s*\{[\s\S]*?\}/)?.[0] ?? ''
-    assert.ok(curSubRowRule.includes('cursor: default;'), '当前态子任务行主体必须为 cursor: default')
-    assert.ok(css.includes('.subtask-tree-row.is-current .subtask-tree-main:hover'))
+    const curSubBlockRule = css.match(/\.subtask-tree-row\.is-current \.subtask-block\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(curSubBlockRule.includes('cursor: default;'), '当前态子任务块主体必须为 cursor: default')
+    assert.ok(css.includes('.subtask-tree-row.is-current .subtask-block:hover'))
+    const clickableSubBlockRule = css.match(/\.subtask-block\[data-subtask-open\]\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(clickableSubBlockRule.includes('cursor: pointer;'), '可跳转整块子任务必须为 cursor: pointer')
+    const staticSubBlockRule = css.match(/\.subtask-block\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(staticSubBlockRule.includes('cursor: default;'), '不可跳转静态子任务块默认必须为 cursor: default')
 
     // 2. 已激活态 Tab / 模式切换 / 分段开关 / 日期胶囊 / 静态徽标 / 只读步骤行均为 cursor: default
     for (const sel of ['.mode-btn.active', '.tab-btn.active', '.running-view-btn.is-active', '.day-pill.active', '.badge', '.task-steps-list', '.task-step-row']) {

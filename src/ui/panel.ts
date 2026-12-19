@@ -91,6 +91,7 @@ import {
 import {
   canRenameCardTitle,
   createCardPointerGestureTracker,
+  hasNonEmptySelection,
   prioritizeBlockingReviewCards,
   renderCardQuoteButton,
   renderDoneCardFooter,
@@ -100,6 +101,7 @@ import {
   renderReviewCardActionRow,
   renderSnoozedCardActionRow,
   resolveCardOpenIdOnKeydown,
+  resolveSubtaskOpenIdOnKeydown,
   type CardQuoteButtonState
 } from './cardOpenInteraction'
 import {
@@ -3883,13 +3885,18 @@ function renderWorklogView(): void {
                           ${children
                             .map((ch, idx) => {
                               const glyph = idx === children.length - 1 ? '└' : '├'
+                              const chOpenId = (ch.id || '').trim()
+                              const itemClass = chOpenId ? 'wl-sub-item is-clickable' : 'wl-sub-item'
+                              const itemOpenAttrs = chOpenId
+                                ? ` data-wl-sub-open="${esc(chOpenId)}" role="button" tabindex="0"`
+                                : ''
                               return `
-                                <div class="wl-sub-item">
+                                <div class="${itemClass}"${itemOpenAttrs}>
                                   <span class="wl-sub-glyph">${glyph}</span>
                                   <div class="wl-sub-body">
                                     <div class="wl-sub-head">
                                       <span>${esc(formatClock(ch.at))} · ${esc(agentLabel(ch.agent))}${ch.branch && ch.branch !== 'HEAD' ? ` · ${esc(ch.branch)}` : ''}</span>
-                                      <button class="btn btn-xs btn-ghost" style="height:18px;padding:0 4px;" type="button" data-action="wl-open" data-id="${esc(ch.id)}">${esc(t('common.open'))}</button>
+                                      ${chOpenId ? `<button class="btn btn-xs btn-ghost" style="height:18px;padding:0 4px;" type="button" data-action="wl-open" data-id="${esc(chOpenId)}">${esc(t('common.open'))}</button>` : ''}
                                     </div>
                                     <div class="wl-sub-title" data-full-title="${esc(ch.title)}" aria-label="${esc(ch.title)}">${esc(ch.title)}</div>
                                   </div>
@@ -5263,24 +5270,16 @@ reviewListEl.addEventListener('keydown', (ev) => {
     return
   }
 
-  const subtaskOpenEl = (ev.target as HTMLElement | null)?.closest<HTMLElement>('[data-subtask-open]')
-  if (
-    subtaskOpenEl &&
-    ev.target === subtaskOpenEl &&
-    (ev.key === 'Enter' || ev.key === ' ') &&
-    !ev.altKey &&
-    !ev.ctrlKey &&
-    !ev.metaKey &&
-    !ev.shiftKey
-  ) {
-    ev.preventDefault()
-    subtaskOpenEl.click()
-    return
-  }
-  const keyOpenId = resolveCardOpenIdOnKeydown(ev)
+  const keySubtaskOpenId = resolveSubtaskOpenIdOnKeydown(ev)
+  const keyOpenId = keySubtaskOpenId ?? resolveCardOpenIdOnKeydown(ev)
   if (keyOpenId) {
+    if (keySubtaskOpenId) {
+      ev.stopPropagation()
+      if (busyIds.has(keySubtaskOpenId)) return
+    }
     if (isCurrentCardOpenBlocked(keyOpenId, board, optimisticFocus)) return
     ev.preventDefault()
+    if (keySubtaskOpenId) ackReviewCardInteraction(keySubtaskOpenId, { patchDom: true })
     void openCardFromPanel(keyOpenId, () => orca.plugin.request('card.open', { id: keyOpenId }))
     return
   }
@@ -5384,7 +5383,7 @@ reviewListEl.addEventListener('click', (ev) => {
       if (ta && !ta.disabled && ev.target !== ta) ta.focus()
       return
     }
-    const allowCardOpen = cardPointerTracker.shouldOpenOnClick({
+    const openTarget = cardPointerTracker.resolveOpenTargetOnClick({
       clientX: ev.clientX,
       clientY: ev.clientY,
       target: ev.target,
@@ -5394,12 +5393,14 @@ reviewListEl.addEventListener('click', (ev) => {
       altKey: ev.altKey,
       shiftKey: ev.shiftKey
     })
-    if (!allowCardOpen) return
-    const cardEl = (ev.target as HTMLElement).closest<HTMLElement>('[data-card-open]')
-    const openId = cardEl?.dataset.cardOpen
-    if (openId) {
-      if (isCurrentCardOpenBlocked(openId, board, optimisticFocus)) return
-      void openCardFromPanel(openId, () => orca.plugin.request('card.open', { id: openId }))
+    if (openTarget) {
+      if (openTarget.kind === 'subtask') {
+        ev.stopPropagation()
+        if (busyIds.has(openTarget.id)) return
+        ackReviewCardInteraction(openTarget.id, { patchDom: true })
+      }
+      if (isCurrentCardOpenBlocked(openTarget.id, board, optimisticFocus)) return
+      void openCardFromPanel(openTarget.id, () => orca.plugin.request('card.open', { id: openTarget.id }))
     }
     return
   }
@@ -5845,27 +5846,50 @@ window.addEventListener('keydown', (ev) => {
 })
 
 // Delegated interactions for Worklog list
+async function openWorklogEntryFromPanel(entryId: string): Promise<void> {
+  await submitGuard.run(`wl-open:${entryId}`, async () => {
+    const res = await orca.plugin.request('worklog.openSession', { entryId })
+    if (!res.ok) pushToast(res.message || t('toast.openSessionFailed'), { tone: 'danger' })
+    else if (res.message) pushToast(res.message, { tone: 'success', ttlMs: 2200 })
+  })
+}
+
 worklogListEl.addEventListener('click', async (ev) => {
   const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('[data-action]')
-  if (!btn) return
-  if (btn.dataset.action === 'open-hub-worklog') {
-    await openHub('worklog')
+  if (btn) {
+    if (btn.dataset.action === 'open-hub-worklog') {
+      await openHub('worklog')
+      return
+    }
+    if (btn.dataset.action === 'wl-toggle-children' && btn.dataset.id) {
+      if (expandedWlChildrenIds.has(btn.dataset.id)) expandedWlChildrenIds.delete(btn.dataset.id)
+      else expandedWlChildrenIds.add(btn.dataset.id)
+      renderWorklogView()
+      return
+    }
+    if (btn.dataset.action === 'wl-open' && btn.dataset.id) {
+      ev.stopPropagation()
+      await openWorklogEntryFromPanel(btn.dataset.id)
+    }
     return
   }
-  if (btn.dataset.action === 'wl-toggle-children' && btn.dataset.id) {
-    if (expandedWlChildrenIds.has(btn.dataset.id)) expandedWlChildrenIds.delete(btn.dataset.id)
-    else expandedWlChildrenIds.add(btn.dataset.id)
-    renderWorklogView()
-    return
-  }
-  if (btn.dataset.action === 'wl-open' && btn.dataset.id) {
-    const entryId = btn.dataset.id
-    await submitGuard.run(`wl-open:${entryId}`, async () => {
-      const res = await orca.plugin.request('worklog.openSession', { entryId })
-      if (!res.ok) pushToast(res.message || t('toast.openSessionFailed'), { tone: 'danger' })
-      else if (res.message) pushToast(res.message, { tone: 'success', ttlMs: 2200 })
-    })
-  }
+  const subRow = (ev.target as HTMLElement).closest<HTMLElement>('[data-wl-sub-open]')
+  const subId = (subRow?.dataset.wlSubOpen || '').trim()
+  if (!subRow || !subId) return
+  if ((ev.target as HTMLElement).closest('button, a, input, textarea, select')) return
+  if (hasNonEmptySelection(window.getSelection())) return
+  ev.stopPropagation()
+  await openWorklogEntryFromPanel(subId)
+})
+
+worklogListEl.addEventListener('keydown', (ev) => {
+  if ((ev.key !== 'Enter' && ev.key !== ' ') || ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return
+  const target = ev.target as HTMLElement | null
+  const subId = (target?.dataset?.wlSubOpen || '').trim()
+  if (!subId) return
+  ev.preventDefault()
+  ev.stopPropagation()
+  void openWorklogEntryFromPanel(subId)
 })
 
 // Delegated interactions for Todo list
