@@ -43,158 +43,189 @@
       <main class="hub-main">
         <!-- View 0: Command Room (Modern reskinned Regia: Overview Topology + Project Office Map) -->
         <section id="hub-room" class="hub-container" hidden>
-          <div class="hub-toolbar">
-            <div class="hub-filters">
-              <div class="mode-switch" id="room-sub-switch" role="group" data-i18n-aria-label="hub.room.subSwitchAria" aria-label="Command Room subviews">
-                <button class="mode-btn active" type="button" data-room-sub="overview" data-i18n="hub.room.sub.overview">Topology</button>
-                <button class="mode-btn" type="button" data-room-sub="office" data-i18n="hub.room.sub.office">Office Map</button>
-              </div>
-              <div class="mode-switch" id="room-status-filter" role="group" data-i18n-aria-label="hub.room.filterAria" aria-label="Status filter">
-                <button class="mode-btn active" type="button" data-room-filter="all" data-i18n="hub.room.filter.all">All</button>
-                <button class="mode-btn" type="button" data-room-filter="working" data-i18n="hub.room.filter.working">Working</button>
-                <button class="mode-btn" type="button" data-room-filter="waiting" data-i18n="hub.room.filter.waiting">Needs You</button>
-                <button class="mode-btn" type="button" data-room-filter="idle" data-i18n="hub.room.filter.idle">Idle</button>
+          <div class="hub-view-header">
+            <div class="hub-view-header-inner">
+              <div class="hub-toolbar">
+                <div class="hub-filters">
+                  <div class="mode-switch" id="room-sub-switch" role="group" data-i18n-aria-label="hub.room.subSwitchAria" aria-label="Command Room subviews">
+                    <button class="mode-btn active" type="button" data-room-sub="overview" data-i18n="hub.room.sub.overview">Topology</button>
+                    <button class="mode-btn" type="button" data-room-sub="office" data-i18n="hub.room.sub.office">Office Map</button>
+                  </div>
+                  <div class="mode-switch" id="room-status-filter" role="group" data-i18n-aria-label="hub.room.filterAria" aria-label="Status filter">
+                    <button class="mode-btn active" type="button" data-room-filter="all" data-i18n="hub.room.filter.all">All</button>
+                    <button class="mode-btn" type="button" data-room-filter="working" data-i18n="hub.room.filter.working">Working</button>
+                    <button class="mode-btn" type="button" data-room-filter="waiting" data-i18n="hub.room.filter.waiting">Needs You</button>
+                    <button class="mode-btn" type="button" data-room-filter="idle" data-i18n="hub.room.filter.idle">Idle</button>
+                  </div>
+                </div>
+                <span id="room-meta-summary" class="card-time"></span>
               </div>
             </div>
-            <span id="room-meta-summary" class="card-time"></span>
           </div>
 
-          <div id="hub-room-body" class="day-section"></div>
+          <div class="hub-view-scroll">
+            <div class="hub-view-scroll-inner">
+              <div id="hub-room-body" class="day-section"></div>
+            </div>
+          </div>
         </section>
 
         <!-- View 1: Daily / Weekly Worklog -->
         <section id="hub-worklog" class="hub-container">
-          <div id="week-strip" class="week-strip" role="group" data-i18n-aria-label="hub.worklog.weekStripAria" aria-label="Last 7 days overview"></div>
-
-          <div class="hub-toolbar">
-            <div class="hub-filters">
-              <div class="mode-switch" id="span-switch">
-                <button class="mode-btn active" type="button" data-span="1" data-i18n="hub.worklog.span1">1 Day</button>
-                <button class="mode-btn" type="button" data-span="3" data-i18n="hub.worklog.span3">3 Days</button>
-                <button class="mode-btn" type="button" data-span="7" data-i18n="hub.worklog.span7">7 Days</button>
+          <div class="hub-view-header">
+            <div class="hub-view-header-inner">
+              <div class="hub-toolbar">
+                <div class="hub-filters">
+                  <div class="mode-switch" id="span-switch">
+                    <button class="mode-btn active" type="button" data-span="1" data-i18n="hub.worklog.span1">1 Day</button>
+                    <button class="mode-btn" type="button" data-span="3" data-i18n="hub.worklog.span3">3 Days</button>
+                    <button class="mode-btn" type="button" data-span="7" data-i18n="hub.worklog.span7">7 Days</button>
+                  </div>
+                  <select id="wl-project-filter" class="select-input" style="flex:none;width:150px;" data-i18n-aria-label="hub.worklog.projectFilterAria" aria-label="Filter by project">
+                    <option value="__all__" data-i18n="hub.worklog.allProjects">All Projects</option>
+                  </select>
+                  <select id="wl-agent-filter" class="select-input" style="flex:none;width:130px;" data-i18n-aria-label="hub.worklog.agentFilterAria" aria-label="Filter by Agent">
+                    <option value="__all__" data-i18n="hub.worklog.allAgents">All Agents</option>
+                  </select>
+                </div>
+                <div class="btn-row">
+                  <button id="hub-go-summary" class="btn" type="button" data-i18n="hub.worklog.goSummary">AI Summary</button>
+                  <button id="hub-export-md" class="btn btn-solid-accent" type="button" data-i18n="hub.worklog.exportMd">Copy Markdown Log</button>
+                </div>
               </div>
-              <select id="wl-project-filter" class="select-input" style="flex:none;width:150px;" data-i18n-aria-label="hub.worklog.projectFilterAria" aria-label="Filter by project">
-                <option value="__all__" data-i18n="hub.worklog.allProjects">All Projects</option>
-              </select>
-              <select id="wl-agent-filter" class="select-input" style="flex:none;width:130px;" data-i18n-aria-label="hub.worklog.agentFilterAria" aria-label="Filter by Agent">
-                <option value="__all__" data-i18n="hub.worklog.allAgents">All Agents</option>
-              </select>
-            </div>
-            <div class="btn-row">
-              <button id="hub-go-summary" class="btn" type="button" data-i18n="hub.worklog.goSummary">AI Summary</button>
-              <button id="hub-export-md" class="btn btn-solid-accent" type="button" data-i18n="hub.worklog.exportMd">Copy Markdown Log</button>
             </div>
           </div>
 
-          <div id="hub-worklog-body" class="day-section"></div>
+          <div class="hub-view-scroll">
+            <div class="hub-view-scroll-inner">
+              <div id="week-strip" class="week-strip" role="group" data-i18n-aria-label="hub.worklog.weekStripAria" aria-label="Last 7 days overview"></div>
+              <div id="hub-worklog-body" class="day-section"></div>
+            </div>
+          </div>
         </section>
 
         <!-- View 2: AI Worklog Summary (Multi-Range + Interactive Statechart + Output Table) -->
         <section id="hub-summary" class="hub-container" hidden>
-          <div class="hub-toolbar">
-            <div class="hub-filters">
-              <div class="mode-switch" id="sum-range-switch" role="group" data-i18n-aria-label="hub.summary.rangeAria" aria-label="Summary time range">
-                <button class="mode-btn active" type="button" data-sum-range="today" data-i18n="hub.summary.range.today">Today</button>
-                <button class="mode-btn" type="button" data-sum-range="24h" data-i18n="hub.summary.range.24h">Last 24h</button>
-                <button class="mode-btn" type="button" data-sum-range="yesterday" data-i18n="hub.summary.range.yesterday">Yesterday</button>
-                <button class="mode-btn" type="button" data-sum-range="3d" data-i18n="hub.summary.range.3d">Last 3d</button>
-                <button class="mode-btn" type="button" data-sum-range="7d" data-i18n="hub.summary.range.7d">Last 7d</button>
+          <div class="hub-view-header">
+            <div class="hub-view-header-inner">
+              <div class="hub-toolbar">
+                <div class="hub-filters">
+                  <div class="mode-switch" id="sum-range-switch" role="group" data-i18n-aria-label="hub.summary.rangeAria" aria-label="Summary time range">
+                    <button class="mode-btn active" type="button" data-sum-range="today" data-i18n="hub.summary.range.today">Today</button>
+                    <button class="mode-btn" type="button" data-sum-range="24h" data-i18n="hub.summary.range.24h">Last 24h</button>
+                    <button class="mode-btn" type="button" data-sum-range="yesterday" data-i18n="hub.summary.range.yesterday">Yesterday</button>
+                    <button class="mode-btn" type="button" data-sum-range="3d" data-i18n="hub.summary.range.3d">Last 3d</button>
+                    <button class="mode-btn" type="button" data-sum-range="7d" data-i18n="hub.summary.range.7d">Last 7d</button>
+                  </div>
+                  <input
+                    id="sum-date-picker"
+                    class="select-input"
+                    style="flex:none;width:136px;"
+                    type="date"
+                    data-i18n-aria-label="hub.summary.datePickerAria"
+                    data-i18n-title="hub.summary.datePickerTitle"
+                    aria-label="Pick a specific date"
+                    title="Choose a specific date"
+                  />
+                  <select id="sum-project-filter" class="select-input" style="flex:none;width:145px;" data-i18n-aria-label="hub.summary.projectFilterAria" aria-label="Filter summary by project">
+                    <option value="__all__" data-i18n="hub.worklog.allProjects">All Projects</option>
+                  </select>
+                </div>
+                <div class="btn-row">
+                  <select id="sum-agent-select" class="select-input" style="flex:none;width:116px;height:28px;" data-i18n-aria-label="hub.summary.agentSelectAria" aria-label="Deep summary Agent">
+                    <option value="antigravity">Antigravity</option>
+                    <option value="codex">Codex</option>
+                    <option value="claude">Claude</option>
+                  </select>
+                  <button id="sum-ai-launch-btn" class="btn" type="button" data-i18n="hub.summary.aiLaunchBtn" data-i18n-title="hub.summary.aiLaunchTitle" title="Launch a local Agent to write a deep retrospective summary">Run Agent Summary</button>
+                  <button id="sum-copy-md-btn" class="btn btn-solid-accent" type="button" data-i18n="hub.summary.copyMdBtn">Copy Table + Statechart</button>
+                </div>
               </div>
-              <input
-                id="sum-date-picker"
-                class="select-input"
-                style="flex:none;width:136px;"
-                type="date"
-                data-i18n-aria-label="hub.summary.datePickerAria"
-                data-i18n-title="hub.summary.datePickerTitle"
-                aria-label="Pick a specific date"
-                title="Choose a specific date"
-              />
-              <select id="sum-project-filter" class="select-input" style="flex:none;width:145px;" data-i18n-aria-label="hub.summary.projectFilterAria" aria-label="Filter summary by project">
-                <option value="__all__" data-i18n="hub.worklog.allProjects">All Projects</option>
-              </select>
-            </div>
-            <div class="btn-row">
-              <select id="sum-agent-select" class="select-input" style="flex:none;width:116px;height:28px;" data-i18n-aria-label="hub.summary.agentSelectAria" aria-label="Deep summary Agent">
-                <option value="antigravity">Antigravity</option>
-                <option value="codex">Codex</option>
-                <option value="claude">Claude</option>
-              </select>
-              <button id="sum-ai-launch-btn" class="btn" type="button" data-i18n="hub.summary.aiLaunchBtn" data-i18n-title="hub.summary.aiLaunchTitle" title="Launch a local Agent to write a deep retrospective summary">Run Agent Summary</button>
-              <button id="sum-copy-md-btn" class="btn btn-solid-accent" type="button" data-i18n="hub.summary.copyMdBtn">Copy Table + Statechart</button>
             </div>
           </div>
 
-          <div id="hub-summary-body" class="day-section"></div>
+          <div class="hub-view-scroll">
+            <div class="hub-view-scroll-inner">
+              <div id="hub-summary-body" class="day-section"></div>
+            </div>
+          </div>
         </section>
 
         <!-- View 3: 4-Column Todo & Agent Dispatch Kanban -->
         <section id="hub-todos" class="hub-container" hidden>
-          <div class="create-todo-wrap">
-            <form id="hub-create-todo-form" class="create-todo-panel" novalidate>
-              <input
-                id="hub-todo-title"
-                class="text-input"
-                type="text"
-                data-i18n-placeholder="hub.todo.titlePlaceholder"
-                placeholder="Todo title (required)…"
-                autocomplete="off"
-              />
-              <input
-                id="hub-todo-notes"
-                class="text-input"
-                type="text"
-                data-i18n-placeholder="hub.todo.notesPlaceholder"
-                placeholder="Notes / context for Agent dispatch (optional)…"
-                autocomplete="off"
-              />
-              <select id="hub-todo-priority" class="select-input" style="flex:none;height:32px;" data-i18n-aria-label="hub.todo.priorityAria" aria-label="Priority">
-                <option value="medium" data-i18n="todo.priority.mediumFull">Normal Priority</option>
-                <option value="high" data-i18n="todo.priority.highFull">High Priority</option>
-                <option value="low" data-i18n="todo.priority.lowFull">Low Priority</option>
-              </select>
-              <select id="hub-todo-workspace" class="select-input" style="flex:none;height:32px;" data-i18n-aria-label="hub.todo.workspaceAria" aria-label="Default workspace">
-                <option value="" data-i18n="hub.todo.anyWorkspace">Any Workspace</option>
-              </select>
-              <button class="btn btn-solid-accent" type="submit" data-i18n="hub.todo.createBtn" style="height:32px;">+ Add Todo</button>
-            </form>
-            <div id="hub-todo-create-error" class="inline-field-error inline-field-error-bar" role="alert" hidden></div>
-          </div>
-
-          <div class="hub-toolbar">
-            <div class="hub-filters">
-              <div class="search-field" style="flex:none;width:220px;">
-                <input
-                  id="hub-todo-search"
-                  class="search-input"
-                  type="search"
-                  data-i18n-placeholder="hub.todo.searchPlaceholder"
-                  placeholder="Filter todos by title, project…"
-                  autocomplete="off"
-                />
-                <button
-                  id="hub-todo-search-clear"
-                  class="search-clear-btn"
-                  type="button"
-                  data-i18n-title="panel.searchClear"
-                  data-i18n-aria-label="panel.searchClear"
-                  title="Clear search"
-                  aria-label="Clear search"
-                  hidden
-                >
-                  <svg viewBox="0 0 12 12" aria-hidden="true">
-                    <path d="M3 3l6 6M9 3l-6 6" />
-                  </svg>
-                </button>
+          <div class="hub-view-header">
+            <div class="hub-view-header-inner">
+              <div class="hub-toolbar">
+                <div class="hub-filters">
+                  <div class="search-field" style="flex:none;width:220px;">
+                    <input
+                      id="hub-todo-search"
+                      class="search-input"
+                      type="search"
+                      data-i18n-placeholder="hub.todo.searchPlaceholder"
+                      placeholder="Filter todos by title, project…"
+                      autocomplete="off"
+                    />
+                    <button
+                      id="hub-todo-search-clear"
+                      class="search-clear-btn"
+                      type="button"
+                      data-i18n-title="panel.searchClear"
+                      data-i18n-aria-label="panel.searchClear"
+                      title="Clear search"
+                      aria-label="Clear search"
+                      hidden
+                    >
+                      <svg viewBox="0 0 12 12" aria-hidden="true">
+                        <path d="M3 3l6 6M9 3l-6 6" />
+                      </svg>
+                    </button>
+                  </div>
+                  <select id="hub-todo-project-filter" class="select-input" style="flex:none;width:150px;" data-i18n-aria-label="hub.todo.projectFilterAria" aria-label="Filter todos by project">
+                    <option value="__all__" data-i18n="hub.worklog.allProjects">All Projects</option>
+                  </select>
+                </div>
+                <span id="hub-todo-summary" class="card-time"></span>
               </div>
-              <select id="hub-todo-project-filter" class="select-input" style="flex:none;width:150px;" data-i18n-aria-label="hub.todo.projectFilterAria" aria-label="Filter todos by project">
-                <option value="__all__" data-i18n="hub.worklog.allProjects">All Projects</option>
-              </select>
             </div>
-            <span id="hub-todo-summary" class="card-time"></span>
           </div>
 
-          <div id="kanban-grid" class="kanban-grid"></div>
+          <div class="hub-view-scroll">
+            <div class="hub-view-scroll-inner">
+              <div class="create-todo-wrap">
+                <form id="hub-create-todo-form" class="create-todo-panel" novalidate>
+                  <input
+                    id="hub-todo-title"
+                    class="text-input"
+                    type="text"
+                    data-i18n-placeholder="hub.todo.titlePlaceholder"
+                    placeholder="Todo title (required)…"
+                    autocomplete="off"
+                  />
+                  <input
+                    id="hub-todo-notes"
+                    class="text-input"
+                    type="text"
+                    data-i18n-placeholder="hub.todo.notesPlaceholder"
+                    placeholder="Notes / context for Agent dispatch (optional)…"
+                    autocomplete="off"
+                  />
+                  <select id="hub-todo-priority" class="select-input" style="flex:none;height:32px;" data-i18n-aria-label="hub.todo.priorityAria" aria-label="Priority">
+                    <option value="medium" data-i18n="todo.priority.mediumFull">Normal Priority</option>
+                    <option value="high" data-i18n="todo.priority.highFull">High Priority</option>
+                    <option value="low" data-i18n="todo.priority.lowFull">Low Priority</option>
+                  </select>
+                  <select id="hub-todo-workspace" class="select-input" style="flex:none;height:32px;" data-i18n-aria-label="hub.todo.workspaceAria" aria-label="Default workspace">
+                    <option value="" data-i18n="hub.todo.anyWorkspace">Any Workspace</option>
+                  </select>
+                  <button class="btn btn-solid-accent" type="submit" data-i18n="hub.todo.createBtn" style="height:32px;">+ Add Todo</button>
+                </form>
+                <div id="hub-todo-create-error" class="inline-field-error inline-field-error-bar" role="alert" hidden></div>
+              </div>
+
+              <div id="kanban-grid" class="kanban-grid"></div>
+            </div>
+          </div>
         </section>
       </main>
     </div>

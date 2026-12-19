@@ -563,7 +563,7 @@ let isImeComposing = false
 let deferredReviewRender = false
 const cardRenderHtmlCache = new WeakMap<HTMLElement, string>()
 let lastReviewSubbarHtml = ''
-let lastListSubbarHtml = ''
+let lastTodoSubbarHtml = ''
 let lastListTailHtml = ''
 let lastStaticListHtml = ''
 let lastListRenderFingerprint = ''
@@ -580,7 +580,6 @@ interface VirtualListSession {
   onCardInserted?: (el: HTMLElement) => void
   gap: number
   estimatedItemHeight: number
-  subbarNode: HTMLElement
   viewportEl: HTMLElement
   topSpacerEl: HTMLElement
   itemsEl: HTMLElement
@@ -618,10 +617,12 @@ const viewTodos = document.getElementById('view-todos') as HTMLElement
 const searchInput = document.getElementById('review-search') as HTMLInputElement
 const searchClearBtn = document.getElementById('review-search-clear') as HTMLButtonElement | null
 const workspaceSelect = document.getElementById('review-workspace') as HTMLSelectElement
+const reviewSubbarHostEl = document.getElementById('review-subbar-host') as HTMLElement | null
 const reviewListEl = document.getElementById('review-list') as HTMLElement
 const newAboveDockEl = document.getElementById('new-above-dock') as HTMLElement | null
 const newAbovePillEl = document.getElementById('new-above-pill') as HTMLButtonElement | null
 const worklogListEl = document.getElementById('worklog-list') as HTMLElement
+const todoSubbarHostEl = document.getElementById('todo-subbar-host') as HTMLElement | null
 const todoListEl = document.getElementById('todo-list') as HTMLElement
 const todoQuickForm = document.getElementById('todo-quick-form') as HTMLFormElement
 const todoQuickInput = document.getElementById('todo-quick-input') as HTMLInputElement
@@ -668,7 +669,9 @@ function triggerSnoozedPillPulse(): void {
   }
   snoozedPillPulseTimer = window.setTimeout(() => {
     snoozedPillPulseTimer = null
-    reviewListEl.querySelector<HTMLElement>('.pending-snoozed-btn')?.classList.remove('is-snooze-pulse')
+    ;(reviewSubbarHostEl ?? reviewListEl)
+      .querySelector<HTMLElement>('.pending-snoozed-btn')
+      ?.classList.remove('is-snooze-pulse')
   }, 700)
 }
 
@@ -727,7 +730,7 @@ function applyLocale(next: Locale, forceRender = false): void {
   applyStaticI18n(document, normalized)
   if (!changed && !forceRender) return
   lastReviewSubbarHtml = ''
-  lastListSubbarHtml = ''
+  lastTodoSubbarHtml = ''
   lastListTailHtml = ''
   lastStaticListHtml = ''
   renderActiveMode()
@@ -1206,11 +1209,49 @@ function reconcileLiveDomOrder(
   }
 }
 
+function syncPinnedSubbarHost(
+  hostEl: HTMLElement | null,
+  subbarHtml: string,
+  prevHtml: string
+): string {
+  if (!hostEl) return ''
+  const normalized = subbarHtml.trim()
+  if (!normalized) {
+    if (!hostEl.hidden || prevHtml !== '' || hostEl.children.length > 0) {
+      hostEl.innerHTML = ''
+      hostEl.hidden = true
+    }
+    return ''
+  }
+  hostEl.hidden = false
+  if (prevHtml === normalized && hostEl.children.length > 0) {
+    return prevHtml
+  }
+  const nextNode = parseSingleHtmlElement(normalized)
+  const prevNode = hostEl.firstElementChild as HTMLElement | null
+  if (prevNode && prevNode.parentElement === hostEl) {
+    replaceChildInPlace(hostEl, nextNode, prevNode)
+  } else {
+    hostEl.innerHTML = ''
+    hostEl.appendChild(nextNode)
+  }
+  return normalized
+}
+
+function syncReviewSubbarDom(subbarHtml: string): void {
+  lastReviewSubbarHtml = syncPinnedSubbarHost(reviewSubbarHostEl, subbarHtml, lastReviewSubbarHtml)
+}
+
+function syncTodoSubbarDom(subbarHtml: string): void {
+  lastTodoSubbarHtml = syncPinnedSubbarHost(todoSubbarHostEl, subbarHtml, lastTodoSubbarHtml)
+}
+
 function transitionReviewListToEmpty(
   emptyHtml: string,
   allowExitAnimation: boolean,
   leadingSubbarHtml?: string
 ): void {
+  syncReviewSubbarDom(leadingSubbarHtml ?? '')
   if (allowExitAnimation) {
     const exitingCandidates: Array<{ cardId: string; sessionKey?: string; el: HTMLElement }> = []
     for (const child of Array.from(reviewListEl.children) as HTMLElement[]) {
@@ -1227,10 +1268,6 @@ function transitionReviewListToEmpty(
           reviewListEl.removeChild(child)
         }
       }
-      if (leadingSubbarHtml) {
-        const subbarNode = parseSingleHtmlElement(leadingSubbarHtml)
-        reviewListEl.insertBefore(subbarNode, reviewListEl.firstElementChild ?? null)
-      }
       const { animatedCount } = cardExitController.animateRemovedCards(reviewListEl, exitingCandidates, {
         onAllDone: () => {
           if (activeMode === 'review') renderReviewView()
@@ -1245,10 +1282,9 @@ function transitionReviewListToEmpty(
     }
   }
 
-  const finalHtml = leadingSubbarHtml ? leadingSubbarHtml + emptyHtml : emptyHtml
-  if (lastStaticListHtml !== finalHtml) {
-    lastStaticListHtml = finalHtml
-    reviewListEl.innerHTML = finalHtml
+  if (lastStaticListHtml !== emptyHtml) {
+    lastStaticListHtml = emptyHtml
+    reviewListEl.innerHTML = emptyHtml
   }
 }
 
@@ -1404,6 +1440,7 @@ function syncReviewListDom(
     return
   }
 
+  syncReviewSubbarDom(subbarHtml)
   const scrollAnchor = captureDomListScrollAnchor()
 
   if (board) {
@@ -1417,14 +1454,11 @@ function syncReviewListDom(
     }
   }
 
-  let existingSubbar: HTMLElement | null = null
   let existingBatchBar: HTMLElement | null = null
   const existingCards = new Map<string, HTMLElement>()
   for (const child of Array.from(reviewListEl.children) as HTMLElement[]) {
     if (cardExitController.isExitingElement(child) || child.classList.contains('new-above-pill')) continue
-    if (child.classList.contains('subbar') && !existingSubbar) {
-      existingSubbar = child
-    } else if (child.classList.contains('pending-batch-bar') && !existingBatchBar) {
+    if (child.classList.contains('pending-batch-bar') && !existingBatchBar) {
       existingBatchBar = child
     } else if (child.tagName === 'ARTICLE' && child.dataset.cardId) {
       if (existingCards.has(child.dataset.cardId)) {
@@ -1435,19 +1469,8 @@ function syncReviewListDom(
     }
   }
 
-  let subbarNode: HTMLElement
-  if (existingSubbar && lastReviewSubbarHtml === subbarHtml) {
-    subbarNode = existingSubbar
-  } else {
-    subbarNode = parseSingleHtmlElement(subbarHtml)
-    if (existingSubbar && existingSubbar.parentElement === reviewListEl) {
-      replaceChildInPlace(reviewListEl, subbarNode, existingSubbar)
-    }
-    lastReviewSubbarHtml = subbarHtml
-  }
-
-  const desiredNodes: HTMLElement[] = [subbarNode]
-  const keepSet = new Set<HTMLElement>([subbarNode])
+  const desiredNodes: HTMLElement[] = []
+  const keepSet = new Set<HTMLElement>()
   const nextCardIds = new Set<string>()
   const nextSessionKeys = new Set<string>()
 
@@ -1706,11 +1729,13 @@ function measureAndSyncVirtualHeights(session: VirtualListSession, rangeStart: n
   session.bottomSpacerEl.style.height = `${bottomSpacerPx}px`
 }
 
+const VIRTUAL_LIST_TOP_PADDING_PX = 8
+
 function paintVirtualWindow(
   session: VirtualListSession,
   opts?: { forceRepaint?: boolean; targetScrollTop?: number; allowExitAnimation?: boolean }
 ): void {
-  const headerOffsetPx = session.subbarNode.offsetHeight > 0 ? session.subbarNode.offsetHeight + 8 : 26
+  const headerOffsetPx = VIRTUAL_LIST_TOP_PADDING_PX
   const viewportHeight = reviewListEl.clientHeight > 0 ? reviewListEl.clientHeight : 640
   const scrollTop = opts?.targetScrollTop !== undefined ? opts.targetScrollTop : reviewListEl.scrollTop
   const range = virtualListEngine.computeRange(scrollTop, viewportHeight, headerOffsetPx)
@@ -1839,6 +1864,7 @@ function syncCardListDom<T extends VirtualListRowLike = ReviewCard>(
   const getSessionKey: (card: T) => string =
     listOpts?.resolveSessionKey ??
     ((card: T) => resolveCardSessionKey(card as unknown as Pick<ReviewCard, 'id' | 'kind' | 'itemChatId' | 'isTurnSnapshot'>))
+  syncReviewSubbarDom(subbarHtml)
   lastStaticListHtml = ''
   const allowExitAnimation = Boolean(listOpts?.allowExitAnimation)
   const useVirtual = Boolean(listOpts?.virtualize && cards.length > VIRTUAL_LIST_THRESHOLD && !tailHtml)
@@ -1877,7 +1903,7 @@ function syncCardListDom<T extends VirtualListRowLike = ReviewCard>(
       reviewListEl.scrollTop > SCROLL_TOP_PIN_THRESHOLD_PX
     ) {
       prevVirtualIds = activeVirtualSession.cards.map((c) => c.id)
-      const headerOff = activeVirtualSession.subbarNode.offsetHeight > 0 ? activeVirtualSession.subbarNode.offsetHeight + 8 : 26
+      const headerOff = VIRTUAL_LIST_TOP_PADDING_PX
       const prevRange = virtualListEngine.computeRange(reviewListEl.scrollTop, reviewListEl.clientHeight || 640, headerOff)
       const relTop = Math.max(0, reviewListEl.scrollTop - headerOff)
       for (let idx = prevRange.start; idx < prevRange.end; idx += 1) {
@@ -1910,7 +1936,6 @@ function syncCardListDom<T extends VirtualListRowLike = ReviewCard>(
       }
     }
 
-    let subbarNode: HTMLElement
     let viewportEl: HTMLElement
     let topSpacerEl: HTMLElement
     let itemsEl: HTMLElement
@@ -1923,25 +1948,12 @@ function syncCardListDom<T extends VirtualListRowLike = ReviewCard>(
     )
 
     if (reusingVirtualSession && activeVirtualSession) {
-      if (lastListSubbarHtml === subbarHtml && reviewListEl.contains(activeVirtualSession.subbarNode)) {
-        subbarNode = activeVirtualSession.subbarNode
-      } else {
-        subbarNode = parseSingleHtmlElement(subbarHtml)
-        if (reviewListEl.contains(activeVirtualSession.subbarNode)) {
-          replaceChildInPlace(reviewListEl, subbarNode, activeVirtualSession.subbarNode)
-        } else {
-          reviewListEl.insertBefore(subbarNode, activeVirtualSession.viewportEl)
-        }
-        lastListSubbarHtml = subbarHtml
-      }
       viewportEl = activeVirtualSession.viewportEl
       topSpacerEl = activeVirtualSession.topSpacerEl
       itemsEl = activeVirtualSession.itemsEl
       bottomSpacerEl = activeVirtualSession.bottomSpacerEl
     } else {
       cardExitController.cancelAll()
-      subbarNode = parseSingleHtmlElement(subbarHtml)
-      lastListSubbarHtml = subbarHtml
       lastListTailHtml = ''
 
       viewportEl = document.createElement('div')
@@ -1960,7 +1972,6 @@ function syncCardListDom<T extends VirtualListRowLike = ReviewCard>(
       viewportEl.appendChild(bottomSpacerEl)
 
       reviewListEl.textContent = ''
-      reviewListEl.appendChild(subbarNode)
       reviewListEl.appendChild(viewportEl)
     }
 
@@ -1972,7 +1983,6 @@ function syncCardListDom<T extends VirtualListRowLike = ReviewCard>(
       onCardInserted,
       gap,
       estimatedItemHeight,
-      subbarNode,
       viewportEl,
       topSpacerEl,
       itemsEl,
@@ -2006,14 +2016,11 @@ function syncCardListDom<T extends VirtualListRowLike = ReviewCard>(
   const scrollAnchor = captureDomListScrollAnchor()
   deactivateVirtualList()
 
-  let existingSubbar: HTMLElement | null = null
   let existingTail: HTMLElement | null = null
   const existingCards = new Map<string, HTMLElement>()
   for (const child of Array.from(reviewListEl.children) as HTMLElement[]) {
     if (cardExitController.isExitingElement(child)) continue
-    if (child.classList.contains('subbar') && !existingSubbar) {
-      existingSubbar = child
-    } else if (child.dataset.action === 'load-more-done' && !existingTail) {
+    if (child.dataset.action === 'load-more-done' && !existingTail) {
       existingTail = child
     } else {
       const rowCardId = resolveCardListRowId(child)
@@ -2027,19 +2034,8 @@ function syncCardListDom<T extends VirtualListRowLike = ReviewCard>(
     }
   }
 
-  let subbarNode: HTMLElement
-  if (existingSubbar && lastListSubbarHtml === subbarHtml) {
-    subbarNode = existingSubbar
-  } else {
-    subbarNode = parseSingleHtmlElement(subbarHtml)
-    if (existingSubbar && existingSubbar.parentElement === reviewListEl) {
-      replaceChildInPlace(reviewListEl, subbarNode, existingSubbar)
-    }
-    lastListSubbarHtml = subbarHtml
-  }
-
-  const desiredNodes: HTMLElement[] = [subbarNode]
-  const keepSet = new Set<HTMLElement>([subbarNode])
+  const desiredNodes: HTMLElement[] = []
+  const keepSet = new Set<HTMLElement>()
   const insertedCards: HTMLElement[] = []
   const mutatedCards: HTMLElement[] = []
   const nextCardIds = new Set<string>()
@@ -3624,8 +3620,7 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
       cardExitController.cancelAll()
     }
     deactivateVirtualList()
-    lastReviewSubbarHtml = ''
-    lastListSubbarHtml = ''
+    syncReviewSubbarDom('')
     lastListTailHtml = ''
     lastStaticListHtml = ''
     newPendingAboveCount = 0
@@ -3710,8 +3705,6 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
   const filteredArchived = activeTab === 'done' ? getFilteredArchivedCards() : []
   if (activeTab === 'working' && isWorkingEmpty) {
     deactivateVirtualList()
-    lastReviewSubbarHtml = ''
-    lastListSubbarHtml = ''
     lastListTailHtml = ''
     const emptyHtml = `
       <div class="empty-state">
@@ -3765,10 +3758,8 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
       lastPendingSubViewVisibleCount = snoozedCards.length
       newPendingAboveCount = 0
       syncNewAboveBannerDom()
-      lastReviewSubbarHtml = ''
       if (snoozedCards.length === 0) {
         deactivateVirtualList()
-        lastListSubbarHtml = ''
         lastListTailHtml = ''
         transitionReviewListToEmpty(
           renderPendingSubViewEmptyState('snoozed'),
@@ -3801,7 +3792,6 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
     }
 
     deactivateVirtualList()
-    lastListSubbarHtml = ''
     lastListTailHtml = ''
     lastStaticListHtml = ''
 
@@ -3810,7 +3800,6 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
     lastPendingSubViewVisibleCount = visibleReviewCards.length
 
     if (bucketCards.length === 0) {
-      lastReviewSubbarHtml = ''
       newPendingAboveCount = 0
       syncNewAboveBannerDom()
       const emptyHtml = `
@@ -3841,7 +3830,6 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
       : ''
 
     if (visibleReviewCards.length === 0 && pendingSubView !== 'all') {
-      lastReviewSubbarHtml = ''
       newPendingAboveCount = 0
       syncNewAboveBannerDom()
       transitionReviewListToEmpty(
@@ -3880,7 +3868,6 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
   }
 
   if (activeTab === 'working') {
-    lastReviewSubbarHtml = ''
     const summary = runningSummary ?? getRunningHierarchy()
     const subbar = renderRunningSubbar(summary, runningViewMode)
     const nowPerf = performance.now()
@@ -3957,7 +3944,6 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
     return
   }
 
-  lastReviewSubbarHtml = ''
   const pureDoneCards = bucketCards.filter((c) => !c.isTurnSnapshot && c.archivedAt == null)
   const filteredTurnHistory = filterTurnHistoryCards(board.turnHistoryCards, searchQuery, workspaceFilter)
   const unifiedAllItems = buildDoneUnifiedList(pureDoneCards, filteredTurnHistory)
@@ -3975,7 +3961,6 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
   if (doneSubView === 'all') {
     if (unifiedAllItems.length === 0) {
       deactivateVirtualList()
-      lastListSubbarHtml = ''
       lastListTailHtml = ''
       const desc =
         archivedCount > 0
@@ -4016,8 +4001,8 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
 
   if (doneSubView === 'turn_history') {
     deactivateVirtualList()
-    lastListSubbarHtml = ''
     lastListTailHtml = ''
+    syncReviewSubbarDom(doneSubbar)
     const turnBodyHtml =
       filteredTurnHistory.length === 0
         ? renderTurnHistoryEmptyState()
@@ -4030,10 +4015,9 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
               })
             )
             .join('')}</div>`
-    const nextHtml = doneSubbar + turnBodyHtml
-    if (lastStaticListHtml !== nextHtml) {
-      lastStaticListHtml = nextHtml
-      reviewListEl.innerHTML = nextHtml
+    if (lastStaticListHtml !== turnBodyHtml) {
+      lastStaticListHtml = turnBodyHtml
+      reviewListEl.innerHTML = turnBodyHtml
     }
     if (pendingRestoreScrollTop !== null) {
       reviewListEl.scrollTop = pendingRestoreScrollTop
@@ -4045,9 +4029,9 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
   if (doneSubView === 'archived') {
     if (filteredArchived.length <= VIRTUAL_LIST_THRESHOLD) {
       deactivateVirtualList()
-      lastListSubbarHtml = ''
       lastListTailHtml = ''
-      const archivedHtml = doneSubbar + renderArchivedCardsList(filteredArchived, currentId)
+      syncReviewSubbarDom(doneSubbar)
+      const archivedHtml = renderArchivedCardsList(filteredArchived, currentId)
       if (lastStaticListHtml !== archivedHtml) {
         lastStaticListHtml = archivedHtml
         reviewListEl.innerHTML = archivedHtml
@@ -4079,7 +4063,6 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
 
   if (pureDoneCards.length === 0) {
     deactivateVirtualList()
-    lastListSubbarHtml = ''
     lastListTailHtml = ''
     const desc =
       turnHistoryCount > 0 && archivedCount > 0
@@ -4338,6 +4321,7 @@ function renderTodoCardMini(item: TodoItem, snap: TodoSnapshot): string {
 
 function renderTodoView(): void {
   if (!todos) {
+    syncTodoSubbarDom('')
     todoListEl.innerHTML = renderTodoListSkeleton(3)
     return
   }
@@ -4345,6 +4329,7 @@ function renderTodoView(): void {
   const activeItems = todos.items.filter((tItem) => tItem.status !== 'done')
   const doneItems = todos.items.filter((tItem) => tItem.status === 'done').slice(0, 12)
   if (todos.items.length === 0) {
+    syncTodoSubbarDom('')
     todoListEl.innerHTML = `
       <div class="empty-state">
         <div class="empty-title">${esc(t('panel.todo.emptyTitle'))}</div>
@@ -4359,8 +4344,8 @@ function renderTodoView(): void {
       <button class="btn btn-xs btn-ghost" type="button" data-action="open-hub-todos">${esc(t('panel.todo.kanbanBtn'))}</button>
     </div>`
 
+  syncTodoSubbarDom(subbar)
   todoListEl.innerHTML =
-    subbar +
     activeItems.map((it) => renderTodoCardMini(it, todos!)).join('') +
     (doneItems.length > 0
       ? `<div class="subbar" style="margin-top:4px;"><span>${esc(t('panel.todo.recentDone'))}</span></div>` +
@@ -5743,6 +5728,101 @@ reviewListEl.addEventListener('pointercancel', () => {
   cardPointerTracker.onPointerCancel()
 })
 
+function handleReviewSubbarAction(action: string | undefined, btn: HTMLElement, ev: Event): boolean {
+  if (action === 'mark-all-read') {
+    ev.stopPropagation()
+    void handleMarkAllRead()
+    return true
+  }
+  if (action === 'clear-non-blocking') {
+    void handleClearNonBlocking()
+    return true
+  }
+  if (action === 'batch-relay-open') {
+    ev.stopPropagation()
+    void openBatchRelayModal()
+    return true
+  }
+  if (action === 'set-pending-view') {
+    ev.stopPropagation()
+    const nextView = normalizePendingSubView(btn.dataset.view)
+    if (nextView !== 'snoozed') {
+      lastActivePendingSubView = nextView
+    }
+    if (nextView !== pendingSubView) {
+      tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
+      pendingSubView = nextView
+      lastPendingSubViewScopeKey = null
+      lastPendingSubViewVisibleCount = null
+      newPendingAboveCount = 0
+      syncNewAboveBannerDom()
+      pendingRestoreScrollTop = tabScrollMemory.get(getCurrentReviewScrollKey())
+      renderReviewView()
+    }
+    return true
+  }
+  if (action === 'toggle-pending-snoozed') {
+    ev.stopPropagation()
+    tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
+    if (pendingSubView === 'snoozed') {
+      pendingSubView = lastActivePendingSubView
+    } else {
+      lastActivePendingSubView = pendingSubView
+      pendingSubView = 'snoozed'
+    }
+    lastPendingSubViewScopeKey = null
+    lastPendingSubViewVisibleCount = null
+    newPendingAboveCount = 0
+    syncNewAboveBannerDom()
+    pendingRestoreScrollTop = tabScrollMemory.get(getCurrentReviewScrollKey())
+    renderReviewView()
+    return true
+  }
+  if (action === 'set-done-view') {
+    const nextView = normalizeDoneSubView(btn.dataset.view)
+    if (nextView !== doneSubView) {
+      tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
+      doneSubView = nextView
+      pendingRestoreScrollTop = tabScrollMemory.get(getCurrentReviewScrollKey())
+      renderReviewView()
+    }
+    return true
+  }
+  if (action === 'toggle-turn-history') {
+    tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
+    doneSubView = doneSubView === 'turn_history' ? DEFAULT_DONE_SUB_VIEW : 'turn_history'
+    pendingRestoreScrollTop = tabScrollMemory.get(getCurrentReviewScrollKey())
+    renderReviewView()
+    return true
+  }
+  if (action === 'toggle-archived') {
+    tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
+    doneSubView = doneSubView === 'archived' ? DEFAULT_DONE_SUB_VIEW : 'archived'
+    pendingRestoreScrollTop = tabScrollMemory.get(getCurrentReviewScrollKey())
+    renderReviewView()
+    return true
+  }
+  if (action === 'set-running-view') {
+    ev.stopPropagation()
+    const nextMode = normalizeRunningViewMode(btn.dataset.mode)
+    if (nextMode !== runningViewMode) {
+      userPickedRunningViewManually = true
+      runningViewMode = nextMode
+      void orca.storage.set(RUNNING_VIEW_MODE_PREF_KEY, nextMode).catch(() => undefined)
+      renderReviewView()
+    }
+    return true
+  }
+  return false
+}
+
+reviewSubbarHostEl?.addEventListener('click', (ev) => {
+  const btn = (ev.target as HTMLElement).closest<HTMLElement>('[data-action]')
+  if (!btn) return
+  cardPointerTracker.onPointerCancel()
+  handleReviewSubbarAction(btn.dataset.action, btn, ev)
+})
+
 reviewListEl.addEventListener('click', (ev) => {
   if (newAboveClickGuard.shouldSuppress(ev, Date.now())) {
     ev.preventDefault()
@@ -5823,92 +5903,11 @@ reviewListEl.addEventListener('click', (ev) => {
     activateNewAboveBanner(ev)
     return
   }
-  if (action === 'mark-all-read') {
-    ev.stopPropagation()
-    void handleMarkAllRead()
-    return
-  }
-  if (action === 'clear-non-blocking') {
-    void handleClearNonBlocking()
-    return
-  }
-  if (action === 'batch-relay-open') {
-    ev.stopPropagation()
-    void openBatchRelayModal()
-    return
-  }
   if (action === 'ny-route-chat' || action === 'ny-relay-agent' || action === 'ny-relay-model') {
     ev.stopPropagation()
     return
   }
-  if (action === 'set-pending-view') {
-    ev.stopPropagation()
-    const nextView = normalizePendingSubView(btn.dataset.view)
-    if (nextView !== 'snoozed') {
-      lastActivePendingSubView = nextView
-    }
-    if (nextView !== pendingSubView) {
-      tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
-      pendingSubView = nextView
-      lastPendingSubViewScopeKey = null
-      lastPendingSubViewVisibleCount = null
-      newPendingAboveCount = 0
-      syncNewAboveBannerDom()
-      pendingRestoreScrollTop = tabScrollMemory.get(getCurrentReviewScrollKey())
-      renderReviewView()
-    }
-    return
-  }
-  if (action === 'toggle-pending-snoozed') {
-    ev.stopPropagation()
-    tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
-    if (pendingSubView === 'snoozed') {
-      pendingSubView = lastActivePendingSubView
-    } else {
-      lastActivePendingSubView = pendingSubView
-      pendingSubView = 'snoozed'
-    }
-    lastPendingSubViewScopeKey = null
-    lastPendingSubViewVisibleCount = null
-    newPendingAboveCount = 0
-    syncNewAboveBannerDom()
-    pendingRestoreScrollTop = tabScrollMemory.get(getCurrentReviewScrollKey())
-    renderReviewView()
-    return
-  }
-  if (action === 'set-done-view') {
-    const nextView = normalizeDoneSubView(btn.dataset.view)
-    if (nextView !== doneSubView) {
-      tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
-      doneSubView = nextView
-      pendingRestoreScrollTop = tabScrollMemory.get(getCurrentReviewScrollKey())
-      renderReviewView()
-    }
-    return
-  }
-  if (action === 'toggle-turn-history') {
-    tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
-    doneSubView = doneSubView === 'turn_history' ? DEFAULT_DONE_SUB_VIEW : 'turn_history'
-    pendingRestoreScrollTop = tabScrollMemory.get(getCurrentReviewScrollKey())
-    renderReviewView()
-    return
-  }
-  if (action === 'toggle-archived') {
-    tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
-    doneSubView = doneSubView === 'archived' ? DEFAULT_DONE_SUB_VIEW : 'archived'
-    pendingRestoreScrollTop = tabScrollMemory.get(getCurrentReviewScrollKey())
-    renderReviewView()
-    return
-  }
-  if (action === 'set-running-view') {
-    ev.stopPropagation()
-    const nextMode = normalizeRunningViewMode(btn.dataset.mode)
-    if (nextMode !== runningViewMode) {
-      userPickedRunningViewManually = true
-      runningViewMode = nextMode
-      void orca.storage.set(RUNNING_VIEW_MODE_PREF_KEY, nextMode).catch(() => undefined)
-      renderReviewView()
-    }
+  if (handleReviewSubbarAction(action, btn, ev)) {
     return
   }
   if (!id) return
@@ -6371,6 +6370,13 @@ todoListEl.addEventListener('change', (ev) => {
     const id = sel.dataset.dispatchAgent
     const prev = dispatchSelections.get(id) || { workspaceId: '', agent: 'antigravity' }
     dispatchSelections.set(id, { ...prev, agent: sel.value })
+  }
+})
+
+todoSubbarHostEl?.addEventListener('click', async (ev) => {
+  const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('[data-action]')
+  if (btn?.dataset.action === 'open-hub-todos') {
+    await openHub('todos')
   }
 })
 

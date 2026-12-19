@@ -818,7 +818,9 @@ describe('ui/runningGrouping — cardOpenInteraction 防冒泡白名单与 panel
     // 1. Running view toggle persists preference silently with zero `pushToast`.
     const toggleStart = panelSrc.indexOf("if (action === 'set-running-view')")
     assert.ok(toggleStart >= 0, 'panel.ts must handle set-running-view action')
-    const toggleBlock = panelSrc.slice(toggleStart, panelSrc.indexOf('if (!id) return', toggleStart))
+    const toggleEnd = panelSrc.indexOf('return false', toggleStart)
+    assert.ok(toggleEnd > toggleStart, 'set-running-view must live inside handleReviewSubbarAction')
+    const toggleBlock = panelSrc.slice(toggleStart, toggleEnd)
     assert.ok(toggleBlock.includes('RUNNING_VIEW_MODE_PREF_KEY'))
     assert.equal(toggleBlock.includes('pushToast('), false, '切换归组/平铺严禁弹底部 Toast')
     assert.ok(panelSrc.includes(`orca.storage.get(RUNNING_VIEW_MODE_PREF_KEY)`))

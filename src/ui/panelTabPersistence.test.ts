@@ -365,6 +365,20 @@ interface MountOptions {
   onReply?: (id: string, text: string) => Promise<BoardSnapshot | null> | BoardSnapshot | null
   /** Optional hook for `item.answer` responses. */
   onAnswerItem?: (id: string, answer: string) => Promise<BoardSnapshot | null> | BoardSnapshot | null
+  /** Optional hook for `todo.get` responses. */
+  todos?: {
+    items: Array<{
+      id: string
+      title: string
+      status: 'todo' | 'doing' | 'done'
+      priority: 'high' | 'medium' | 'low'
+      createdAt: number
+      updatedAt: number
+    }>
+    workspaces: Array<{ id: string; name: string; project: string }>
+    agents: string[]
+    updatedAt: number
+  }
 }
 
 class PanelHarness {
@@ -478,7 +492,7 @@ class PanelHarness {
             return { ok: true, snapshot }
           }
           if (name === 'worklog.get') return { entries: [], days: [], projects: [], agents: [], refreshedAt: 1 }
-          if (name === 'todo.get') return { items: [], workspaces: [], agents: [], updatedAt: 1 }
+          if (name === 'todo.get') return opts.todos ?? { items: [], workspaces: [], agents: [], updatedAt: 1 }
           return { ok: true }
         }
       }
@@ -536,8 +550,30 @@ class PanelHarness {
     const target = {
       closest: (sel: string) => (sel === '[data-action]' ? { dataset: { action: 'set-done-view', view } } : null)
     }
-    this.el('review-list').dispatch('click', { target, clientX: 0, clientY: 0 })
+    this.el('review-subbar-host').dispatch('click', { target, clientX: 0, clientY: 0 })
     await this.settle()
+  }
+  async clickSubbarAction(action: string, extraDataset?: Record<string, string>): Promise<void> {
+    const btn = {
+      dataset: { action, ...(extraDataset ?? {}) },
+      disabled: false,
+      getAttribute: () => null
+    }
+    const target = {
+      closest: (sel: string) => (sel === '[data-action]' ? btn : null)
+    }
+    this.el('review-subbar-host').dispatch('click', { target, clientX: 0, clientY: 0, stopPropagation: () => {} })
+    await this.settle()
+  }
+  subbarHtml(): string {
+    const host = this.el('review-subbar-host')
+    if (host.hidden) return ''
+    return host.children.length > 0 ? host.children.map((c) => c.innerHTML).join('\n') : host.innerHTML
+  }
+  todoSubbarHtml(): string {
+    const host = this.el('todo-subbar-host')
+    if (host.hidden) return ''
+    return host.children.length > 0 ? host.children.map((c) => c.innerHTML).join('\n') : host.innerHTML
   }
   async clickAction(action: string, id: string, extraDataset?: Record<string, string>): Promise<void> {
     const btn = {
@@ -1344,7 +1380,8 @@ describe('ui/panelTabPersistence — the visible tab only ever follows the user'
 
     const getRenderedHtml = (h: PanelHarness): string => {
       const listEl = h.el('review-list')
-      return listEl.children.length > 0 ? listEl.children.map((c) => c.innerHTML).join('\n') : listEl.innerHTML
+      const listHtml = listEl.children.length > 0 ? listEl.children.map((c) => c.innerHTML).join('\n') : listEl.innerHTML
+      return `${h.subbarHtml()}\n${listHtml}`
     }
     const extractSubBtn = (html: string, view: string): { selected: string; count: string } => {
       const re = new RegExp(
@@ -1442,7 +1479,8 @@ describe('ui/panelTabPersistence — unread direct reply composer lifecycle', ()
 
     const renderedHtml = (h: PanelHarness): string => {
       const listEl = h.el('review-list')
-      return listEl.children.length > 0 ? listEl.children.map((c) => c.innerHTML).join('\n') : listEl.innerHTML
+      const listHtml = listEl.children.length > 0 ? listEl.children.map((c) => c.innerHTML).join('\n') : listEl.innerHTML
+      return `${h.subbarHtml()}\n${listHtml}`
     }
 
     const replyPayloads: Array<{ id: string; text: string }> = []
@@ -1657,7 +1695,8 @@ describe('ui/panelTabPersistence — unread direct reply composer lifecycle', ()
         .map((c) => c.dataset.cardId!)
     const renderedHtml = (h: PanelHarness): string => {
       const listEl = h.el('review-list')
-      return listEl.children.length > 0 ? listEl.children.map((c) => c.innerHTML).join('\n') : listEl.innerHTML
+      const listHtml = listEl.children.length > 0 ? listEl.children.map((c) => c.innerHTML).join('\n') : listEl.innerHTML
+      return `${h.subbarHtml()}\n${listHtml}`
     }
 
     const markReadAndSnap = (id: string): BoardSnapshot => {
@@ -1749,7 +1788,8 @@ describe('ui/panelTabPersistence — unread direct reply composer lifecycle', ()
   test('v0.10.2 3-tab bar, Snoozed inside Pending sub-bar, legacy snoozed persistence migration, and unified .is-current highlight across all tabs', async () => {
     const renderedHtml = (h: PanelHarness): string => {
       const listEl = h.el('review-list')
-      return listEl.children.length > 0 ? listEl.children.map((c) => c.innerHTML).join('\n') : listEl.innerHTML
+      const listHtml = listEl.children.length > 0 ? listEl.children.map((c) => c.innerHTML).join('\n') : listEl.innerHTML
+      return `${h.subbarHtml()}\n${listHtml}`
     }
     const renderedIds = (h: PanelHarness): string[] =>
       h
@@ -1838,7 +1878,8 @@ describe('ui/panelTabPersistence — unread direct reply composer lifecycle', ()
 describe('ui/panelTabPersistence — Item #411 (v0.10.6) auto-switch to visible Pending view on new unread arrival', () => {
   const renderedHtml = (h: PanelHarness): string => {
     const listEl = h.el('review-list')
-    return listEl.children.length > 0 ? listEl.children.map((c) => c.innerHTML).join('\n') : listEl.innerHTML
+    const listHtml = listEl.children.length > 0 ? listEl.children.map((c) => c.innerHTML).join('\n') : listEl.innerHTML
+    return `${h.subbarHtml()}\n${listHtml}`
   }
   const renderedIds = (h: PanelHarness): string[] =>
     h
@@ -2020,5 +2061,172 @@ describe('ui/panelTabPersistence — Item #411 (v0.10.6) auto-switch to visible 
         await h.settle()
       })
     }
+  })
+})
+
+describe('ui/panelTabPersistence — v0.10.7 pinned secondary subbar & scroll container isolation across all views', () => {
+  const listRawHtml = (h: PanelHarness): string => {
+    const listEl = h.el('review-list')
+    const childHtml = listEl.children.map((c) => `${c.className} ${c.innerHTML}`).join('\n')
+    return `${childHtml}\n${listEl.innerHTML}`
+  }
+
+  test('all 3 review tabs mount subbar strictly inside non-scrolling #review-subbar-host (never inside #review-list), supporting both normal and virtualized (>24 cards) lists + scroll reset/memory', async () => {
+    const buckets: Record<string, ReviewBucket> = {
+      'demo-p1': 'review',
+      'demo-p2': 'review',
+      'demo-s1': 'snoozed',
+      'demo-w1': 'working',
+      'demo-w2': 'working'
+    }
+    for (let i = 1; i <= 30; i += 1) {
+      buckets[`demo-d${i}`] = 'done'
+    }
+    const snap = makeSnapshot(buckets, 1)
+    snap.archivedCards = [
+      {
+        ...snap.cards.find((c) => c.id === 'demo-d1')!,
+        id: 'demo-arch-1',
+        archivedAt: 1_700_000_010_000
+      }
+    ]
+    snap.counts = { ...snap.counts, archived: 1 }
+
+    await withPanel({ storage: new Map<string, unknown>(), initial: snap }, async (h) => {
+      // 1. Pending tab: subbar in #review-subbar-host, zero .subbar inside #review-list
+      assert.equal(h.el('review-subbar-host').hidden, false)
+      assert.ok(h.subbarHtml().includes('data-action="set-pending-view" data-view="all"'))
+      assert.ok(h.subbarHtml().includes('data-action="toggle-pending-snoozed"'))
+      assert.equal(listRawHtml(h).includes('pending-subbar'), false, '#review-list must not contain Pending subbar')
+
+      // Click Snoozed inside pinned host while list is scrolled -> switches subview & isolates scroll memory
+      h.el('review-list').scrollTop = 190
+      await h.clickSubbarAction('toggle-pending-snoozed')
+      assert.ok(h.subbarHtml().includes('class="pending-snoozed-btn is-active"'))
+      assert.equal(listRawHtml(h).includes('pending-subbar'), false)
+      assert.equal(h.el('review-list').scrollTop, 0, 'fresh snoozed sub-view starts at scrollTop 0')
+
+      await h.clickSubbarAction('set-pending-view', { view: 'all' })
+      assert.equal(h.el('review-list').scrollTop, 190, 'returning to Pending All restores saved scrollTop')
+
+      // 2. Working tab: running subbar pinned in #review-subbar-host, grouped/flat toggle works from host
+      await h.clickTab('working')
+      assert.equal(h.el('review-subbar-host').hidden, false)
+      assert.ok(h.subbarHtml().includes('data-action="set-running-view" data-mode="grouped"'))
+      assert.equal(listRawHtml(h).includes('working-subbar'), false, '#review-list must not contain Working subbar')
+      await h.clickSubbarAction('set-running-view', { mode: 'flat' })
+      assert.ok(h.subbarHtml().includes('data-action="set-running-view" data-mode="flat" aria-pressed="true"'))
+      assert.equal(listRawHtml(h).includes('working-subbar'), false)
+
+      // 3. Done tab (virtualized >24 cards): done subbar pinned in #review-subbar-host, #review-list holds only .vlist-viewport
+      await h.clickTab('done')
+      assert.equal(h.el('review-subbar-host').hidden, false)
+      assert.ok(h.subbarHtml().includes('data-action="set-done-view" data-view="all" aria-selected="true"'))
+      assert.equal(
+        h.el('review-list').children.some((c) => c.classes.has('subbar')),
+        false,
+        'virtualized Done #review-list must never contain .subbar'
+      )
+      assert.ok(
+        h.el('review-list').children.some((c) => c.classes.has('vlist-viewport')),
+        'virtualized Done #review-list mounts .vlist-viewport directly'
+      )
+
+      // Done sub-views (turn_history & archived static path) also keep subbar strictly outside #review-list
+      await h.clickSubbarAction('set-done-view', { view: 'turn_history' })
+      assert.ok(h.subbarHtml().includes('data-action="set-done-view" data-view="turn_history" aria-selected="true"'))
+      assert.equal(listRawHtml(h).includes('done-subbar'), false)
+
+      await h.clickSubbarAction('set-done-view', { view: 'archived' })
+      assert.ok(h.subbarHtml().includes('data-action="set-done-view" data-view="archived" aria-selected="true"'))
+      assert.equal(listRawHtml(h).includes('done-subbar'), false)
+    })
+
+    // 4. Empty Working tab hides #review-subbar-host cleanly (zero dangling height)
+    const emptyWorkingSnap = makeSnapshot({ 'demo-d1': 'done' }, 1)
+    await withPanel({ storage: new Map<string, unknown>([[ACTIVE_TAB_PREF_KEY, 'working']]), initial: emptyWorkingSnap }, async (h) => {
+      assert.equal(h.el('review-subbar-host').hidden, true)
+      assert.equal(h.subbarHtml(), '')
+    })
+  })
+
+  test('Todo mini-view pins stats + Kanban subbar into #todo-subbar-host outside #todo-list and handles hub.open click', async () => {
+    const snap = makeSnapshot({ 'demo-p1': 'review' }, 1)
+    const todos = {
+      items: [
+        { id: 't1', title: 'Ship sticky bar', status: 'todo' as const, priority: 'high' as const, createdAt: 1000, updatedAt: 1000 },
+        { id: 't2', title: 'Old done todo', status: 'done' as const, priority: 'medium' as const, createdAt: 900, updatedAt: 950 }
+      ],
+      workspaces: [],
+      agents: ['antigravity'],
+      updatedAt: 1000
+    }
+
+    await withPanel({ storage: new Map<string, unknown>(), initial: snap, todos }, async (h) => {
+      await h.clickMode('todos')
+      assert.equal(h.el('todo-subbar-host').hidden, false, 'non-empty todo list must pin stats/kanban bar into #todo-subbar-host')
+      assert.ok(h.todoSubbarHtml().includes('data-action="open-hub-todos"'))
+      assert.equal(
+        h.el('todo-list').innerHTML.includes('data-action="open-hub-todos"'),
+        false,
+        '#todo-list scroll pane must not contain the pinned top stats/kanban bar'
+      )
+
+      const target = {
+        closest: (sel: string) => (sel === '[data-action]' ? { dataset: { action: 'open-hub-todos' } } : null)
+      }
+      h.el('todo-subbar-host').dispatch('click', { target })
+      await h.settle()
+      assert.ok(h.requests.includes('hub.open'), 'clicking Kanban button inside #todo-subbar-host must request hub.open')
+    })
+
+    // Empty todo list hides #todo-subbar-host cleanly
+    await withPanel({ storage: new Map<string, unknown>(), initial: snap }, async (h) => {
+      await h.clickMode('todos')
+      assert.equal(h.el('todo-subbar-host').hidden, true)
+      assert.equal(h.todoSubbarHtml(), '')
+    })
+  })
+
+  test('HTML/CSS layout contract: panel (Review/Worklog/Todo) and Hub (Room/Worklog/Summary/Todo) all pin secondary bars outside independent scroll containers with 0 sticky gap', () => {
+    const uiDir = path.dirname(fileURLToPath(import.meta.url))
+    const panelHtml = readFileSync(path.join(uiDir, 'panel.html'), 'utf8')
+    const hubHtml = readFileSync(path.join(uiDir, 'hub.html'), 'utf8')
+    const css = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
+
+    // Panel HTML structural order
+    const tabbarEnd = panelHtml.indexOf('</nav>')
+    const reviewHostPos = panelHtml.indexOf('id="review-subbar-host"')
+    const stagePos = panelHtml.indexOf('class="review-list-stage"')
+    assert.ok(tabbarEnd > 0 && reviewHostPos > tabbarEnd && stagePos > reviewHostPos, '#review-subbar-host must sit between </nav> and .review-list-stage')
+
+    const todoFormEnd = panelHtml.indexOf('id="todo-quick-error"')
+    const todoHostPos = panelHtml.indexOf('id="todo-subbar-host"')
+    const todoListPos = panelHtml.indexOf('id="todo-list"')
+    assert.ok(todoFormEnd > 0 && todoHostPos > todoFormEnd && todoListPos > todoHostPos, '#todo-subbar-host must sit between quick-add form and #todo-list')
+
+    const wlPillsPos = panelHtml.indexOf('id="wl-range-pills"')
+    const wlListPos = panelHtml.indexOf('id="worklog-list"')
+    assert.ok(wlPillsPos > 0 && wlListPos > wlPillsPos, '#wl-range-pills must remain pinned above #worklog-list')
+
+    // Hub HTML: every view (room, worklog, summary, todos) separates .hub-view-header from .hub-view-scroll
+    for (const secId of ['hub-room', 'hub-worklog', 'hub-summary', 'hub-todos']) {
+      const start = hubHtml.indexOf(`id="${secId}"`)
+      const end = hubHtml.indexOf('</section>', start)
+      assert.ok(start > 0 && end > start, `hub section ${secId} must exist`)
+      const slice = hubHtml.slice(start, end)
+      const hdrPos = slice.indexOf('class="hub-view-header"')
+      const tbPos = slice.indexOf('class="hub-toolbar"')
+      const scrollPos = slice.indexOf('class="hub-view-scroll"')
+      assert.ok(hdrPos > 0 && tbPos > hdrPos && scrollPos > tbPos, `${secId} must pin .hub-toolbar inside .hub-view-header above .hub-view-scroll`)
+    }
+
+    // CSS contract: solid pinned headers, independent scroll panes, zero sticky gap on .wl-day-sticky, zero double scrollbar on .hub-main
+    assert.ok(/\.review-subbar-host,\s*\.panel-subbar-host\s*\{[\s\S]*?flex-shrink:\s*0;[\s\S]*?background:\s*var\(--bg\);[\s\S]*?border-bottom:\s*1px solid var\(--border\);/.test(css))
+    assert.ok(/\.review-subbar-host:not\(\[hidden\]\)\s*\+\s*\.review-list-stage\s*>\s*\.scroll-pane[\s\S]*?padding-top:\s*8px;/.test(css))
+    assert.ok(/\.wl-day-sticky\s*\{[\s\S]*?position:\s*sticky;[\s\S]*?top:\s*-12px;/.test(css), '.wl-day-sticky top must match .scroll-pane padding-top (12px) for 0px bleed-through')
+    assert.ok(/\.hub-main\s*\{[\s\S]*?overflow:\s*hidden;/.test(css), '.hub-main must not double-scroll')
+    assert.ok(/\.hub-view-header\s*\{[\s\S]*?flex-shrink:\s*0;[\s\S]*?background:\s*var\(--bg\);/.test(css))
+    assert.ok(/\.hub-view-scroll\s*\{[\s\S]*?flex:\s*1 1 auto;[\s\S]*?min-height:\s*0;[\s\S]*?overflow-y:\s*auto;/.test(css))
   })
 })
