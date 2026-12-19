@@ -201,6 +201,7 @@ import {
   type BatchRelayDrawerState
 } from './batchRelayDrawer'
 import {
+  bindSearchClearControl,
   buildLocalSearchHitMap,
   buildSearchHitFingerprint,
   filterAndSortCardsBySearch,
@@ -613,6 +614,7 @@ const viewReview = document.getElementById('view-review') as HTMLElement
 const viewWorklog = document.getElementById('view-worklog') as HTMLElement
 const viewTodos = document.getElementById('view-todos') as HTMLElement
 const searchInput = document.getElementById('review-search') as HTMLInputElement
+const searchClearBtn = document.getElementById('review-search-clear') as HTMLButtonElement | null
 const workspaceSelect = document.getElementById('review-workspace') as HTMLSelectElement
 const reviewListEl = document.getElementById('review-list') as HTMLElement
 const newAboveDockEl = document.getElementById('new-above-dock') as HTMLElement | null
@@ -5359,14 +5361,7 @@ const applyImmediateReviewSearch = (nextQuery: string): void => {
   renderReviewView()
 }
 
-searchInput.addEventListener('input', () => {
-  const val = searchInput.value
-  applyImmediateReviewSearch(val)
-  searchDebouncer.schedule(val, triggerBoardSearchRpc)
-})
-
-searchInput.addEventListener('search', () => {
-  const val = searchInput.value
+bindSearchClearControl(searchInput, searchClearBtn, (val) => {
   applyImmediateReviewSearch(val)
   searchDebouncer.schedule(val, triggerBoardSearchRpc)
 })

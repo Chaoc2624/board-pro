@@ -5,6 +5,7 @@ import { afterEach, assert, describe, test } from 'orca/testing'
 import { DEFAULT_LOCALE, setLocale } from '../i18n/index'
 import type { BoardSearchCardHit, BoardSnapshot, ReviewBucket, ReviewCard } from '../protocol'
 import {
+  bindSearchClearControl,
   buildLocalSearchHitMap,
   buildSearchHitFingerprint,
   filterAndSortCardsBySearch,
@@ -12,7 +13,8 @@ import {
   mergeSearchHitMaps,
   renderCardSearchSnippetRow,
   renderHighlightedPlainText,
-  renderHighlightedTitleText
+  renderHighlightedTitleText,
+  type SearchClearEventLike
 } from './panelSearch'
 import { renderSimpleMarkdown } from './shared'
 
@@ -236,5 +238,119 @@ describe('panelSearch instant pre-filter, bilingual snippet rendering, XSS safet
     const plainPrompt = renderHighlightedPlainText('请帮我排查 <img onerror=1> 飞书告警', '飞书')
     assert.ok(plainPrompt.includes('<mark class="search-hl">飞书</mark>'))
     assert.equal(plainPrompt.includes('<img'), false)
+  })
+
+  test('bindSearchClearControl toggles visibility, clears query while keeping focus, preserves Escape behavior, and wires full-height custom clear buttons', () => {
+    const inputListeners = new Map<string, Array<(ev: SearchClearEventLike) => void>>()
+    const btnListeners = new Map<string, Array<(ev: SearchClearEventLike) => void>>()
+    let focusCount = 0
+    const changes: string[] = []
+
+    const fakeInput = {
+      value: '',
+      focus() {
+        focusCount += 1
+      },
+      addEventListener(type: string, listener: (ev: SearchClearEventLike) => void) {
+        const list = inputListeners.get(type) ?? []
+        list.push(listener)
+        inputListeners.set(type, list)
+      }
+    }
+    const fakeBtn = {
+      hidden: false,
+      addEventListener(type: string, listener: (ev: SearchClearEventLike) => void) {
+        const list = btnListeners.get(type) ?? []
+        list.push(listener)
+        btnListeners.set(type, list)
+      }
+    }
+    const dispatch = (
+      map: Map<string, Array<(ev: SearchClearEventLike) => void>>,
+      type: string,
+      ev: SearchClearEventLike = {}
+    ) => {
+      for (const fn of map.get(type) ?? []) fn(ev)
+    }
+
+    bindSearchClearControl(fakeInput, fakeBtn, (val) => changes.push(val))
+
+    // Empty initially -> clear button is hidden
+    assert.equal(fakeBtn.hidden, true)
+
+    // Typing any character reveals clear button immediately and emits value
+    fakeInput.value = 'msnip'
+    dispatch(inputListeners, 'input')
+    assert.equal(fakeBtn.hidden, false)
+    assert.deepEqual(changes, ['msnip'])
+
+    // Pointer mousedown prevents input blur flicker before click
+    let prevented = false
+    dispatch(btnListeners, 'mousedown', {
+      preventDefault() {
+        prevented = true
+      }
+    })
+    assert.equal(prevented, true)
+
+    // Clicking clear empties query, hides button, triggers list refresh, and keeps input focused
+    dispatch(btnListeners, 'click')
+    assert.equal(fakeInput.value, '')
+    assert.equal(fakeBtn.hidden, true)
+    assert.deepEqual(changes, ['msnip', ''])
+    assert.equal(focusCount, 1)
+
+    // Escape clears non-empty input, hides button, and keeps focus
+    fakeInput.value = 'orca'
+    dispatch(inputListeners, 'input')
+    assert.equal(fakeBtn.hidden, false)
+    let escPrevented = false
+    dispatch(inputListeners, 'keydown', {
+      key: 'Escape',
+      preventDefault() {
+        escPrevented = true
+      }
+    })
+    assert.equal(escPrevented, true)
+    assert.equal(fakeInput.value, '')
+    assert.equal(fakeBtn.hidden, true)
+    assert.deepEqual(changes, ['msnip', '', 'orca', ''])
+    assert.equal(focusCount, 2)
+
+    // Escape on already-empty input does not intercept default/global Escape handlers
+    let emptyEscPrevented = false
+    dispatch(inputListeners, 'keydown', {
+      key: 'Escape',
+      preventDefault() {
+        emptyEscPrevented = true
+      }
+    })
+    assert.equal(emptyEscPrevented, false)
+    assert.equal(focusCount, 2)
+
+    // Static HTML, CSS, i18n & wiring invariants (no native ::-webkit-search-cancel-button conflict)
+    const panelHtml = readFileSync(path.join(UI_DIR, 'panel.html'), 'utf8')
+    const hubHtml = readFileSync(path.join(UI_DIR, 'hub.html'), 'utf8')
+    const css = readFileSync(path.join(UI_DIR, 'app.css'), 'utf8')
+    const panelSrc = readFileSync(path.join(UI_DIR, 'panel.ts'), 'utf8')
+    const hubSrc = readFileSync(path.join(UI_DIR, 'hub.ts'), 'utf8')
+
+    assert.ok(panelHtml.includes('class="search-field"'))
+    assert.ok(panelHtml.includes('id="review-search-clear"'))
+    assert.ok(panelHtml.includes('data-i18n-aria-label="panel.searchClear"'))
+    assert.ok(panelHtml.includes('data-i18n-title="panel.searchClear"'))
+    assert.ok(hubHtml.includes('id="hub-todo-search-clear"'))
+
+    assert.ok(css.includes('.search-input::-webkit-search-cancel-button'))
+    assert.ok(css.includes('display: none;'))
+    assert.ok(css.includes('-webkit-appearance: none;'))
+    assert.ok(css.includes('.search-clear-btn'))
+    assert.ok(css.includes('inset-block: 0;'))
+    assert.ok(css.includes('right: 0;'))
+    assert.ok(css.includes('width: 32px;'))
+    assert.ok(css.includes('padding: 0 34px 0 9px;'))
+
+    assert.ok(panelSrc.includes('bindSearchClearControl(searchInput, searchClearBtn'))
+    assert.ok(hubSrc.includes('bindSearchClearControl(todoSearchInput, todoSearchClearBtn'))
   })
 })

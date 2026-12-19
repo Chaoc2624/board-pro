@@ -40,15 +40,31 @@
       <!-- Mode 1: Review Board (persistent search/filter/tabs so Odometer transitions never reset) -->
       <section id="view-review" class="shell" style="flex: 1 1 auto;">
         <div class="controls-row">
-          <input
-            id="review-search"
-            class="search-input"
-            type="search"
-            data-i18n-placeholder="panel.searchPlaceholder"
-            placeholder="Search titles, messages, Bots…"
-            autocomplete="off"
-            spellcheck="false"
-          />
+          <div class="search-field">
+            <input
+              id="review-search"
+              class="search-input"
+              type="search"
+              data-i18n-placeholder="panel.searchPlaceholder"
+              placeholder="Search titles, messages, Bots…"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button
+              id="review-search-clear"
+              class="search-clear-btn"
+              type="button"
+              data-i18n-title="panel.searchClear"
+              data-i18n-aria-label="panel.searchClear"
+              title="Clear search"
+              aria-label="Clear search"
+              hidden
+            >
+              <svg viewBox="0 0 12 12" aria-hidden="true">
+                <path d="M3 3l6 6M9 3l-6 6" />
+              </svg>
+            </button>
+          </div>
           <select id="review-workspace" class="select-input" data-i18n-aria-label="panel.workspaceFilterAria" aria-label="Filter workspace">
             <option value="__all__" data-i18n="panel.allWorkspaces">All Workspaces</option>
           </select>

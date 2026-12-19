@@ -73,6 +73,7 @@ export const zh: Record<MessageKey, string> = {
   'panel.density.title': '切换标准态或紧凑态',
   'panel.openHub.title': '打开全屏大看板',
   'panel.searchPlaceholder': '搜索标题、发言、Bot…',
+  'panel.searchClear': '清空搜索',
   'panel.workspaceFilterAria': '筛选工作区',
   'panel.allWorkspaces': '全部工作区',
   'panel.tabsAria': '审查分类',

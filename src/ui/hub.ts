@@ -49,6 +49,7 @@ import {
   updateOdometerEl
 } from './shared'
 import { createOptimisticTodoOverlay, type OptimisticTodoMutation } from './optimisticState'
+import { bindSearchClearControl } from './panelSearch'
 import { createLatestRequestTracker, createSearchDebouncer, createSubmitGuard } from './submitGuard'
 import {
   buildFieldErrorId,
@@ -173,6 +174,7 @@ const todoNotesInput = document.getElementById('hub-todo-notes') as HTMLInputEle
 const todoPrioritySel = document.getElementById('hub-todo-priority') as HTMLSelectElement
 const todoWorkspaceSel = document.getElementById('hub-todo-workspace') as HTMLSelectElement
 const todoSearchInput = document.getElementById('hub-todo-search') as HTMLInputElement
+const todoSearchClearBtn = document.getElementById('hub-todo-search-clear') as HTMLButtonElement | null
 const todoProjectSel = document.getElementById('hub-todo-project-filter') as HTMLSelectElement
 const todoSummaryEl = document.getElementById('hub-todo-summary') as HTMLElement
 const kanbanGridEl = document.getElementById('kanban-grid') as HTMLElement
@@ -1437,12 +1439,8 @@ const applyHubTodoSearch = (nextSearch: string): void => {
   renderTodoKanban()
 }
 
-todoSearchInput.addEventListener('input', () => {
-  todoSearchDebouncer.schedule(todoSearchInput.value, applyHubTodoSearch)
-})
-
-todoSearchInput.addEventListener('search', () => {
-  todoSearchDebouncer.schedule(todoSearchInput.value, applyHubTodoSearch)
+bindSearchClearControl(todoSearchInput, todoSearchClearBtn, (val) => {
+  todoSearchDebouncer.schedule(val, applyHubTodoSearch)
 })
 
 todoProjectSel.addEventListener('change', () => {

@@ -163,15 +163,30 @@
 
           <div class="hub-toolbar">
             <div class="hub-filters">
-              <input
-                id="hub-todo-search"
-                class="search-input"
-                style="flex:none;width:220px;"
-                type="search"
-                data-i18n-placeholder="hub.todo.searchPlaceholder"
-                placeholder="Filter todos by title, project…"
-                autocomplete="off"
-              />
+              <div class="search-field" style="flex:none;width:220px;">
+                <input
+                  id="hub-todo-search"
+                  class="search-input"
+                  type="search"
+                  data-i18n-placeholder="hub.todo.searchPlaceholder"
+                  placeholder="Filter todos by title, project…"
+                  autocomplete="off"
+                />
+                <button
+                  id="hub-todo-search-clear"
+                  class="search-clear-btn"
+                  type="button"
+                  data-i18n-title="panel.searchClear"
+                  data-i18n-aria-label="panel.searchClear"
+                  title="Clear search"
+                  aria-label="Clear search"
+                  hidden
+                >
+                  <svg viewBox="0 0 12 12" aria-hidden="true">
+                    <path d="M3 3l6 6M9 3l-6 6" />
+                  </svg>
+                </button>
+              </div>
               <select id="hub-todo-project-filter" class="select-input" style="flex:none;width:150px;" data-i18n-aria-label="hub.todo.projectFilterAria" aria-label="Filter todos by project">
                 <option value="__all__" data-i18n="hub.worklog.allProjects">All Projects</option>
               </select>

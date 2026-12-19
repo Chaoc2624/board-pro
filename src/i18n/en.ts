@@ -71,6 +71,7 @@ export const en = {
   'panel.density.title': 'Toggle standard or compact card density',
   'panel.openHub.title': 'Open full-screen Hub',
   'panel.searchPlaceholder': 'Search titles, messages, Bots…',
+  'panel.searchClear': 'Clear search',
   'panel.workspaceFilterAria': 'Filter workspace',
   'panel.allWorkspaces': 'All Workspaces',
   'panel.tabsAria': 'Review buckets',

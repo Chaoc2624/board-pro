@@ -168,3 +168,79 @@ export function buildSearchHitFingerprint(query: string, hit?: BoardSearchCardHi
   const ut = hit.bestUtterance?.text ?? ''
   return `${q}:${hit.score}:${hit.utteranceHitCount}:${th}:${uh}:${ut}`
 }
+
+export interface SearchClearEventLike {
+  key?: string
+  preventDefault?: () => void
+}
+
+export interface SearchInputLike {
+  value: string
+  focus: () => void
+  addEventListener: (type: string, listener: (ev: SearchClearEventLike) => void) => void
+}
+
+export interface SearchClearButtonLike {
+  hidden: boolean | string
+  addEventListener: (type: string, listener: (ev: SearchClearEventLike) => void) => void
+}
+
+export interface SearchClearBinding {
+  sync: () => void
+  clear: () => void
+}
+
+export function bindSearchClearControl(
+  input: SearchInputLike,
+  clearBtn: SearchClearButtonLike | null,
+  onValueChange: (value: string) => void
+): SearchClearBinding {
+  const sync = (): void => {
+    if (clearBtn) {
+      clearBtn.hidden = input.value.length === 0
+    }
+  }
+
+  const emitChange = (): void => {
+    sync()
+    onValueChange(input.value)
+  }
+
+  const clear = (): void => {
+    const hadValue = input.value.length > 0
+    if (hadValue) {
+      input.value = ''
+    }
+    sync()
+    if (hadValue) {
+      onValueChange('')
+    }
+    input.focus()
+  }
+
+  input.addEventListener('input', () => {
+    emitChange()
+  })
+
+  input.addEventListener('search', () => {
+    emitChange()
+  })
+
+  input.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && input.value.length > 0) {
+      ev.preventDefault?.()
+      clear()
+    }
+  })
+
+  clearBtn?.addEventListener('mousedown', (ev) => {
+    ev.preventDefault?.()
+  })
+
+  clearBtn?.addEventListener('click', () => {
+    clear()
+  })
+
+  sync()
+  return { sync, clear }
+}
