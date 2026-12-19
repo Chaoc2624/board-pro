@@ -1268,6 +1268,18 @@ html.dark .card.is-subtask.is-running-beam.is-current:not([data-duration-tier='w
   }
 }
 
+@keyframes new-badge-inline-cadence {
+  0%, 70%, 100% {
+    transform: perspective(260px) rotateX(6deg) rotateY(-6deg) rotateZ(-2.5deg) translate3d(0, 0, 0);
+  }
+  80% {
+    transform: perspective(260px) rotateX(3deg) rotateY(-4deg) rotateZ(-1.5deg) translate3d(0, -1.8px, 5px);
+  }
+  90% {
+    transform: perspective(260px) rotateX(6deg) rotateY(-6deg) rotateZ(-2.5deg) translate3d(0, 0.3px, 0);
+  }
+}
+
 @keyframes new-badge-sheen-cadence {
   0%, 73% {
     transform: translate3d(-150%, 0, 0) skewX(-22deg);
@@ -4676,67 +4688,233 @@ html.dark .reply-complete-btn.is-secondary:hover:not(:disabled) {
   border-color: var(--green);
 }
 
-/* --- Item #397 / v0.10.1 Unread NEW badge & Read-pending visual tone (strictly zero left card bar) --- */
+/* --- Item #397 / v0.10.3 Persistent dynamic 3D NEW badge & Unread vs Read-pending contrast (strictly zero left card bar; emerald focus reserved exclusively for .is-current) --- */
 .card-unread-new-badge {
+  position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  justify-content: center;
   height: 18px;
-  padding: 0 6px;
-  border-radius: 999px;
-  border: 1px solid rgba(16, 185, 129, 0.36);
-  background: var(--active-emerald-badge-bg);
-  color: #047857;
-  font-family: var(--mono);
+  padding: 0 7px;
+  border: 0;
+  border-radius: 5.5px;
+  background: var(--new-badge-bg);
+  color: #ffffff;
+  font-family: var(--font);
   font-size: 9.5px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
+  font-weight: 800;
+  letter-spacing: 0.08em;
   line-height: 1;
   text-transform: uppercase;
+  text-shadow: 0 1px 1px rgba(0, 0, 0, 0.34);
   white-space: nowrap;
   flex-shrink: 0;
+  overflow: hidden;
+  box-shadow:
+    inset 0 1px 0 var(--new-badge-rim),
+    0 2px 0 var(--new-badge-edge),
+    0 3px 10px var(--new-badge-glow);
+  transform: perspective(260px) rotateX(6deg) rotateY(-6deg) rotateZ(-2.5deg);
+  transform-style: preserve-3d;
+  animation: new-badge-inline-cadence 4s var(--ease) infinite;
 }
-.card-unread-new-dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: #10b981;
-  flex-shrink: 0;
+.card-meta .badge.card-unread-new-badge {
+  height: 18px;
+  line-height: 1;
+  padding: 0 7px;
+  border: 0;
 }
-html.dark .card-unread-new-badge {
-  border-color: rgba(52, 211, 153, 0.40);
-  background: var(--active-emerald-badge-bg);
-  color: #6ee7b7;
+.card-unread-new-badge::after {
+  content: '';
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  left: 0;
+  width: 55%;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.6), transparent);
+  pointer-events: none;
+  animation: new-badge-sheen-cadence 4s ease-in-out infinite;
 }
-html.dark .card-unread-new-dot {
-  background: #34d399;
+.card-unread-new-text {
+  position: relative;
+  z-index: 1;
 }
-.card.is-interrupted .card-unread-new-badge,
-.card.is-danger .card-unread-new-badge {
-  padding: 0 5px;
+.is-window-inactive .card-unread-new-badge,
+.is-window-inactive .card-unread-new-badge::after {
+  animation-play-state: paused;
 }
-.card.is-interrupted .card-unread-new-dot {
-  background: var(--warn);
-}
-.card.is-danger .card-unread-new-dot {
-  background: var(--danger);
+@media (prefers-reduced-motion: reduce) {
+  .card-unread-new-badge,
+  .card-unread-new-badge::after { animation: none; }
+  .card-unread-new-badge::after { opacity: 0; }
 }
 
+/* Unread pending cards: crisp elevated foreground layer (symmetric neutral border, never emerald) */
+.card.is-unread-pending:not(.is-current) {
+  background: #ffffff;
+  border-color: rgba(24, 26, 32, 0.16);
+  box-shadow:
+    0 2px 8px rgba(15, 23, 42, 0.06),
+    0 1px 2px rgba(15, 23, 42, 0.04);
+}
+.card.is-unread-pending.is-clickable:not(.is-current):hover {
+  background: #ffffff;
+  border-color: rgba(24, 26, 32, 0.24);
+  box-shadow:
+    0 4px 12px rgba(15, 23, 42, 0.08),
+    0 1px 3px rgba(15, 23, 42, 0.05);
+}
+.card.is-unread-pending.is-danger:not(.is-current) {
+  border-color: var(--danger-border);
+}
+.card.is-unread-pending.is-interrupted:not(.is-current) {
+  border-color: var(--amber-border);
+}
+.card.is-unread-pending:not(.is-current) > .card-title {
+  color: var(--text);
+  font-weight: 600;
+}
+.card.is-unread-pending:not(.is-current) .preview-box {
+  background: #f8f9fb;
+  border-color: rgba(24, 26, 32, 0.11);
+  color: var(--text-2);
+}
+
+html.dark .card.is-unread-pending:not(.is-current) {
+  background: #252934;
+  border-color: rgba(255, 255, 255, 0.17);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.07),
+    0 3px 10px rgba(0, 0, 0, 0.30);
+}
+html.dark .card.is-unread-pending.is-clickable:not(.is-current):hover {
+  background: #2a2f3c;
+  border-color: rgba(255, 255, 255, 0.25);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.09),
+    0 4px 14px rgba(0, 0, 0, 0.36);
+}
+html.dark .card.is-unread-pending.is-danger:not(.is-current) {
+  border-color: var(--danger-border);
+}
+html.dark .card.is-unread-pending.is-interrupted:not(.is-current) {
+  border-color: var(--amber-border);
+}
+html.dark .card.is-unread-pending:not(.is-current) > .card-title {
+  color: #f4f6fb;
+  font-weight: 600;
+}
+html.dark .card.is-unread-pending:not(.is-current) .preview-box {
+  background: rgba(15, 17, 22, 0.62);
+  border-color: rgba(255, 255, 255, 0.11);
+  color: #c5cbd8;
+}
+
+/* Read-pending cards: calm recessed background layer so unread foreground pops in 0.1s */
 .card.is-read-pending:not(.is-current) {
-  background: var(--surface-sub);
-  border-color: var(--border);
+  background: #f2f4f7;
+  border-color: rgba(24, 26, 32, 0.075);
+  box-shadow: none;
+}
+.card.is-read-pending:not(.is-current) > .card-meta {
+  opacity: 0.78;
+  transition: opacity 150ms var(--ease-out);
+}
+.card.is-read-pending:not(.is-current) > .card-title {
+  color: #4b5262;
+  font-weight: 500;
+  transition: color 150ms var(--ease-out);
+}
+.card.is-read-pending:not(.is-current) .card-prompt {
+  color: var(--text-3);
+}
+.card.is-read-pending:not(.is-current) .preview-box {
+  background: rgba(255, 255, 255, 0.56);
+  border-color: rgba(24, 26, 32, 0.065);
+  color: var(--text-3);
+}
+.card.is-read-pending:not(.is-current) .reply-direct-input {
+  background: rgba(255, 255, 255, 0.62);
+  border-color: rgba(24, 26, 32, 0.08);
+}
+.card.is-read-pending:not(.is-current) .reply-read-btn.btn-solid-success {
+  background: rgba(34, 154, 87, 0.12);
+  border-color: rgba(34, 154, 87, 0.34);
+  color: #197a44;
+  font-weight: 600;
+}
+.card.is-read-pending:not(.is-current) .reply-read-btn.btn-solid-success:hover:not(:disabled) {
+  background: rgba(34, 154, 87, 0.22);
+  border-color: var(--green);
+  color: #136336;
+  filter: none;
 }
 .card.is-read-pending:not(.is-current):hover {
   background: var(--surface);
   border-color: var(--border-strong);
 }
+.card.is-read-pending:not(.is-current):hover > .card-meta {
+  opacity: 1;
+}
+.card.is-read-pending:not(.is-current):hover > .card-title {
+  color: var(--text);
+}
+.card.is-read-pending:not(.is-current):hover .preview-box {
+  background: var(--bg);
+  border-color: var(--border);
+  color: var(--text-2);
+}
+
 html.dark .card.is-read-pending:not(.is-current) {
-  background: rgba(255, 255, 255, 0.025);
+  background: #1a1c22;
+  border-color: rgba(255, 255, 255, 0.055);
+  box-shadow: none;
+}
+html.dark .card.is-read-pending:not(.is-current) > .card-meta {
+  opacity: 0.72;
+}
+html.dark .card.is-read-pending:not(.is-current) > .card-title {
+  color: #9ba2b0;
+  font-weight: 500;
+}
+html.dark .card.is-read-pending:not(.is-current) .card-prompt {
+  color: #777f8e;
+}
+html.dark .card.is-read-pending:not(.is-current) .preview-box {
+  background: rgba(15, 17, 22, 0.34);
+  border-color: rgba(255, 255, 255, 0.05);
+  color: #848c9b;
+}
+html.dark .card.is-read-pending:not(.is-current) .reply-direct-input {
+  background: rgba(15, 17, 22, 0.36);
   border-color: rgba(255, 255, 255, 0.07);
+}
+html.dark .card.is-read-pending:not(.is-current) .reply-read-btn.btn-solid-success {
+  background: rgba(69, 196, 124, 0.12);
+  border-color: rgba(69, 196, 124, 0.32);
+  color: #67d698;
+  font-weight: 600;
+}
+html.dark .card.is-read-pending:not(.is-current) .reply-read-btn.btn-solid-success:hover:not(:disabled) {
+  background: rgba(69, 196, 124, 0.24);
+  border-color: rgba(69, 196, 124, 0.58);
+  color: #a7f3c9;
+  filter: none;
 }
 html.dark .card.is-read-pending:not(.is-current):hover {
   background: var(--surface);
   border-color: rgba(255, 255, 255, 0.14);
+}
+html.dark .card.is-read-pending:not(.is-current):hover > .card-meta {
+  opacity: 1;
+}
+html.dark .card.is-read-pending:not(.is-current):hover > .card-title {
+  color: var(--text);
+}
+html.dark .card.is-read-pending:not(.is-current):hover .preview-box {
+  background: rgba(15, 17, 22, 0.52);
+  border-color: rgba(255, 255, 255, 0.10);
+  color: var(--text-2);
 }
 
 .card-mark-unread-btn {

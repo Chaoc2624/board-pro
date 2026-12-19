@@ -1338,3 +1338,68 @@ describe('ui/cardOpenInteraction — 整块子节点点击直达、冒泡隔离�
     assert.ok(cssSrc.includes('.wl-sub-item.is-clickable {\n  cursor: pointer;\n}'))
   })
 })
+
+describe('ui/cardOpenInteraction — v0.10.3 未读经典动态 3D NEW 徽标与未读/已读双主题视觉层级', () => {
+  test('所有非阻断未读卡常驻渲染经典动态 3D NEW 徽标（不依赖 recentArrivals 过期），且不与普通交互 ack 冲突', () => {
+    const uiDir = path.dirname(fileURLToPath(import.meta.url))
+    const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
+    const reviewStart = panelSrc.indexOf('function renderReviewCard(')
+    const reviewEnd = panelSrc.indexOf('function renderWorkingCard(')
+    const reviewBody = panelSrc.slice(reviewStart, reviewEnd)
+
+    // 1. 常驻条件仅由 reviewReadState (!isReadPending) 与非阻断 (!card.needsDecision) 决定，绝不依赖 isNew / recentArrivals
+    assert.ok(reviewBody.includes('const showUnreadNewBadge = !isReadPending && !card.needsDecision'))
+    assert.ok(reviewBody.includes('card-unread-new-badge is-dynamic-new'))
+    assert.ok(reviewBody.includes('data-unread-badge="1"'))
+    assert.ok(reviewBody.includes('card-unread-new-text'))
+    assert.equal(reviewBody.includes('card-unread-new-dot'), false, 'old static green dot badge must be replaced by classic dynamic 3D NEW badge')
+
+    // 2. 未读常驻徽标不使用 data-new-badge="1"，避免 toggle-steps/quote 等非消未读操作通过 ackReviewCardInteraction 误移除
+    const unreadBadgeLine = reviewBody.split('\n').find((line) => line.includes('data-unread-badge="1"')) ?? ''
+    assert.equal(unreadBadgeLine.includes('data-new-badge="1"'), false)
+
+    // 3. 明确区分未读与已读待操作类名
+    assert.ok(reviewBody.includes("if (isReadPending) classes.push('is-read-pending')"))
+    assert.ok(reviewBody.includes("else classes.push('is-unread-pending')"))
+  })
+
+  test('app.css 复用 item #275 经典炽橙红 3D 动态 NEW 徽标（带间歇停顿与失焦暂停）并拉开未读/已读双主题对比，零左竖条且不侵占翠绿激活框', () => {
+    const uiDir = path.dirname(fileURLToPath(import.meta.url))
+    const cssSrc = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
+
+    // 1. 经典 3D 动态 NEW 徽标配色、立体阴影、间歇 4s 动效与斜扫光
+    const badgeRule = cssSrc.match(/\.card-unread-new-badge\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(badgeRule.includes('background: var(--new-badge-bg);'))
+    assert.ok(badgeRule.includes('var(--new-badge-edge)'))
+    assert.ok(badgeRule.includes('var(--new-badge-glow)'))
+    assert.ok(badgeRule.includes('animation: new-badge-inline-cadence 4s'))
+    assert.ok(cssSrc.includes('@keyframes new-badge-inline-cadence {'))
+    assert.ok(cssSrc.includes('0%, 70%, 100%'), 'dynamic NEW badge animation must keep calm rest interval')
+    const badgeAfterRule = cssSrc.match(/\.card-unread-new-badge::after\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(badgeAfterRule.includes('animation: new-badge-sheen-cadence 4s'))
+    assert.ok(cssSrc.includes('.is-window-inactive .card-unread-new-badge,'))
+    assert.ok(cssSrc.includes('.is-window-inactive .card-unread-new-badge::after'))
+
+    // 2. 未读（前景）与已读（沉静后景）在亮暗双主题均有明确分层，且全部用 :not(.is-current) 保护当前翠绿聚焦框
+    const lightUnreadRule = cssSrc.match(/\.card\.is-unread-pending:not\(\.is-current\)\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    const darkUnreadRule = cssSrc.match(/html\.dark \.card\.is-unread-pending:not\(\.is-current\)\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    const lightReadRule = cssSrc.match(/\.card\.is-read-pending:not\(\.is-current\)\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    const darkReadRule = cssSrc.match(/html\.dark \.card\.is-read-pending:not\(\.is-current\)\s*\{[\s\S]*?\}/)?.[0] ?? ''
+
+    for (const [name, rule] of [
+      ['lightUnreadRule', lightUnreadRule],
+      ['darkUnreadRule', darkUnreadRule],
+      ['lightReadRule', lightReadRule],
+      ['darkReadRule', darkReadRule]
+    ] as const) {
+      assert.ok(rule.length > 0, `expected ${name} in app.css`)
+      assert.equal(rule.includes('border-left'), false, `${name} must never add a left card bar`)
+      assert.equal(rule.includes('--active-emerald'), false, `${name} must never steal emerald focus border from .is-current`)
+    }
+
+    // 3. 已读卡底栏已完成按钮视觉降温（不反客为主抢未读卡风头），且仅限 :not(.is-current)
+    assert.ok(cssSrc.includes('.card.is-read-pending:not(.is-current) .reply-read-btn.btn-solid-success {'))
+    assert.ok(cssSrc.includes('html.dark .card.is-read-pending:not(.is-current) .reply-read-btn.btn-solid-success {'))
+    assert.ok(cssSrc.includes('.card.is-current {\n  border-color: var(--active-emerald-border);\n  background: var(--active-emerald-bg);'))
+  })
+})

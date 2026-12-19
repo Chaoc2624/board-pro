@@ -909,7 +909,7 @@ describe('ui/cardDomPatch — 流光 CSS 0% 零瞬闪与 panel.ts 接入不变�
 
     const renderPendingCard = (id: string, isRead: boolean) => {
       const badge = !isRead
-        ? `<span class="badge card-unread-new-badge" data-unread-badge="1"><i class="card-unread-new-dot" aria-hidden="true"></i><span>NEW</span></span>`
+        ? `<span class="badge card-unread-new-badge is-dynamic-new" data-unread-badge="1"><span class="card-unread-new-text">NEW</span></span>`
         : ''
       const markUnreadBtn = isRead
         ? `<button class="icon-btn card-head-icon-btn card-mark-unread-btn" type="button" data-action="mark-unread" data-id="${id}"></button>`

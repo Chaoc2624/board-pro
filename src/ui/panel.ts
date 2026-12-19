@@ -3132,7 +3132,7 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
 
   const showUnreadNewBadge = !isReadPending && !card.needsDecision
   const unreadNewBadgeHtml = showUnreadNewBadge
-    ? `<span class="badge card-unread-new-badge${isNew ? ' is-fresh' : ''}" data-unread-badge="1" title="${esc(t('card.badge.unreadNewTitle'))}"><i class="card-unread-new-dot" aria-hidden="true"></i><span>${esc(t('card.badge.unreadNew'))}</span></span>`
+    ? `<span class="badge card-unread-new-badge is-dynamic-new${isNew ? ' is-fresh' : ''}" data-unread-badge="1" title="${esc(t('card.badge.unreadNewTitle'))}"><span class="card-unread-new-text">${esc(t('card.badge.unreadNew'))}</span></span>`
     : ''
   const markUnreadBtnHtml = isReadPending && !isTurnSnap ? renderMarkUnreadIconButton(card.id, { busy }) : ''
   const arrivalOverlayHtml = isNew
