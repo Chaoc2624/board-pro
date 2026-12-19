@@ -656,6 +656,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   let focusedWorkspace: string | null = null
   let focusedWorkspaceId: string | null = null
   let focusedWorkspaceKey: string | null = null
+  let lastHostContextWsKey: string | null = null
   let focusedTerminalIds = new Set<string>()
   let focusedTerminalIdsSeeded = false
   let focusedSessionId: string | null = null
@@ -666,6 +667,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     id: string
     worktreeId: string | null
     workspace: string | null
+    hostWsKeyAtMatch: string | null
     at: number
   } | null = null
   const ACTIVE_TAB_PROBE_MIN_INTERVAL_MS = 700
@@ -1600,12 +1602,16 @@ export default function activate(orca: OrcaWorkerApi): void {
   }> {
     try {
       const ctx = await orca.host.call('workspace.readContext')
+      const workspace = ctx?.displayName || null
+      const workspaceId = ctx?.workspaceId || null
+      lastHostContextWsKey = workspaceFocusKey(workspaceId, workspace)
       return {
-        workspace: ctx?.displayName || null,
-        workspaceId: ctx?.workspaceId || null,
+        workspace,
+        workspaceId,
         terminals: Array.isArray(ctx?.terminals) ? ctx.terminals : []
       }
     } catch {
+      lastHostContextWsKey = null
       return { workspace: null, workspaceId: null, terminals: [] }
     }
   }
@@ -1660,8 +1666,11 @@ export default function activate(orca: OrcaWorkerApi): void {
         id: sessionId,
         worktreeId,
         workspace,
+        hostWsKeyAtMatch: lastHostContextWsKey,
         at: now
       }
+    } else {
+      lastProbeMatchedSession = null
     }
   }
 
@@ -1769,14 +1778,25 @@ export default function activate(orca: OrcaWorkerApi): void {
         consecutiveNullProbeCount = 0
       }
     } else if (
-      !nextWorkspaceId &&
-      !nextWorkspace &&
       lastProbeMatchedSession &&
+      focusedSessionId === lastProbeMatchedSession.id &&
       now - lastProbeMatchedSession.at < PROBE_FOCUS_STICKY_MS &&
-      liveSessions.some((s) => s.id === lastProbeMatchedSession!.id)
+      liveSessions.some((s) => s.id === lastProbeMatchedSession!.id) &&
+      ((!nextWorkspaceId && !nextWorkspace) ||
+        (Boolean(nextWsKey) &&
+          nextWsKey === lastProbeMatchedSession.hostWsKeyAtMatch &&
+          !sessionMatchesWorkspace(
+            {
+              worktreeId: lastProbeMatchedSession.worktreeId || '',
+              workspace: lastProbeMatchedSession.workspace || ''
+            },
+            nextWorkspaceId,
+            nextWorkspace
+          )))
     ) {
-      // On Bot chat views where Orca's `workspace.readContext` returns null, keep the verified
-      // Bot focus stable across routine polls instead of flickering; the next probe will clear it if left.
+      // On Bot chat views where Orca's `workspace.readContext` returns null OR remains stale on the
+      // previously visited workspace across routine polls, keep the AX-verified focus steady instead
+      // of wiping `focusedSessionId` and creating a 1s poll <-> AX-probe flicker loop.
       return
     }
 
@@ -1811,8 +1831,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       const cleanReply = (s.lastAssistantMessage || '').trim()
       if (cleanPrompt.length < 6 && cleanReply.length < 16) continue
       const prev = sessionPriorContentById.get(s.id)
+      const isAgentMailPrompt = Boolean(s.promptMailType) || /^[-─—–━\s]*From:/im.test(cleanPrompt)
+      const prevIsAgentMailPrompt = Boolean(prev?.prompt && /^[-─—–━\s]*From:/im.test(prev.prompt))
       const next: SessionFallbackContent = {
-        prompt: cleanPrompt.length >= 6 ? cleanPrompt : prev?.prompt,
+        prompt:
+          cleanPrompt.length >= 6 && (!isAgentMailPrompt || !prev?.prompt || prevIsAgentMailPrompt)
+            ? cleanPrompt
+            : prev?.prompt,
         reply: cleanReply.length >= 16 ? cleanReply : prev?.reply
       }
       sessionPriorContentById.delete(s.id)
@@ -1890,7 +1915,10 @@ export default function activate(orca: OrcaWorkerApi): void {
           probeWorkspaceId,
           probeWorkspaceName,
           probeRes,
-          { fallbackContentById: buildProbeFallbackContentMap(liveSessions) }
+          {
+            fallbackContentById: buildProbeFallbackContentMap(liveSessions),
+            workspaceAuthoritative: Boolean(probeWsKey && probeWsKey === lastHostContextWsKey)
+          }
         )
         const matchedSession = nextSessionId
           ? liveSessions.find((s) => s.id === nextSessionId) ?? null
@@ -1919,6 +1947,7 @@ export default function activate(orca: OrcaWorkerApi): void {
                     id: curFocused.id,
                     worktreeId: curFocused.worktreeId || null,
                     workspace: curFocused.workspace || null,
+                    hostWsKeyAtMatch: lastProbeMatchedSession?.hostWsKeyAtMatch ?? lastHostContextWsKey,
                     at: finishNow
                   }
                 }
@@ -1960,6 +1989,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           id: matchedSession.id,
           worktreeId: matchedSession.worktreeId || null,
           workspace: matchedSession.workspace || null,
+          hostWsKeyAtMatch: lastHostContextWsKey,
           at: finishNow
         }
         // Align focused workspace when host `workspace.readContext` is null/stale on a Bot chat view,
@@ -6469,9 +6499,12 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   const subWs = orca.events.on('workspace.changed', (ev) => {
+    const evWorkspace = ev.context?.displayName || null
+    const evWorkspaceId = ev.context?.workspaceId || null
+    lastHostContextWsKey = workspaceFocusKey(evWorkspaceId, evWorkspace)
     reconcileFocusedSession(
-      ev.context?.displayName || null,
-      ev.context?.workspaceId || null,
+      evWorkspace,
+      evWorkspaceId,
       Array.isArray(ev.context?.terminals) ? ev.context.terminals : [],
       'event'
     )

@@ -1357,4 +1357,159 @@ describe('activeChatProbe & isCardCurrentConversation — 当前打开会话识�
     assert.ok(shortGuardSlice.includes('consecutiveNullProbeCount = 0'))
     assert.ok(shortGuardSlice.includes('lastProbeMatchedSession = {'))
   })
+
+  test('嵌套 Bot 子任务防误激活与防闪烁：parseActiveChatFromAxTree 过滤发出交接卡片但保留父 Bot 回复与收到交接卡，matchActiveSessionByTab 严禁子 Bot 借父对话文本抢占焦点', () => {
+    const parentAxTree = [
+      '0 standard window Orca',
+      '\t1 container Orca',
+      '\t\t115 pop up button 聊天设置',
+      '\t\t118 container 对话',
+      '\t\t\t120 text 收到，太关键了——我把待处理计数判定不含暂缓项直接写进规格，马上转交给 🇺🇸美国大豆包。',
+      '\t\t\t121 button 已交给 🇺🇸美国大豆包 · Board Pro 待处理清空时自动切换到进行中 Tab（暂缓不算待处理有东西）',
+      '\t\t\t\t122 text Board Pro 待处理清空时自动切换到进行中 Tab（暂缓不算待处理有东西）',
+      '\t\t\t123 text Handed off to 🇺🇸美国大豆包 · Board Pro empty pending auto-switch',
+      '\t\t\t124 text 已转交给 🇺🇸美国大豆包 单开任务处理：只要「待处理」常规视图里的活跃项归 0（暂缓项不算有东西）且「进行中」有任务，就自动切到「进行中」Tab。',
+      '\t\t449 button 第 1 条消息，共 1 条：待处理的暂缓不算有东西，我跟你说',
+      '\t\t458 text entry area (settable) 有问题尽管问，@ 或 /'
+    ].join('\n')
+
+    const parsedParent = parseActiveChatFromAxTree(parentAxTree)
+    assert.equal(parsedParent.kind, 'chat_content')
+    if (parsedParent.kind === 'chat_content') {
+      assert.deepEqual(parsedParent.messagePrompts, ['待处理的暂缓不算有东西，我跟你说'])
+      assert.equal(parsedParent.transcriptText.includes('已交给 🇺🇸美国大豆包'), false, 'outgoing Chinese handoff pill must be stripped')
+      assert.equal(parsedParent.transcriptText.includes('Handed off to 🇺🇸美国大豆包'), false, 'outgoing English handoff pill must be stripped')
+      assert.ok(
+        parsedParent.transcriptText.includes('已转交给 🇺🇸美国大豆包 单开任务处理'),
+        'parent Bot normal assistant prose must be preserved'
+      )
+    }
+
+    // Incoming handoff header inside the child Bot's own chat pane MUST still be preserved.
+    const childAxTree = [
+      '0 standard window Orca',
+      '\t1 container Orca',
+      '\t\t115 pop up button 聊天设置',
+      '\t\t118 container 对话',
+      '\t\t\t120 button 消息来自 潮宝: Board Pro 待处理清空时自动切换到进行中 Tab（暂缓不算待处理有东西）',
+      '\t\t\t121 text 已接单推进，已派 worker fix-empty-pending-auto-switch 开始排查。',
+      '\t\t458 text entry area (settable) 有问题尽管问，@ 或 /'
+    ].join('\n')
+    const parsedChild = parseActiveChatFromAxTree(childAxTree)
+    assert.equal(parsedChild.kind, 'chat_content')
+    if (parsedChild.kind === 'chat_content') {
+      assert.ok(parsedChild.transcriptText.includes('消息来自 潮宝'))
+      assert.ok(parsedChild.transcriptText.includes('已接单推进'))
+    }
+
+    const parentSession: LiveSession = {
+      id: 'chat:chaobao-1',
+      kind: 'chat',
+      agent: 'antigravity',
+      rawState: 'done',
+      worktreeId: 'bot:潮宝',
+      workspace: '潮宝',
+      repo: 'Bots',
+      paneKey: 'pane:chaobao-1',
+      isBotChat: true,
+      botName: '潮宝',
+      title: '待处理判空含暂缓时自动切进行中',
+      // Overwritten by child Bot's internal acceptance mail
+      prompt: '──── From: ORCA_SESSION_ID:soybean-1 (handoff) ──── Board Pro 待处理清空时自动切换到进行中 Tab（暂缓不算待处理有东西）已接单推进',
+      promptMailType: 'handoff',
+      lastAssistantMessage: '已转交给 🇺🇸美国大豆包 单开任务处理：只要「待处理」常规视图里的活跃项归 0（暂缓项不算有东西）且「进行中」有任务，就自动切到「进行中」Tab。',
+      activeChildCount: 1,
+      activeChildSessionIds: ['chat:soybean-1'],
+      updatedAt: 200
+    }
+    const childBotSession: LiveSession = {
+      id: 'chat:soybean-1',
+      kind: 'chat',
+      agent: 'antigravity',
+      rawState: 'done',
+      worktreeId: 'bot:🇺🇸美国大豆包',
+      workspace: '🇺🇸美国大豆包',
+      repo: 'Bots',
+      paneKey: 'pane:soybean-1',
+      isBotChat: true,
+      botName: '🇺🇸美国大豆包',
+      parentSessionId: 'chat:chaobao-1',
+      title: 'Board Pro 待处理清空时自动切换到进行中 Tab',
+      prompt: '──── From: ORCA_SESSION_ID:chaobao-1 (handoff) ────\nSubject: Board Pro 待处理清空时自动切换到进行中 Tab（暂缓不算待处理有东西）\n请对本地 Orca 插件 Board Pro 进行排查',
+      promptMailType: 'handoff',
+      lastAssistantMessage: '已接单推进，已派 worker fix-empty-pending-auto-switch 开始排查。',
+      activeChildCount: 1,
+      activeChildSessionIds: ['chat:worker-1'],
+      updatedAt: 210
+    }
+    const grandchildWorkerSession: LiveSession = {
+      id: 'chat:worker-1',
+      kind: 'chat',
+      agent: 'antigravity',
+      rawState: 'working',
+      worktreeId: 'wt-fix-auto-switch',
+      workspace: 'fix-empty-pending-auto-switch',
+      repo: 'orca-review-board-local',
+      paneKey: 'pane:worker-1',
+      parentSessionId: 'chat:soybean-1',
+      title: 'Worker fix-empty-pending-auto-switch',
+      prompt: 'You are working inside Orca, a multi-agent IDE.\nYour task ID is: task_auto_switch_428\n=== TASK ===\n修复待处理判空含暂缓时自动切进行中',
+      lastAssistantMessage: '正在检查 reviewTabAutoSwitch.ts',
+      updatedAt: 220
+    }
+    const allSessions = [parentSession, childBotSession, grandchildWorkerSession]
+    const fallbackById = new Map([
+      [
+        'chat:chaobao-1',
+        {
+          prompt: '待处理的暂缓不算有东西，我跟你说',
+          reply: parentSession.lastAssistantMessage
+        }
+      ]
+    ])
+
+    // 1. Even if raw transcriptText still contains the outgoing handoff subject verbatim AND parent has no reply match,
+    //    child Bot MUST NOT hijack active focus (neither scoped nor via global fallback).
+    const rawParentProbeNoReply = {
+      kind: 'chat_content' as const,
+      messagePrompts: ['待处理的暂缓不算有东西，我跟你说'],
+      transcriptText:
+        '已交给 🇺🇸美国大豆包 · Board Pro 待处理清空时自动切换到进行中 Tab（暂缓不算待处理有东西）'
+    }
+    const parentWithoutReply = { ...parentSession, lastAssistantMessage: '' }
+    assert.equal(
+      matchActiveSessionByTab([parentWithoutReply, childBotSession, grandchildWorkerSession], 'wt-stale-repo', 'main', rawParentProbeNoReply),
+      null,
+      'child Bot must NEVER hijack global fallback solely from bare handoff subject echoed in parent transcript'
+    )
+
+    // 2. With preserved prior human prompt in fallbackContentById, parent Bot wins cleanly even when its latest prompt is an internal ack.
+    assert.equal(
+      matchActiveSessionByTab([parentWithoutReply, childBotSession, grandchildWorkerSession], 'wt-stale-repo', 'main', rawParentProbeNoReply, {
+        fallbackContentById: fallbackById
+      }),
+      'chat:chaobao-1'
+    )
+
+    // 3. With parsed AX tree of parent Bot, parent Bot matches decisively; neither child Bot nor Worker steals focus.
+    assert.equal(
+      matchActiveSessionByTab(allSessions, null, null, parsedParent, { fallbackContentById: fallbackById }),
+      'chat:chaobao-1'
+    )
+
+    // 4. When user actually opens child Bot (incoming `消息来自 潮宝:` + own reply), child Bot matches cleanly & exclusively.
+    assert.equal(
+      matchActiveSessionByTab(allSessions, null, null, parsedChild, { fallbackContentById: fallbackById }),
+      'chat:soybean-1'
+    )
+
+    // 5. Non-authoritative synthetic Bot workspace (1-session child Bot) must NOT trap focus when user switches back to parent Bot.
+    assert.equal(
+      matchActiveSessionByTab(allSessions, 'bot:🇺🇸美国大豆包', '🇺🇸美国大豆包', parsedParent, {
+        fallbackContentById: fallbackById,
+        workspaceAuthoritative: false
+      }),
+      'chat:chaobao-1'
+    )
+  })
 })

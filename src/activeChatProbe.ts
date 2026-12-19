@@ -15,6 +15,11 @@ export type ActiveChatTabProbeResult =
 const MSG_INDEX_BTN_RE = /^button\s+(?:第\s*\d+\s*条消息，共\s*\d+\s*条|Message\s+\d+\s+of\s+\d+)\s*[：:]\s*(.+)$/i
 const PLUGIN_PANEL_HEADER_RE = /^(?:container|HTML 内容|web area)\s+(?:Orca\s+)?Board\s+Pro\b/i
 const TRANSCRIPT_CONTAINER_RE = /^container\s+(?:对话|Conversation)(?:\s|$)/i
+const OUTGOING_HANDOFF_NODE_RE =
+  /^(?:button|group|container)\s+(?:已交给|已转交给|已发送给|消息发给|Handed\s+off\s+to|Delegated\s+to|Sent\s+to|Message\s+to)\s+/i
+const OUTGOING_HANDOFF_PILL_TEXT_RE =
+  /^(?:已交给|已转交给|已发送给|Handed\s+off\s+to|Delegated\s+to|Sent\s+to)\s+[^\r\n]{1,64}\s*[·•]/i
+const INCOMING_HANDOFF_TRANSCRIPT_RE = /(?:消息来自|message\s+from|\bfrom\s*:)/i
 const HANDOFF_SUBJECT_RE = /\bSubject\s*:\s*([^\r\n]+)/i
 const HANDOFF_HEADER_RE = /^[-─—–━\s]*From:.*$/gim
 const WORKER_PREAMBLE_HEAD_RE = /^You are working inside Orca,\s*a multi-agent IDE\./i
@@ -217,6 +222,7 @@ export function parseActiveChatFromAxTree(treeText: string | null | undefined): 
   const transcriptChunks: string[] = []
   let pluginIndent: number | null = null
   let transcriptIndent: number | null = null
+  let outgoingHandoffIndent: number | null = null
 
   for (const line of raw.split(/\r?\n/)) {
     const m = line.match(/^(\t*)(\d+)\s+(.+)$/)
@@ -234,9 +240,11 @@ export function parseActiveChatFromAxTree(treeText: string | null | undefined): 
 
     if (transcriptIndent !== null && indent <= transcriptIndent) {
       transcriptIndent = null
+      outgoingHandoffIndent = null
     }
     if (transcriptIndent === null && TRANSCRIPT_CONTAINER_RE.test(rest)) {
       transcriptIndent = indent
+      outgoingHandoffIndent = null
       continue
     }
 
@@ -248,11 +256,21 @@ export function parseActiveChatFromAxTree(treeText: string | null | undefined): 
     }
 
     if (transcriptIndent !== null) {
+      if (outgoingHandoffIndent !== null && indent <= outgoingHandoffIndent) {
+        outgoingHandoffIndent = null
+      }
+      if (outgoingHandoffIndent !== null) continue
+      if (OUTGOING_HANDOFF_NODE_RE.test(rest)) {
+        outgoingHandoffIndent = indent
+        continue
+      }
+
       const textMatch = rest.match(/^(?:text|button)\s+(.+)$/i)
       if (textMatch) {
         const piece = textMatch[1].trim()
         if (
           piece &&
+          !OUTGOING_HANDOFF_PILL_TEXT_RE.test(piece) &&
           !/^(?:复制消息|回复|从此回复创建分支|将此消息滚动到顶部|回溯到此处|切换回合详情|复制代码|推理|Copy message|Reply|Branch from here)$/i.test(
             piece
           )
@@ -288,6 +306,12 @@ export interface SessionFallbackContent {
 export interface MatchActiveSessionOptions {
   /** Prior-turn prompt/reply fingerprints per session id so short follow-ups ("要做") in thinking state still match visible history. */
   fallbackContentById?: ReadonlyMap<string, SessionFallbackContent>
+  /**
+   * True (default) when `focusedWorkspaceId`/`focusedWorkspace` came from Orca's authoritative host
+   * workspace context. False when it was synthetically aligned from a previous AX probe on a Bot view,
+   * preventing a 1-session Bot from trapping single-session fallback when the user switches to another Bot.
+   */
+  workspaceAuthoritative?: boolean
 }
 
 /**
@@ -317,6 +341,7 @@ export function matchActiveSessionByTab(
   const normTranscript = normalizeReadableText(probe.transcriptText)
   const combinedHaystack = `${normPrompts.join(' ')} ${normTranscript}`.trim()
   const visibleTaskIds = extractAllTaskIds(combinedHaystack)
+  const hasIncomingHandoffMarker = INCOMING_HANDOFF_TRANSCRIPT_RE.test(normTranscript)
 
   const scoreCandidates = (
     candidates: readonly LiveSession[],
@@ -330,6 +355,7 @@ export function matchActiveSessionByTab(
       let score = 0
       const tok = getSessionSearchTokens(s)
       const fallback = fallbackById?.get(s.id)
+      const isHandoffChild = Boolean(s.parentSessionId || s.promptMailType === 'handoff' || tok.handoffSubject)
 
       // 0. Exact structured worker task ID discrimination:
       // Prevents two workers in the same worktree (sharing identical preamble & title prefixes) from colliding!
@@ -342,10 +368,38 @@ export function matchActiveSessionByTab(
         }
       }
 
-      // 1. Prompt / Handoff subject match against message outline & transcript.
-      if (tok.handoffSubject && tok.handoffSubject.length >= 6 && normTranscript.includes(tok.handoffSubject)) {
-        score += 150
+      // 1. Evaluate reply fingerprints & title-vs-firstPrompt first so we know whether this session
+      //    has independent own-chat corroboration (critical for preventing a parent Bot's transcript
+      //    quoting an outgoing handoff subject from hijacking active focus onto the child Bot).
+      let replyHits = 0
+      const effectiveReplyFingerprints =
+        tok.replyFingerprints.length > 0
+          ? tok.replyFingerprints
+          : fallback?.reply?.trim()
+            ? buildTextFingerprints(fallback.reply)
+            : []
+      if (effectiveReplyFingerprints.length > 0 && normTranscript.length >= 16) {
+        for (const fp of effectiveReplyFingerprints) {
+          if (normTranscript.includes(fp)) replyHits += 1
+        }
+        if (replyHits >= 2) {
+          score += 200
+        } else if (replyHits === 1) {
+          score += 160
+        }
       }
+
+      let titleMatchedFirstPrompt = false
+      if (tok.titleLen >= 8 && firstPrompt) {
+        if (firstPrompt.startsWith(tok.titleHead20) || firstPrompt.includes(tok.cleanTitle)) {
+          score += 90
+          titleMatchedFirstPrompt = true
+        }
+      }
+
+      // 2. Prompt / Handoff subject match against message outline & transcript.
+      let promptMatchedInOutline = false
+      let promptMatchedInTranscript = false
       if (tok.promptCharLen >= 6) {
         const prefix28 = tok.promptPrefix28
         if (
@@ -358,6 +412,7 @@ export function matchActiveSessionByTab(
                 lastPrompt.includes(prefix28))))
         ) {
           score += 200
+          promptMatchedInOutline = true
         } else if (
           normPrompts.some(
             (p) =>
@@ -370,15 +425,19 @@ export function matchActiveSessionByTab(
           )
         ) {
           score += 150
+          promptMatchedInOutline = true
         } else if (prefix28.length >= 10 && normTranscript.includes(prefix28)) {
-          score += 110
+          promptMatchedInTranscript = true
         }
-      } else {
+      } else if (s.rawState === 'working' && tok.strippedPrompt.length >= 1 && lastPrompt && lastPrompt === tok.strippedPrompt) {
         // Short follow-up prompt (e.g. "要做", "A", "继续") in working/thinking state:
         // combine exact short tail match (+50 tie-breaker, insufficient alone) with prior-turn prompt history.
-        if (s.rawState === 'working' && tok.strippedPrompt.length >= 1 && lastPrompt && lastPrompt === tok.strippedPrompt) {
-          score += 50
-        }
+        score += 50
+      }
+
+      // Consult prior-turn fallback prompt whenever current prompt is short OR did not match the visible
+      // outline (e.g. parent Bot's latest `prompt` was overwritten by an internal child handoff ack).
+      if (!promptMatchedInOutline) {
         const fbPromptRaw = (fallback?.prompt || '').trim()
         if (fbPromptRaw) {
           const fbPrompt = normalizeReadableText(stripWorkerPreambleForMatch(fbPromptRaw).replace(HANDOFF_HEADER_RE, ' '))
@@ -397,41 +456,28 @@ export function matchActiveSessionByTab(
               )
             ) {
               score += 150
-            } else if (fbPrefix28.length >= 10 && normTranscript.includes(fbPrefix28)) {
+              promptMatchedInOutline = true
+            } else if (!promptMatchedInTranscript && tok.promptCharLen < 6 && fbPrefix28.length >= 10 && normTranscript.includes(fbPrefix28)) {
               score += 110
             }
           }
         }
       }
 
-      // 2. Last assistant reply fingerprints against rendered transcript text
-      // (falls back to prior-turn reply preview while a new thinking turn has no reply yet).
-      const effectiveReplyFingerprints =
-        tok.replyFingerprints.length > 0
-          ? tok.replyFingerprints
-          : fallback?.reply?.trim()
-            ? buildTextFingerprints(fallback.reply)
-            : []
-      if (effectiveReplyFingerprints.length > 0 && normTranscript.length >= 16) {
-        let replyHits = 0
-        for (const fp of effectiveReplyFingerprints) {
-          if (normTranscript.includes(fp)) replyHits += 1
-        }
-        if (replyHits >= 2) {
-          score += 200
-        } else if (replyHits === 1) {
-          score += 160
-        }
+      const hasOwnChatEvidence =
+        promptMatchedInOutline || replyHits > 0 || titleMatchedFirstPrompt || hasIncomingHandoffMarker
+      const handoffSubjectMatched =
+        Boolean(tok.handoffSubject && tok.handoffSubject.length >= 6 && normTranscript.includes(tok.handoffSubject))
+      if (handoffSubjectMatched) {
+        // Require own-chat corroboration (incoming `消息来自`/`Message from` header, own reply, or outline)
+        // before granting full handoff score; bare subject text echoed inside a parent Bot's transcript
+        // stays below the match threshold and never double-counts with `promptPrefix28`.
+        score += hasOwnChatEvidence ? 150 : 70
+      } else if (promptMatchedInTranscript && !promptMatchedInOutline) {
+        score += isHandoffChild && !hasOwnChatEvidence ? 70 : 110
       }
 
-      // 3. Title prefix match against first user prompt (common for auto-titled or untitled chats).
-      if (tok.titleLen >= 8 && firstPrompt) {
-        if (firstPrompt.startsWith(tok.titleHead20) || firstPrompt.includes(tok.cleanTitle)) {
-          score += 90
-        }
-      }
-
-      // 4. Single-session workspace confirmation when native chat pane definitely shows active messages.
+      // 3. Single-session workspace confirmation when native chat pane definitely shows active messages.
       if (allowSingleSessionFallback && score === 0 && candidates.length === 1 && combinedHaystack.length >= 16) {
         score = 85
       }
@@ -455,7 +501,7 @@ export function matchActiveSessionByTab(
   }
 
   // First try matching strictly inside the host-reported focused workspace.
-  const scopedHit = scoreCandidates(scoped, true, 80)
+  const scopedHit = scoreCandidates(scoped, options?.workspaceAuthoritative !== false, 80)
   if (scopedHit) return scopedHit
 
   // When host `workspace.readContext` is null (common on Bot Home chats in Orca) or lags behind

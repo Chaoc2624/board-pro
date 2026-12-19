@@ -6334,3 +6334,164 @@ test('Item #405: card.complete & card.markRead probe live orchestration worker_d
     await worker.deactivate()
   }
 })
+
+test('nested cross-Bot handoff subtask never flickers active focus when parent Bot is open, and stays steady across stale host readContext polls once actually selected', async () => {
+  const now = Date.now()
+  const PARENT_BOT = 'chat:chaobao-topic-425'
+  const CHILD_BOT = 'chat:soybean-handoff-425'
+  const WORKER_CHILD = 'chat:worker-auto-switch-425'
+
+  const parentSession: LiveSession = {
+    id: PARENT_BOT,
+    kind: 'chat',
+    agent: 'antigravity',
+    rawState: 'working',
+    isBotChat: true,
+    botName: '潮宝',
+    worktreeId: 'bot:潮宝',
+    workspace: '潮宝',
+    repo: 'Bots',
+    paneKey: 'pane:chaobao-425',
+    title: '待处理判空含暂缓时自动切进行中',
+    prompt: '待处理的暂缓不算有东西，我跟你说',
+    lastAssistantMessage: '收到，我把待处理计数判定不含暂缓项直接写进规格，马上转交给 🇺🇸美国大豆包。',
+    activeChildCount: 1,
+    activeChildSessionIds: [CHILD_BOT],
+    updatedAt: now - 5_000
+  }
+  const childBotSession: LiveSession = {
+    id: CHILD_BOT,
+    kind: 'chat',
+    agent: 'antigravity',
+    rawState: 'done',
+    isBotChat: true,
+    botName: '🇺🇸美国大豆包',
+    parentSessionId: PARENT_BOT,
+    worktreeId: 'bot:🇺🇸美国大豆包',
+    workspace: '🇺🇸美国大豆包',
+    repo: 'Bots',
+    paneKey: 'pane:soybean-425',
+    title: 'Board Pro 待处理清空时自动切换到进行中 Tab',
+    prompt:
+      '──── From: ORCA_SESSION_ID:chaobao-topic-425 (handoff) ────\nSubject: Board Pro 待处理清空时自动切换到进行中 Tab（暂缓不算待处理有东西）\n请对本地 Orca 插件 Board Pro 进行修复',
+    promptMailType: 'handoff',
+    lastAssistantMessage: '已接单推进，已拉起 worker fix-empty-pending-auto-switch 修复。',
+    activeChildCount: 1,
+    activeChildSessionIds: [WORKER_CHILD],
+    updatedAt: now - 3_000
+  }
+  const workerSession: LiveSession = {
+    id: WORKER_CHILD,
+    kind: 'chat',
+    agent: 'antigravity',
+    rawState: 'working',
+    parentSessionId: CHILD_BOT,
+    worktreeId: 'wt-fix-auto-switch',
+    workspace: 'fix-empty-pending-auto-switch',
+    repo: 'orca-review-board-local',
+    paneKey: 'pane:worker-425',
+    title: 'Worker fix-empty-pending-auto-switch',
+    prompt: 'You are working inside Orca, a multi-agent IDE.\nYour task ID is: task_auto_switch_425\n=== TASK ===\n修复待处理判空自动切换',
+    lastAssistantMessage: '正在执行回归测试。',
+    updatedAt: now - 1_000
+  }
+
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [parentSession, childBotSession, workerSession]
+  }
+  const itemsRef: { list: NeedsYouItem[] } = { list: [] }
+
+  // Simulate Orca's host `workspace.readContext` remaining stale on a previously visited repo workspace
+  // while the user is actually viewing Bot chats (exact condition that triggered the 1s poll <-> probe oscillator).
+  let hostCtx: { workspaceId: string; branch: string; displayName: string; terminals: [] } | null = {
+    workspaceId: 'wt-stale-board-pro',
+    branch: 'main',
+    displayName: 'orca-review-board-local',
+    terminals: []
+  }
+
+  let activePane: 'parent' | 'child' = 'parent'
+  const cli = makeMockCli(sessionsRef, itemsRef)
+  cli.probeActiveChatTab = async () => {
+    if (activePane === 'parent') {
+      return {
+        kind: 'chat_content',
+        messagePrompts: ['待处理的暂缓不算有东西，我跟你说'],
+        transcriptText:
+          '已交给 🇺🇸美国大豆包 · Board Pro 待处理清空时自动切换到进行中 Tab（暂缓不算待处理有东西） 正在等待下级完成'
+      }
+    }
+    return {
+      kind: 'chat_content',
+      messagePrompts: ['请对本地 Orca 插件 Board Pro 进行修复'],
+      transcriptText:
+        '消息来自 潮宝: Board Pro 待处理清空时自动切换到进行中 Tab（暂缓不算待处理有东西） 已接单推进，已拉起 worker fix-empty-pending-auto-switch 修复。'
+    }
+  }
+
+  workerModule.__setCliAdapterForTests(cli)
+  const host = mockHost({
+    settings: { language: 'zh', seedExistingDoneOnFirstRun: false },
+    results: {
+      'workspace.readContext': () => hostCtx,
+      'workspace.list': { workspaces: [], truncated: false },
+      'workspace.open': { opened: true }
+    }
+  })
+
+  const worker = await mountWorker(workerModule, { host })
+  try {
+    // Seed initial snapshot so `rememberSessionPriorContent` records parent's human prompt.
+    await worker.request('board.get', { refresh: true, track: 'slow' })
+
+    // Child Bot sends back an internal handoff ack overwriting parent's latest `prompt` and clearing its visible reply.
+    sessionsRef.list = [
+      {
+        ...parentSession,
+        rawState: 'done',
+        prompt:
+          '──── From: ORCA_SESSION_ID:soybean-handoff-425 (handoff) ──── Board Pro 待处理清空时自动切换到进行中 Tab（暂缓不算待处理有东西）已接单推进',
+        promptMailType: 'handoff',
+        lastAssistantMessage: '',
+        updatedAt: now
+      },
+      childBotSession,
+      workerSession
+    ]
+
+    // Repeated poll + AX sync cycles while parent Bot is open MUST lock steadily onto parent Bot,
+    // NEVER flashing child Bot (`🇺🇸美国大豆包`) and NEVER dropping to null between polls!
+    for (let i = 0; i < 4; i += 1) {
+      const synced = await worker.request('panel.syncActiveChat', { force: true })
+      assert.equal(synced.focusedSessionId, PARENT_BOT, `cycle ${i}: sync must keep parent Bot focused, never child Bot`)
+      const polled = await worker.request('board.get', { refresh: true })
+      assert.equal(polled.focusedSessionId, PARENT_BOT, `cycle ${i}: stale non-null readContext poll must NOT wipe focus to null`)
+    }
+
+    // When user genuinely switches to child Bot in Orca, child Bot becomes stably focused with ZERO flicker across polls!
+    activePane = 'child'
+    for (let i = 0; i < 3; i += 1) {
+      const synced = await worker.request('panel.syncActiveChat', { force: true })
+      assert.equal(synced.focusedSessionId, CHILD_BOT, `child cycle ${i}: genuine child Bot view must focus child Bot`)
+      const polled = await worker.request('board.get', { refresh: true })
+      assert.equal(polled.focusedSessionId, CHILD_BOT, `child cycle ${i}: routine poll with unchanged stale readContext must NOT flicker child Bot off`)
+    }
+
+    // Switching back natively to parent Bot MUST NOT stay trapped on single-session child Bot!
+    activePane = 'parent'
+    const backToParent = await worker.request('panel.syncActiveChat', { force: true })
+    assert.equal(backToParent.focusedSessionId, PARENT_BOT, 'returning to parent Bot must immediately reclaim focus')
+
+    // When host `workspace.readContext` genuinely moves to a DIFFERENT workspace, routine poll clears the stale Bot focus.
+    hostCtx = {
+      workspaceId: 'wt-another-project',
+      branch: 'main',
+      displayName: 'another-project',
+      terminals: []
+    }
+    const afterRealSwitch = await worker.request('board.get', { refresh: true })
+    assert.equal(afterRealSwitch.focusedSessionId, null, 'genuinely changed host workspace must clear previous Bot focus')
+  } finally {
+    await worker.deactivate()
+  }
+})
