@@ -900,4 +900,69 @@ describe('ui/cardDomPatch — 流光 CSS 0% 零瞬闪与 panel.ts 接入不变�
     assert.equal(cardEl.querySelector('[data-reply-input="chat:u1"]'), taEl, 'focused direct reply textarea must stay strictly ===')
     assert.equal((taEl as unknown as { value: string }).value, '正在输入的追问草稿', 'focused direct reply draft must never be overwritten by poll patch')
   })
+
+  test('v0.10.1 unread -> read in-place patch: keeps card DOM identity, list order index, direct reply bar & draft intact while removing NEW badge', () => {
+    const doc = { activeElement: null as MiniElement | null }
+    const listEl = new MiniElement('div', doc)
+    const cache = new WeakMap<HTMLElement, string>()
+    const parse = (h: string) => parseMiniHtml(h, doc) as unknown as HTMLElement
+
+    const renderPendingCard = (id: string, isRead: boolean) => {
+      const badge = !isRead
+        ? `<span class="badge card-unread-new-badge" data-unread-badge="1"><i class="card-unread-new-dot" aria-hidden="true"></i><span>NEW</span></span>`
+        : ''
+      const markUnreadBtn = isRead
+        ? `<button class="icon-btn card-head-icon-btn card-mark-unread-btn" type="button" data-action="mark-unread" data-id="${id}"></button>`
+        : ''
+      const bar = !isRead
+        ? `<div class="reply-direct-bar is-unread-bar"><button class="btn reply-mark-read-btn" type="button" data-action="mark-read" data-id="${id}">已读</button><button class="btn btn-solid-success btn-mark-read reply-complete-btn" type="button" data-action="complete" data-id="${id}">完成</button><span class="reply-submit-wrap"><button class="btn btn-solid-accent reply-submit-btn" type="button" data-action="submit-reply" data-id="${id}" disabled>发送</button></span><button class="icon-btn reply-snooze-btn" type="button" data-action="snooze" data-id="${id}"></button></div>`
+        : `<div class="reply-direct-bar"><button class="btn btn-solid-success btn-mark-read reply-read-btn" type="button" data-action="complete" data-id="${id}">✓ 已完成</button><span class="reply-submit-wrap"><button class="btn btn-solid-accent reply-submit-btn" type="button" data-action="submit-reply" data-id="${id}" disabled>发送</button></span><button class="icon-btn reply-snooze-btn" type="button" data-action="snooze" data-id="${id}"></button></div>`
+      return `<article class="card is-clickable ${isRead ? 'is-read-pending is-current' : 'is-unread-pending'}" data-card-id="${id}" data-read-state="${isRead ? 'read' : 'unread'}"><div class="card-meta"><div class="card-meta-main"><span class="card-meta-time">10m</span><span class="card-meta-left">ws · claude</span></div><div class="card-tags">${badge}${markUnreadBtn}</div></div><div class="card-title">Title ${id}</div><div class="reply-box reply-box-direct"><textarea class="textarea-input reply-direct-input" rows="2" data-reply-input="${id}" data-reply-direct="1"></textarea>${bar}</div></article>`
+    }
+
+    const ids = ['chat:top', 'chat:mid', 'chat:bot']
+    const mountedCards = ids.map((id) => {
+      const res = reconcileCardNodeInPlace(listEl as unknown as HTMLElement, undefined, renderPendingCard(id, false), {
+        cache,
+        parseHtml: parse,
+        replaceInPlace: (p, f, e) => p.replaceChild(f, e)
+      })
+      listEl.appendChild(res.el as unknown as MiniNode)
+      return res.el as unknown as MiniElement
+    })
+
+    const topCard = mountedCards[0]
+    const topTa = topCard.querySelector('[data-reply-input="chat:top"]')!
+    const topBar = topCard.querySelector('.reply-direct-bar')!
+    doc.activeElement = topTa
+    ;(topTa as unknown as { value: string }).value = '半截草稿不能丢'
+    assert.ok(topCard.querySelector('[data-unread-badge="1"]'), 'unread card initially shows NEW badge')
+
+    // Simulate clicking card (`card.open` / `card.markRead`) in default All view: top card becomes read IN PLACE.
+    const patchedTop = reconcileCardNodeInPlace(
+      listEl as unknown as HTMLElement,
+      topCard as unknown as HTMLElement,
+      renderPendingCard('chat:top', true),
+      {
+        cache,
+        parseHtml: parse,
+        replaceInPlace: (p, f, e) => p.replaceChild(f, e)
+      }
+    )
+
+    assert.equal(patchedTop.el, topCard as unknown as HTMLElement, 'outer <article> must stay strictly ===')
+    assert.equal(listEl.children.indexOf(topCard), 0, 'card DOM index must remain 0 (zero jump)')
+    assert.deepEqual(
+      listEl.children.map((c) => c.getAttribute('data-card-id')),
+      ids,
+      'sibling card order must stay untouched'
+    )
+    assert.equal(topCard.getAttribute('data-read-state'), 'read')
+    assert.equal(topCard.querySelector('[data-unread-badge="1"]'), null, 'NEW badge must be removed on markRead')
+    assert.ok(topCard.querySelector('[data-action="mark-unread"]'), 'mark-unread icon button appears cleanly')
+    assert.equal(topCard.querySelector('[data-action="mark-read"]'), null, 'Read button replaced by ✓ Done CTA')
+    assert.equal(topCard.querySelector('.reply-direct-bar'), topBar, 'reply-direct-bar container reused in place')
+    assert.equal(topCard.querySelector('[data-reply-input="chat:top"]'), topTa, 'textarea node reused in place')
+    assert.equal((topTa as unknown as { value: string }).value, '半截草稿不能丢', 'typed draft preserved across read transition')
+  })
 })

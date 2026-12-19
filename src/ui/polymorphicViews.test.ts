@@ -6,18 +6,24 @@ import type { BoardSnapshot, ExecutionTree, ReviewCard, TurnHistoryCard } from '
 import { applyOptimisticBoardMutation } from './optimisticState'
 import {
   DEFAULT_DONE_SUB_VIEW,
+  DEFAULT_PENDING_SUB_VIEW,
   buildDoneUnifiedList,
   dedupeTurnHistoryCards,
+  filterPendingCardsBySubView,
   filterTurnHistoryCards,
   formatDoneTabTooltip,
   isTurnHistorySourceActive,
   normalizeDoneSubView,
+  normalizePendingSubView,
   normalizePersistedDoneSubView,
   renderDecisionLinkedSessionBlock,
   renderDoneSubbar,
+  renderPendingSubViewEmptyState,
+  renderPendingSubbar,
   renderTurnHistoryCard,
   renderTurnHistoryEmptyState,
   resolvePanelTabCounts,
+  resolvePendingSubViewFallback,
   sanitizeCachedBoardSnapshot
 } from './polymorphicViews'
 import {
@@ -644,5 +650,105 @@ describe('Path B Wave 2B UI — 统一计数口径、多态决策卡、硬异常
 
     const numRule = css.match(/\.subbar-toggle-num\s*\{[\s\S]*?\}/)?.[0] ?? ''
     assert.ok(numRule.includes('font-variant-numeric: tabular-nums;'))
+
+    // v0.10.1 Pending subbar & NEW badge CSS invariants (single-row at 320px, zero left card bar)
+    const pendingSubbarRule = css.match(/\.subbar\.done-subbar\.pending-subbar\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(pendingSubbarRule.includes('flex-wrap: nowrap;'))
+    assert.ok(pendingSubbarRule.includes('justify-content: space-between;'))
+    assert.ok(css.includes('.pending-mark-all-read-btn {'))
+    const newBadgeRule = css.match(/\.card-unread-new-badge\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(newBadgeRule.includes('height: 18px;'))
+    assert.equal(css.includes('border-left: 3px'), false, 'must never add thick left card bars')
+  })
+
+  test('7. v0.10.1 待处理子筛选条（全部 / 未读 / 已读 + 右侧全部已读）过滤、计数与平滑切回不白屏', () => {
+    assert.equal(DEFAULT_PENDING_SUB_VIEW, 'all')
+    assert.equal(normalizePendingSubView('all'), 'all')
+    assert.equal(normalizePendingSubView('unread'), 'unread')
+    assert.equal(normalizePendingSubView('read'), 'read')
+    assert.equal(normalizePendingSubView('invalid'), 'all')
+
+    const cards = [
+      makeCard({ id: 'item:1', cardType: 'decision', kind: 'item', bucket: 'review', needsDecision: true, attention: 'unread', reviewReadState: 'unread' }),
+      makeCard({ id: 'chat:u1', bucket: 'review', attention: 'unread', reviewReadState: 'unread' }),
+      makeCard({ id: 'chat:r1', bucket: 'review', attention: 'read', reviewReadState: 'read' }),
+      makeCard({ id: 'chat:u2', bucket: 'review', attention: 'unread', reviewReadState: 'unread' })
+    ]
+
+    assert.deepEqual(
+      filterPendingCardsBySubView(cards, 'all').map((c) => c.id),
+      ['item:1', 'chat:u1', 'chat:r1', 'chat:u2'],
+      'default All view keeps exact mixed order without grouping unread/read separately'
+    )
+    assert.deepEqual(
+      filterPendingCardsBySubView(cards, 'unread').map((c) => c.id),
+      ['item:1', 'chat:u1', 'chat:u2']
+    )
+    assert.deepEqual(
+      filterPendingCardsBySubView(cards, 'read').map((c) => c.id),
+      ['chat:r1']
+    )
+
+    // Smooth fallback ONLY when active sub-filter drops live >0 -> 0 while other half is non-empty:
+    assert.equal(
+      resolvePendingSubViewFallback({ subView: 'unread', prevVisibleCount: 1, unreadCount: 0, readCount: 2 }),
+      'all',
+      'clearing last unread while read-pending remains smoothly falls back to All'
+    )
+    assert.equal(
+      resolvePendingSubViewFallback({ subView: 'unread', prevVisibleCount: null, unreadCount: 0, readCount: 2 }),
+      'unread',
+      'manually clicking into empty Unread sub-filter must NOT bounce away'
+    )
+    assert.equal(
+      resolvePendingSubViewFallback({ subView: 'unread', prevVisibleCount: 0, unreadCount: 0, readCount: 2 }),
+      'unread',
+      'staying in empty Unread sub-filter must NOT bounce away'
+    )
+    assert.equal(
+      resolvePendingSubViewFallback({ subView: 'read', prevVisibleCount: 1, unreadCount: 2, readCount: 0 }),
+      'all',
+      'clearing last read-pending while unread remains smoothly falls back to All'
+    )
+    assert.equal(
+      resolvePendingSubViewFallback({ subView: 'read', prevVisibleCount: null, unreadCount: 2, readCount: 0 }),
+      'read',
+      'manually clicking into empty Read sub-filter must NOT bounce away'
+    )
+
+    for (const locale of ['zh', 'en'] as const) {
+      const htmlWithMarkAll = renderPendingSubbar({
+        subView: 'all',
+        totalCount: 4,
+        unreadCount: 3,
+        readCount: 1,
+        markableUnreadCount: 2,
+        locale
+      })
+      const idxAll = htmlWithMarkAll.indexOf('data-view="all"')
+      const idxUnread = htmlWithMarkAll.indexOf('data-view="unread"')
+      const idxRead = htmlWithMarkAll.indexOf('data-view="read"')
+      assert.ok(idxAll >= 0 && idxAll < idxUnread && idxUnread < idxRead)
+      assert.ok(htmlWithMarkAll.includes('data-action="set-pending-view" data-view="all" aria-selected="true"'))
+      assert.ok(htmlWithMarkAll.includes('data-action="mark-all-read"'))
+      assert.ok(htmlWithMarkAll.includes(locale === 'zh' ? '已读待操作' : 'Read pending'))
+      assert.equal(RAW_KEY_PATTERN.test(htmlWithMarkAll), false)
+
+      const htmlWithoutMarkAll = renderPendingSubbar({
+        subView: 'all',
+        totalCount: 2,
+        unreadCount: 1,
+        readCount: 1,
+        markableUnreadCount: 0,
+        locale
+      })
+      assert.equal(htmlWithoutMarkAll.includes('data-action="mark-all-read"'), false)
+
+      for (const emptyView of ['unread', 'read'] as const) {
+        const emptyHtml = renderPendingSubViewEmptyState(emptyView, locale)
+        assert.ok(emptyHtml.includes('data-action="set-pending-view" data-view="all"'))
+        assert.equal(RAW_KEY_PATTERN.test(emptyHtml), false)
+      }
+    }
   })
 })

@@ -66,21 +66,16 @@ function sortReviewCards(
   cards: Array<DecisionCard | SessionCard>
 ): Array<DecisionCard | SessionCard> {
   return [...cards].sort((a, b) => {
-    // Section 1 (Unread / Blocking pinned on top):
-    //   0: Unread DecisionCard (Needs you)
-    //   1: blocked_on_human SessionCard
-    //   2: Unread hard-interrupted SessionCard
-    //   3: Normal unread SessionCard
-    // Section 2 (Read-pending / 已读待操作 below):
-    //   4: Read hard-interrupted SessionCard (uncompleted)
-    //   5: Normal read-pending SessionCard
+    // Stable Pending ordering (v0.10.1):
+    //   0: Unread DecisionCard (Needs you) — strong blocker pinned on top
+    //   1: blocked_on_human SessionCard — strong blocker pinned on top
+    //   2: All non-blocking pending cards (unread replies, read-pending, unread/read hard-interrupted)
+    //      merged into ONE stable tier ordered strictly by arrival/reply timestamp (`reviewSinceAt || updatedAt`),
+    //      NEVER splitting by `isReadPending` or sorting by `readAt` so clicking/marking read causes 0px / 0-index jump.
     const rank = (c: DecisionCard | SessionCard): number => {
       if (c.cardType === 'decision') return 0
       if (c.needsDecision) return 1
-      if (!c.isReadPending) {
-        return c.hasUnackedHardHealth ? 2 : 3
-      }
-      return c.hasUnackedHardHealth ? 4 : 5
+      return 2
     }
     const ra = rank(a)
     const rb = rank(b)
@@ -88,15 +83,11 @@ function sortReviewCards(
     const ta =
       a.cardType === 'decision'
         ? a.decision.updatedAt
-        : a.isReadPending
-          ? a.session.readAt ?? a.session.reviewSinceAt ?? a.session.updatedAt
-          : a.session.reviewSinceAt ?? a.session.updatedAt
+        : (a.session.reviewSinceAt ?? a.session.updatedAt)
     const tb =
       b.cardType === 'decision'
         ? b.decision.updatedAt
-        : b.isReadPending
-          ? b.session.readAt ?? b.session.reviewSinceAt ?? b.session.updatedAt
-          : b.session.reviewSinceAt ?? b.session.updatedAt
+        : (b.session.reviewSinceAt ?? b.session.updatedAt)
     if (ta !== tb) return tb - ta
     return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
   })

@@ -892,7 +892,7 @@ describe('Domain Engine — 12 Mandatory Invariants & 04:54:38 Incident Regressi
       needsYouItems: [dNeedsYou]
     })
 
-    // 1. Initial state: all 4 are in Pending (unread section), strictly ranked Decision -> blocked -> hard -> normal.
+    // 1. Initial state: all 4 are in Pending, strong blockers pinned on top, non-blocking cards merged by stable timestamp desc.
     let ledger = createEmptyLedger(true)
     const r0 = deriveBoardModel(w0, ledger, createEmptyCarryState(), BASE_TS + 2_000)
     const p0 = projectBoardModel(r0.model)
@@ -906,7 +906,8 @@ describe('Domain Engine — 12 Mandatory Invariants & 04:54:38 Incident Regressi
       ['item:397', 'chat:blocked', 'chat:hard', 'chat:normal']
     )
 
-    // 2. Marking normal & hard-interrupted cards as read moves them to read-pending (still in Pending, NEVER Done!).
+    // 2. Marking normal & hard-interrupted cards as read keeps their EXACT index in reviewCards (0-index jump),
+    //    never splits unread vs read into separate sections, and NEVER moves them into Done.
     //    Even attempting markRead on blocked_on_human keeps it pinned in unread.
     ledger = markSessionReadInLedger(r0.ledger, sNormal, BASE_TS + 3_000)
     ledger = markSessionReadInLedger(ledger, sHard, BASE_TS + 3_100)
@@ -926,7 +927,7 @@ describe('Domain Engine — 12 Mandatory Invariants & 04:54:38 Incident Regressi
     assert.equal(p1.counts.unread, 2)
     assert.equal(p1.counts.readPending, 2)
     assert.equal(p1.counts.done, 0)
-    // Section 1 (unread): item:397, chat:blocked; Section 2 (read-pending): chat:hard (rank 4) before chat:normal (rank 5)
+    // Order is strictly identical to p0 (zero jump on markRead):
     assert.deepEqual(
       p1.reviewCards.map((c) => c.id),
       ['item:397', 'chat:blocked', 'chat:hard', 'chat:normal']
@@ -953,7 +954,7 @@ describe('Domain Engine — 12 Mandatory Invariants & 04:54:38 Incident Regressi
     const rJitter = deriveBoardModel(wJitter, r1.ledger, r1.carryState, BASE_TS + 4_000)
     assert.equal(rJitter.model.sessionsById['chat:normal'].attention, 'read')
 
-    // 4. Genuine new reply on read-pending card automatically bounces back to unread at top!
+    // 4. Genuine new reply on read-pending card automatically bounces back to unread AND rises to top of non-blocking tier!
     const wNewReply = makeWorld({
       capturedAt: BASE_TS + 5_000,
       rawSessions: [
@@ -969,13 +970,24 @@ describe('Domain Engine — 12 Mandatory Invariants & 04:54:38 Incident Regressi
     assert.equal(rNewReply.model.sessionsById['chat:normal'].attention, 'unread')
     assert.equal(pNewReply.counts.unread, 3)
     assert.equal(pNewReply.counts.readPending, 1)
+    assert.deepEqual(
+      pNewReply.reviewCards.map((c) => c.id),
+      ['item:397', 'chat:blocked', 'chat:normal', 'chat:hard'],
+      'genuine new reply refreshes reviewSinceAt and floats above older non-blocking cards'
+    )
 
     // 5. Explicit markUnread (reopenSessionInLedger) on read-pending hard-interrupted card bounces it back to unread
-    //    WITHOUT clearing readCursor, and explicit ackSessionInLedger finally moves it into Done!
+    //    WITHOUT moving its position index or clearing readCursor, and explicit ackSessionInLedger finally moves it into Done!
     const reopenedLedger = reopenSessionInLedger(rNewReply.ledger, 'chat:hard', BASE_TS + 6_000)
     assert.ok(reopenedLedger.sessionIntents['chat:hard'].readCursor, 'reopen MUST preserve monotonic readCursor')
     const rReopened = deriveBoardModel(wNewReply, reopenedLedger, rNewReply.carryState, BASE_TS + 6_000)
+    const pReopened = projectBoardModel(rReopened.model)
     assert.equal(rReopened.model.sessionsById['chat:hard'].attention, 'unread')
+    assert.deepEqual(
+      pReopened.reviewCards.map((c) => c.id),
+      pNewReply.reviewCards.map((c) => c.id),
+      'markUnread MUST keep exact card order with 0 index shift'
+    )
 
     const ackedLedger = ackSessionInLedger(rReopened.ledger, sHard, BASE_TS + 7_000)
     const rAcked = deriveBoardModel(wNewReply, ackedLedger, rReopened.carryState, BASE_TS + 7_000)
@@ -998,6 +1010,65 @@ describe('Domain Engine — 12 Mandatory Invariants & 04:54:38 Incident Regressi
     assert.equal(rSnoozed.model.sessionsById['chat:normal'].attention, 'snoozed')
     const rWoken = deriveBoardModel(wNewReply, snoozedNormal, rSnoozed.carryState, BASE_TS + 10_000)
     assert.equal(rWoken.model.sessionsById['chat:normal'].attention, 'unread')
+  })
+
+  test('v0.10.1 Pending order stability: markSessionReadInLedger and markUnread preserve exact index for every non-blocking card (0-jump invariant)', () => {
+    const d0 = makeDecision({ id: 'item:pin', title: '审批发布', version: 1, updatedAt: BASE_TS + 1_000 })
+    const sBlocked = makeSession({ id: 'chat:blocked', rawState: 'waiting', reply: '等待批准', updatedAt: BASE_TS + 1_200 })
+    const sTop = makeSession({ id: 'chat:newest', rawState: 'done', reply: '最新未读回复', updatedAt: BASE_TS + 5_000 })
+    const sMidHard = makeSession({
+      id: 'chat:mid-hard',
+      rawState: 'done',
+      reply: '配额不足',
+      interruption: { kind: 'quota', sig: 'quota|5000|m1', hard: true, detail: '403' },
+      updatedAt: BASE_TS + 4_000
+    })
+    const sMidNormal = makeSession({ id: 'chat:mid-normal', rawState: 'done', reply: '中间未读回复', updatedAt: BASE_TS + 3_000 })
+    const sOldest = makeSession({ id: 'chat:oldest', rawState: 'done', reply: '更早的未读回复', updatedAt: BASE_TS + 2_000 })
+
+    const world = makeWorld({
+      capturedAt: BASE_TS + 6_000,
+      rawSessions: [sOldest, sMidNormal, sMidHard, sTop, sBlocked],
+      needsYouItems: [d0]
+    })
+
+    const r0 = deriveBoardModel(world, createEmptyLedger(true), createEmptyCarryState(), BASE_TS + 6_000)
+    const p0 = projectBoardModel(r0.model)
+    const expectedOrder = ['item:pin', 'chat:blocked', 'chat:newest', 'chat:mid-hard', 'chat:mid-normal', 'chat:oldest']
+    assert.deepEqual(p0.reviewCards.map((c) => c.id), expectedOrder)
+
+    // Click/markRead top non-blocking card (`chat:newest`) at much later timestamp -> index stays 2 (0 jump!).
+    const ledgerAfterTopRead = markSessionReadInLedger(r0.ledger, sTop, BASE_TS + 60_000)
+    const r1 = deriveBoardModel(world, ledgerAfterTopRead, r0.carryState, BASE_TS + 60_000)
+    const p1 = projectBoardModel(r1.model)
+    assertAllTwelveInvariants({ world, prevLedger: ledgerAfterTopRead, prevCarry: r0.carryState, result: r1, projection: p1, now: BASE_TS + 60_000, label: 'stable-top-read' })
+    assert.deepEqual(p1.reviewCards.map((c) => c.id), expectedOrder)
+    assert.equal(p1.counts.pending, p1.counts.unread + p1.counts.readPending)
+    assert.equal(p1.counts.readPending, 1)
+    assert.deepEqual(p1.readPendingCards.map((c) => c.id), ['chat:newest'])
+    assert.deepEqual(p1.unreadReviewCards.map((c) => c.id), ['item:pin', 'chat:blocked', 'chat:mid-hard', 'chat:mid-normal', 'chat:oldest'])
+
+    // Mark oldest card read at even later timestamp (BASE_TS + 120_000) -> readAt MUST NOT reorder it above newer cards!
+    const ledgerAfterOldRead = markSessionReadInLedger(r1.ledger, sOldest, BASE_TS + 120_000)
+    const r2 = deriveBoardModel(world, ledgerAfterOldRead, r1.carryState, BASE_TS + 120_000)
+    const p2 = projectBoardModel(r2.model)
+    assertAllTwelveInvariants({ world, prevLedger: ledgerAfterOldRead, prevCarry: r1.carryState, result: r2, projection: p2, now: BASE_TS + 120_000, label: 'stable-old-read' })
+    assert.deepEqual(p2.reviewCards.map((c) => c.id), expectedOrder)
+    assert.deepEqual(p2.readPendingCards.map((c) => c.id), ['chat:newest', 'chat:oldest'])
+
+    // Mark mid hard-interrupted card read -> still stays at index 3!
+    const ledgerAfterHardRead = markSessionReadInLedger(r2.ledger, sMidHard, BASE_TS + 180_000)
+    const r3 = deriveBoardModel(world, ledgerAfterHardRead, r2.carryState, BASE_TS + 180_000)
+    const p3 = projectBoardModel(r3.model)
+    assert.deepEqual(p3.reviewCards.map((c) => c.id), expectedOrder)
+
+    // Toggle chat:oldest back to unread (`markUnread`) -> still stays at index 5!
+    const ledgerAfterMarkUnread = reopenSessionInLedger(r3.ledger, 'chat:oldest', BASE_TS + 240_000)
+    const r4 = deriveBoardModel(world, ledgerAfterMarkUnread, r3.carryState, BASE_TS + 240_000)
+    const p4 = projectBoardModel(r4.model)
+    assert.deepEqual(p4.reviewCards.map((c) => c.id), expectedOrder)
+    assert.equal(p4.counts.unread, 4)
+    assert.equal(p4.counts.readPending, 2)
   })
 
   test('Item #398 Root Cause 3: Slow Track running_self with activeBgTaskCount/ownActiveChildCount records confirmedBgTasks so Fast Track working->done stays running_bg_tasks and never leaks into Done', () => {

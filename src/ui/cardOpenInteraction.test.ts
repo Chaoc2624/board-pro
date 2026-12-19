@@ -964,17 +964,19 @@ describe('ui/cardOpenInteraction — 非阻塞未读「已读」按钮与阻塞�
       ['item:200', 'chat:blocked-waiting', 'item:100', 'chat:unread-newest', 'chat:unread-older']
     )
 
-    // 3. panel.ts & app.css wiring guarantees: blocking priority, decision badge class, batch mark-all-read & nowrap CSS
+    // 3. panel.ts & app.css wiring guarantees: blocking priority, decision badge class, Pending sub-filter bar & NEW badge CSS
     const uiDir = path.dirname(fileURLToPath(import.meta.url))
     const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
     const cssSrc = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
 
-    assert.ok(panelSrc.includes('prioritizeBlockingReviewCards(unreadCards)'))
+    assert.ok(panelSrc.includes('prioritizeBlockingReviewCards(reviewCards)'))
+    assert.equal(panelSrc.includes('review-section-head'), false, 'Pending tab must not split cards into top/bottom section headers')
+    assert.ok(panelSrc.includes('renderPendingSubbar'))
+    assert.ok(panelSrc.includes('card-unread-new-badge'))
     assert.ok(panelSrc.includes('card-decision-badge'))
-    assert.ok(panelSrc.includes("t('panel.review.subbar.clearNonBlockingTitle')"))
-    assert.ok(panelSrc.includes('class="btn btn-xs subbar-clear-btn"'))
     assert.ok(cssSrc.includes('.btn-mark-read {'))
-    assert.ok(cssSrc.includes('.subbar-clear-btn {'))
+    assert.ok(cssSrc.includes('.pending-subbar {'))
+    assert.ok(cssSrc.includes('.card-unread-new-badge {'))
     assert.ok(cssSrc.includes('.badge.card-decision-badge {'))
   })
 })

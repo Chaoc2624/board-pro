@@ -41,6 +41,7 @@ const SLOT_CLASSES = [
   'decision-linked-preview',
   'btn-row',
   'reply-box',
+  'reply-direct-bar',
   'option-list',
   'multi-submit-row',
   'pending-q-compact',

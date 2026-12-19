@@ -666,7 +666,16 @@ export function deriveBoardModel(
       hasUnackedHardHealth ||
       (liveness === 'idle' && attention === 'read')
     if (inReviewLike) {
-      reviewSinceAt = prevState?.reviewSinceById[id] ?? raw.updatedAt ?? now
+      const prevReviewSince = prevState?.reviewSinceById[id]
+      const returnedUnreadWithNewTurn =
+        inUnreadReview &&
+        prevReviewSince != null &&
+        prevState?.unreadSinceById?.[id] == null &&
+        (hasNewReplySinceRead || hasUnreadHardHealth) &&
+        raw.updatedAt > prevReviewSince
+      reviewSinceAt = returnedUnreadWithNewTurn
+        ? raw.updatedAt
+        : (prevReviewSince ?? raw.updatedAt ?? now)
       nextReviewSinceById[id] = reviewSinceAt
     }
     if (inUnreadReview) {

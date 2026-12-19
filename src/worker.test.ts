@@ -5996,7 +5996,11 @@ test('Item #397 Pending Tab E2E: explicit card.open auto-marks read without comp
     assert.equal(missedTabOpen.snapshot?.counts.reviewUnread, 4, 'missing chat tab must NOT clear unread state')
     failTabFocus = false
 
-    // 4. Explicit card.open on unread normal card auto-marks read -> stays in Pending (`review`) as `read`, NOT Done!
+    // 4. Explicit card.open on unread normal card auto-marks read -> stays in Pending (`review`) as `read`, NOT Done,
+    //    AND keeps its EXACT position index in snapshot review cards (v0.10.1 0-jump invariant)!
+    const orderBeforeOpen = (missedTabOpen.snapshot?.cards ?? [])
+      .filter((c) => c.bucket === 'review')
+      .map((c) => c.id)
     const openNormal = await worker.request('card.open', { id: 's-unread-1' })
     assert.equal(openNormal.ok, true)
     assert.equal(openNormal.snapshot?.counts.review, 4)
@@ -6007,6 +6011,11 @@ test('Item #397 Pending Tab E2E: explicit card.open auto-marks read without comp
     assert.equal(openedCard?.bucket, 'review')
     assert.equal(openedCard?.attention, 'read')
     assert.equal(openedCard?.reviewReadState, 'read')
+    assert.deepEqual(
+      (openNormal.snapshot?.cards ?? []).filter((c) => c.bucket === 'review').map((c) => c.id),
+      orderBeforeOpen,
+      'card.open auto-markRead MUST preserve exact review card order (0 jump)'
+    )
 
     // 5. Strong blockers: card.open on Needs you & blocked_on_human focuses normally but NEVER clears unread;
     //    explicit card.markRead rejects both.

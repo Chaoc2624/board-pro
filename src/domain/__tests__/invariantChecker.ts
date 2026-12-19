@@ -411,17 +411,33 @@ export function assertAllTwelveInvariants(ctx: InvariantCheckContext): void {
   assert.ok(counts.needsDecision <= counts.unread, `${tag}I11: needsDecision > unread`)
   assert.equal(counts.turnHistory, projection.turnHistoryCards.length, `${tag}I11: turnHistory count mismatch`)
 
-  // Pending section ordering invariant: every unread/blocking card MUST precede every read-pending card.
-  let seenReadPending = false
-  for (const c of projection.reviewCards) {
-    const isRead = c.cardType === 'session' && Boolean(c.isReadPending)
-    if (isRead) {
-      seenReadPending = true
-    } else {
-      assert.equal(
-        seenReadPending,
-        false,
-        `${tag}I11: unread/blocking card ${c.id} appeared after a read-pending card in reviewCards`
+  // Pending stable ordering invariant (v0.10.1):
+  // - Strong blockers (DecisionCard -> blocked_on_human) ALWAYS precede all non-blocking pending cards.
+  // - Non-blocking pending cards (unread & read-pending mixed) stay ordered strictly by stable
+  //   `reviewSinceAt ?? updatedAt` desc + id asc (NEVER split by `isReadPending` or shifted by `readAt`).
+  const reviewRank = (c: (typeof projection.reviewCards)[number]): number => {
+    if (c.cardType === 'decision') return 0
+    if (c.needsDecision) return 1
+    return 2
+  }
+  const reviewTs = (c: (typeof projection.reviewCards)[number]): number =>
+    c.cardType === 'decision' ? c.decision.updatedAt : (c.session.reviewSinceAt ?? c.session.updatedAt)
+
+  for (let i = 1; i < projection.reviewCards.length; i += 1) {
+    const prev = projection.reviewCards[i - 1]
+    const curr = projection.reviewCards[i]
+    const prevRank = reviewRank(prev)
+    const currRank = reviewRank(curr)
+    assert.ok(
+      prevRank <= currRank,
+      `${tag}I11: blocker rank order violated (${prev.id} rank ${prevRank} before ${curr.id} rank ${currRank})`
+    )
+    if (prevRank === currRank) {
+      const prevTs = reviewTs(prev)
+      const currTs = reviewTs(curr)
+      assert.ok(
+        prevTs > currTs || (prevTs === currTs && prev.id <= curr.id),
+        `${tag}I11: reviewCards stable timestamp order violated (${prev.id}@${prevTs} before ${curr.id}@${currTs})`
       )
     }
   }

@@ -403,6 +403,38 @@ describe('Domain Engine — 500-Sequence Property-Based Fuzz Replay (20-50 steps
           label: `seq#${seqIdx}/step#${step}`
         })
 
+        // v0.10.1 Sorting Stability Invariant under Fuzzing:
+        // Marking any non-blocking unread card read (or toggling a read-pending card back to unread)
+        // on the same world snapshot MUST preserve its exact index in `projection.reviewCards` (0 jump).
+        if (step % 4 === 0 && projection.reviewCards.length > 1) {
+          const nonBlockingCard = projection.reviewCards.find(
+            (c): c is Extract<(typeof projection.reviewCards)[number], { cardType: 'session' }> =>
+              c.cardType === 'session' && !c.needsDecision
+          )
+          if (nonBlockingCard) {
+            const rawTarget = snapshotSessions.find((s) => s.id === nonBlockingCard.id)
+            if (rawTarget) {
+              const beforeOrder = projection.reviewCards.map((c) => c.id)
+              const toggledLedger = nonBlockingCard.isReadPending
+                ? reopenSessionInLedger(result.ledger, nonBlockingCard.id, now + 1)
+                : markSessionReadInLedger(result.ledger, rawTarget, now + 1)
+              const afterResult = deriveBoardModel(world, toggledLedger, result.carryState, now + 1, {
+                turnHistory: result.turnHistory
+              })
+              const afterProjection = projectBoardModel(afterResult.model)
+              assert.deepEqual(
+                afterProjection.reviewCards.map((c) => c.id),
+                beforeOrder,
+                `[seq#${seqIdx}/step#${step}] toggling read/unread on ${nonBlockingCard.id} shifted reviewCards order`
+              )
+              assert.equal(
+                afterProjection.counts.pending,
+                afterProjection.counts.unread + afterProjection.counts.readPending
+              )
+            }
+          }
+        }
+
         ledger = result.ledger
         carry = result.carryState
         turnHistory = result.turnHistory

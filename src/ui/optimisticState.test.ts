@@ -182,32 +182,38 @@ describe('ui/optimisticState — live working session guards', () => {
     assert.equal(archived.cards.some((c) => c.id === 'sess-dual' && c.bucket === 'working'), true)
   })
 
-  test('Item #397 + #398 optimistic mutations: mark_read/mark_unread/mark_all_read keep Pending total intact, and activeBgTaskCount>0 never projects into Done', () => {
+  test('Item #397 + #398 + v0.10.1 optimistic mutations: mark_read/mark_unread/mark_all_read keep exact review card order (0-jump) and Pending total intact, and activeBgTaskCount>0 never projects into Done', () => {
     const snap = makeSnapshot(
       [
-        makeCard({ id: 'sess-u1', bucket: 'review', attention: 'unread', reviewReadState: 'unread' }),
-        makeCard({ id: 'sess-u2', bucket: 'review', attention: 'unread', reviewReadState: 'unread' }),
-        makeCard({ id: 'item:1', cardType: 'decision', kind: 'item', bucket: 'review', needsDecision: true, attention: 'unread', reviewReadState: 'unread' }),
-        makeCard({ id: 'sess-bg', bucket: 'review', activeBgTaskCount: 1, liveness: 'idle', attention: 'unread', reviewReadState: 'unread' })
+        makeCard({ id: 'item:1', cardType: 'decision', kind: 'item', bucket: 'review', needsDecision: true, attention: 'unread', reviewReadState: 'unread', updatedAt: 4_000, reviewSinceAt: 4_000 }),
+        makeCard({ id: 'sess-u1', bucket: 'review', attention: 'unread', reviewReadState: 'unread', updatedAt: 3_000, reviewSinceAt: 3_000 }),
+        makeCard({ id: 'sess-u2', bucket: 'review', attention: 'unread', reviewReadState: 'unread', updatedAt: 2_000, reviewSinceAt: 2_000 }),
+        makeCard({ id: 'sess-bg', bucket: 'review', activeBgTaskCount: 1, liveness: 'idle', attention: 'unread', reviewReadState: 'unread', updatedAt: 1_000, reviewSinceAt: 1_000 })
       ],
       0,
       0
     )
+    const initialReviewOrder = ['item:1', 'sess-u1', 'sess-u2', 'sess-bg']
 
-    // 1. mark_read moves sess-u1 into Read · Pending (reviewRead + 1, reviewUnread - 1, review total unchanged, done === 0)
+    // 1. mark_read marks sess-u1 read IN PLACE (exact same order index, reviewRead + 1, reviewUnread - 1, review total unchanged, done === 0)
     const afterRead = applyOptimisticBoardMutation(snap, { type: 'mark_read', cardId: 'sess-u1', at: 5_000 })
     assert.equal(afterRead.counts.review, 4)
     assert.equal(afterRead.counts.reviewUnread, 3)
     assert.equal(afterRead.counts.reviewRead, 1)
     assert.equal(afterRead.counts.done, 0)
     assert.equal(afterRead.cards.find((c) => c.id === 'sess-u1')?.reviewReadState, 'read')
+    assert.deepEqual(
+      afterRead.cards.filter((c) => c.bucket === 'review').map((c) => c.id),
+      initialReviewOrder,
+      'mark_read MUST NOT shift card order in optimistic snapshot'
+    )
 
     // 2. mark_read on Needs you decision is ignored (stays unread)
     const afterDecisionRead = applyOptimisticBoardMutation(afterRead, { type: 'mark_read', cardId: 'item:1', at: 5_100 })
     assert.equal(afterDecisionRead.counts.reviewUnread, 3)
     assert.equal(afterDecisionRead.cards.find((c) => c.id === 'item:1')?.reviewReadState, 'unread')
 
-    // 3. mark_all_read skips decision & bg-running card, marks sess-u2 read
+    // 3. mark_all_read skips decision & bg-running card, marks sess-u2 read in place
     const afterAllRead = applyOptimisticBoardMutation(afterRead, {
       type: 'mark_all_read',
       cardIds: ['sess-u1', 'sess-u2', 'item:1', 'sess-bg'],
@@ -215,12 +221,21 @@ describe('ui/optimisticState — live working session guards', () => {
     })
     assert.equal(afterAllRead.counts.reviewUnread, 2)
     assert.equal(afterAllRead.counts.reviewRead, 2)
+    assert.deepEqual(
+      afterAllRead.cards.filter((c) => c.bucket === 'review').map((c) => c.id),
+      initialReviewOrder
+    )
 
-    // 4. mark_unread brings sess-u1 back to unread section
-    const afterUnread = applyOptimisticBoardMutation(afterAllRead, { type: 'mark_unread', cardId: 'sess-u1', at: 5_300 })
+    // 4. mark_unread toggles sess-u2 back to unread IN PLACE (does NOT jump above newer sess-u1!)
+    const afterUnread = applyOptimisticBoardMutation(afterAllRead, { type: 'mark_unread', cardId: 'sess-u2', at: 5_300 })
     assert.equal(afterUnread.counts.reviewUnread, 3)
     assert.equal(afterUnread.counts.reviewRead, 1)
-    assert.equal(afterUnread.cards.find((c) => c.id === 'sess-u1')?.reviewReadState, 'unread')
+    assert.equal(afterUnread.cards.find((c) => c.id === 'sess-u2')?.reviewReadState, 'unread')
+    assert.deepEqual(
+      afterUnread.cards.filter((c) => c.bucket === 'review').map((c) => c.id),
+      initialReviewOrder,
+      'mark_unread on a card already in review MUST preserve exact order'
+    )
 
     // 5. Item #398: completing a card with `activeBgTaskCount > 0` MUST keep it in `working`, NEVER `done`!
     const afterCompleteBg = applyOptimisticBoardMutation(afterUnread, { type: 'complete', cardId: 'sess-bg', at: 5_400 })

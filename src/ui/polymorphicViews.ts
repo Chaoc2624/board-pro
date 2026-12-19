@@ -23,6 +23,54 @@ import {
   stripLegacyTitlePrefix
 } from './shared'
 
+export type PendingSubView = 'all' | 'unread' | 'read'
+export const DEFAULT_PENDING_SUB_VIEW: PendingSubView = 'all'
+
+export function normalizePendingSubView(raw: unknown): PendingSubView {
+  if (raw === 'all' || raw === 'unread' || raw === 'read') return raw
+  return DEFAULT_PENDING_SUB_VIEW
+}
+
+export function isPendingCardRead(card: Pick<ReviewCard, 'reviewReadState' | 'attention'>): boolean {
+  return card.reviewReadState === 'read' || card.attention === 'read'
+}
+
+export function filterPendingCardsBySubView<T extends Pick<ReviewCard, 'reviewReadState' | 'attention'>>(
+  cards: readonly T[],
+  subView: PendingSubView
+): T[] {
+  if (subView === 'all') return [...cards]
+  if (subView === 'unread') return cards.filter((c) => !isPendingCardRead(c))
+  return cards.filter((c) => isPendingCardRead(c))
+}
+
+/**
+ * Smoothly falls back to `'all'` ONLY when the user's active Pending sub-filter (`'unread'` or `'read'`)
+ * drops live from `> 0` to `0` while the remaining Pending items are non-empty, preventing a blank screen.
+ * Manually clicking into an already-empty sub-filter (`prevVisibleCount === null || prevVisibleCount === 0`)
+ * NEVER bounces away.
+ */
+export function resolvePendingSubViewFallback(opts: {
+  subView: PendingSubView
+  prevVisibleCount: number | null
+  unreadCount: number
+  readCount: number
+}): PendingSubView {
+  if (opts.subView === 'unread') {
+    if (opts.prevVisibleCount !== null && opts.prevVisibleCount > 0 && opts.unreadCount === 0 && opts.readCount > 0) {
+      return 'all'
+    }
+    return 'unread'
+  }
+  if (opts.subView === 'read') {
+    if (opts.prevVisibleCount !== null && opts.prevVisibleCount > 0 && opts.readCount === 0 && opts.unreadCount > 0) {
+      return 'all'
+    }
+    return 'read'
+  }
+  return 'all'
+}
+
 export type DoneSubView = 'all' | 'done' | 'turn_history' | 'archived'
 export const DEFAULT_DONE_SUB_VIEW: DoneSubView = 'all'
 
@@ -372,6 +420,78 @@ export function filterTurnHistoryCards(
       .toLowerCase()
     return tokens.every((tok) => haystack.includes(tok))
   })
+}
+
+/**
+ * Renders the compact 3-way sub-filter bar for the "Pending" (`待处理`) tab, visually unified
+ * with the Done tab segmented switch (`All | Unread | Read`) plus a right-aligned lightweight
+ * `Mark all read` button whenever non-blocking unread cards exist. Fits cleanly in a single row at 320px.
+ */
+export function renderPendingSubbar(opts: {
+  subView: PendingSubView
+  totalCount: number
+  unreadCount: number
+  readCount: number
+  markableUnreadCount?: number
+  locale?: Locale
+}): string {
+  const locale = opts.locale ?? getLocale()
+  const switchAria = esc(t('panel.review.pendingView.aria', undefined, locale))
+  const allActive = opts.subView === 'all'
+  const unreadActive = opts.subView === 'unread'
+  const readActive = opts.subView === 'read'
+
+  const allLabel = esc(t('panel.review.pendingView.all', undefined, locale))
+  const unreadLabel = esc(t('panel.review.pendingView.unread', undefined, locale))
+  const readLabel = esc(t('panel.review.pendingView.read', undefined, locale))
+
+  const allTitle = esc(t('panel.review.pendingView.allTitle', undefined, locale))
+  const unreadTitle = esc(t('panel.review.pendingView.unreadTitle', undefined, locale))
+  const readTitle = esc(t('panel.review.pendingView.readTitle', undefined, locale))
+
+  const unreadMuted = !unreadActive && opts.unreadCount === 0 ? ' is-muted' : ''
+  const readMuted = !readActive && opts.readCount === 0 ? ' is-muted' : ''
+
+  const markable = opts.markableUnreadCount ?? opts.unreadCount
+  const markAllReadTitle = esc(t('panel.review.section.markAllReadTitle', undefined, locale))
+  const markAllReadBtn =
+    opts.unreadCount > 0 && markable > 0
+      ? `<button class="pending-mark-all-read-btn" type="button" data-action="mark-all-read" title="${markAllReadTitle}" aria-label="${markAllReadTitle}">${esc(t('panel.review.section.markAllRead', undefined, locale))}</button>`
+      : ''
+
+  return `
+      <div class="subbar done-subbar pending-subbar" data-pending-subbar="1">
+        <div class="done-view-switch pending-view-switch" role="tablist" aria-label="${switchAria}">
+          <button class="done-view-btn${allActive ? ' is-active' : ''}" type="button" role="tab" data-action="set-pending-view" data-view="all" aria-selected="${allActive}" title="${allTitle}">
+            <span>${allLabel}</span><span class="subbar-toggle-num">${opts.totalCount}</span>
+          </button>
+          <button class="done-view-btn${unreadActive ? ' is-active' : ''}${unreadMuted}" type="button" role="tab" data-action="set-pending-view" data-view="unread" aria-selected="${unreadActive}" title="${unreadTitle}">
+            <span>${unreadLabel}</span><span class="subbar-toggle-num">${opts.unreadCount}</span>
+          </button>
+          <button class="done-view-btn${readActive ? ' is-active' : ''}${readMuted}" type="button" role="tab" data-action="set-pending-view" data-view="read" aria-selected="${readActive}" title="${readTitle}">
+            <span>${readLabel}</span><span class="subbar-toggle-num">${opts.readCount}</span>
+          </button>
+        </div>
+        ${markAllReadBtn}
+      </div>`
+}
+
+export function renderPendingSubViewEmptyState(
+  subView: Exclude<PendingSubView, 'all'>,
+  locale: Locale = getLocale()
+): string {
+  const titleKey =
+    subView === 'unread' ? 'panel.review.empty.pendingUnread.title' : 'panel.review.empty.pendingRead.title'
+  const descKey =
+    subView === 'unread' ? 'panel.review.empty.pendingUnread.desc' : 'panel.review.empty.pendingRead.desc'
+  return `
+      <div class="empty-state">
+        <div class="empty-title">${esc(t(titleKey, undefined, locale))}</div>
+        <div class="empty-desc">${esc(t(descKey, undefined, locale))}</div>
+        <button class="btn btn-xs" type="button" data-action="set-pending-view" data-view="all" style="margin-top:8px;">${esc(
+          t('panel.review.pendingView.backAll', undefined, locale)
+        )}</button>
+      </div>`
 }
 
 /**

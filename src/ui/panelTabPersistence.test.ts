@@ -353,6 +353,10 @@ interface MountOptions {
   holdTabRead?: Promise<void>
   /** Optional hook for `card.open` responses. */
   onOpen?: (id: string) => BoardSnapshot | null
+  /** Optional hook for `card.markRead` responses. */
+  onMarkRead?: (id: string) => BoardSnapshot | null
+  /** Optional hook for `card.markUnread` responses. */
+  onMarkUnread?: (id: string) => BoardSnapshot | null
   /** Optional hook for `card.complete` responses (may be async to model optimistic deferral). */
   onComplete?: (id: string) => Promise<BoardSnapshot | null> | BoardSnapshot | null
   /** Optional hook for `card.reply` responses. */
@@ -449,6 +453,14 @@ class PanelHarness {
           if (name === 'board.get') return opts.initial
           if (name === 'card.open') {
             const snapshot = opts.onOpen?.(params?.id ?? '') ?? undefined
+            return { ok: true, snapshot }
+          }
+          if (name === 'card.markRead') {
+            const snapshot = opts.onMarkRead?.(params?.id ?? '') ?? undefined
+            return { ok: true, snapshot }
+          }
+          if (name === 'card.markUnread') {
+            const snapshot = opts.onMarkUnread?.(params?.id ?? '') ?? undefined
             return { ok: true, snapshot }
           }
           if (name === 'card.complete') {
@@ -1552,6 +1564,149 @@ describe('ui/panelTabPersistence — unread direct reply composer lifecycle', ()
         // 6. Snooze & Mark Read buttons on remaining unread card still dispatch cleanly.
         await h.clickAction('snooze', 'demo-b')
         assert.ok(h.requests.includes('card.snooze'))
+      }
+    )
+  })
+
+  test('v0.10.1 Pending stable All view + NEW badge + sub-filter bar (All / Unread / Read): card.open & markRead preserve exact DOM index and draft with 0 jump', async () => {
+    const storage = new Map<string, unknown>()
+    const makeThreeCardSnap = (
+      states: { top: 'unread' | 'read'; mid: 'unread' | 'read'; bot: 'unread' | 'read' },
+      rev: number
+    ): BoardSnapshot => {
+      const base = makeSnapshot({ 'demo-top': 'review', 'demo-mid': 'review', 'demo-bot': 'review' }, rev)
+      const byId = new Map(base.cards.map((c) => [c.id, c]))
+      const top = byId.get('demo-top')!
+      const mid = byId.get('demo-mid')!
+      const bot = byId.get('demo-bot')!
+      top.updatedAt = 3_000_000
+      top.reviewSinceAt = 3_000_000
+      top.attention = states.top
+      top.reviewReadState = states.top
+      top.readAt = states.top === 'read' ? 3_900_000 : null
+
+      mid.updatedAt = 2_000_000
+      mid.reviewSinceAt = 2_000_000
+      mid.attention = states.mid
+      mid.reviewReadState = states.mid
+      mid.readAt = states.mid === 'read' ? 3_800_000 : null
+
+      bot.updatedAt = 1_000_000
+      bot.reviewSinceAt = 1_000_000
+      bot.attention = states.bot
+      bot.reviewReadState = states.bot
+      bot.readAt = states.bot === 'read' ? 3_950_000 : null
+
+      const reviewRead = [states.top, states.mid, states.bot].filter((s) => s === 'read').length
+      const reviewUnread = 3 - reviewRead
+      base.cards = [top, mid, bot]
+      base.counts = {
+        ...base.counts,
+        review: 3,
+        reviewUnread,
+        reviewRead
+      }
+      return base
+    }
+
+    let currentState: { top: 'unread' | 'read'; mid: 'unread' | 'read'; bot: 'unread' | 'read' } = {
+      top: 'unread',
+      mid: 'read',
+      bot: 'unread'
+    }
+    let rev = 1
+    const renderedIds = (h: PanelHarness): string[] =>
+      h
+        .el('review-list')
+        .children.filter((c) => c.tagName === 'ARTICLE' && c.dataset.cardId)
+        .map((c) => c.dataset.cardId!)
+    const renderedHtml = (h: PanelHarness): string => {
+      const listEl = h.el('review-list')
+      return listEl.children.length > 0 ? listEl.children.map((c) => c.innerHTML).join('\n') : listEl.innerHTML
+    }
+
+    const markReadAndSnap = (id: string): BoardSnapshot => {
+      if (id === 'demo-top') currentState = { ...currentState, top: 'read' }
+      if (id === 'demo-mid') currentState = { ...currentState, mid: 'read' }
+      if (id === 'demo-bot') currentState = { ...currentState, bot: 'read' }
+      rev += 1
+      return makeThreeCardSnap(currentState, rev)
+    }
+
+    await withPanel(
+      {
+        storage,
+        initial: makeThreeCardSnap(currentState, rev),
+        onOpen: (id) => markReadAndSnap(id),
+        onMarkRead: (id) => markReadAndSnap(id),
+        onMarkUnread: (id) => {
+          if (id === 'demo-top') currentState = { ...currentState, top: 'unread' }
+          if (id === 'demo-mid') currentState = { ...currentState, mid: 'unread' }
+          if (id === 'demo-bot') currentState = { ...currentState, bot: 'unread' }
+          rev += 1
+          return makeThreeCardSnap(currentState, rev)
+        }
+      },
+      async (h) => {
+        // 1. Default Pending view is All (`all` active), zero section-split headers, exact stable mixed order.
+        const html0 = renderedHtml(h)
+        assert.ok(html0.includes('data-action="set-pending-view" data-view="all" aria-selected="true"'))
+        assert.ok(html0.includes('data-action="mark-all-read"'))
+        assert.equal(html0.includes('review-section-head'), false, 'must not render split Unread / Read section headers')
+        assert.deepEqual(renderedIds(h), ['demo-top', 'demo-mid', 'demo-bot'])
+
+        // Top unread card shows NEW badge; middle read card does not.
+        const topEl0 = h.el('review-list').children.find((c) => c.dataset.cardId === 'demo-top')!
+        const midEl0 = h.el('review-list').children.find((c) => c.dataset.cardId === 'demo-mid')!
+        assert.ok(topEl0.innerHTML.includes('data-unread-badge="1"'))
+        assert.equal(midEl0.innerHTML.includes('data-unread-badge="1"'), false)
+
+        // Type draft into top card before clicking card.open.
+        const ta = {
+          dataset: { replyInput: 'demo-top', replyDirect: '1' },
+          value: '点开后不能丢的草稿',
+          style: {} as Record<string, string>,
+          scrollHeight: 44,
+          closest: (sel: string) => (sel === '[data-reply-input]' ? ta : null),
+          classList: { remove: () => {}, toggle: () => {} },
+          removeAttribute: () => {}
+        }
+        h.el('review-list').dispatch('input', { target: ta })
+        await h.settle()
+
+        // 2. Click unread top card (`card.open`) -> auto-marks read IN PLACE with 0 DOM index shift,
+        //    removes NEW badge, switches button row to ✓ Done, and preserves typed draft!
+        await h.clickCard('demo-top')
+        assert.deepEqual(renderedIds(h), ['demo-top', 'demo-mid', 'demo-bot'], 'card.open must keep exact index 0')
+        const topEl1 = h.el('review-list').children.find((c) => c.dataset.cardId === 'demo-top')!
+        const topHtml1 = topEl1.innerHTML
+        assert.equal(topHtml1.includes('data-unread-badge="1"'), false, 'NEW badge removed after card.open')
+        assert.equal(topHtml1.includes('data-action="mark-read"'), false, 'Read button replaced by ✓ Done CTA')
+        assert.ok(topHtml1.includes('data-action="complete"'))
+        assert.ok(topHtml1.includes('点开后不能丢的草稿</textarea>'), 'draft preserved after card.open')
+
+        // 3. Filter to Unread (`unread`) -> only demo-bot remains; filter to Read (`read`) -> demo-top & demo-mid.
+        await h.clickAction('set-pending-view', '', { view: 'unread' })
+        assert.deepEqual(renderedIds(h), ['demo-bot'])
+
+        await h.clickAction('set-pending-view', '', { view: 'read' })
+        assert.deepEqual(renderedIds(h), ['demo-top', 'demo-mid'])
+
+        // 4. Switch to Unread and mark the last unread card read -> smoothly falls back to All (no blank screen)!
+        await h.clickAction('set-pending-view', '', { view: 'unread' })
+        assert.deepEqual(renderedIds(h), ['demo-bot'])
+        await h.clickAction('mark-read', 'demo-bot')
+        assert.deepEqual(renderedIds(h), ['demo-top', 'demo-mid', 'demo-bot'], 'clearing last unread falls back to All')
+        assert.ok(renderedHtml(h).includes('data-action="set-pending-view" data-view="all" aria-selected="true"'))
+        assert.equal(renderedHtml(h).includes('data-action="mark-all-read"'), false, 'Mark all read hides when unread === 0')
+
+        // 5. Manually clicking into empty Unread sub-filter stays put with empty state & back button (never bounces away).
+        await h.clickAction('set-pending-view', '', { view: 'unread' })
+        assert.deepEqual(renderedIds(h), [])
+        const emptyUnreadHtml = renderedHtml(h)
+        assert.ok(emptyUnreadHtml.includes('data-action="set-pending-view" data-view="unread" aria-selected="true"'))
+        assert.ok(emptyUnreadHtml.includes('empty-state'))
+        assert.ok(emptyUnreadHtml.includes('data-action="set-pending-view" data-view="all"'))
       }
     )
   })

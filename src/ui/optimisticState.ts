@@ -90,24 +90,16 @@ function sortOptimisticReviewCards(cards: readonly ReviewCard[]): ReviewCard[] {
   const rank = (c: ReviewCard): number => {
     if (c.cardType === 'decision' || c.kind === 'item') return 0
     if (c.needsDecision) return 1
-    const isRead = isReviewCardReadPending(c)
-    const hasHard = Boolean(c.interruption && c.health?.kind !== 'ok')
-    if (!isRead) return hasHard ? 2 : 3
-    return hasHard ? 4 : 5
+    return 2
   }
   return [...cards].sort((a, b) => {
     const ra = rank(a)
     const rb = rank(b)
     if (ra !== rb) return ra - rb
-    const isRead = ra >= 4
-    const ta = isRead
-      ? (a.readAt ?? a.reviewSinceAt ?? a.updatedAt ?? 0)
-      : (a.reviewSinceAt ?? a.updatedAt ?? 0)
-    const tb = isRead
-      ? (b.readAt ?? b.reviewSinceAt ?? b.updatedAt ?? 0)
-      : (b.reviewSinceAt ?? b.updatedAt ?? 0)
+    const ta = a.cardType === 'decision' || a.kind === 'item' ? (a.updatedAt ?? 0) : (a.reviewSinceAt ?? a.updatedAt ?? 0)
+    const tb = b.cardType === 'decision' || b.kind === 'item' ? (b.updatedAt ?? 0) : (b.reviewSinceAt ?? b.updatedAt ?? 0)
     if (tb !== ta) return tb - ta
-    return a.id.localeCompare(b.id)
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
   })
 }
 
@@ -233,13 +225,14 @@ export function applyOptimisticBoardMutation(
       if (c.id !== mutation.cardId || c.bucket === 'working') return c
       if (c.bucket === 'review' && !isReviewCardReadPending(c)) return c
       changed = true
+      const alreadyInReview = c.bucket === 'review'
       return {
         ...c,
         bucket: 'review' as const,
         attention: 'unread' as const,
         reviewReadState: 'unread' as const,
         readAt: null,
-        reviewSinceAt: mutation.at,
+        reviewSinceAt: alreadyInReview ? (c.reviewSinceAt ?? c.updatedAt) : mutation.at,
         completedAt: null,
         snooze: undefined
       }

@@ -12,6 +12,7 @@ import {
   deriveBoardModel,
   markSessionReadInLedger,
   projectBoardModel,
+  reopenSessionInLedger,
   snoozeSessionInLedger,
   type RawSessionState,
   type SessionAttention,
@@ -207,6 +208,25 @@ describe('Domain Engine — Cartesian State Transition Truth-Table Matrix (400 c
                   assert.ok(
                     proj.reviewCards.some((c) => c.cardType === 'decision' && c.id === 'item:cell'),
                     `[${cellLabel}] unread decision card must always be visible in review`
+                  )
+                }
+
+                // v0.10.1 Read/unread stability check when a non-blocking session sits in review:
+                const reviewSessionCard = proj.reviewCards.find(
+                  (c): c is Extract<(typeof proj.reviewCards)[number], { cardType: 'session' }> =>
+                    c.cardType === 'session' && c.id === sid && !c.needsDecision
+                )
+                if (reviewSessionCard) {
+                  const beforeIdx = proj.reviewCards.findIndex((c) => c.id === sid)
+                  const toggledLedger = reviewSessionCard.isReadPending
+                    ? reopenSessionInLedger(res.ledger, sid, BASE_TS + 10)
+                    : markSessionReadInLedger(res.ledger, sessionFact, BASE_TS + 10)
+                  const toggledRes = deriveBoardModel(world, toggledLedger, res.carryState, BASE_TS + 10)
+                  const toggledProj = projectBoardModel(toggledRes.model)
+                  assert.equal(
+                    toggledProj.reviewCards.findIndex((c) => c.id === sid),
+                    beforeIdx,
+                    `[${cellLabel}] read/unread toggle must preserve exact index in reviewCards`
                   )
                 }
 
