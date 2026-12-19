@@ -98,6 +98,7 @@ import {
   renderDoneHeaderActions,
   renderNeedsYouCardFooter,
   renderNeedsYouComposerTriageRow,
+  hasNonEmptyReplyDraft,
   renderReviewCardActionRow,
   renderSnoozedCardActionRow,
   resolveCardOpenIdOnKeydown,
@@ -935,6 +936,7 @@ function isRecentNew(cardId: string, bucket: 'review' | 'working'): boolean {
 function renderReplyComposer(cardId: string, placeholder: string, submitAction: string, submitLabel: string): string {
   const draft = replyDrafts.get(cardId) || ''
   const busy = busyIds.has(cardId)
+  const submitDisabled = busy || !hasNonEmptyReplyDraft(draft)
   const fieldErr = replyFieldErrors.get(cardId) || ''
   const errId = buildFieldErrorId('reply', cardId)
   const invalidAttrs = fieldErr ? ` aria-invalid="true" aria-describedby="${esc(errId)}"` : ''
@@ -948,7 +950,7 @@ function renderReplyComposer(cardId: string, placeholder: string, submitAction: 
       >${esc(draft)}</textarea>
       ${renderInlineFieldError(errId, fieldErr)}
       <div class="reply-footer">
-        <span>${esc(t('card.replyShortcut'))}</span>
+        <span class="reply-shortcut-hint">${esc(t('card.replyShortcut'))}</span>
         <div class="btn-row">
           <button class="btn btn-xs btn-ghost" type="button" data-action="close-reply" data-id="${esc(cardId)}">${esc(t('common.cancel'))}</button>
           <button
@@ -956,11 +958,47 @@ function renderReplyComposer(cardId: string, placeholder: string, submitAction: 
             type="button"
             data-action="${esc(submitAction)}"
             data-id="${esc(cardId)}"
-            ${busy ? 'disabled' : ''}
+            data-reply-submit="${esc(cardId)}"
+            ${submitDisabled ? 'disabled' : ''}
           >${busy ? esc(t('card.replySending')) : esc(submitLabel)}</button>
         </div>
       </div>
     </div>`
+}
+
+function autoResizeDirectReplyTextarea(ta: HTMLTextAreaElement): void {
+  if (!ta.value) {
+    if (ta.style.height) ta.style.height = ''
+    return
+  }
+  const minH = getDensity() === 'compact' ? 38 : 44
+  ta.style.height = 'auto'
+  const scrollH = typeof ta.scrollHeight === 'number' && Number.isFinite(ta.scrollHeight) ? ta.scrollHeight : 0
+  if (scrollH <= 0) {
+    ta.style.height = ''
+    return
+  }
+  const nextHeight = Math.min(132, Math.max(minH, scrollH))
+  ta.style.height = `${nextHeight}px`
+}
+
+function syncReplyComposerDomState(ta: HTMLTextAreaElement): void {
+  const cardId = ta.dataset.replyInput
+  const busy = Boolean(cardId && busyIds.has(cardId))
+  const hasText = hasNonEmptyReplyDraft(ta.value)
+  const box = typeof ta.closest === 'function' ? ta.closest<HTMLElement>('.reply-box') : null
+  if (!box || typeof box.querySelector !== 'function') return
+  const submitBtn = box.querySelector<HTMLButtonElement>('[data-reply-submit]')
+  if (submitBtn) {
+    submitBtn.disabled = busy || !hasText
+  }
+  if (ta.dataset.replyDirect === '1') {
+    const readBtn = box.querySelector<HTMLButtonElement>('[data-reply-read]')
+    if (readBtn?.classList) {
+      readBtn.classList.toggle('btn-solid-success', !hasText)
+      readBtn.classList.toggle('is-secondary', hasText)
+    }
+  }
 }
 
 // Empty / unanswered state keeps the normal label and is only grayed (aria-disabled, still clickable so a real
@@ -1037,6 +1075,20 @@ function reconcileLiveDomOrder(
   desiredNodes: readonly HTMLElement[],
   container: HTMLElement = reviewListEl
 ): void {
+  const active = document.activeElement as HTMLTextAreaElement | HTMLInputElement | null
+  const preserveFocusedInput =
+    active &&
+    (active.tagName === 'TEXTAREA' || active.tagName === 'INPUT') &&
+    typeof container.contains === 'function' &&
+    container.contains(active)
+      ? {
+          el: active,
+          start: active.selectionStart,
+          end: active.selectionEnd,
+          dir: active.selectionDirection
+        }
+      : null
+
   const liveChildren = (Array.from(container.children) as HTMLElement[]).filter(
     (c) => !cardExitController.isExitingElement(c) && !c.classList.contains('new-above-pill')
   )
@@ -1048,6 +1100,33 @@ function reconcileLiveDomOrder(
     if (oldIdx >= 0) liveChildren.splice(oldIdx, 1)
     container.insertBefore(node, currentAtIdx ?? null)
     liveChildren.splice(i, 0, node)
+  }
+
+  if (
+    preserveFocusedInput &&
+    document.activeElement !== preserveFocusedInput.el &&
+    container.contains(preserveFocusedInput.el)
+  ) {
+    try {
+      preserveFocusedInput.el.focus({ preventScroll: true })
+    } catch {
+      preserveFocusedInput.el.focus()
+    }
+    if (
+      typeof preserveFocusedInput.start === 'number' &&
+      typeof preserveFocusedInput.end === 'number' &&
+      typeof preserveFocusedInput.el.setSelectionRange === 'function'
+    ) {
+      try {
+        preserveFocusedInput.el.setSelectionRange(
+          preserveFocusedInput.start,
+          preserveFocusedInput.end,
+          preserveFocusedInput.dir ?? undefined
+        )
+      } catch {
+        // Ignore selection errors on unsupported input types.
+      }
+    }
   }
 }
 
@@ -1252,6 +1331,12 @@ function syncReviewListDom(
   if (board) {
     const allCardIds = new Set(board.cards.map((c) => c.id))
     pruneStaleQuestionDrafts(questionDrafts, allCardIds, focusedCardId)
+    for (const draftCardId of Array.from(replyDrafts.keys())) {
+      if (draftCardId !== focusedCardId && !allCardIds.has(draftCardId)) {
+        replyDrafts.delete(draftCardId)
+        replyFieldErrors.delete(draftCardId)
+      }
+    }
   }
 
   let existingSubbar: HTMLElement | null = null
@@ -1354,6 +1439,13 @@ function syncReviewListDom(
   for (const ta of Array.from(reviewListEl.querySelectorAll<HTMLTextAreaElement>('textarea.option-other-input'))) {
     if (ta !== document.activeElement) {
       autoResizeTextarea(ta)
+    }
+  }
+  for (const ta of Array.from(
+    reviewListEl.querySelectorAll<HTMLTextAreaElement>('textarea[data-reply-direct="1"]')
+  )) {
+    if (ta !== document.activeElement && ta.value) {
+      autoResizeDirectReplyTextarea(ta)
     }
   }
   layoutCardInlineExpands(reviewListEl)
@@ -2152,8 +2244,10 @@ function submitCardQuestionAnswers(cardId: string): void {
 }
 
 function submitReplyComposer(cardId: string, mode: 'reply' | 'decision'): void {
+  if (busyIds.has(cardId)) return
   const validation = validateReplyText(replyDrafts.get(cardId) || '', mode)
   if (!validation.ok) {
+    if (validation.code === 'empty') return
     replyFieldErrors.set(cardId, validation.message)
     renderReviewView({ forceCardId: cardId })
     const ta = reviewListEl.querySelector<HTMLTextAreaElement>(`[data-reply-input="${CSS.escape(cardId)}"]`)
@@ -2907,6 +3001,7 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
   const hasPendingQuestions = Boolean(card.needsDecision && card.pendingQuestions && card.pendingQuestions.length > 0)
   const resolvedInterruption = resolveCardInterruption(card)
   const hasInterruption = Boolean(resolvedInterruption && !card.needsDecision)
+  const isDirectReplyCard = !hasPendingQuestions && !card.needsDecision && !hasInterruption
 
   const classes = ['card', 'is-clickable']
   if (compact) classes.push('compact')
@@ -2921,13 +3016,18 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
   const pendingQuestionsBlock = hasPendingQuestions ? renderPendingQuestionsBlock(card, compact, isCurrent) : ''
   const previewBlock = hasPendingQuestions ? '' : renderReplyPreviewBlock(card, compact)
 
+  const showDirectQuote = isDirectReplyCard && !isCurrent && !isCardCurrentConversation(card, board, optimisticFocus)
   const actionsHtml = renderReviewCardActionRow(card, {
     isCurrent,
     busy,
     hasPendingQuestions,
     hasInterruption,
     resumeButtonHtml: hasInterruption ? renderResumeButton(card, busy) : '',
-    quotaSwitchHtml: hasInterruption ? renderQuotaButton(card, busy) : ''
+    quotaSwitchHtml: hasInterruption ? renderQuotaButton(card, busy) : '',
+    replyDraft: replyDrafts.get(card.id) || '',
+    replyFieldError: replyFieldErrors.get(card.id) || '',
+    showQuote: showDirectQuote,
+    quoteState: resolveCardQuoteState(card.id)
   })
 
   const reviewTs = card.reviewSinceAt || card.updatedAt
@@ -2953,7 +3053,7 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
           ${
             isCurrent
               ? `<span class="badge badge-success card-current-badge"><span>${esc(t('card.badge.current'))}</span></span>`
-              : isCardCurrentConversation(card, board, optimisticFocus)
+              : isDirectReplyCard || isCardCurrentConversation(card, board, optimisticFocus)
                 ? ''
                 : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })
           }
@@ -2970,11 +3070,13 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
       ${
         switchSuccess.has(card.id)
           ? renderSwitchSuccessStrip(card, switchSuccess.get(card.id)!)
-          : showReply && !hasPendingQuestions
-            ? renderReplyComposer(card.id, t('card.replyPlaceholder'), 'submit-reply', t('card.replySend'))
-            : hasInterruption
-              ? withResumeSwitcher(card, actionsHtml)
-              : actionsHtml
+          : isDirectReplyCard
+            ? actionsHtml
+            : showReply && !hasPendingQuestions
+              ? renderReplyComposer(card.id, t('card.replyPlaceholder'), 'submit-reply', t('card.replySend'))
+              : hasInterruption
+                ? withResumeSwitcher(card, actionsHtml)
+                : actionsHtml
       }
     </article>`
 }
@@ -5229,8 +5331,13 @@ reviewListEl.addEventListener('input', (ev) => {
   }
   const ta = (ev.target as HTMLElement).closest<HTMLTextAreaElement>('[data-reply-input]')
   if (ta?.dataset.replyInput) {
-    replyDrafts.set(ta.dataset.replyInput, ta.value)
+    if (ta.value) replyDrafts.set(ta.dataset.replyInput, ta.value)
+    else replyDrafts.delete(ta.dataset.replyInput)
     clearReplyFieldErrorInDom(ta.dataset.replyInput, ta)
+    syncReplyComposerDomState(ta)
+    if (ta.dataset.replyDirect === '1') {
+      autoResizeDirectReplyTextarea(ta)
+    }
     return
   }
   const renameInput = (ev.target as HTMLElement).closest<HTMLInputElement>('[data-rename-input]')
@@ -5283,6 +5390,13 @@ reviewListEl.addEventListener('keydown', (ev) => {
     void openCardFromPanel(keyOpenId, () => orca.plugin.request('card.open', { id: keyOpenId }))
     return
   }
+  const replyTaForEsc = (ev.target as HTMLElement | null)?.closest<HTMLTextAreaElement>('[data-reply-input]')
+  if (replyTaForEsc?.dataset.replyInput && ev.key === 'Escape') {
+    ev.preventDefault()
+    ev.stopPropagation()
+    replyTaForEsc.blur()
+    return
+  }
   if (!(ev.metaKey || ev.ctrlKey) || ev.key !== 'Enter') return
 
   const otherTa = (ev.target as HTMLElement).closest<HTMLTextAreaElement>('[data-other-input]')
@@ -5295,8 +5409,11 @@ reviewListEl.addEventListener('keydown', (ev) => {
   const ta = (ev.target as HTMLElement).closest<HTMLTextAreaElement>('[data-reply-input]')
   const id = ta?.dataset.replyInput
   if (!id) return
-  ackReviewCardInteraction(id, { patchDom: true })
   ev.preventDefault()
+  if (ta.value) replyDrafts.set(id, ta.value)
+  else replyDrafts.delete(id)
+  if (busyIds.has(id) || !hasNonEmptyReplyDraft(ta.value)) return
+  ackReviewCardInteraction(id, { patchDom: true })
   const card = board?.cards.find((c) => c.id === id)
   submitReplyComposer(id, card?.kind === 'item' ? 'decision' : 'reply')
 })
@@ -5551,6 +5668,7 @@ reviewListEl.addEventListener('click', (ev) => {
     return
   }
   if (action === 'complete') {
+    ev.stopPropagation()
     void runOptimisticBoardAction(
       id,
       { type: 'complete', cardId: id, at: Date.now() },
@@ -5560,6 +5678,7 @@ reviewListEl.addEventListener('click', (ev) => {
     ev.stopPropagation()
     void handleResumeCard(id)
   } else if (action === 'snooze') {
+    ev.stopPropagation()
     void runOptimisticBoardAction(
       id,
       { type: 'snooze', cardId: id, at: Date.now() },
@@ -5614,6 +5733,8 @@ reviewListEl.addEventListener('click', (ev) => {
     replyFieldErrors.delete(id)
     renderReviewView({ forceCardId: id })
   } else if (action === 'submit-reply') {
+    ev.stopPropagation()
+    if ((btn as HTMLButtonElement).disabled || busyIds.has(id) || !hasNonEmptyReplyDraft(replyDrafts.get(id))) return
     submitReplyComposer(id, 'reply')
   } else if (action === 'answer-option') {
     const answer = btn.dataset.answer || ''
@@ -6011,9 +6132,10 @@ function isTitleElementTruncated(el: HTMLElement): boolean {
 }
 
 function showTitleTooltipFor(el: HTMLElement, instant = false): void {
-  const full = (el.dataset.fullTitle || '').trim()
+  const hoverTip = (el.dataset.hoverTooltip || '').trim()
+  const full = hoverTip || (el.dataset.fullTitle || '').trim()
   if (!full || el.classList.contains('is-retitling') || el.classList.contains('is-editing')) return
-  if (!isTitleElementTruncated(el)) return
+  if (!hoverTip && !isTitleElementTruncated(el)) return
 
   tooltipAnchorEl = el
   titleTooltipEl.textContent = full
@@ -6046,7 +6168,7 @@ document.addEventListener('pointerover', (ev) => {
     if (tooltipAnchorEl) hideTitleTooltip()
     return
   }
-  const target = rawEl?.closest<HTMLElement>('[data-full-title]')
+  const target = rawEl?.closest<HTMLElement>('[data-hover-tooltip], [data-full-title]')
   if (!target || target.classList.contains('is-retitling') || target.classList.contains('is-editing')) {
     if (tooltipAnchorEl) hideTitleTooltip()
     return
@@ -6067,9 +6189,9 @@ document.addEventListener('pointerover', (ev) => {
 })
 
 document.addEventListener('pointerout', (ev) => {
-  const from = (ev.target as HTMLElement | null)?.closest<HTMLElement>('[data-full-title]')
+  const from = (ev.target as HTMLElement | null)?.closest<HTMLElement>('[data-hover-tooltip], [data-full-title]')
   if (!from) return
-  const related = (ev.relatedTarget as HTMLElement | null)?.closest<HTMLElement>('[data-full-title]')
+  const related = (ev.relatedTarget as HTMLElement | null)?.closest<HTMLElement>('[data-hover-tooltip], [data-full-title]')
   if (related === from) return
   hideTitleTooltip()
 })

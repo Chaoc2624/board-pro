@@ -538,12 +538,11 @@ class PanelHarness {
     await this.settle()
   }
   async submitInlineReply(id: string, text: string): Promise<void> {
-    await this.clickAction('open-reply', id)
     const ta = {
-      dataset: { replyInput: id },
+      dataset: { replyInput: id, replyDirect: '1' },
       value: text,
       style: {} as Record<string, string>,
-      scrollHeight: 40,
+      scrollHeight: 44,
       closest: (sel: string) => (sel === '[data-reply-input]' ? ta : null),
       classList: { remove: () => {}, toggle: () => {} },
       removeAttribute: () => {}
@@ -1382,5 +1381,161 @@ describe('ui/panelTabPersistence — the visible tab only ever follows the user'
       html = getRenderedHtml(h)
       assert.deepEqual(extractSubBtn(html, 'all'), { selected: 'true', count: '2' })
     })
+  })
+})
+
+describe('ui/panelTabPersistence — unread direct reply composer lifecycle', () => {
+  test('unread card renders permanent inline composer without Reply/Cancel, blocks empty send/shortcut, syncs enabled state live, preserves draft across polls, and handles Escape blur, Cmd+Enter submit, Read & Snooze', async () => {
+    const storage = new Map<string, unknown>()
+    const snap1 = makeSnapshot({ 'demo-a': 'review', 'demo-b': 'review' }, 1)
+    const snap2 = makeSnapshot({ 'demo-a': 'review', 'demo-b': 'review' }, 2)
+    snap2.cards[1]!.replyPreview = 'Updated reply preview on sibling card'
+    const snapAfterSend = makeSnapshot({ 'demo-a': 'working', 'demo-b': 'review' }, 3)
+
+    const renderedHtml = (h: PanelHarness): string => {
+      const listEl = h.el('review-list')
+      return listEl.children.length > 0 ? listEl.children.map((c) => c.innerHTML).join('\n') : listEl.innerHTML
+    }
+
+    const replyPayloads: Array<{ id: string; text: string }> = []
+    await withPanel(
+      {
+        storage,
+        initial: snap1,
+        onReply: (id, text) => {
+          replyPayloads.push({ id, text })
+          return snapAfterSend
+        }
+      },
+      async (h) => {
+        const initialHtml = renderedHtml(h)
+        assert.ok(initialHtml.includes('data-reply-input="demo-a"'))
+        assert.ok(initialHtml.includes('data-reply-direct="1"'))
+        assert.ok(initialHtml.includes('class="reply-direct-bar"'))
+        assert.equal(initialHtml.includes('reply-shortcut-hint'), false, 'footer must not render static shortcut text')
+        assert.ok(initialHtml.includes('data-hover-tooltip="⌘/Ctrl + Enter to send"'))
+        assert.ok(initialHtml.includes('data-reply-submit="demo-a" title="⌘/Ctrl + Enter to send" disabled'))
+        assert.ok(initialHtml.includes('data-action="complete" data-id="demo-a"'))
+        assert.ok(initialHtml.includes('data-action="snooze" data-id="demo-a"'))
+        assert.equal(initialHtml.includes('data-action="open-reply"'), false)
+        assert.equal(initialHtml.includes('data-action="close-reply"'), false)
+
+        // Exactly 1 quote button per non-current unread card (moved to right stack top, never duplicated in header)
+        const cardAHtml = h.el('review-list').children.find((c) => c.dataset.cardId === 'demo-a')?.innerHTML ?? ''
+        assert.equal((cardAHtml.match(/data-action="quote"/g) ?? []).length, 1, 'non-current unread card must have exactly one quote button')
+        assert.equal(cardAHtml.includes('class="card-quote-btn"'), false, 'header duplicate quote button must be removed on direct-reply unread cards')
+        assert.ok(cardAHtml.includes('class="reply-side-stack"'))
+        assert.ok(cardAHtml.indexOf('data-action="quote"') < cardAHtml.indexOf('data-action="snooze"'))
+
+        // When card becomes current conversation, quote button is omitted cleanly and stack becomes single full-height snooze
+        const snapCurrent = makeSnapshot({ 'demo-a': 'review', 'demo-b': 'review' }, 10)
+        snapCurrent.focusedSessionId = 'demo-a'
+        await h.push(snapCurrent)
+        const currentCardAHtml = h.el('review-list').children.find((c) => c.dataset.cardId === 'demo-a')?.innerHTML ?? ''
+        assert.equal((currentCardAHtml.match(/data-action="quote"/g) ?? []).length, 0, 'current unread card must hide quote button')
+        assert.ok(currentCardAHtml.includes('class="reply-side-stack is-single"'))
+        assert.ok(currentCardAHtml.includes('data-action="snooze" data-id="demo-a"'))
+
+        // Restore non-current snapshot before continuing draft tests
+        const snapNonCurrent = makeSnapshot({ 'demo-a': 'review', 'demo-b': 'review' }, 11)
+        await h.push(snapNonCurrent)
+
+        // 1. Empty / whitespace-only click & Cmd/Ctrl+Enter must NOT fire card.reply RPC.
+        const submitBtn = { disabled: true }
+        const readClasses = new Set<string>(['btn-solid-success'])
+        const readBtn = {
+          classList: {
+            toggle: (cls: string, force?: boolean) => {
+              if (force) readClasses.add(cls)
+              else readClasses.delete(cls)
+            }
+          }
+        }
+        const replyBox = {
+          querySelector: (sel: string) => {
+            if (sel === '[data-reply-submit]') return submitBtn
+            if (sel === '[data-reply-read]') return readBtn
+            return null
+          }
+        }
+        let blurCount = 0
+        const ta = {
+          dataset: { replyInput: 'demo-a', replyDirect: '1' },
+          value: '   \n ',
+          style: {} as Record<string, string>,
+          scrollHeight: 44,
+          blur: () => {
+            blurCount += 1
+          },
+          closest: (sel: string) => {
+            if (sel === '[data-reply-input]') return ta
+            if (sel === '.reply-box') return replyBox
+            return null
+          },
+          classList: { remove: () => {}, toggle: () => {} },
+          removeAttribute: () => {}
+        }
+
+        h.el('review-list').dispatch('input', { target: ta })
+        await h.settle()
+        assert.equal(submitBtn.disabled, true, 'whitespace-only input must keep Send disabled')
+        assert.equal(readClasses.has('btn-solid-success'), true)
+        assert.equal(readClasses.has('is-secondary'), false)
+
+        await h.clickAction('submit-reply', 'demo-a')
+        h.el('review-list').dispatch('keydown', {
+          target: ta,
+          key: 'Enter',
+          metaKey: true,
+          ctrlKey: false,
+          preventDefault: () => {},
+          stopPropagation: () => {}
+        })
+        await h.settle()
+        assert.equal(replyPayloads.length, 0, 'empty/whitespace submit click and Cmd+Enter must never invoke card.reply')
+
+        // 2. Typing non-empty content synchronously enables Send and shifts Read to secondary tone.
+        ta.value = '继续补齐测试并验证'
+        h.el('review-list').dispatch('input', { target: ta })
+        await h.settle()
+        assert.equal(submitBtn.disabled, false, 'non-empty input must immediately enable Send button')
+        assert.equal(readClasses.has('btn-solid-success'), false)
+        assert.equal(readClasses.has('is-secondary'), true)
+
+        // 3. Escape blurs textarea without clearing draft or hiding composer.
+        h.el('review-list').dispatch('keydown', {
+          target: ta,
+          key: 'Escape',
+          preventDefault: () => {},
+          stopPropagation: () => {}
+        })
+        await h.settle()
+        assert.equal(blurCount, 1, 'Escape on direct reply textarea must blur it')
+
+        // 4. Background poll refresh preserves typed draft and keeps Send enabled on re-render.
+        const snap2Next = makeSnapshot({ 'demo-a': 'review', 'demo-b': 'review' }, 12)
+        snap2Next.cards[1]!.replyPreview = 'Updated reply preview on sibling card'
+        await h.push(snap2Next)
+        const afterPollHtml = renderedHtml(h)
+        assert.ok(afterPollHtml.includes('继续补齐测试并验证</textarea>'), 'draft must survive background board refresh')
+        assert.equal(afterPollHtml.includes('data-reply-submit="demo-a" title="⌘/Ctrl + Enter to send" disabled'), false)
+
+        // 5. Cmd+Enter sends non-empty reply, invokes card.reply once, and clears draft after success.
+        h.el('review-list').dispatch('keydown', {
+          target: ta,
+          key: 'Enter',
+          metaKey: true,
+          ctrlKey: false,
+          preventDefault: () => {},
+          stopPropagation: () => {}
+        })
+        await h.settle()
+        assert.deepEqual(replyPayloads, [{ id: 'demo-a', text: '继续补齐测试并验证' }])
+
+        // 6. Snooze & Mark Read buttons on remaining unread card still dispatch cleanly.
+        await h.clickAction('snooze', 'demo-b')
+        assert.ok(h.requests.includes('card.snooze'))
+      }
+    )
   })
 })

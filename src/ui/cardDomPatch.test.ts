@@ -870,4 +870,34 @@ describe('ui/cardDomPatch — 流光 CSS 0% 零瞬闪与 panel.ts 接入不变�
     assert.equal(cardEl.querySelector('[data-rename-input="chat:e1"]'), inputEl, 'focused rename input node must stay strictly ===')
     assert.equal((inputEl as unknown as { value: string }).value, '用户正在输入的新标题', 'focused rename input draft must never be overwritten by poll patch')
   })
+
+  test('in-place patch preserves focused direct reply textarea node and typed draft across background polls', () => {
+    const doc = { activeElement: null as MiniElement | null }
+    const listEl = new MiniElement('div', doc)
+    const cache = new WeakMap<HTMLElement, string>()
+    const parse = (h: string) => parseMiniHtml(h, doc) as unknown as HTMLElement
+
+    const html1 = `<article class="card is-clickable" data-card-id="chat:u1"><div class="card-meta"><span class="card-time">1m</span></div><div class="reply-box reply-box-direct"><textarea class="textarea-input reply-direct-input" rows="2" data-reply-input="chat:u1" data-reply-direct="1"></textarea><div class="reply-direct-bar"><button class="btn reply-read-btn" type="button" data-action="complete" data-id="chat:u1">✓ 已读</button><span class="reply-submit-wrap" data-hover-tooltip="⌘/Ctrl + Enter 发送"><button class="btn reply-submit-btn" type="button" data-action="submit-reply" data-id="chat:u1" data-reply-submit="chat:u1" disabled>发送</button></span><div class="reply-side-stack"><button class="reply-stack-btn reply-stack-quote" type="button" data-action="quote" data-id="chat:u1"></button><button class="reply-stack-btn reply-stack-snooze" type="button" data-action="snooze" data-id="chat:u1"></button></div></div></div></article>`
+    const html2 = `<article class="card is-clickable" data-card-id="chat:u1"><div class="card-meta"><span class="card-time">2m</span></div><div class="reply-box reply-box-direct"><textarea class="textarea-input reply-direct-input" rows="2" data-reply-input="chat:u1" data-reply-direct="1"></textarea><div class="reply-direct-bar"><button class="btn reply-read-btn" type="button" data-action="complete" data-id="chat:u1">✓ 已读</button><span class="reply-submit-wrap" data-hover-tooltip="⌘/Ctrl + Enter 发送"><button class="btn reply-submit-btn" type="button" data-action="submit-reply" data-id="chat:u1" data-reply-submit="chat:u1" disabled>发送</button></span><div class="reply-side-stack"><button class="reply-stack-btn reply-stack-quote" type="button" data-action="quote" data-id="chat:u1"></button><button class="reply-stack-btn reply-stack-snooze" type="button" data-action="snooze" data-id="chat:u1"></button></div></div></div></article>`
+
+    const mounted = reconcileCardNodeInPlace(listEl as unknown as HTMLElement, undefined, html1, {
+      cache,
+      parseHtml: parse,
+      replaceInPlace: (p, f, e) => p.replaceChild(f, e)
+    })
+    listEl.appendChild(mounted.el as unknown as MiniNode)
+    const cardEl = mounted.el as unknown as MiniElement
+    const taEl = cardEl.querySelector('[data-reply-input="chat:u1"]')!
+    doc.activeElement = taEl
+    ;(taEl as unknown as { value: string }).value = '正在输入的追问草稿'
+
+    const patched = reconcileCardNodeInPlace(listEl as unknown as HTMLElement, cardEl as unknown as HTMLElement, html2, {
+      cache,
+      parseHtml: parse,
+      replaceInPlace: (p, f, e) => p.replaceChild(f, e)
+    })
+    assert.equal(patched.el, cardEl as unknown as HTMLElement)
+    assert.equal(cardEl.querySelector('[data-reply-input="chat:u1"]'), taEl, 'focused direct reply textarea must stay strictly ===')
+    assert.equal((taEl as unknown as { value: string }).value, '正在输入的追问草稿', 'focused direct reply draft must never be overwritten by poll patch')
+  })
 })
