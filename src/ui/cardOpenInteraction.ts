@@ -55,18 +55,18 @@ export const CARD_OPEN_INTERACTIVE_SELECTOR = [
   '.subtask-quote-btn',
   '.subtask-quote-box',
   '.subtask-actions',
-  '.subtask-resume-split',
+  '.subtask-resume-actions',
   '.subtask-resume-btn',
-  '.subtask-resume-caret',
+  '.subtask-switch-btn',
   '.subtask-detail-actions',
   '.subtask-switcher-wrap',
   '.card-footer-actions',
+  '.btn-quota-switch',
   '.needs-you-footer-row',
   '.needs-you-composer-triage',
   '.needs-you-triage-btn',
   '.decision-linked-session',
   '.decision-linked-open-btn',
-  '.split-btn',
   '.rs-panel',
   '.reply-box',
   '.reply-footer',
@@ -112,9 +112,9 @@ export const SUBTASK_OPEN_INTERACTIVE_SELECTOR = [
   '.subtask-quote-btn',
   '.subtask-quote-box',
   '.subtask-actions',
-  '.subtask-resume-split',
+  '.subtask-resume-actions',
   '.subtask-resume-btn',
-  '.subtask-resume-caret',
+  '.subtask-switch-btn',
   '.subtask-detail-actions',
   '.subtask-switcher-wrap',
   '[role="button"]:not([data-subtask-open]):not([data-card-open])',
@@ -633,6 +633,8 @@ export function renderDoneHeaderActions(
 export interface DoneCardFooterOptions {
   busy: boolean
   resumeButtonHtml?: string
+  /** 「切换额度并继续 / 切换模型并继续」— opens the searchable model picker modal directly. */
+  quotaSwitchHtml?: string
 }
 
 export function renderDoneCardFooter(
@@ -640,7 +642,7 @@ export function renderDoneCardFooter(
   opts: DoneCardFooterOptions
 ): string {
   if (card.isTurnSnapshot || !card.interruption || !opts.resumeButtonHtml) return ''
-  return `<div class="card-footer-compact"><div class="card-footer-actions">${opts.resumeButtonHtml}</div></div>`
+  return `<div class="card-footer-compact"><div class="card-footer-actions">${opts.resumeButtonHtml}${opts.quotaSwitchHtml || ''}</div></div>`
 }
 
 export function renderSnoozedCardActionRow(card: Pick<ReviewCard, 'id'>, opts: { busy: boolean; locale?: Locale }): string {

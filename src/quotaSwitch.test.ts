@@ -2,17 +2,13 @@ import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, describe, test } from 'orca/testing'
-import type { QuotaSwitchOptionsResult, QuotaSwitchTarget, ResumeAgentOption, ReviewCard } from './protocol'
+import type { ResumeAgentOption, ReviewCard } from './protocol'
 import { exhaustedModelsFromBuckets } from './resumeSwitch'
 import { accountTargetKey, agentTargetKey, botSetCommand, buildQuotaSwitchTargets, modelTargetKey, parseAgentAccounts } from './quotaSwitch'
 import {
-  applyQuotaOptions,
-  beginQuotaSubmit,
-  createQuotaSwitchState,
-  failQuotaSubmit,
-  isQuotaSwitchBusy,
+  canSwitchResumeModel,
+  renderModelSwitchButton,
   renderQuotaSwitchButton,
-  renderQuotaSwitchPanel,
   showsQuotaSwitch
 } from './ui/quotaSwitcher'
 
@@ -174,13 +170,11 @@ describe('per-model quota buckets (Antigravity)', () => {
   })
 })
 
-describe('quota switch card UI', () => {
+describe('quota / model switch button UI (direct searchable modal entry)', () => {
   const card = (over: Partial<ReviewCard> = {}) =>
     ({ id: 'c1', resumeSwitch: 'relay', interruption: { kind: 'quota', label: 'Quota', detail: 'Antigravity hit its usage limit.' }, ...over }) as ReviewCard
-  const t1: QuotaSwitchTarget = { key: 'agent:claude', kind: 'agent', agent: 'claude', agentName: 'Claude', model: 'm', modelLabel: 'Sonnet', usedPercent: 12 }
-  const t2: QuotaSwitchTarget = { key: 'account:antigravity:a2', kind: 'account', agent: 'antigravity', agentName: 'Antigravity', accountId: 'a2', accountLabel: 'spare@x.dev', modelLabel: 'Gemini' }
 
-  test('button shows only for quota failures on switch-capable cards (relay / worker), also for native Bot main chats, never for network failures', () => {
+  test('showsQuotaSwitch matches quota failures only; canSwitchResumeModel matches all switch-capable interrupted cards', () => {
     assert.equal(showsQuotaSwitch(card()), true)
     assert.equal(showsQuotaSwitch(card({ resumeSwitch: 'worker' })), true)
     assert.equal(showsQuotaSwitch(card({ resumeSwitch: 'native' })), true)
@@ -190,119 +184,82 @@ describe('quota switch card UI', () => {
     assert.equal(showsQuotaSwitch(card({ interruption: { kind: 'failed', label: 'Failed', detail: 'stopped while in progress' } })), false)
     assert.equal(showsQuotaSwitch(card({ interruption: undefined })), false)
     assert.equal(showsQuotaSwitch(card({ needsDecision: true })), false)
-  })
 
-  test('single in-place target switches at once; several open the menu with the default selected; none shows the error', () => {
-    const base = createQuotaSwitchState('c1')
-    const one = applyQuotaOptions(base, { ok: true, targets: [t2], defaultKey: t2.key })
-    assert.equal(one.phase, 'submitting')
-    assert.equal(one.selectedKey, t2.key)
-
-    const many = applyQuotaOptions(base, { ok: true, targets: [t2, t1], defaultKey: t2.key })
-    assert.equal(many.phase, 'menu')
-    assert.equal(many.selectedKey, t2.key)
-
-    const bad: QuotaSwitchOptionsResult = { ok: false, message: 'Nothing to switch to', targets: [], defaultKey: null }
-    const none = applyQuotaOptions(base, bad)
-    assert.equal(none.phase, 'error')
-    assert.equal(none.error, 'Nothing to switch to')
-  })
-
-  test('a persistent (Bot default model) target never auto-switches: it opens the menu and states the persistent change', () => {
-    const persistent: QuotaSwitchTarget = { key: 'model:antigravity:claude-opus-5-5', kind: 'model', agent: 'antigravity', agentName: 'Antigravity', model: 'claude-opus-5-5', modelLabel: 'Claude Opus 5.5', persistent: true }
-    const st = applyQuotaOptions(createQuotaSwitchState('c1'), { ok: true, targets: [persistent], defaultKey: persistent.key })
-    assert.equal(st.phase, 'menu')
-    const html = renderQuotaSwitchPanel(st, 'en')
-    assert.ok(html.includes('Antigravity · Claude Opus 5.5'))
-    assert.ok(html.includes('Changes the Bot’s default model (persistent)'))
-    assert.ok(renderQuotaSwitchPanel(st, 'zh').includes('将持久更改 Bot 默认模型'))
-    assert.equal(failQuotaSubmit(beginQuotaSubmit(st, persistent.key), 'x').phase, 'menu')
-    const plainModel: QuotaSwitchTarget = { ...persistent, persistent: undefined }
-    assert.ok(renderQuotaSwitchPanel(applyQuotaOptions(createQuotaSwitchState('c1'), { ok: true, targets: [plainModel, t1], defaultKey: plainModel.key }), 'en').includes('Same Agent'))
-  })
-
-  test('failure keeps the menu when other rows exist (retry another target), else the error alone; busy covers loading + submitting', () => {
-    const menu = applyQuotaOptions(createQuotaSwitchState('c1'), { ok: true, targets: [t2, t1], defaultKey: t2.key })
-    const submitting = beginQuotaSubmit(menu, t1.key)
-    assert.equal(isQuotaSwitchBusy(submitting), true)
-    assert.equal(isQuotaSwitchBusy(createQuotaSwitchState('c1')), true)
-    assert.equal(isQuotaSwitchBusy(menu), false)
-    const failed = failQuotaSubmit(submitting, 'launch failed')
-    assert.equal(failed.phase, 'menu')
-    assert.equal(failed.error, 'launch failed')
-    const solo = failQuotaSubmit(beginQuotaSubmit(applyQuotaOptions(createQuotaSwitchState('c1'), { ok: true, targets: [t2], defaultKey: t2.key }), t2.key), 'boom')
-    assert.equal(solo.phase, 'error')
-  })
-
-  test('renders bilingual button (zero raw keys), disabled + spinner while working, menu rows with default tag and inline error', () => {
-    for (const locale of ['en', 'zh'] as const) {
-      const idle = renderQuotaSwitchButton(card(), null, { busy: false, locale })
-      assert.ok(idle.includes('data-action="quota-switch"'))
-      assert.equal(/quota\.[a-zA-Z]+/.test(idle.replace(/data-action="quota-switch"|btn-quota-switch|qs-/g, '')), false, `raw key leaked (${locale})`)
-      assert.equal(idle.includes('disabled'), false)
+    // Non-quota interrupted cards (network/failed/cancelled/stalled) also open the same searchable picker modal
+    for (const kind of ['quota', 'network', 'failed', 'cancelled', 'stalled'] as const) {
+      for (const support of ['relay', 'worker', 'native'] as const) {
+        assert.equal(
+          canSwitchResumeModel(card({ resumeSwitch: support, interruption: { kind, label: kind } })),
+          true,
+          `${kind}/${support} should open searchable model picker`
+        )
+      }
     }
-    assert.ok(renderQuotaSwitchButton(card(), null, { busy: false, locale: 'en' }).includes('Switch quota &amp; continue'))
-    assert.ok(renderQuotaSwitchButton(card(), null, { busy: false, locale: 'zh' }).includes('切换额度并继续'))
-
-    const working = renderQuotaSwitchButton(card(), createQuotaSwitchState('c1'), { busy: false, locale: 'zh' })
-    assert.ok(working.includes('disabled'))
-    assert.ok(working.includes('qs-spin'))
-    assert.ok(working.includes('切换中…'))
-
-    const menu = applyQuotaOptions(createQuotaSwitchState('c1'), { ok: true, targets: [t2, t1], defaultKey: t2.key })
-    const html = renderQuotaSwitchPanel({ ...menu, error: 'Could not switch' }, 'en')
-    assert.ok(html.includes('role="alert"'))
-    assert.ok(html.includes('Could not switch'))
-    assert.equal((html.match(/data-action="quota-pick"/g) ?? []).length, 2)
-    assert.ok(html.includes('Antigravity · account spare@x.dev'))
-    assert.ok(html.includes('Claude · Sonnet'))
-    assert.ok(html.includes('12% used'))
-    assert.equal((html.match(/qs-row-tag/g) ?? []).length, 1)
-    assert.equal(renderQuotaSwitchPanel(createQuotaSwitchState('c1'), 'en'), '')
-    assert.equal(renderQuotaSwitchPanel(null, 'en'), '')
+    assert.equal(canSwitchResumeModel(card({ resumeSwitch: undefined })), false)
+    assert.equal(canSwitchResumeModel(card({ interruption: undefined })), false)
+    assert.equal(canSwitchResumeModel(card({ needsDecision: true })), false)
   })
 
-  test('repro: single cross-Agent relay target (plain or Bot relayFork) must never auto-submit silently and must disclose new relay session in menu', () => {
-    const base = createQuotaSwitchState('c1')
-    const soloCrossAgent = applyQuotaOptions(base, { ok: true, targets: [t1], defaultKey: t1.key })
-    assert.equal(soloCrossAgent.phase, 'menu', 'single cross-Agent target must pause in confirmation menu')
-    const crossHtmlZh = renderQuotaSwitchPanel(soloCrossAgent, 'zh')
-    assert.ok(crossHtmlZh.includes('新开'), 'zh menu must explicitly disclose starting a new relay chat')
-    assert.ok(crossHtmlZh.includes('接力'), 'zh menu must label cross-Agent target as relay')
-    const crossHtmlEn = renderQuotaSwitchPanel(soloCrossAgent, 'en')
-    assert.ok(/new .*relay/i.test(crossHtmlEn), 'en menu must explicitly disclose starting a new relay chat')
-    assert.equal(failQuotaSubmit(beginQuotaSubmit(soloCrossAgent, t1.key), 'boom').phase, 'menu')
+  test('renders bilingual switch button with data-action="rs-toggle" (direct modal trigger), zero raw keys, and quota vs generic labels', () => {
+    const quotaCard = card()
+    const networkCard = card({ interruption: { kind: 'network', label: 'Network', detail: 'ECONNRESET' } })
 
-    const botRelayFork: QuotaSwitchTarget = { ...t1, relayFork: true }
-    const soloBotFork = applyQuotaOptions(base, { ok: true, targets: [botRelayFork], defaultKey: botRelayFork.key })
-    assert.equal(soloBotFork.phase, 'menu', 'single Bot relayFork target must pause in confirmation menu')
-    assert.ok(renderQuotaSwitchPanel(soloBotFork, 'zh').includes('同 Bot 工作区新开会话接力'))
-    assert.ok(renderQuotaSwitchPanel(soloBotFork, 'en').includes('Starts a new relay chat in this Bot workspace'))
+    for (const locale of ['en', 'zh'] as const) {
+      for (const c of [quotaCard, networkCard]) {
+        const idle = renderModelSwitchButton(c, { busy: false, open: false, locale })
+        assert.ok(idle.includes('data-action="rs-toggle"'))
+        assert.ok(idle.includes('aria-haspopup="dialog"'))
+        assert.ok(idle.includes('aria-expanded="false"'))
+        assert.equal(idle.includes('data-action="quota-switch"'), false)
+        assert.equal(/(?:quota|resume)\.[a-zA-Z]+/.test(idle.replace(/btn-quota-switch|qs-/g, '')), false, `raw key leaked (${locale})`)
+        assert.equal(idle.includes('disabled'), false)
+      }
+    }
+
+    assert.ok(renderQuotaSwitchButton(quotaCard, { busy: false, locale: 'en' }).includes('Switch quota &amp; continue'))
+    assert.ok(renderQuotaSwitchButton(quotaCard, { busy: false, locale: 'zh' }).includes('切换额度并继续'))
+    assert.ok(renderModelSwitchButton(networkCard, { busy: false, locale: 'en' }).includes('Switch model &amp; continue'))
+    assert.ok(renderModelSwitchButton(networkCard, { busy: false, locale: 'zh' }).includes('切换模型并继续'))
+
+    const opened = renderModelSwitchButton(quotaCard, { busy: false, open: true, locale: 'zh' })
+    assert.ok(opened.includes('is-open'))
+    assert.ok(opened.includes('aria-expanded="true"'))
+
+    const submitting = renderModelSwitchButton(quotaCard, { busy: false, open: true, submitting: true, locale: 'zh' })
+    assert.ok(submitting.includes('disabled'))
+    assert.ok(submitting.includes('qs-spin'))
+    assert.ok(submitting.includes('切换中…'))
   })
 })
 
-describe('panel wiring for 「切换额度并继续」', () => {
+describe('panel wiring for unified 「切换额度并继续 / 切换模型并继续」 -> searchable modal', () => {
   const uiDir = path.join(path.dirname(fileURLToPath(import.meta.url)), 'ui')
   const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
   const cssSrc = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
 
-  test('panel routes both actions to the worker, guards double clicks and never toasts a failure', () => {
-    for (const needle of ["'quota-switch'", "'quota-pick'", "'card.quotaSwitchOptions'", "'card.quotaSwitch'", 'quota-load:', 'quota-with:', 'quotaSwitchHtml:']) {
-      assert.ok(panelSrc.includes(needle), `panel.ts missing ${needle}`)
-    }
-    const runBlock = panelSrc.slice(panelSrc.indexOf('async function runQuotaSwitch('), panelSrc.indexOf('/** 「切换额度并继续」 click'))
-    assert.equal(runBlock.includes("tone: 'danger'"), false, 'quota switch failures must stay inline, not toast')
-    assert.ok(runBlock.includes('failQuotaSubmit('))
-    assert.ok(runBlock.includes('confirmedCrossAgent'), 'panel runQuotaSwitch must forward confirmedCrossAgent')
-    const pickBlock = panelSrc.slice(panelSrc.indexOf("if (action === 'quota-pick')"), panelSrc.indexOf("if (action === 'rs-toggle')"))
-    assert.ok(pickBlock.includes('runQuotaSwitch(id, btn.dataset.key, true)'), 'explicit menu pick must pass confirmedCrossAgent=true')
+  test('panel routes the switch button directly to toggleSwitcher (no legacy inline quota menu or split-caret duplication)', () => {
+    assert.ok(panelSrc.includes("if (action === 'rs-toggle')"))
+    assert.ok(panelSrc.includes('toggleSwitcher(id)'))
+    assert.ok(panelSrc.includes('renderModelSwitchButton('))
+    assert.ok(panelSrc.includes('quotaSwitchHtml:'))
+    assert.ok(panelSrc.includes('pendingSwitcherAutoFocus'))
+    // Legacy inline quota menu & split-button dead paths must be completely removed from panel.ts
+    assert.equal(panelSrc.includes("'quota-switch'"), false)
+    assert.equal(panelSrc.includes("'quota-pick'"), false)
+    assert.equal(panelSrc.includes('card.quotaSwitchOptions'), false)
+    assert.equal(panelSrc.includes('renderQuotaSwitchPanel'), false)
   })
 
-  test('CSS keeps three buttons on one row without wrapping and gives the button a fixed height', () => {
+  test('CSS keeps three buttons on one row cleanly, removes dead split-caret & inline qs-menu rules, and styles switch button', () => {
     assert.ok(/\.btn-grid\.cols-quota\s*\{[^}]*grid-template-columns:/.test(cssSrc))
+    assert.ok(/\.btn-grid\.cols-rescue\s*\{[^}]*grid-template-columns:/.test(cssSrc))
     const block = cssSrc.slice(cssSrc.indexOf('.btn-quota-switch {'))
     assert.ok(/\.btn-quota-switch\s*\{[^}]*min-width:\s*0/.test(block))
     assert.ok(block.includes('.qs-label-short'))
-    for (const rule of ['.qs-menu', '.qs-row', '.qs-error', '.qs-spin']) assert.ok(cssSrc.includes(rule), `missing css ${rule}`)
+    assert.ok(cssSrc.includes('.qs-spin'))
+    assert.ok(cssSrc.includes('.subtask-switch-btn'))
+    for (const deadRule of ['.split-btn', '.split-caret', '.subtask-resume-caret', '.qs-panel', '.qs-menu', '.qs-row']) {
+      assert.equal(cssSrc.includes(deadRule), false, `dead CSS rule should be removed: ${deadRule}`)
+    }
   })
 })

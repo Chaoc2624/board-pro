@@ -1556,6 +1556,9 @@ html.dark .card.is-subtask.is-running-beam.is-current:not([data-duration-tier='w
 .working-self-rescue-row {
   margin-top: 2px;
 }
+.btn-grid.cols-rescue {
+  grid-template-columns: minmax(72px, 0.72fr) minmax(0, 1.28fr);
+}
 .card.is-subtask.has-current-child:not(.is-current),
 .card.is-flat-subtask.has-current-child:not(.is-current) {
   border-color: var(--border-strong);
@@ -2098,9 +2101,10 @@ html.dark .subtask-tree-row[data-subtask-sheen='1'].is-current:not([data-duratio
   padding: 2px 3px 2px 4px;
   flex-shrink: 0;
 }
-.subtask-resume-split {
+.subtask-resume-actions {
   display: inline-flex;
   align-items: center;
+  gap: 4px;
   height: 20px;
   min-height: 20px;
   max-height: 20px;
@@ -2124,10 +2128,6 @@ html.dark .subtask-tree-row[data-subtask-sheen='1'].is-current:not([data-duratio
   cursor: pointer;
   transition: filter 120ms var(--ease), opacity 120ms var(--ease);
 }
-.subtask-resume-split.has-caret .subtask-resume-btn {
-  border-top-right-radius: 0;
-  border-bottom-right-radius: 0;
-}
 .subtask-resume-btn:hover:not(:disabled) {
   filter: brightness(1.08);
 }
@@ -2141,41 +2141,52 @@ html.dark .subtask-tree-row[data-subtask-sheen='1'].is-current:not([data-duratio
   fill: currentColor;
   flex-shrink: 0;
 }
-.subtask-resume-caret {
+.subtask-switch-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 17px;
+  gap: 3px;
   height: 20px;
-  padding: 0;
-  border: 1px solid var(--accent);
-  border-left: 1px solid rgba(255, 255, 255, 0.28);
-  border-top-right-radius: 5px;
-  border-bottom-right-radius: 5px;
-  background: var(--accent);
-  color: #ffffff;
+  padding: 0 6px;
+  border: 1px solid var(--accent-border);
+  border-radius: 5px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
   cursor: pointer;
-  transition: filter 120ms var(--ease), opacity 120ms var(--ease);
+  transition: background-color 120ms var(--ease), border-color 120ms var(--ease), opacity 120ms var(--ease);
 }
-.subtask-resume-caret:hover:not(:disabled) {
-  filter: brightness(1.08);
+.subtask-switch-btn:hover:not(:disabled),
+.subtask-switch-btn.is-open {
+  background: var(--accent-soft-hover);
+  border-color: var(--accent);
 }
-.subtask-resume-caret:disabled {
+.subtask-switch-btn:disabled {
   opacity: 0.6;
   cursor: not-allowed;
 }
-.subtask-resume-caret svg {
-  width: 8px;
-  height: 8px;
+.subtask-switch-ico {
+  width: 10px;
+  height: 10px;
+  flex: 0 0 10px;
   fill: none;
   stroke: currentColor;
-  stroke-width: 1.8;
+  stroke-width: 1.5;
   stroke-linecap: round;
   stroke-linejoin: round;
-  transition: transform 140ms var(--ease);
 }
-.subtask-resume-caret.is-open svg {
-  transform: rotate(180deg);
+/* In narrow sidebars, keep the inline top-row subtask switch compact (icon-only) while detail footer keeps full short label */
+@media (max-width: 380px) {
+  .subtask-actions .subtask-switch-label {
+    display: none;
+  }
+  .subtask-actions .subtask-switch-btn {
+    width: 22px;
+    padding: 0;
+  }
 }
 .subtask-detail-panel.is-failed {
   border-color: transparent;
@@ -3835,18 +3846,11 @@ html.dark .subtask-tree-row[data-duration-tier='critical'] .subtask-dur { color:
   max-width: 100%;
   min-width: 0;
 }
-.card-footer-actions .split-btn {
-  flex: 0 1 auto;
-}
-.card-footer-actions .split-btn .btn {
+.card-footer-actions .btn {
   height: 23px;
   font-size: 11.5px;
-  padding: 0 7px;
-}
-.card-footer-actions .split-btn .split-caret {
-  flex: 0 0 22px;
-  width: 22px;
-  padding: 0;
+  padding: 0 8px;
+  flex: 0 1 auto;
 }
 .btn-current-window,
 .btn-current-window:disabled {
@@ -6361,25 +6365,6 @@ body.mode-hub .hub-header {
 }
 .lounge-pill:hover { border-color: var(--border-strong); color: var(--text); }
 
-/* --- 继续 ▾ split button + Agent / model switcher (inline in the card, 360px friendly) --- */
-.split-btn { display: flex; min-width: 0; }
-.split-btn .split-main {
-  flex: 1 1 auto;
-  min-width: 0;
-  border-top-right-radius: 0;
-  border-bottom-right-radius: 0;
-}
-.split-btn .split-caret {
-  flex: 0 0 24px;
-  width: 24px;
-  padding: 0;
-  border-top-left-radius: 0;
-  border-bottom-left-radius: 0;
-  border-left: 1px solid rgba(255, 255, 255, 0.38);
-}
-.split-caret svg { width: 10px; height: 10px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; transition: transform 140ms; }
-.split-btn.is-open .split-caret svg { transform: rotate(180deg); }
-
 /* Standalone model picker modal/sheet (renders in #resume-switcher-root for 0px card-list shift) */
 .rs-overlay {
   position: fixed;
@@ -6824,7 +6809,6 @@ body.mode-hub .hub-header {
 .icon-btn,
 .card-head-icon-btn,
 .toast .toast-close,
-.split-btn .split-caret,
 .card-quote-btn,
 .subtask-quote-btn,
 .inline-expand-btn {
@@ -6848,11 +6832,6 @@ body.mode-hub .hub-header {
   content: '';
   position: absolute;
   inset: -6px;
-}
-.split-btn .split-caret::after {
-  content: '';
-  position: absolute;
-  inset: -4px -5px;
 }
 .card-quote-btn::after {
   content: '';
@@ -7093,8 +7072,8 @@ body.mode-hub .hub-header {
   .qs-spin { animation-duration: 1.6s; }
 }
 
-/* --- 切换额度并继续: sits between「继续」and「完成」; fixed 28px height, never wraps (short label on narrow panels) --- */
-.btn-grid.cols-quota { grid-template-columns: minmax(76px, 0.95fr) minmax(0, 1.7fr) minmax(48px, 0.7fr); }
+/* --- 切换额度并继续 / 切换模型并继续: sits next to「▶ 继续」; fixed 28px height, never wraps, opens top-level picker modal --- */
+.btn-grid.cols-quota { grid-template-columns: minmax(66px, 0.85fr) minmax(0, 1.75fr) minmax(46px, 0.65fr); }
 .btn-quota-switch {
   min-width: 0;
   padding: 0 6px;
@@ -7137,63 +7116,6 @@ body.mode-hub .hub-header {
   animation: qs-rotate 0.7s linear infinite;
 }
 @keyframes qs-rotate { to { transform: rotate(360deg); } }
-
-.qs-panel { display: flex; flex-direction: column; gap: 5px; margin-top: 6px; min-width: 0; }
-.qs-error {
-  display: flex;
-  align-items: flex-start;
-  gap: 6px;
-  padding: 6px 8px;
-  border-radius: var(--radius-sm);
-  background: var(--danger-soft);
-  border: 1px solid var(--danger-border);
-  color: var(--danger);
-  font-size: 11.5px;
-  line-height: 1.4;
-  overflow-wrap: anywhere;
-}
-.qs-error svg { width: 13px; height: 13px; flex: 0 0 13px; margin-top: 1px; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; }
-.qs-menu {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-md);
-  background: var(--bg);
-  overflow: hidden;
-}
-.qs-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 36px;
-  padding: 5px 10px;
-  text-align: left;
-  border: 0;
-  background: transparent;
-  color: var(--text);
-  cursor: pointer;
-}
-.qs-row + .qs-row { border-top: 1px solid var(--border); }
-.qs-row:hover:not(:disabled) { background: var(--hover); }
-.qs-row.is-selected { background: var(--accent-soft); }
-.qs-row:disabled { cursor: default; }
-.qs-row:disabled:not(.is-selected) { opacity: 0.55; }
-.qs-row-main { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; gap: 1px; }
-.qs-row-title { font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.qs-row-sub { font-size: 11px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.qs-row-tag {
-  flex: 0 0 auto;
-  padding: 0 6px;
-  border-radius: 999px;
-  border: 1px solid var(--accent-border);
-  color: var(--accent);
-  font-size: 10.5px;
-  line-height: 16px;
-}
-.qs-row.is-switching .qs-spin { color: var(--accent); }
-/* The menu clips overflow, so the global focus ring is drawn inside the row. */
-.qs-row:focus-visible { outline-offset: -2px; }
 
 /* Unified fuzzy search match highlight & compact single-line utterance snippet */
 .search-hl {

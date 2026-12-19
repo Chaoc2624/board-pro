@@ -3,6 +3,8 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, describe, test } from 'orca/testing'
 import type { ResumeAgentOption, ResumeModelOption, ResumeOptionsResult, ReviewCard } from '../protocol'
+import { renderDoneCardFooter, renderReviewCardActionRow } from './cardOpenInteraction'
+import { canSwitchResumeModel, renderModelSwitchButton } from './quotaSwitcher'
 import {
   NATIVE_PICKER_HINT,
   agentIconHtml,
@@ -131,36 +133,25 @@ function readyState(over: Partial<ResumeOptionsResult> = {}) {
   return applyOptions(createSwitcherState('chat:s-1'), options(over))
 }
 
-describe('split「继续 ▾」button', () => {
-  test('relay, worker, and native Bot cards get main + caret inside ONE grid cell; main keeps data-action=resume', () => {
-    for (const support of ['relay', 'worker', 'native'] as const) {
-      const html = renderSplitResume({ id: 'chat:s-1', resumeSwitch: support }, { busy: false, resuming: false, open: false })
-      assert.ok(html.startsWith('<div class="split-btn'))
+describe('single「▶ 继续」button (no split dropdown duplicate)', () => {
+  test('relay, worker, native Bot, and plain cards all render a clean single Continue button with no split caret', () => {
+    for (const support of ['relay', 'worker', 'native', undefined] as const) {
+      const html = renderSplitResume({ id: 'chat:s-1', resumeSwitch: support }, { busy: false, resuming: false })
+      assert.ok(html.startsWith('<button class="btn btn-solid-resume"'))
       assert.ok(html.includes('data-action="resume" data-id="chat:s-1"'))
-      assert.ok(html.includes('data-action="rs-toggle" data-id="chat:s-1"'))
-      assert.ok(html.includes('aria-expanded="false"'))
-      assert.equal((html.match(/<button/g) ?? []).length, 2)
-      assert.equal((html.match(/^<div/g) ?? []).length, 1)
+      assert.equal(html.includes('split-btn'), false)
+      assert.equal(html.includes('split-caret'), false)
+      assert.equal(html.includes('rs-toggle'), false)
+      assert.equal((html.match(/<button/g) ?? []).length, 1)
     }
-    const open = renderSplitResume({ id: 'c', resumeSwitch: 'native' }, { busy: false, resuming: false, open: true })
-    assert.ok(open.includes('split-btn is-open'))
-    assert.ok(open.includes('aria-expanded="true"'))
   })
 
-  test('cards without resumeSwitch keep the plain single Continue button with no arrow', () => {
-    const html = renderSplitResume({ id: 'bot-1', resumeSwitch: undefined }, { busy: false, resuming: false, open: false })
-    assert.equal(html.includes('split-caret'), false)
-    assert.equal(html.includes('rs-toggle'), false)
-    assert.ok(html.startsWith('<button'))
-    assert.ok(html.includes('data-action="resume"'))
-  })
-
-  test('busy / resuming disables both halves and shows Resuming… / 继续中…', () => {
-    const busy = renderSplitResume({ id: 'c', resumeSwitch: 'relay' }, { busy: true, resuming: false, open: false })
-    assert.equal((busy.match(/disabled/g) ?? []).length, 2)
-    const resuming = renderSplitResume({ id: 'c', resumeSwitch: 'relay' }, { busy: false, resuming: true, open: false })
+  test('busy / resuming disables the single Continue button and shows Resuming… / 继续中…', () => {
+    const busy = renderSplitResume({ id: 'c', resumeSwitch: 'relay' }, { busy: true, resuming: false })
+    assert.equal((busy.match(/disabled/g) ?? []).length, 1)
+    const resuming = renderSplitResume({ id: 'c', resumeSwitch: 'relay' }, { busy: false, resuming: true })
     assert.ok(resuming.includes('Resuming…'))
-    const resumingZh = renderSplitResume({ id: 'c', resumeSwitch: 'relay' }, { busy: false, resuming: true, open: false, locale: 'zh' })
+    const resumingZh = renderSplitResume({ id: 'c', resumeSwitch: 'relay' }, { busy: false, resuming: true, locale: 'zh' })
     assert.ok(resumingZh.includes('继续中…'))
   })
 
@@ -758,7 +749,7 @@ describe('panel wiring + 360px layout invariants', () => {
   const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
   const cssSrc = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
 
-  test('panel.ts routes every switcher action to the worker and renders the switcher under review and done cards', () => {
+  test('panel.ts routes every switcher action to the worker, auto-focuses the search input, and renders top-level modal cleanly', () => {
     for (const action of ['rs-toggle', 'rs-cancel', 'rs-confirm', 'rs-agent', 'rs-model']) {
       assert.ok(panelSrc.includes(`'${action}'`), `missing handler for ${action}`)
     }
@@ -766,7 +757,10 @@ describe('panel wiring + 360px layout invariants', () => {
     assert.ok(panelSrc.includes("'card.resumeWith'"))
     assert.ok(panelSrc.includes('[data-rs-search]'))
     assert.ok(panelSrc.includes('renderSwitcherLists('))
-    assert.equal((panelSrc.match(/withResumeSwitcher\(/g) ?? []).length >= 3, true)
+    assert.ok(panelSrc.includes('renderResumeSwitcherRoot()'))
+    assert.ok(panelSrc.includes('pendingSwitcherAutoFocus'))
+    assert.ok(panelSrc.includes("searchInput.focus({ preventScroll: true })"))
+    assert.ok(panelSrc.includes("ev.key === 'Escape'"))
     assert.ok(panelSrc.includes('mergeGhostCards('))
     // effort slider: pointer drag + keyboard, painted without re-rendering so pointer capture survives
     for (const needle of ["'pointerdown'", "'pointermove'", "'pointerup'", 'setPointerCapture', '[data-rs-slider]', 'paintSwitcherEffort(', 'ArrowLeft']) {
@@ -774,11 +768,12 @@ describe('panel wiring + 360px layout invariants', () => {
     }
   })
 
-  test('interrupted review & done cards wire resume control cleanly (review uses cols-2 without 查看; snoozed keeps only 唤醒 + 标记为已完成)', () => {
+  test('interrupted review & done cards wire single Continue + dedicated model/quota switch button cleanly', () => {
     const cardOpenSrc = readFileSync(path.join(uiDir, 'cardOpenInteraction.ts'), 'utf8')
     assert.equal((panelSrc.match(/resumeButtonHtml: hasInterruption \? renderResumeButton\(card, busy\) : ''/g) ?? []).length, 1)
     assert.equal((panelSrc.match(/card\.interruption \? renderResumeButton\(card, busy\) : ''/g) ?? []).length, 1)
-    // 继续 + 完成 stay a 2-col grid; the quota-failed variant adds 「切换额度并继续」 between them as a 3-col grid
+    assert.equal((panelSrc.match(/card\.interruption \? renderModelSwitchBtn\(card, busy, card\.interruption\) : ''/g) ?? []).length, 1)
+    // 继续 + 完成 stay a 2-col grid; switch-capable interrupted cards add「切换额度并继续 / 切换模型并继续」between them as a 3-col grid
     assert.ok(
       /btn-grid \$\{quotaSwitchHtml \? 'cols-quota' : 'cols-2'\}">\s*\$\{resumeButtonHtml\}\$\{quotaSwitchHtml\}\s*<button[^>]*data-action="complete"/.test(cardOpenSrc)
     )
@@ -791,12 +786,15 @@ describe('panel wiring + 360px layout invariants', () => {
     assert.ok(cssSrc.includes('.interruption-detail-banner'))
     assert.ok(cssSrc.includes('.subtask-failed-badge'))
     assert.ok(cssSrc.includes('.subtask-resume-btn'))
+    assert.ok(cssSrc.includes('.subtask-switch-btn'))
   })
 
-  test('CSS: split button sits inside the grid cell; the picker matches the native look (12px radius, 1px lines, own scroll, no gradients, theme vars only)', () => {
-    for (const rule of ['.split-btn', '.split-caret', '.rs-panel', '.rs-cols', '.rs-slider', '.rs-thumb', '.rs-agent', '.rs-row', '.rs-foot', '.rs-done']) {
+  test('CSS: no dead split button rules; picker matches native look (12px radius, 1px lines, own scroll, no gradients, theme vars only)', () => {
+    for (const rule of ['.btn-quota-switch', '.rs-overlay', '.rs-modal', '.rs-panel', '.rs-cols', '.rs-slider', '.rs-thumb', '.rs-agent', '.rs-row', '.rs-foot', '.rs-done']) {
       assert.ok(cssSrc.includes(rule), `missing css for ${rule}`)
     }
+    assert.equal(cssSrc.includes('.split-btn'), false, 'dead .split-btn CSS must be removed')
+    assert.equal(cssSrc.includes('.split-caret'), false, 'dead .split-caret CSS must be removed')
     const block = cssSrc.slice(cssSrc.indexOf('Panel mirrors Orca'))
     assert.ok(/\.rs-panel\s*\{[^}]*border-radius:\s*12px;[^}]*border:\s*1px solid var\(--border-strong\)/.test(block))
     assert.ok(/\.rs-panel\s*\{[^}]*min-width:\s*0/.test(block))
@@ -810,5 +808,84 @@ describe('panel wiring + 360px layout invariants', () => {
     assert.equal(/border-left/.test(block), false, 'no left accent bars')
     assert.equal(/gradient\(/.test(block), false, 'no gradients')
     assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(block.replace(/\.rs-btn\.is-primary[^}]*\}/, '')), false, 'colors come from theme variables')
+  })
+
+  test('end-to-end regression: quota & generic interrupted cards render single Continue + switch button that opens searchable modal, filters, picks model+effort, confirms, and closes via backdrop/close/Esc', () => {
+    const quotaCard = makeCard({
+      id: 'chat:quota-e2e',
+      resumeSwitch: 'native',
+      interruption: { kind: 'quota', label: '配额不足', detail: 'Antigravity hit its usage limit.' }
+    })
+    const netCard = makeCard({
+      id: 'chat:net-e2e',
+      resumeSwitch: 'worker',
+      interruption: { kind: 'network', label: '网络中断', detail: 'ECONNRESET' }
+    })
+
+    for (const c of [quotaCard, netCard]) {
+      assert.equal(canSwitchResumeModel(c), true)
+      const resumeHtml = renderSplitResume(c, { busy: false, resuming: false, locale: 'zh' })
+      const switchHtml = renderModelSwitchButton(c, { busy: false, open: false, locale: 'zh' })
+      const rowHtml = renderReviewCardActionRow(c, {
+        isCurrent: false,
+        busy: false,
+        hasPendingQuestions: false,
+        hasInterruption: true,
+        isReadPending: false,
+        resumeButtonHtml: resumeHtml,
+        quotaSwitchHtml: switchHtml,
+        locale: 'zh'
+      })
+
+      // 1. Single Continue button (zero split caret) + single switch button opening searchable modal
+      assert.equal(rowHtml.includes('split-btn'), false)
+      assert.equal(rowHtml.includes('split-caret'), false)
+      assert.equal((rowHtml.match(/data-action="resume"/g) ?? []).length, 1)
+      assert.equal((rowHtml.match(/data-action="rs-toggle"/g) ?? []).length, 1)
+      assert.ok(rowHtml.includes(c.id === quotaCard.id ? '切换额度并继续' : '切换模型并继续'))
+
+      // Done footer also stays unified without split caret
+      const doneFooter = renderDoneCardFooter(c, { busy: false, resumeButtonHtml: resumeHtml, quotaSwitchHtml: switchHtml })
+      assert.equal((doneFooter.match(/data-action="resume"/g) ?? []).length, 1)
+      assert.equal((doneFooter.match(/data-action="rs-toggle"/g) ?? []).length, 1)
+      assert.equal(doneFooter.includes('split-caret'), false)
+    }
+
+    // 2. Clicking「切换额度并继续」opens searchable modal (warm cache -> instant ready with search input)
+    const warm = options({ currentAgent: 'antigravity', isBotRelay: true, route: 'relay' })
+    let st = openSwitcherWithCache(
+      quotaCard.id,
+      { agents: warm.agents, prefs: warm.prefs },
+      { currentAgent: 'antigravity', interruptionKind: 'quota', route: 'relay', isBotRelay: true }
+    )
+    const openedModal = renderSwitcherModal(
+      st,
+      { title: quotaCard.title, workspace: '增长老师', interruptionLabel: '配额不足' },
+      NOW,
+      'zh'
+    )
+    assert.ok(openedModal.includes('data-rs-overlay="1"'))
+    assert.ok(openedModal.includes(`data-rs-search="${quotaCard.id}"`))
+    assert.ok(openedModal.includes('搜索模型和 Agent…'))
+    assert.ok(openedModal.includes(`class="rs-backdrop" data-action="rs-cancel" data-id="${quotaCard.id}"`))
+    assert.ok(openedModal.includes(`class="icon-btn rs-modal-close" type="button" data-action="rs-cancel" data-id="${quotaCard.id}"`))
+
+    // 3. Search filtering, picking model + effort, and confirming request payload
+    st = setQuery(st, 'opus')
+    const filteredHtml = renderSwitcherLists(st, NOW, 'zh')
+    assert.ok(filteredHtml.includes('Opus 5.5'))
+    assert.equal(filteredHtml.includes('Sonnet 5.5'), false)
+
+    st = chooseModel({ ...st, query: '' }, 'claude', 'claude-opus')
+    st = chooseEffort(st, 'xhigh')
+    assert.equal(canConfirm(st), true)
+    assert.deepEqual(draftToRequest(st), {
+      agent: 'claude',
+      model: 'claude-opus',
+      effort: 'xhigh'
+    })
+
+    // 4. Closing modal returns empty markup (Esc / backdrop / close button all route to closeSwitcher)
+    assert.equal(renderSwitcherModal(null, null, NOW, 'zh'), '')
   })
 })

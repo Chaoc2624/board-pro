@@ -26,6 +26,7 @@ import {
   resolveCardOpenIdOnKeydown,
   resolveSubtaskOpenIdOnKeydown
 } from './cardOpenInteraction'
+import { renderModelSwitchButton } from './quotaSwitcher'
 import { renderSplitResume } from './resumeSwitcher'
 
 interface MockNodeInit {
@@ -153,11 +154,10 @@ describe('ui/cardOpenInteraction — 点击卡片空白处打开 & 防误跳', (
     const snoozeSvg = makeChild(snoozeBtn, { tag: 'svg' })
     const disabledBtn = makeChild(btnGrid, { tag: 'button', classes: ['btn'], attrs: { disabled: '' } })
 
-    // 2. 分体按钮主按钮与小箭头
-    const splitWrap = makeChild(btnGrid, { tag: 'div', classes: ['split-btn'] })
-    const splitMain = makeChild(splitWrap, { tag: 'button', classes: ['btn', 'split-main'], dataset: { action: 'resume' } })
-    const splitCaret = makeChild(splitWrap, { tag: 'button', classes: ['btn', 'split-caret'], dataset: { action: 'rs-toggle' } })
-    const splitCaretIcon = makeChild(splitCaret, { tag: 'svg' })
+    // 2. 单一继续按钮与独立「切换额度并继续」按钮
+    const resumeBtn = makeChild(btnGrid, { tag: 'button', classes: ['btn', 'btn-solid-resume'], dataset: { action: 'resume' } })
+    const switchQuotaBtn = makeChild(btnGrid, { tag: 'button', classes: ['btn', 'btn-quota-switch'], dataset: { action: 'rs-toggle' } })
+    const switchQuotaIcon = makeChild(switchQuotaBtn, { tag: 'svg', classes: ['qs-ico'] })
 
     // 3. 换模型面板（空白区、搜索框、Agent 图标、模型行、推理强度滑块、底部取消/继续按钮）
     const rsPanel = makeChild(card, { tag: 'div', classes: ['rs-panel'], dataset: { rsCard: 'chat:interactive-1' } })
@@ -290,10 +290,9 @@ describe('ui/cardOpenInteraction — 点击卡片空白处打开 & 防误跳', (
       ['snooze icon button', snoozeBtn],
       ['snooze svg', snoozeSvg],
       ['disabled button', disabledBtn],
-      ['split-btn wrapper', splitWrap],
-      ['split-main button', splitMain],
-      ['split-caret button', splitCaret],
-      ['split-caret svg', splitCaretIcon],
+      ['resume button', resumeBtn],
+      ['switch quota button', switchQuotaBtn],
+      ['switch quota svg', switchQuotaIcon],
       ['rs-panel blank', rsPanel],
       ['rs-search label', rsSearchLabel],
       ['rs-search input', rsSearchInput],
@@ -669,22 +668,41 @@ describe('ui/cardOpenInteraction — 待审卡片不再渲染查看按钮且剩�
     assert.equal((currentHtml.match(/data-action="snooze"/g) ?? []).length, 1)
   })
 
-  test('中断待审卡：继续 / 完成 / 回复，无查看按钮且 cols-2 均分', () => {
-    const resumeHtml = renderSplitResume(
-      { id: 'chat:quota', resumeSwitch: 'relay' },
-      { busy: false, resuming: false, open: false }
-    )
+  test('中断待审卡：单一继续（无下拉箭头）+ 切换额度/切换模型直开弹窗 + 已读/完成 + 回复', () => {
+    const quotaCard = { id: 'chat:quota', resumeSwitch: 'relay' as const, interruption: { kind: 'quota' as const, label: '配额不足' } }
+    const resumeHtml = renderSplitResume(quotaCard, { busy: false, resuming: false })
+    const switchHtml = renderModelSwitchButton(quotaCard, { busy: false, open: false, locale: 'zh' })
     const html = renderReviewCardActionRow(
       { id: 'chat:quota', needsDecision: false },
-      { isCurrent: false, busy: false, hasPendingQuestions: false, hasInterruption: true, resumeButtonHtml: resumeHtml }
+      {
+        isCurrent: false,
+        busy: false,
+        hasPendingQuestions: false,
+        hasInterruption: true,
+        resumeButtonHtml: resumeHtml,
+        quotaSwitchHtml: switchHtml
+      }
     )
     assert.equal(html.includes('data-action="open"'), false)
     assert.equal(html.includes('>查看<'), false)
-    assert.ok(html.includes('btn-grid cols-2'))
+    assert.equal(html.includes('split-btn'), false)
+    assert.equal(html.includes('split-caret'), false)
+    assert.ok(html.includes('btn-grid cols-quota'))
     assert.ok(html.includes('data-action="resume"'))
     assert.ok(html.includes('data-action="rs-toggle"'))
+    assert.ok(html.includes('切换额度并继续'))
     assert.ok(html.includes('data-action="complete"'))
     assert.ok(html.includes('data-action="open-reply"'))
+
+    // Done card footer also exposes single Continue + direct switch button (no split dropdown)
+    const doneFooter = renderDoneCardFooter(
+      { id: 'chat:quota', isTurnSnapshot: false, interruption: { kind: 'quota', label: '配额不足' } },
+      { busy: false, resumeButtonHtml: resumeHtml, quotaSwitchHtml: switchHtml }
+    )
+    assert.ok(doneFooter.includes('data-action="resume"'))
+    assert.ok(doneFooter.includes('data-action="rs-toggle"'))
+    assert.ok(doneFooter.includes('切换额度并继续'))
+    assert.equal(doneFooter.includes('split-caret'), false)
   })
 
   test('Needs you 拍板卡底部与自定义回复区包含紧凑暂缓和标记完成按钮（无查看对话按钮，双语零漏键）', () => {
@@ -1230,7 +1248,7 @@ describe('ui/cardOpenInteraction — 整块子节点点击直达、冒泡隔离�
     const caretBtn = opts?.withFailedControls
       ? makeChild(
           makeChild(detailPanel, { tag: 'div', classes: ['subtask-detail-actions'] }),
-          { tag: 'button', classes: ['subtask-resume-caret'], dataset: { action: 'rs-toggle', id: subtaskId ?? '' } }
+          { tag: 'button', classes: ['subtask-switch-btn'], dataset: { action: 'rs-toggle', id: subtaskId ?? '' } }
         )
       : null
 

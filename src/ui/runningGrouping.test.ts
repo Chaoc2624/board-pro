@@ -1665,8 +1665,8 @@ describe('ui/runningGrouping — 跨 Bot Handoff 两层嵌套归组、抽屉二�
     })
     for (const sel of [
       '.subtask-resume-btn',
-      '.subtask-resume-caret',
-      '.subtask-resume-split',
+      '.subtask-switch-btn',
+      '.subtask-resume-actions',
       '.subtask-actions',
       '.subtask-detail-actions',
       '.subtask-switcher-wrap'
@@ -2332,15 +2332,17 @@ describe('ui/runningGrouping — 多层任务树健康态模型、3 层异常中
       false
     )
 
-    // 4. renderSubtaskResumeControls enables rs-toggle caret for native Bot cards too
+    // 4. renderSubtaskResumeControls renders single Continue + dedicated rs-toggle switch button for native Bot cards too
     const nativeControls = renderSubtaskResumeControls(
-      { id: 'chat:bot-broken-working', resumeSwitch: 'native' },
+      { id: 'chat:bot-broken-working', resumeSwitch: 'native', interruption: { kind: 'quota', label: '配额不足' } },
       { busy: false, resuming: false, switcherOpen: true, locale: 'zh' }
     )
     assert.ok(nativeControls.includes('data-action="resume" data-id="chat:bot-broken-working"'))
     assert.ok(nativeControls.includes('data-action="rs-toggle" data-id="chat:bot-broken-working"'))
     assert.ok(nativeControls.includes('aria-expanded="true"'))
-    assert.ok(nativeControls.includes('has-caret is-open'))
+    assert.ok(nativeControls.includes('has-switch is-open'))
+    assert.ok(nativeControls.includes('subtask-switch-btn is-open'))
+    assert.equal(nativeControls.includes('subtask-resume-caret'), false)
 
     // 5. formatTreeHealthSummary & renderTreeHealthChipInner across healthy / waiting / degraded / failed-only trees
     const degradedHealth = computeRunningTreeHealth(waitingBot, [

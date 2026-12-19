@@ -13,6 +13,7 @@ import type {
   ResumeSwitchPrefs,
   ReviewBucket,
   ReviewCard,
+  SessionInterruption,
   TodoItem,
   TodoSnapshot,
   TurnLocateFallback,
@@ -120,15 +121,8 @@ import {
   type OptimisticFocusState
 } from './currentOpenGuard'
 import {
-  applyQuotaOptions,
-  beginQuotaSubmit,
-  createQuotaSwitchState,
-  failQuotaSubmit,
-  isQuotaSwitchBusy,
-  renderQuotaSwitchButton,
-  renderQuotaSwitchPanel,
-  showsQuotaSwitch,
-  type QuotaSwitchState
+  canSwitchResumeModel,
+  renderModelSwitchButton
 } from './quotaSwitcher'
 import {
   applyOptions as applySwitcherOptions,
@@ -508,13 +502,12 @@ let busyIds = new Set<string>()
 let resumingIds = new Set<string>()
 const quotingCardIds = new Set<string>()
 const quoteFeedback = new Map<string, { state: 'inserted' | 'copied'; timer: number }>()
-// 「继续 ▾」switcher: rendered in top-level #resume-switcher-root (0px card height shift).
+// Standalone searchable Agent / model switcher modal: rendered in top-level #resume-switcher-root (0px card height shift).
 let switcher: SwitcherState | null = null
+let pendingSwitcherAutoFocus = false
 let cachedResumeCatalog: (CachedResumeCatalog & { fetchedAt: number }) | null = null
 const needsYouRelayFreshIds = new Set<string>()
 const switchSuccess = new Map<string, SwitchSuccess>()
-// 「切换额度并继续」: at most one active; shares `switchSuccess` + `busyIds` with the switcher above.
-let quotaSwitch: QuotaSwitchState | null = null
 let seenReviewIds = new Set<string>()
 let expandedDetailIds = new Set<string>()
 let taskStepsOpenOverride = new Map<string, boolean>()
@@ -1760,10 +1753,7 @@ function buildCardListFingerprint(
   const locale = getLocale()
   const showLastReply = board?.settings?.showLastReply !== false ? '1' : '0'
   const minuteBucket = Math.floor(Date.now() / 60_000)
-  const switcherSig = switcher ? switcher.cardId : ''
-  const quotaSig = quotaSwitch
-    ? `${quotaSwitch.cardId}:${quotaSwitch.phase}:${quotaSwitch.selectedKey || ''}:${quotaSwitch.targets.length}:${quotaSwitch.error || ''}`
-    : ''
+  const switcherSig = switcher ? `${switcher.cardId}:${switcher.phase}` : ''
   const titlingSig = board?.titlingSessionIds?.length ? board.titlingSessionIds.join(',') : ''
   const renameSig = editingTitleCardId ? `${editingTitleCardId}:${editingTitleSaving ? 1 : 0}` : ''
   const optSig = `${boardOverlay.size()}:${cardExitController.activeCount()}`
@@ -1771,7 +1761,7 @@ function buildCardListFingerprint(
   let h = 0x811c9dc5
   h = hashFingerprintStep(
     h,
-    `${listKey}|${density}|${locale}|${showLastReply}|${currentId || ''}|${minuteBucket}|${detailCacheVersion}|${optSig}|${switcherSig}|${quotaSig}|${titlingSig}|${renameSig}|${searchSig}|${subbarHtml}|${extra}|`
+    `${listKey}|${density}|${locale}|${showLastReply}|${currentId || ''}|${minuteBucket}|${detailCacheVersion}|${optSig}|${switcherSig}|${titlingSig}|${renameSig}|${searchSig}|${subbarHtml}|${extra}|`
   )
   for (let i = 0; i < cards.length; i += 1) {
     const c = cards[i]
@@ -1805,10 +1795,7 @@ function buildDoneUnifiedListFingerprint(
   const locale = getLocale()
   const showLastReply = board?.settings?.showLastReply !== false ? '1' : '0'
   const minuteBucket = Math.floor(Date.now() / 60_000)
-  const switcherSig = switcher ? switcher.cardId : ''
-  const quotaSig = quotaSwitch
-    ? `${quotaSwitch.cardId}:${quotaSwitch.phase}:${quotaSwitch.selectedKey || ''}:${quotaSwitch.targets.length}:${quotaSwitch.error || ''}`
-    : ''
+  const switcherSig = switcher ? `${switcher.cardId}:${switcher.phase}` : ''
   const titlingSig = board?.titlingSessionIds?.length ? board.titlingSessionIds.join(',') : ''
   const renameSig = editingTitleCardId ? `${editingTitleCardId}:${editingTitleSaving ? 1 : 0}` : ''
   const optSig = `${boardOverlay.size()}:${cardExitController.activeCount()}`
@@ -1816,7 +1803,7 @@ function buildDoneUnifiedListFingerprint(
   let h = 0x811c9dc5
   h = hashFingerprintStep(
     h,
-    `${listKey}|${density}|${locale}|${showLastReply}|${currentId || ''}|${activeTurnHistoryId || ''}|${minuteBucket}|${detailCacheVersion}|${optSig}|${switcherSig}|${quotaSig}|${titlingSig}|${renameSig}|${searchSig}|${subbarHtml}|${extra}|`
+    `${listKey}|${density}|${locale}|${showLastReply}|${currentId || ''}|${activeTurnHistoryId || ''}|${minuteBucket}|${detailCacheVersion}|${optSig}|${switcherSig}|${titlingSig}|${renameSig}|${searchSig}|${subbarHtml}|${extra}|`
   )
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i]
@@ -3223,19 +3210,24 @@ function renderInterruptionDetailBanner(card: ReviewCard, isExpanded = false): s
 function renderResumeButton(card: ReviewCard, busy: boolean): string {
   return renderSplitResume(card, {
     busy,
-    resuming: resumingIds.has(card.id),
-    open: switcher?.cardId === card.id
+    resuming: resumingIds.has(card.id)
   })
 }
 
-function renderQuotaButton(card: ReviewCard, busy: boolean): string {
-  if (!showsQuotaSwitch(card)) return ''
-  return renderQuotaSwitchButton(card, quotaSwitch?.cardId === card.id ? quotaSwitch : null, { busy })
-}
-
-/** Keeps the card's button row in place (model switcher renders in top-level #resume-switcher-root for 0px shift). */
-function withResumeSwitcher(card: ReviewCard, rowHtml: string): string {
-  return quotaSwitch?.cardId === card.id ? `${rowHtml}${renderQuotaSwitchPanel(quotaSwitch)}` : rowHtml
+function renderModelSwitchBtn(
+  card: ReviewCard,
+  busy: boolean,
+  resolvedInterruption?: SessionInterruption | null
+): string {
+  const effectiveCard =
+    !card.interruption && resolvedInterruption ? { ...card, interruption: resolvedInterruption } : card
+  if (!canSwitchResumeModel(effectiveCard)) return ''
+  const isThisOpen = switcher?.cardId === card.id
+  return renderModelSwitchButton(effectiveCard, {
+    busy: busy || resumingIds.has(card.id),
+    open: isThisOpen,
+    submitting: isThisOpen && switcher?.phase === 'submitting'
+  })
 }
 
 function renderReviewCard(card: ReviewCard, currentId: string | null): string {
@@ -3276,7 +3268,7 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
     hasInterruption,
     isReadPending,
     resumeButtonHtml: hasInterruption ? renderResumeButton(card, busy) : '',
-    quotaSwitchHtml: hasInterruption ? renderQuotaButton(card, busy) : '',
+    quotaSwitchHtml: hasInterruption ? renderModelSwitchBtn(card, busy, resolvedInterruption) : '',
     replyDraft: replyDrafts.get(card.id) || '',
     replyFieldError: replyFieldErrors.get(card.id) || ''
   })
@@ -3334,9 +3326,7 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
             ? actionsHtml
             : showReply && !hasPendingQuestions
               ? renderReplyComposer(card.id, t('card.replyPlaceholder'), 'submit-reply', t('card.replySend'))
-              : hasInterruption
-                ? withResumeSwitcher(card, actionsHtml)
-                : actionsHtml
+              : actionsHtml
       }
     </article>`
 }
@@ -3453,7 +3443,7 @@ function renderWorkingCard(
       hasPendingQuestions: false,
       hasInterruption: true,
       resumeButtonHtml: renderResumeButton(card, busy),
-      quotaSwitchHtml: renderQuotaButton(card, busy)
+      quotaSwitchHtml: renderModelSwitchBtn(card, busy, selfInterruption)
     })
     const promptOrSearchHtml =
       workingSearchSnippetHtml && !expandedDetailIds.has(card.id)
@@ -3468,7 +3458,7 @@ function renderWorkingCard(
       ${
         showReply
           ? renderReplyComposer(card.id, t('card.replyPlaceholder'), 'submit-reply', t('card.replySend'))
-          : withResumeSwitcher(card, actionsHtml)
+          : actionsHtml
       }`
   } else {
     const taskPrefix = esc(t('card.taskPrefix'))
@@ -3491,10 +3481,10 @@ function renderWorkingCard(
     const selfInterruptionHtml = isSelfInterruptedWorking
       ? (() => {
           const detailBanner = renderInterruptionDetailBanner(card, expandedDetailIds.has(card.id))
-          const rescueButtons = `${renderResumeButton(card, busy)}${renderQuotaButton(card, busy)}`
-          const rescueBar = rescueButtons
-            ? withResumeSwitcher(card, `<div class="btn-row working-self-rescue-row">${rescueButtons}</div>`)
-            : ''
+          const switchBtnHtml = renderModelSwitchBtn(card, busy, selfInterruption)
+          const rescueButtons = `${renderResumeButton(card, busy)}${switchBtnHtml}`
+          const gridClass = switchBtnHtml ? 'cols-rescue' : 'cols-1'
+          const rescueBar = `<div class="btn-row working-self-rescue-row"><div class="btn-grid ${gridClass}">${rescueButtons}</div></div>`
           return `${detailBanner}${rescueBar}`
         })()
       : ''
@@ -3604,9 +3594,10 @@ function renderDoneCard(card: ReviewCard, currentId: string | null): string {
   if (busy) classes.push('is-busy')
   const footerHtml = renderDoneCardFooter(card, {
     busy,
-    resumeButtonHtml: !isTurnSnap && card.interruption ? renderResumeButton(card, busy) : ''
+    resumeButtonHtml: !isTurnSnap && card.interruption ? renderResumeButton(card, busy) : '',
+    quotaSwitchHtml: !isTurnSnap && card.interruption ? renderModelSwitchBtn(card, busy, card.interruption) : ''
   })
-  const actionRow = isTurnSnap ? '' : withResumeSwitcher(card, footerHtml)
+  const actionRow = isTurnSnap ? '' : footerHtml
   const doneTs = card.completedAt || card.updatedAt
   const searchSnippetHtml = renderCardSearchSnippetRow(getActiveSearchHit(card.id))
   const promptOrSearchHtml =
@@ -3790,7 +3781,6 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
   }
 
   if (switcher && !findBoardCardById(switcher.cardId)) switcher = null
-  if (quotaSwitch && !findBoardCardById(quotaSwitch.cardId)) quotaSwitch = null
   syncWorkspaceSelect()
   const filtered = getFilteredCards()
   const isFiltered = workspaceFilter !== '__all__' || searchQuery.trim().length > 0
@@ -4967,11 +4957,40 @@ function buildSwitcherCardMeta(cardId: string): SwitcherCardMeta {
 function renderResumeSwitcherRoot(): void {
   if (!resumeSwitcherRootEl) return
   if (!switcher) {
+    pendingSwitcherAutoFocus = false
     if (resumeSwitcherRootEl.innerHTML !== '') resumeSwitcherRootEl.innerHTML = ''
     return
   }
+  const activeEl = document.activeElement as HTMLElement | null
+  const wasSearchFocused = Boolean(
+    activeEl &&
+      activeEl.tagName === 'INPUT' &&
+      (activeEl as HTMLInputElement).dataset.rsSearch === switcher.cardId &&
+      resumeSwitcherRootEl.contains(activeEl)
+  )
+  const selStart = wasSearchFocused ? (activeEl as HTMLInputElement).selectionStart : null
+  const selEnd = wasSearchFocused ? (activeEl as HTMLInputElement).selectionEnd : null
+
   const meta = buildSwitcherCardMeta(switcher.cardId)
   resumeSwitcherRootEl.innerHTML = renderSwitcherModal(switcher, meta, Date.now(), getLocale())
+
+  const searchInput = resumeSwitcherRootEl.querySelector<HTMLInputElement>('[data-rs-search]')
+  if (!searchInput || searchInput.disabled) return
+  if (pendingSwitcherAutoFocus && switcher.phase === 'ready' && switcher.options?.ok) {
+    pendingSwitcherAutoFocus = false
+    searchInput.focus({ preventScroll: true })
+    return
+  }
+  if (wasSearchFocused) {
+    searchInput.focus({ preventScroll: true })
+    if (selStart !== null && selEnd !== null) {
+      try {
+        searchInput.setSelectionRange(selStart, selEnd)
+      } catch {
+        // Ignore non-selectable input states.
+      }
+    }
+  }
 }
 
 function applyPushedResumeCatalog(agents: ResumeAgentOption[]): void {
@@ -5050,6 +5069,7 @@ function closeSwitcher(): void {
   if (!switcher) return
   const id = switcher.cardId
   latestRequests.invalidate(`switcher:${id}`)
+  pendingSwitcherAutoFocus = false
   switcher = null
   renderResumeSwitcherRoot()
   renderReviewView({ forceCardId: id })
@@ -5062,7 +5082,6 @@ async function toggleSwitcher(cardId: string): Promise<void> {
     return
   }
   if (busyIds.has(cardId) || resumingIds.has(cardId)) return
-  if (quotaSwitch && !isQuotaSwitchBusy(quotaSwitch)) closeQuotaSwitch()
   if (batchRelayState.open && !batchRelayState.submitting) {
     latestRequests.invalidate('batch-relay-opts')
     batchRelayState = closeBatchRelayDrawer(batchRelayState)
@@ -5084,6 +5103,7 @@ async function toggleSwitcher(cardId: string): Promise<void> {
       }
     : {}
   const openedFromWarmCache = Boolean(cachedResumeCatalog && cachedResumeCatalog.agents.length > 0)
+  pendingSwitcherAutoFocus = true
   switcher = openedFromWarmCache
     ? openSwitcherWithCache(cardId, cachedResumeCatalog, cardHints)
     : createSwitcherState(cardId)
@@ -5134,82 +5154,6 @@ function announceSwitchSuccess(
   pushToast(message, { tone: 'success', ttlMs: 5000 })
 }
 
-function closeQuotaSwitch(): void {
-  if (!quotaSwitch) return
-  const id = quotaSwitch.cardId
-  latestRequests.invalidate(`quota:${id}`)
-  quotaSwitch = null
-  renderReviewView({ forceCardId: id })
-}
-
-async function runQuotaSwitch(cardId: string, key: string, confirmedCrossAgent = false): Promise<void> {
-  await submitGuard.run(`quota-with:${cardId}`, async () => {
-    const state = quotaSwitch
-    if (!state || state.cardId !== cardId) return
-    const card = findBoardCardById(cardId)
-    const reviewIndex = getOrderedReviewCards(getFilteredCards()).findIndex((c) => c.id === cardId)
-    quotaSwitch = beginQuotaSubmit(state, key)
-    busyIds.add(cardId)
-    renderReviewView({ forceCardId: cardId })
-    try {
-      const res = await orca.plugin.request('card.quotaSwitch', {
-        id: cardId,
-        key,
-        ...(confirmedCrossAgent ? { confirmedCrossAgent: true } : {})
-      })
-      if (res.snapshot) setBaseBoard(res.snapshot)
-      if (res.ok) {
-        quotaSwitch = null
-        announceSwitchSuccess(cardId, card, reviewIndex, res.message || t('resume.switchedDefault'))
-      } else if (quotaSwitch?.cardId === cardId) {
-        quotaSwitch = failQuotaSubmit(quotaSwitch, res.message || t('quota.switchFailed'))
-      }
-    } catch (err) {
-      if (quotaSwitch?.cardId === cardId) {
-        quotaSwitch = failQuotaSubmit(quotaSwitch, (err as Error).message || t('common.requestFailed'))
-      }
-    } finally {
-      busyIds.delete(cardId)
-      renderReviewView({ forceCardId: cardId })
-    }
-  })
-}
-
-/** 「切换额度并继续」 click: load targets; one target switches at once, several open the menu (first row = default). */
-async function handleQuotaSwitch(cardId: string): Promise<void> {
-  const current = quotaSwitch
-  if (current?.cardId === cardId) {
-    if (isQuotaSwitchBusy(current)) return
-    if (current.phase === 'menu') {
-      closeQuotaSwitch()
-      return
-    }
-  }
-  if (busyIds.has(cardId) || resumingIds.has(cardId)) return
-  await submitGuard.run(`quota-load:${cardId}`, async () => {
-    const prevId = quotaSwitch?.cardId
-    if (prevId) latestRequests.invalidate(`quota:${prevId}`)
-    if (switcher) closeSwitcher()
-    if (openReplyCardId === cardId) openReplyCardId = null
-    quotaSwitch = createQuotaSwitchState(cardId)
-    renderReviewView({ forceCardId: cardId })
-    if (prevId && prevId !== cardId) renderReviewView({ forceCardId: prevId })
-    const req = latestRequests.next(`quota:${cardId}`)
-    let opened: QuotaSwitchState
-    try {
-      const res = await orca.plugin.request('card.quotaSwitchOptions', { id: cardId })
-      if (!req.isCurrent() || !quotaSwitch || quotaSwitch.cardId !== cardId) return
-      opened = applyQuotaOptions(quotaSwitch, res)
-    } catch (err) {
-      if (!req.isCurrent() || !quotaSwitch || quotaSwitch.cardId !== cardId) return
-      opened = { ...quotaSwitch, phase: 'error', error: (err as Error).message || t('quota.loadFailed') }
-    }
-    quotaSwitch = opened
-    renderReviewView({ forceCardId: cardId })
-    if (opened.phase === 'submitting' && opened.selectedKey) await runQuotaSwitch(cardId, opened.selectedKey)
-  })
-}
-
 async function confirmSwitcher(cardId: string): Promise<void> {
   await submitGuard.run(`resume-with:${cardId}`, async () => {
     const state = switcher
@@ -5245,7 +5189,6 @@ async function openBatchRelayModal(): Promise<void> {
   const plan = buildBatchRelayPlan(unreadCards)
   if (plan.candidates.length === 0) return
   if (switcher && switcher.phase !== 'submitting') closeSwitcher()
-  if (quotaSwitch && !isQuotaSwitchBusy(quotaSwitch)) closeQuotaSwitch()
   const openedFromWarmCache = Boolean(cachedResumeCatalog && cachedResumeCatalog.agents.length > 0)
   batchRelayState = openBatchRelayDrawer(plan)
   if (openedFromWarmCache && cachedResumeCatalog) {
@@ -6195,18 +6138,6 @@ reviewListEl.addEventListener('click', (ev) => {
     const nextDraft = chooseNeedsYouRelayEffort(getSyncedNeedsYouRouteDraft(id, route), effort)
     needsYouRouteDrafts.set(id, nextDraft)
     renderReviewView({ forceCardId: id })
-    return
-  }
-  if (action === 'quota-switch') {
-    ev.stopPropagation()
-    void handleQuotaSwitch(id)
-    return
-  }
-  if (action === 'quota-pick') {
-    ev.stopPropagation()
-    if (quotaSwitch?.cardId === id && quotaSwitch.phase === 'menu' && btn.dataset.key) {
-      void runQuotaSwitch(id, btn.dataset.key, true)
-    }
     return
   }
   if (action === 'rs-toggle') {

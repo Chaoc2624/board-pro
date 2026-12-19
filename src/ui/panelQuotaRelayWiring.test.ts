@@ -19,6 +19,7 @@ import {
   renderNeedsYouRouteSection,
   setNeedsYouRouteMode
 } from './needsYouRouteUi'
+import { renderModelSwitchButton } from './quotaSwitcher'
 import { applyOptions, createSwitcherState, renderSplitResume, renderSwitcher } from './resumeSwitcher'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -162,8 +163,11 @@ describe('Panel quota-relay wiring & bilingual rendering regression', () => {
       const nyRelayHtml = renderNeedsYouRouteSection('item:76', route, relayDraft, locale)
 
       setLocale(locale)
-      const botSplitHtml = renderSplitResume(botCard, { busy: false, resuming: false, open: false })
-      assert.ok(botSplitHtml.includes('data-action="rs-toggle"'), 'Bot chat card must render continue dropdown trigger')
+      const botResumeHtml = renderSplitResume(botCard, { busy: false, resuming: false })
+      assert.equal(botResumeHtml.includes('data-action="rs-toggle"'), false, 'Continue button must not duplicate dropdown caret')
+      assert.equal(botResumeHtml.includes('split-btn'), false)
+      const botSwitchHtml = renderModelSwitchButton(botCard, { busy: false, open: false, locale })
+      assert.ok(botSwitchHtml.includes('data-action="rs-toggle"'), 'Switch quota & continue button must open searchable modal directly')
 
       const coordWarnState = applyOptions(createSwitcherState('worker-1'), {
         ok: true,
@@ -201,7 +205,7 @@ describe('Panel quota-relay wiring & bilingual rendering regression', () => {
       })
       const drawerHtml = renderBatchRelayDrawer(drawerState, plan, locale)
 
-      for (const html of [nyChatHtml, nyRelayHtml, botSplitHtml, switcherHtml, subbarBtnHtml, drawerHtml]) {
+      for (const html of [nyChatHtml, nyRelayHtml, botResumeHtml, botSwitchHtml, switcherHtml, subbarBtnHtml, drawerHtml]) {
         assert.equal(RAW_KEY_RE.test(html), false, `raw i18n key leaked in ${locale}: ${html.slice(0, 160)}`)
         assert.equal(html.includes('待审'), false, `legacy term 待审 must not appear in ${locale}`)
       }

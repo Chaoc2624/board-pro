@@ -11,6 +11,7 @@ import type {
   SessionInterruption
 } from '../protocol'
 import { getLocale, interruptionLabel, localizeSentinelText, t, type Locale } from '../i18n/index'
+import { isQuotaFailure } from '../quotaErrors'
 import type { CardQuoteButtonState } from './cardOpenInteraction'
 import {
   agentLabel,
@@ -1396,8 +1397,11 @@ export interface SubtaskTreeDrawerOptions {
   isCurrentConversation: (card: ReviewCard) => boolean
 }
 
+const SUBTASK_SWAP_ICO =
+  '<svg class="subtask-switch-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 5.2h9M9.4 2.8l2.4 2.4-2.4 2.4M13.5 10.8h-9M6.6 8.4l-2.4 2.4 2.4 2.4" /></svg>'
+
 export function renderSubtaskResumeControls(
-  card: Pick<ReviewCard, 'id' | 'resumeSwitch'>,
+  card: Pick<ReviewCard, 'id' | 'resumeSwitch' | 'interruption'>,
   opts: { busy: boolean; resuming: boolean; switcherOpen?: boolean; locale?: Locale }
 ): string {
   const locale = opts.locale ?? getLocale()
@@ -1414,12 +1418,14 @@ export function renderSubtaskResumeControls(
   }</button>`
 
   if (card.resumeSwitch !== 'relay' && card.resumeSwitch !== 'worker' && card.resumeSwitch !== 'native') {
-    return `<span class="subtask-resume-split">${mainBtn}</span>`
+    return `<span class="subtask-resume-actions">${mainBtn}</span>`
   }
 
-  const switchTitle = t('card.subtaskSwitchTitle', undefined, locale)
-  const caretBtn = `<button class="subtask-resume-caret${opts.switcherOpen ? ' is-open' : ''}" type="button" data-action="rs-toggle" data-id="${idAttr}" title="${esc(switchTitle)}" aria-label="${esc(switchTitle)}" aria-expanded="${Boolean(opts.switcherOpen)}" ${disabledAttr}><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.6 5 6.6 8 3.6" /></svg></button>`
-  return `<span class="subtask-resume-split has-caret${opts.switcherOpen ? ' is-open' : ''}">${mainBtn}${caretBtn}</span>`
+  const isQuota = isQuotaFailure(card.interruption)
+  const switchTitle = t(isQuota ? 'quota.buttonTitle' : 'card.subtaskSwitchTitle', undefined, locale)
+  const switchShort = t(isQuota ? 'card.subtaskQuotaShort' : 'card.subtaskSwitchShort', undefined, locale)
+  const switchBtn = `<button class="subtask-switch-btn${opts.switcherOpen ? ' is-open' : ''}" type="button" data-action="rs-toggle" data-id="${idAttr}" title="${esc(switchTitle)}" aria-label="${esc(switchTitle)}" aria-haspopup="dialog" aria-expanded="${Boolean(opts.switcherOpen)}" ${disabledAttr}>${SUBTASK_SWAP_ICO}<span class="subtask-switch-label">${esc(switchShort)}</span></button>`
+  return `<span class="subtask-resume-actions has-switch${opts.switcherOpen ? ' is-open' : ''}">${mainBtn}${switchBtn}</span>`
 }
 
 /**

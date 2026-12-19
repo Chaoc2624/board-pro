@@ -569,21 +569,16 @@ export function agentIconHtml(agent: Pick<ResumeAgentOption, 'id' | 'name'>): st
 
 export function renderSplitResume(
   card: Pick<ReviewCard, 'id' | 'resumeSwitch'>,
-  flags: { busy: boolean; resuming: boolean; open: boolean; locale?: Locale }
+  flags: { busy: boolean; resuming: boolean; open?: boolean; locale?: Locale }
 ): string {
   const locale = flags.locale ?? getLocale()
   const idAttr = esc(card.id)
   const disabled = flags.busy || flags.resuming ? 'disabled' : ''
-  const main = `<button class="btn btn-solid-resume split-main" type="button" data-action="resume" data-id="${idAttr}" ${disabled}>${
+  return `<button class="btn btn-solid-resume" type="button" data-action="resume" data-id="${idAttr}" ${disabled}>${
     flags.resuming
       ? esc(i18nT('resume.buttonBusy', undefined, locale))
       : `<svg class="resume-ico" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 2.2 9.6 6 3 9.8Z" /></svg>${esc(i18nT('resume.button', undefined, locale))}`
   }</button>`
-  if (card.resumeSwitch !== 'relay' && card.resumeSwitch !== 'worker' && card.resumeSwitch !== 'native') {
-    return main
-  }
-  const caretLbl = esc(i18nT('resume.caretLabel', undefined, locale))
-  return `<div class="split-btn${flags.open ? ' is-open' : ''}">${main}<button class="btn btn-solid-resume split-caret" type="button" data-action="rs-toggle" data-id="${idAttr}" aria-label="${caretLbl}" aria-expanded="${flags.open}" title="${caretLbl}" ${disabled}><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.6 5 6.6 8 3.6" /></svg></button></div>`
 }
 
 const CHECK_SVG = '<svg class="rs-check" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8.4 3 3 6-6.6" /></svg>'
@@ -808,8 +803,8 @@ export function renderSwitchSuccessStrip(card: Pick<ReviewCard, 'id'>, success: 
 }
 
 /**
- * All interrupted Bot cards now share the split Continue dropdown and render the Bot-workspace relay note
- * inside the switcher modal footer (`routeNote`), so card bodies no longer repeat quota-only copy.
+ * All interrupted Bot cards now open the standalone model picker via「切换额度并继续」/「切换模型并继续」
+ * and render the Bot-workspace relay note inside the switcher modal footer (`routeNote`), so card bodies stay clean.
  */
 export function renderNativeSwitchHint(
   _card: Pick<ReviewCard, 'resumeSwitch' | 'interruption'>,

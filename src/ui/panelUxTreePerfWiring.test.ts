@@ -317,8 +317,9 @@ describe('Panel standalone modal, 0ms SWR, 3-level degraded tree, and 5 interrup
       assert.ok(drawerHtml.includes('subtask-role-badge is-bot'), `${locale} L2 Bot must render Bot role badge`)
       assert.ok(drawerHtml.includes('subtask-role-badge is-worker'), `${locale} L3 Worker must render Worker role badge`)
       assert.ok(drawerHtml.includes('data-subtask-depth="2"'), `${locale} L3 Worker must render visual depth 2`)
-      assert.ok(drawerHtml.includes('data-action="rs-toggle"'), `${locale} L2 native Bot must expose rs-toggle caret`)
-      assert.ok(drawerHtml.includes('subtask-resume-caret is-open'), `${locale} active switcher card shows open caret state`)
+      assert.ok(drawerHtml.includes('data-action="rs-toggle"'), `${locale} L2 native Bot must expose direct rs-toggle switch button`)
+      assert.ok(drawerHtml.includes('subtask-switch-btn is-open'), `${locale} active switcher card shows open switch button state`)
+      assert.equal(drawerHtml.includes('subtask-resume-caret'), false, `${locale} drawer must not render legacy split caret`)
       assert.ok(!drawerHtml.includes('class="rs-panel"'), `${locale} drawer must never inline rs-panel inside subtask rows`)
       assert.ok(
         drawerHtml.includes('There was a network issue connecting to the server'),
