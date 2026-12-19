@@ -3,15 +3,39 @@ import type { ReviewBucket, ReviewCard } from '../protocol'
 
 export type ReviewSidebarMode = 'review' | 'worklog' | 'todos'
 
+/** Top-level tabs visible in the slim 3-tab bar (`Snoozed` lives inside Pending's subbar). */
+export type TopReviewTab = 'review' | 'working' | 'done'
+
+export interface RestoredReviewTab {
+  tab: TopReviewTab
+  openSnoozedSubView: boolean
+  migratedFromLegacy: boolean
+}
+
 /** Persisted storage key remembering the user's last manually selected Review bucket tab. */
 export const ACTIVE_TAB_PREF_KEY = 'board-active-tab-v1'
 
-const VALID_REVIEW_BUCKETS = new Set<ReviewBucket>(['review', 'working', 'snoozed', 'done'])
+const VALID_TOP_REVIEW_TABS = new Set<TopReviewTab>(['review', 'working', 'done'])
 
-/** Validates a persisted tab preference loaded from `orca.storage`. */
-export function normalizeSavedReviewTab(raw: unknown): ReviewBucket | null {
+/**
+ * Resolves a persisted tab preference loaded from `orca.storage`.
+ * Legacy `'snoozed'` values from pre-v0.10.2 are seamlessly migrated to `tab: 'review'`
+ * with `openSnoozedSubView: true` so cold boots never blank-screen or error.
+ */
+export function resolveRestoredReviewTab(raw: unknown): RestoredReviewTab | null {
   if (typeof raw !== 'string') return null
-  return VALID_REVIEW_BUCKETS.has(raw as ReviewBucket) ? (raw as ReviewBucket) : null
+  if (VALID_TOP_REVIEW_TABS.has(raw as TopReviewTab)) {
+    return { tab: raw as TopReviewTab, openSnoozedSubView: false, migratedFromLegacy: false }
+  }
+  if (raw === 'snoozed') {
+    return { tab: 'review', openSnoozedSubView: true, migratedFromLegacy: true }
+  }
+  return null
+}
+
+/** Validates a persisted tab preference loaded from `orca.storage` into a valid top-level tab. */
+export function normalizeSavedReviewTab(raw: unknown): TopReviewTab | null {
+  return resolveRestoredReviewTab(raw)?.tab ?? null
 }
 
 export interface CardRowElementLike {

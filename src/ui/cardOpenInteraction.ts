@@ -44,7 +44,9 @@ export const CARD_OPEN_INTERACTIVE_SELECTOR = [
   '.card-quote-btn',
   '.card-mark-unread-btn',
   '.pending-subbar',
+  '.pending-subbar-right',
   '.pending-mark-all-read-btn',
+  '.pending-snoozed-btn',
   '.pending-batch-bar',
   '.subtask-drawer',
   '.subtask-tree-row',
@@ -486,7 +488,7 @@ export function renderMarkUnreadIconButton(
   const disabledAttr = opts.busy ? 'disabled' : ''
   const label = t('card.action.markUnread', undefined, locale)
   const title = t('card.action.markUnreadTitle', undefined, locale)
-  return `<button class="icon-btn card-head-icon-btn card-mark-unread-btn" type="button" data-action="mark-unread" data-id="${idAttr}" title="${esc(title)}" aria-label="${esc(label)}" ${disabledAttr}><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3.4" /><path d="M8 2v1.6M8 12.4V14M2 8h1.6M12.4 8H14" /></svg></button>`
+  return `<button class="icon-btn card-head-icon-btn card-mark-unread-btn" type="button" data-action="mark-unread" data-id="${idAttr}" data-hover-tooltip="${esc(label)}" title="${esc(title)}" aria-label="${esc(label)}" ${disabledAttr}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9.5 3.25H3a1.25 1.25 0 0 0-1.25 1.25v7A1.25 1.25 0 0 0 3 12.75h10a1.25 1.25 0 0 0 1.25-1.25V7.25" /><path d="M2.1 4.4 8 8.35l2.5-1.7" /><circle class="mail-unread-dot" cx="12.75" cy="3.75" r="2.15" /></svg></button>`
 }
 
 export interface ReviewCardActionRowOptions {

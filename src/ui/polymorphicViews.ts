@@ -23,11 +23,11 @@ import {
   stripLegacyTitlePrefix
 } from './shared'
 
-export type PendingSubView = 'all' | 'unread' | 'read'
+export type PendingSubView = 'all' | 'unread' | 'read' | 'snoozed'
 export const DEFAULT_PENDING_SUB_VIEW: PendingSubView = 'all'
 
 export function normalizePendingSubView(raw: unknown): PendingSubView {
-  if (raw === 'all' || raw === 'unread' || raw === 'read') return raw
+  if (raw === 'all' || raw === 'unread' || raw === 'read' || raw === 'snoozed') return raw
   return DEFAULT_PENDING_SUB_VIEW
 }
 
@@ -35,20 +35,21 @@ export function isPendingCardRead(card: Pick<ReviewCard, 'reviewReadState' | 'at
   return card.reviewReadState === 'read' || card.attention === 'read'
 }
 
-export function filterPendingCardsBySubView<T extends Pick<ReviewCard, 'reviewReadState' | 'attention'>>(
-  cards: readonly T[],
-  subView: PendingSubView
-): T[] {
-  if (subView === 'all') return [...cards]
-  if (subView === 'unread') return cards.filter((c) => !isPendingCardRead(c))
-  return cards.filter((c) => isPendingCardRead(c))
+export function filterPendingCardsBySubView<
+  T extends Pick<ReviewCard, 'reviewReadState' | 'attention'> & Partial<Pick<ReviewCard, 'bucket'>>
+>(cards: readonly T[], subView: PendingSubView): T[] {
+  if (subView === 'snoozed') return cards.filter((c) => c.bucket === 'snoozed')
+  const active = cards.filter((c) => c.bucket !== 'snoozed')
+  if (subView === 'all') return active
+  if (subView === 'unread') return active.filter((c) => !isPendingCardRead(c))
+  return active.filter((c) => isPendingCardRead(c))
 }
 
 /**
  * Smoothly falls back to `'all'` ONLY when the user's active Pending sub-filter (`'unread'` or `'read'`)
  * drops live from `> 0` to `0` while the remaining Pending items are non-empty, preventing a blank screen.
  * Manually clicking into an already-empty sub-filter (`prevVisibleCount === null || prevVisibleCount === 0`)
- * NEVER bounces away.
+ * or viewing the independent `'snoozed'` sub-view NEVER bounces away.
  */
 export function resolvePendingSubViewFallback(opts: {
   subView: PendingSubView
@@ -56,6 +57,7 @@ export function resolvePendingSubViewFallback(opts: {
   unreadCount: number
   readCount: number
 }): PendingSubView {
+  if (opts.subView === 'snoozed') return 'snoozed'
   if (opts.subView === 'unread') {
     if (opts.prevVisibleCount !== null && opts.prevVisibleCount > 0 && opts.unreadCount === 0 && opts.readCount > 0) {
       return 'all'
@@ -423,15 +425,19 @@ export function filterTurnHistoryCards(
 }
 
 /**
- * Renders the compact 3-way sub-filter bar for the "Pending" (`待处理`) tab, visually unified
- * with the Done tab segmented switch (`All | Unread | Read`) plus a right-aligned lightweight
- * `Mark all read` button whenever non-blocking unread cards exist. Fits cleanly in a single row at 320px.
+ * Renders the compact Pending (`待处理`) sub-bar:
+ * - Left: 3-way segmented filter (`All | Unread | Read`) covering active Pending items ONLY (never mixes Snoozed).
+ * - Right (flush with card right edge): optional lightweight `Mark all read` button (hidden in Snoozed view)
+ *   followed by the independent `⏸ Snoozed S` toggle pill anchored to the far right.
+ * Calibrated to stay strictly single-row with zero wrap/overflow at 320px in both ZH and EN.
  */
 export function renderPendingSubbar(opts: {
   subView: PendingSubView
   totalCount: number
   unreadCount: number
   readCount: number
+  snoozedCount?: number
+  snoozedPulse?: boolean
   markableUnreadCount?: number
   locale?: Locale
 }): string {
@@ -440,22 +446,30 @@ export function renderPendingSubbar(opts: {
   const allActive = opts.subView === 'all'
   const unreadActive = opts.subView === 'unread'
   const readActive = opts.subView === 'read'
+  const snoozedActive = opts.subView === 'snoozed'
+  const snoozedCount = Math.max(0, opts.snoozedCount ?? 0)
 
   const allLabel = esc(t('panel.review.pendingView.all', undefined, locale))
   const unreadLabel = esc(t('panel.review.pendingView.unread', undefined, locale))
   const readLabel = esc(t('panel.review.pendingView.read', undefined, locale))
+  const snoozedLabel = esc(t('panel.review.pendingView.snoozed', undefined, locale))
 
   const allTitle = esc(t('panel.review.pendingView.allTitle', undefined, locale))
   const unreadTitle = esc(t('panel.review.pendingView.unreadTitle', undefined, locale))
   const readTitle = esc(t('panel.review.pendingView.readTitle', undefined, locale))
+  const snoozedTitle = esc(
+    t(snoozedActive ? 'panel.review.pendingView.snoozedBackTitle' : 'panel.review.pendingView.snoozedTitle', undefined, locale)
+  )
 
   const unreadMuted = !unreadActive && opts.unreadCount === 0 ? ' is-muted' : ''
   const readMuted = !readActive && opts.readCount === 0 ? ' is-muted' : ''
+  const snoozedMuted = !snoozedActive && snoozedCount === 0 ? ' is-muted' : ''
+  const snoozedPulseCls = opts.snoozedPulse ? ' is-snooze-pulse' : ''
 
   const markable = opts.markableUnreadCount ?? opts.unreadCount
   const markAllReadTitle = esc(t('panel.review.section.markAllReadTitle', undefined, locale))
   const markAllReadBtn =
-    opts.unreadCount > 0 && markable > 0
+    !snoozedActive && opts.unreadCount > 0 && markable > 0
       ? `<button class="pending-mark-all-read-btn" type="button" data-action="mark-all-read" title="${markAllReadTitle}" aria-label="${markAllReadTitle}">${esc(t('panel.review.section.markAllRead', undefined, locale))}</button>`
       : ''
 
@@ -472,7 +486,13 @@ export function renderPendingSubbar(opts: {
             <span>${readLabel}</span><span class="subbar-toggle-num">${opts.readCount}</span>
           </button>
         </div>
-        ${markAllReadBtn}
+        <div class="pending-subbar-right">
+          ${markAllReadBtn}
+          <button class="pending-snoozed-btn${snoozedActive ? ' is-active' : ''}${snoozedMuted}${snoozedPulseCls}" type="button" data-action="toggle-pending-snoozed" data-view="snoozed" aria-pressed="${snoozedActive}" title="${snoozedTitle}" aria-label="${snoozedTitle}">
+            <svg class="pending-snoozed-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.75 3.75v8.5M10.25 3.75v8.5" /></svg>
+            <span>${snoozedLabel}</span><span class="subbar-toggle-num">${snoozedCount}</span>
+          </button>
+        </div>
       </div>`
 }
 
@@ -481,9 +501,17 @@ export function renderPendingSubViewEmptyState(
   locale: Locale = getLocale()
 ): string {
   const titleKey =
-    subView === 'unread' ? 'panel.review.empty.pendingUnread.title' : 'panel.review.empty.pendingRead.title'
+    subView === 'snoozed'
+      ? 'panel.review.empty.snoozed.title'
+      : subView === 'unread'
+        ? 'panel.review.empty.pendingUnread.title'
+        : 'panel.review.empty.pendingRead.title'
   const descKey =
-    subView === 'unread' ? 'panel.review.empty.pendingUnread.desc' : 'panel.review.empty.pendingRead.desc'
+    subView === 'snoozed'
+      ? 'panel.review.empty.snoozed.desc'
+      : subView === 'unread'
+        ? 'panel.review.empty.pendingUnread.desc'
+        : 'panel.review.empty.pendingRead.desc'
   return `
       <div class="empty-state">
         <div class="empty-title">${esc(t(titleKey, undefined, locale))}</div>

@@ -11,6 +11,7 @@ import {
   normalizeSavedReviewTab,
   resolveCardListRowId,
   resolveEmptyTabAutoSwitch,
+  resolveRestoredReviewTab,
   shouldAutoSwitchFromEmptyReview,
   shouldAutoSwitchFromWorkingToUnread
 } from './reviewTabAutoSwitch'
@@ -80,14 +81,36 @@ describe('ui/reviewTabAutoSwitch', () => {
     )
   })
 
-  test('normalizeSavedReviewTab accepts only the four review buckets', () => {
+  test('normalizeSavedReviewTab & resolveRestoredReviewTab support 3 top tabs and migrate legacy snoozed into review:snoozed', () => {
     assert.equal(normalizeSavedReviewTab('review'), 'review')
     assert.equal(normalizeSavedReviewTab('working'), 'working')
-    assert.equal(normalizeSavedReviewTab('snoozed'), 'snoozed')
     assert.equal(normalizeSavedReviewTab('done'), 'done')
+    assert.equal(normalizeSavedReviewTab('snoozed'), 'review')
+
+    assert.deepEqual(resolveRestoredReviewTab('review'), {
+      tab: 'review',
+      openSnoozedSubView: false,
+      migratedFromLegacy: false
+    })
+    assert.deepEqual(resolveRestoredReviewTab('working'), {
+      tab: 'working',
+      openSnoozedSubView: false,
+      migratedFromLegacy: false
+    })
+    assert.deepEqual(resolveRestoredReviewTab('done'), {
+      tab: 'done',
+      openSnoozedSubView: false,
+      migratedFromLegacy: false
+    })
+    assert.deepEqual(resolveRestoredReviewTab('snoozed'), {
+      tab: 'review',
+      openSnoozedSubView: true,
+      migratedFromLegacy: true
+    })
 
     for (const invalid of [null, undefined, '', 'all', 'worklog', 'todos', 123, {}]) {
       assert.equal(normalizeSavedReviewTab(invalid), null)
+      assert.equal(resolveRestoredReviewTab(invalid), null)
     }
   })
 
@@ -524,9 +547,9 @@ describe('ui/reviewTabAutoSwitch', () => {
     assert.equal(panelSrc.includes('pickSmartReviewTab'), false, 'pickSmartReviewTab must not exist in panel.ts')
     assert.equal(panelSrc.includes('resolveInitialTabIfNeeded'), false, 'resolveInitialTabIfNeeded must not exist in panel.ts')
 
-    // Only manual tab click (`next`), persisted boot restore (`savedTab`), and controlled empty-tab flow (`autoTargetTab`) may assign activeTab.
+    // Only manual tab click (`next`), persisted boot restore (`restoredTab.tab`), and controlled empty-tab flow (`autoTargetTab`) may assign activeTab.
     const tabAssignments = Array.from(panelSrc.matchAll(/\bactiveTab\s*=(?!=)\s*([^\n;]+)/g)).map((m) => m[1].trim())
-    assert.deepEqual(tabAssignments.sort(), ['autoTargetTab', 'next', 'savedTab'])
+    assert.deepEqual(tabAssignments.sort(), ['autoTargetTab', 'next', 'restoredTab.tab'])
 
     // Transition tracker is wired to authoritative Path B tabCounts + optimistic deferral and reset on mode/empty transitions.
     assert.ok(panelSrc.includes('workingToUnreadTracker.observe('))

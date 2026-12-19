@@ -1879,7 +1879,8 @@ describe('ui/runningGrouping — 打开子任务时父级浅高亮、提示徽�
     assert.ok(cssSrc.includes('--active-emerald-border: rgba(52, 211, 153, 0.55);'))
     assert.ok(cssSrc.includes('--active-emerald-bg: rgba(52, 211, 153, 0.10);'))
     assert.ok(cssSrc.includes('--active-emerald-text: #86efac;'))
-    assert.ok(cssSrc.includes('.subtask-current-badge {'))
+    assert.equal(cssSrc.includes('.subtask-current-badge {'), false, 'v0.10.2 removes subtask-current-badge text pill')
+    assert.ok(cssSrc.includes('.subtask-tree-row.is-current .subtask-block {'))
     const hostParentRule = cssSrc.match(/\.card\.has-current-child:not\(\.is-current\)\s*\{[\s\S]*?\}/)?.[0] ?? ''
     assert.ok(hostParentRule.includes('background: var(--surface);'), 'parent with active child must keep neutral surface')
     assert.equal(/green|emerald/.test(hostParentRule), false, 'parent with active child must never tint green')

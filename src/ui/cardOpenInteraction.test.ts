@@ -18,6 +18,7 @@ import {
   renderDoneCardFooter,
   renderDoneHeaderActions,
   renderDoneReopenIconButton,
+  renderMarkUnreadIconButton,
   renderNeedsYouCardFooter,
   renderNeedsYouComposerTriageRow,
   renderReviewCardActionRow,
@@ -566,12 +567,14 @@ describe('ui/cardOpenInteraction — 待审卡片不再渲染查看按钮且剩�
     const openAttrCalls = (panelSrc.match(/\$\{renderWorkingCardOpenAttrs\(card\.id, isCurrent\)\}/g) ?? []).length
     assert.equal(openAttrCalls, 5)
 
-    // 3. renderSnoozedCard 与 renderDoneCard 均复用点击卡片空白处打开、不含「查看」、不显示「当前」；待审与进行中仍保留「当前」
-    assert.ok(reviewBody.includes("t('card.badge.current')"))
+    // 3. v0.10.2 全 Tab 统一移除「当前 / Active」文字胶囊，统一输出 `is-current` 翠绿聚焦高亮（含暂缓与已完成），且非当前会话显示引用按钮
+    assert.equal(needsYouBody.includes("card.badge.current"), false)
+    assert.equal(reviewBody.includes("card.badge.current"), false)
     const workingStart = panelSrc.indexOf('function renderWorkingCard(')
     const workingEnd = panelSrc.indexOf('function renderSnoozedCard(')
     const workingBody = panelSrc.slice(workingStart, workingEnd)
-    assert.ok(workingBody.includes("t('card.badge.current')"))
+    assert.equal(workingBody.includes("card.badge.current"), false)
+    assert.ok(workingBody.includes("if (isCurrent) classes.push('is-current')"))
 
     const snoozedStart = panelSrc.indexOf('function renderSnoozedCard(')
     const snoozedEnd = panelSrc.indexOf('function renderDoneCard(')
@@ -581,7 +584,7 @@ describe('ui/cardOpenInteraction — 待审卡片不再渲染查看按钮且剩�
     assert.equal(snoozedBody.includes("'查看'"), false)
     assert.equal(snoozedBody.includes('renderCardOpenButton'), false)
     assert.equal(snoozedBody.includes("card.badge.current"), false)
-    assert.equal(snoozedBody.includes("'is-current'"), false)
+    assert.ok(snoozedBody.includes("if (isCurrent) classes.push('is-current')"))
     assert.ok(snoozedBody.includes('renderSnoozedCardActionRow(card, { busy })'))
 
     const doneStart = panelSrc.indexOf('function renderDoneCard(')
@@ -593,7 +596,7 @@ describe('ui/cardOpenInteraction — 待审卡片不再渲染查看按钮且剩�
     assert.equal(doneBody.includes('renderCardOpenButton'), false)
     assert.equal(doneBody.includes('>完成<'), false)
     assert.equal(doneBody.includes("card.badge.current"), false)
-    assert.equal(doneBody.includes("'is-current'"), false)
+    assert.ok(doneBody.includes("if (isCurrent) classes.push('is-current')"))
     assert.ok(doneBody.includes('renderDoneHeaderActions(card, { busy })'))
     assert.ok(doneBody.includes('renderDoneCardFooter(card,'))
 
@@ -609,55 +612,20 @@ describe('ui/cardOpenInteraction — 待审卡片不再渲染查看按钮且剩�
     assert.ok(headIconRule[0].includes('height: 28px;'))
   })
 
-  test('顶行 [❝ 引用] ↔ [● 当前] 固定最右同槽位原地互斥互换，中英文锁死完全一致的宽高度（0px 位移）', () => {
+  test('v0.10.2 全 Tab 彻底移除「当前」文字微标，当前激活态统一用柔和翠绿边框高亮并隐藏自身引用按钮，且「标记为未读」改用 mail-unread 信封图标', () => {
     const uiDir = path.dirname(fileURLToPath(import.meta.url))
     const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
+    const runningSrc = readFileSync(path.join(uiDir, 'runningGrouping.ts'), 'utf8')
     const cssSrc = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
 
-    // 1. 进行中卡：statusTag（如 [● 等 N 子任务]）严格位于 [● 当前]/[❝ 引用] 同槽位之前
-    const workingStart = panelSrc.indexOf('function renderWorkingCard(')
-    const workingEnd = panelSrc.indexOf('function renderSnoozedCard(')
-    const workingBody = panelSrc.slice(workingStart, workingEnd)
-    const workingTagsMatch = workingBody.match(/<div class="card-tags">[\s\S]*?<\/div>/)
-    assert.ok(workingTagsMatch, 'expected .card-tags in renderWorkingCard')
-    const workingTags = workingTagsMatch[0]
-    const statusIdx = workingTags.indexOf('${statusTag}')
-    const currentIdx = workingTags.indexOf('card-current-badge')
-    const quoteIdx = workingTags.indexOf('renderCardQuoteButton(')
-    assert.ok(statusIdx >= 0 && currentIdx > statusIdx, '进行中卡 [● 当前] 必须在 statusTag（如等 N 子任务）之后')
-    assert.ok(quoteIdx > currentIdx, '进行中卡 [● 当前] 与 [❝ 引用] 必须互斥位于最右同一槽位')
-    assert.ok(workingTags.includes('isCurrent\n              ?'), '进行中卡 [● 当前] 与 [❝ 引用] 应通过互斥分支原地替换')
+    // 1. 全项目渲染入口零「当前」文字胶囊，当前会话自动隐藏引用按钮，非当前会话保留引用按钮
+    assert.equal(panelSrc.includes('card-current-badge'), false, 'panel.ts must not render card-current-badge text pill')
+    assert.equal(runningSrc.includes('subtask-current-badge'), false, 'runningGrouping.ts must not render subtask-current-badge text pill')
+    assert.equal(cssSrc.includes('.badge.card-current-badge'), false)
+    assert.equal(cssSrc.includes('.subtask-current-badge'), false)
 
-    // 2. 待审卡与 Needs you 卡：[新] 标签同样位于最右 [● 当前]/[❝ 引用] 槽位之前，切卡零横跳
-    const reviewStart = panelSrc.indexOf('function renderReviewCard(')
-    const reviewEnd = panelSrc.indexOf('function renderWorkingCard(')
-    const reviewTags = panelSrc.slice(reviewStart, reviewEnd).match(/<div class="card-tags">[\s\S]*?<\/div>/)?.[0] ?? ''
-    assert.ok(reviewTags.indexOf("card.badge.new") < reviewTags.indexOf('card-current-badge'))
-    assert.ok(reviewTags.indexOf('card-current-badge') < reviewTags.indexOf('renderCardQuoteButton('))
-
-    const needsYouStart = panelSrc.indexOf('function renderNeedsYouCard(')
-    const needsYouEnd = panelSrc.indexOf('function renderReplyPreviewBlock(')
-    const needsYouTags = panelSrc.slice(needsYouStart, needsYouEnd).match(/<div class="card-tags">[\s\S]*?<\/div>/)?.[0] ?? ''
-    assert.ok(needsYouTags.indexOf("card.badge.new") < needsYouTags.indexOf('card-current-badge'))
-    assert.ok(needsYouTags.indexOf('card-current-badge') < needsYouTags.indexOf('renderCardQuoteButton('))
-
-    // 3. 已归档卡：[旧回合] 在前，[● 当前]/[❝ 引用] 在最右同槽位互斥替换
-    const archivedStart = panelSrc.indexOf('function renderArchivedCardItem(')
-    const archivedEnd = panelSrc.indexOf('function syncWorkingBeamPhase(')
-    const archivedTags = panelSrc.slice(archivedStart, archivedEnd).match(/<div class="card-tags">[\s\S]*?<\/div>/)?.[0] ?? ''
-    assert.ok(archivedTags.indexOf('card.badge.pastTurn') < archivedTags.indexOf('card-current-badge'))
-    assert.ok(archivedTags.indexOf('card-current-badge') < archivedTags.indexOf('renderCardQuoteButton('))
-
-    // 4. 顶行最右槽位：柔和翠绿极简「当前」微标与 22px 幽灵引用图标互斥，锁定高度（0px 垂直位移）并释放顶部横向空间
-    const currentBadgeRule = cssSrc.match(/\.badge\.card-current-badge\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    // 2. 所有卡片顶行保持 22x20 幽灵引用按钮规范（0px 垂直位移）
     const quoteBtnRule = cssSrc.match(/\.card-quote-btn\s*\{[\s\S]*?\}/)?.[0] ?? ''
-    assert.ok(currentBadgeRule.includes('height: 18px;'), '.badge.card-current-badge must lock height to 18px')
-    assert.ok(currentBadgeRule.includes('background: var(--active-emerald-badge-bg);'))
-    assert.ok(currentBadgeRule.includes('color: var(--active-emerald-text);'))
-    assert.ok(currentBadgeRule.includes('justify-content: center;'))
-    assert.ok(currentBadgeRule.includes('border-radius: 5px;'))
-    assert.ok(currentBadgeRule.includes('box-sizing: border-box;'))
-
     assert.ok(quoteBtnRule.includes('width: 22px;'), '.card-quote-btn must shrink to compact 22px ghost icon')
     assert.ok(quoteBtnRule.includes('height: 20px;'), '.card-quote-btn must lock height to 20px')
     assert.ok(quoteBtnRule.includes('min-height: 20px;'))
@@ -667,6 +635,36 @@ describe('ui/cardOpenInteraction — 待审卡片不再渲染查看按钮且剩�
     assert.ok(quoteBtnRule.includes('justify-content: center;'))
     assert.ok(quoteBtnRule.includes('border-radius: 5px;'))
     assert.ok(quoteBtnRule.includes('box-sizing: border-box;'))
+
+    // 3. 已读待操作、暂缓与已归档激活态均使用统一柔和翠绿令牌，不被 .is-read-pending 覆盖
+    assert.ok(cssSrc.includes('.card.is-read-pending:not(.is-current) {'))
+    assert.ok(cssSrc.includes('html.dark .card.is-read-pending:not(.is-current) {'))
+    const archivedCurrentRule = cssSrc.match(/\.archived-item\.is-current\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(archivedCurrentRule.includes('var(--active-emerald-border)'))
+    assert.ok(archivedCurrentRule.includes('var(--active-emerald-bg)'))
+
+    // 4. 「标记为未读」使用带右上角实心未读圆点的 mail-unread 信封 SVG 图标 + 高对比度 hover tooltip
+    const zhUnreadBtn = renderMarkUnreadIconButton('chat:read-1', { locale: 'zh' })
+    const enUnreadBtn = renderMarkUnreadIconButton('chat:read-1', { locale: 'en' })
+    for (const [html, tip] of [
+      [zhUnreadBtn, '标记为未读'],
+      [enUnreadBtn, 'Mark as unread']
+    ] as const) {
+      assert.ok(html.includes('data-action="mark-unread"'))
+      assert.ok(html.includes(`data-hover-tooltip="${tip}"`))
+      assert.ok(html.includes(`title="${tip}"`))
+      assert.ok(html.includes(`aria-label="${tip}"`))
+      assert.ok(html.includes('<svg viewBox="0 0 16 16"'))
+      assert.ok(html.includes('class="mail-unread-dot"'))
+      assert.equal(html.includes('M8 2v1.6M8 12.4V14'), false, 'old crosshair/target icon must be removed')
+    }
+    const unreadBtnSvgRule = cssSrc.match(/\.card-mark-unread-btn svg\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(unreadBtnSvgRule.includes('width: 14px;'))
+    assert.ok(unreadBtnSvgRule.includes('height: 14px;'))
+    assert.ok(unreadBtnSvgRule.includes('stroke-width: 1.5;'))
+    const unreadDotRule = cssSrc.match(/\.card-mark-unread-btn svg \.mail-unread-dot\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(unreadDotRule.includes('fill: currentColor;'))
+    assert.ok(unreadDotRule.includes('stroke: none;'))
   })
 })
 

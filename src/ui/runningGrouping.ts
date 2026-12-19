@@ -1831,9 +1831,6 @@ export function renderSubtaskTreeDrawer(
         ? ` role="button" tabindex="0" data-subtask-open="${esc(openTargetId)}" title="${esc(openTitle)}" aria-label="${esc(openTitle)}"`
         : ''
       const blockClass = openTargetId ? 'subtask-block is-clickable' : 'subtask-block'
-      const currentBadgeHtml = isCurrent
-        ? `<span class="subtask-current-badge">${esc(t('card.badge.current', undefined, locale))}</span>`
-        : ''
       return `
         <div class="${rowClasses.join(' ')}" data-subtask-row="1" data-subtask-depth="${visualDepth}" data-subtask-real-depth="${node.depth}" data-subtask-health="${health}" data-subtask-role="${role}"${isFailed ? ' data-subtask-failed="1"' : ''}${isInterruptedRef ? ' data-subtask-interrupted-ref="1"' : ''} data-duration-tier="${durationTier}"${sheenAttrs}>
           ${outerTrunkHtml}
@@ -1851,7 +1848,6 @@ export function renderSubtaskTreeDrawer(
                   ${stateTagHtml}
                   ${stepsHtml}
                   ${durHtml}
-                  ${currentBadgeHtml}
                 </div>
                 ${secondaryLabel && !isDetailExpanded ? `<div class="subtask-sub">${esc(secondaryLabel)}</div>` : ''}
               </div>

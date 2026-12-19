@@ -221,8 +221,9 @@ import {
   ACTIVE_TAB_PREF_KEY,
   createWorkingToUnreadAutoSwitchTracker,
   isReviewConsumingAction,
-  normalizeSavedReviewTab,
-  resolveCardListRowId
+  resolveCardListRowId,
+  resolveRestoredReviewTab,
+  type TopReviewTab
 } from './reviewTabAutoSwitch'
 import {
   buildActiveChildHighlightByParentId,
@@ -364,13 +365,16 @@ const HUB_VIEW_PREF_KEY = 'hub-preferred-view-v1'
 
 // --- Runtime UI State ---
 let activeMode: SidebarMode = 'review'
-let activeTab: ReviewBucket = 'review'
+let activeTab: TopReviewTab = 'review'
 let densityOverride: DensityMode | null = null
 let workspaceFilter = '__all__'
 let searchQuery = ''
 let pendingSubView: PendingSubView = DEFAULT_PENDING_SUB_VIEW
+let lastActivePendingSubView: Exclude<PendingSubView, 'snoozed'> = 'all'
 let lastPendingSubViewScopeKey: string | null = null
 let lastPendingSubViewVisibleCount: number | null = null
+let snoozedPillPulseUntil = 0
+let snoozedPillPulseTimer: number | null = null
 let doneSubView: DoneSubView = DEFAULT_DONE_SUB_VIEW
 let optimisticFocus: OptimisticFocusState | null = null
 let optimisticFocusTimer: number | null = null
@@ -642,16 +646,26 @@ function setTodoQuickError(message: string | null): void {
   }
 }
 
-const odoContainers: Record<ReviewBucket, HTMLElement> = {
+const odoContainers: Record<TopReviewTab, HTMLElement> = {
   review: document.getElementById('odo-review') as HTMLElement,
   working: document.getElementById('odo-working') as HTMLElement,
-  snoozed: document.getElementById('odo-snoozed') as HTMLElement,
   done: document.getElementById('odo-done') as HTMLElement
 }
 
 // Initialize static odometer DOM shells once so subsequent updates smoothly roll digits.
-for (const key of ['review', 'working', 'snoozed', 'done'] as ReviewBucket[]) {
+for (const key of ['review', 'working', 'done'] as const) {
   odoContainers[key].innerHTML = odometerHtml(0, key)
+}
+
+function triggerSnoozedPillPulse(): void {
+  snoozedPillPulseUntil = Date.now() + 680
+  if (snoozedPillPulseTimer !== null) {
+    window.clearTimeout(snoozedPillPulseTimer)
+  }
+  snoozedPillPulseTimer = window.setTimeout(() => {
+    snoozedPillPulseTimer = null
+    reviewListEl.querySelector<HTMLElement>('.pending-snoozed-btn')?.classList.remove('is-snooze-pulse')
+  }, 700)
 }
 
 function getDensity(): DensityMode {
@@ -898,7 +912,7 @@ function updateTabOdometers(filtered: ReviewCard[], precomputedCounts?: Record<R
     ? board.counts.reviewRead
     : Math.max(0, counts.review - reviewUnreadCount)
 
-  for (const key of ['review', 'working', 'snoozed', 'done'] as ReviewBucket[]) {
+  for (const key of ['review', 'working', 'done'] as const) {
     const odoEl = odoContainers[key].querySelector<HTMLElement>('.odometer')
     updateOdometerEl(odoEl, counts[key])
   }
@@ -1265,6 +1279,7 @@ function syncNewAboveBannerDom(): void {
   if (
     activeMode !== 'review' ||
     activeTab !== 'review' ||
+    pendingSubView === 'snoozed' ||
     newPendingAboveCount <= 0 ||
     reviewListEl.scrollTop <= SCROLL_TOP_PIN_THRESHOLD_PX
   ) {
@@ -2614,11 +2629,9 @@ function renderNeedsYouCard(card: ReviewCard, currentId: string | null): string 
           <span class="badge badge-danger card-decision-badge"><i class="dot"></i>${esc(t('card.badge.needsYou'))}</span>
           ${card.itemNumber ? `<span class="badge badge-neutral">#${card.itemNumber}</span>` : ''}
           ${
-            isCurrent
-              ? `<span class="badge badge-success card-current-badge"><span>${esc(t('card.badge.current'))}</span></span>`
-              : isCardCurrentConversation(card, board, optimisticFocus)
-                ? ''
-                : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })
+            isCurrent || isCardCurrentConversation(card, board, optimisticFocus)
+              ? ''
+              : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })
           }
         </div>
       </div>
@@ -3140,11 +3153,9 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
           ${card.needsDecision ? `<span class="badge badge-danger card-decision-badge"><i class="dot"></i>${esc(t('card.badge.needsDecision'))}</span>` : renderInterruptionBadge(card)}
           ${markUnreadBtnHtml}
           ${
-            isCurrent
-              ? `<span class="badge badge-success card-current-badge"><span>${esc(t('card.badge.current'))}</span></span>`
-              : isCardCurrentConversation(card, board, optimisticFocus)
-                ? ''
-                : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })
+            isCurrent || isCardCurrentConversation(card, board, optimisticFocus)
+              ? ''
+              : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })
           }
         </div>
       </div>
@@ -3360,11 +3371,9 @@ function renderWorkingCard(
           ${card.itemNumber ? `<span class="badge badge-neutral">#${card.itemNumber}</span>` : ''}
           ${statusTag}
           ${
-            isCurrent
-              ? `<span class="badge badge-success card-current-badge"><span>${esc(t('card.badge.current'))}</span></span>`
-              : isCardCurrentConversation(card, board, optimisticFocus)
-                ? ''
-                : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })
+            isCurrent || isCardCurrentConversation(card, board, optimisticFocus)
+              ? ''
+              : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })
           }
         </div>
       </div>
@@ -3382,6 +3391,7 @@ function renderSnoozedCard(card: ReviewCard, currentId: string | null): string {
   const previewBlock = renderReplyPreviewBlock(card, compact)
   const classes = ['card', 'is-snoozed', 'is-clickable']
   if (compact) classes.push('compact')
+  if (isCurrent) classes.push('is-current')
   if (busy) classes.push('is-busy')
 
   const snoozeDesc =
@@ -3408,7 +3418,7 @@ function renderSnoozedCard(card: ReviewCard, currentId: string | null): string {
           ${card.itemNumber ? `<span class="badge badge-neutral">#${card.itemNumber}</span>` : ''}
           ${renderInterruptionBadge(card)}
           <span class="badge badge-neutral">${esc(t('card.badge.snoozed'))}</span>
-          ${isCardCurrentConversation(card, board, optimisticFocus) ? '' : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })}
+          ${isCurrent || isCardCurrentConversation(card, board, optimisticFocus) ? '' : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })}
         </div>
       </div>
       ${renderCardTitleEl(card)}
@@ -3430,6 +3440,7 @@ function renderDoneCard(card: ReviewCard, currentId: string | null): string {
   const previewBlock = renderReplyPreviewBlock(card, compact)
   const classes = ['card', 'is-clickable']
   if (compact) classes.push('compact')
+  if (isCurrent) classes.push('is-current')
   if (busy) classes.push('is-busy')
   const footerHtml = renderDoneCardFooter(card, {
     busy,
@@ -3454,7 +3465,7 @@ function renderDoneCard(card: ReviewCard, currentId: string | null): string {
           ${isTurnSnap ? `<span class="badge badge-neutral">${esc(t('card.badge.pastTurn'))}</span>` : ''}
           ${card.itemNumber ? `<span class="badge badge-neutral">#${card.itemNumber}</span>` : ''}
           ${renderInterruptionBadge(card)}
-          ${isCardCurrentConversation(card, board, optimisticFocus) ? '' : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })}
+          ${isCurrent || isCardCurrentConversation(card, board, optimisticFocus) ? '' : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })}
           ${renderDoneHeaderActions(card, { busy })}
         </div>
       </div>
@@ -3501,11 +3512,9 @@ function renderArchivedCardItem(card: ReviewCard, currentId: string | null): str
         <div class="card-tags">
           ${isTurnSnap ? `<span class="badge badge-neutral">${esc(t('card.badge.pastTurn'))}</span>` : ''}
           ${
-            isCurrent
-              ? `<span class="badge badge-success card-current-badge"><span>${esc(t('card.badge.current'))}</span></span>`
-              : isCardCurrentConversation(card, board, optimisticFocus)
-                ? ''
-                : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })
+            isCurrent || isCardCurrentConversation(card, board, optimisticFocus)
+              ? ''
+              : renderCardQuoteButton(card.id, { state: resolveCardQuoteState(card.id), busy })
           }
         </div>
       </div>
@@ -3631,9 +3640,11 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
   const globalWorkingCount = Math.max(board.counts.working, board.counts.workingTotal ?? 0)
   const effectiveWorkingCount = isFiltered ? tabCounts.working : globalWorkingCount
 
+  const trackerActiveTab: ReviewBucket =
+    activeTab === 'review' && pendingSubView === 'snoozed' ? 'snoozed' : activeTab
   const autoTargetTab = workingToUnreadTracker.observe({
     activeMode,
-    activeTab,
+    activeTab: trackerActiveTab,
     workspaceFilter,
     searchQuery,
     workingCount: effectiveWorkingCount,
@@ -3642,10 +3653,12 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
     isHydrating: isBootHydrating,
     globalWorkingCount
   })
-  if (autoTargetTab && autoTargetTab !== activeTab) {
+  if (autoTargetTab && autoTargetTab !== 'snoozed' && autoTargetTab !== activeTab) {
     tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
     activeTab = autoTargetTab
-    if (autoTargetTab === 'done') {
+    if (autoTargetTab === 'review') {
+      pendingSubView = DEFAULT_PENDING_SUB_VIEW
+    } else if (autoTargetTab === 'done') {
       doneSubView = DEFAULT_DONE_SUB_VIEW
     }
     newPendingAboveCount = 0
@@ -3677,22 +3690,15 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
     runningSummary && runningSummary.groups.length === 0 && runningSummary.flatItems.length === 0
   )
   const filteredArchived = activeTab === 'done' ? getFilteredArchivedCards() : []
-  if (activeTab !== 'done' && (activeTab === 'working' ? isWorkingEmpty : bucketCards.length === 0)) {
-    const emptyMap: Record<ReviewBucket, { title: string; desc: string }> = {
-      review: { title: t('panel.review.empty.review.title'), desc: t('panel.review.empty.review.desc') },
-      working: { title: t('panel.review.empty.working.title'), desc: t('panel.review.empty.working.desc') },
-      snoozed: { title: t('panel.review.empty.snoozed.title'), desc: t('panel.review.empty.snoozed.desc') },
-      done: { title: t('panel.review.empty.done.title'), desc: t('panel.review.empty.done.desc') }
-    }
-    const info = emptyMap[activeTab]
+  if (activeTab === 'working' && isWorkingEmpty) {
     deactivateVirtualList()
     lastReviewSubbarHtml = ''
     lastListSubbarHtml = ''
     lastListTailHtml = ''
     const emptyHtml = `
       <div class="empty-state">
-        <div class="empty-title">${info.title}</div>
-        <div class="empty-desc">${info.desc}</div>
+        <div class="empty-title">${t('panel.review.empty.working.title')}</div>
+        <div class="empty-desc">${t('panel.review.empty.working.desc')}</div>
       </div>`
     newPendingAboveCount = 0
     syncNewAboveBannerDom()
@@ -3703,11 +3709,8 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
   }
 
   if (activeTab === 'review') {
-    deactivateVirtualList()
-    lastListSubbarHtml = ''
-    lastListTailHtml = ''
-    lastStaticListHtml = ''
-
+    const snoozedCards = filtered.filter((c) => c.bucket === 'snoozed')
+    const snoozedCount = tabCounts.snoozed
     const unreadCountInBucket = bucketCards.filter((c) => !isCardReadPending(c)).length
     const readCountInBucket = bucketCards.length - unreadCountInBucket
     const markableUnreadCount = bucketCards.filter(
@@ -3729,17 +3732,79 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
       lastExitContext = captureExitContext()
     }
 
-    const visibleReviewCards = filterPendingCardsBySubView(bucketCards, pendingSubView)
-    lastPendingSubViewScopeKey = `${workspaceFilter}\0${searchQuery.trim()}\0${pendingSubView}`
-    lastPendingSubViewVisibleCount = visibleReviewCards.length
-
     const subbar = renderPendingSubbar({
       subView: pendingSubView,
       totalCount: bucketCards.length,
       unreadCount: unreadCountInBucket,
       readCount: readCountInBucket,
+      snoozedCount,
+      snoozedPulse: snoozedPillPulseUntil > Date.now(),
       markableUnreadCount
     })
+
+    if (pendingSubView === 'snoozed') {
+      lastPendingSubViewScopeKey = `${workspaceFilter}\0${searchQuery.trim()}\0snoozed`
+      lastPendingSubViewVisibleCount = snoozedCards.length
+      newPendingAboveCount = 0
+      syncNewAboveBannerDom()
+      lastReviewSubbarHtml = ''
+      if (snoozedCards.length === 0) {
+        deactivateVirtualList()
+        lastListSubbarHtml = ''
+        lastListTailHtml = ''
+        transitionReviewListToEmpty(
+          renderPendingSubViewEmptyState('snoozed'),
+          effectiveExitAnimation,
+          subbar
+        )
+        renderBatchRelayDrawerRoot()
+        renderResumeSwitcherRoot()
+        return
+      }
+      const compact = getDensity() === 'compact'
+      syncCardListDom(
+        subbar,
+        snoozedCards,
+        (c) => renderSnoozedCard(c, currentId),
+        '',
+        undefined,
+        {
+          virtualize: true,
+          estimatedItemHeight: compact ? 96 : 164,
+          listKey: 'review:snoozed',
+          renderFingerprint: buildCardListFingerprint('review:snoozed', subbar, snoozedCards, currentId),
+          force: Boolean(opts?.forceCardId),
+          allowExitAnimation: effectiveExitAnimation
+        }
+      )
+      renderBatchRelayDrawerRoot()
+      renderResumeSwitcherRoot()
+      return
+    }
+
+    deactivateVirtualList()
+    lastListSubbarHtml = ''
+    lastListTailHtml = ''
+    lastStaticListHtml = ''
+
+    const visibleReviewCards = filterPendingCardsBySubView(bucketCards, pendingSubView)
+    lastPendingSubViewScopeKey = `${workspaceFilter}\0${searchQuery.trim()}\0${pendingSubView}`
+    lastPendingSubViewVisibleCount = visibleReviewCards.length
+
+    if (bucketCards.length === 0) {
+      lastReviewSubbarHtml = ''
+      newPendingAboveCount = 0
+      syncNewAboveBannerDom()
+      const emptyHtml = `
+      <div class="empty-state">
+        <div class="empty-title">${t('panel.review.empty.review.title')}</div>
+        <div class="empty-desc">${t('panel.review.empty.review.desc')}</div>
+      </div>`
+      transitionReviewListToEmpty(emptyHtml, effectiveExitAnimation, subbar)
+      renderBatchRelayDrawerRoot()
+      renderResumeSwitcherRoot()
+      return
+    }
 
     const batchPlan = buildBatchRelayPlan(visibleReviewCards)
     const batchEligibleCount = visibleReviewCards.filter(
@@ -3871,28 +3936,6 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
       )
     }
     refreshLiveWorkingDurations()
-    return
-  }
-
-  if (activeTab === 'snoozed') {
-    lastReviewSubbarHtml = ''
-    const subbar = `<div class="subbar"><span>${esc(t('panel.review.subbar.snoozed', { count: bucketCards.length }))}</span></div>`
-    const compact = getDensity() === 'compact'
-    syncCardListDom(
-      subbar,
-      bucketCards,
-      (c) => renderSnoozedCard(c, currentId),
-      '',
-      undefined,
-      {
-        virtualize: true,
-        estimatedItemHeight: compact ? 96 : 164,
-        listKey: 'snoozed',
-        renderFingerprint: buildCardListFingerprint('snoozed', subbar, bucketCards, currentId),
-        force: Boolean(opts?.forceCardId),
-        allowExitAnimation
-      }
-    )
     return
   }
 
@@ -5342,8 +5385,22 @@ workspaceSelect.addEventListener('change', () => {
 
 document.querySelectorAll<HTMLButtonElement>('.tab-btn').forEach((btn) => {
   btn.addEventListener('click', () => {
-    const next = btn.dataset.tab as ReviewBucket
-    if (!next || next === activeTab) return
+    const rawNext = btn.dataset.tab
+    if (rawNext !== 'review' && rawNext !== 'working' && rawNext !== 'done') return
+    const next: TopReviewTab = rawNext
+    if (next === activeTab) {
+      if (next === 'review' && pendingSubView === 'snoozed') {
+        tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
+        pendingSubView = lastActivePendingSubView
+        lastPendingSubViewScopeKey = null
+        lastPendingSubViewVisibleCount = null
+        newPendingAboveCount = 0
+        syncNewAboveBannerDom()
+        pendingRestoreScrollTop = tabScrollMemory.get(getCurrentReviewScrollKey())
+        renderReviewView()
+      }
+      return
+    }
     tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
     userPickedTabManually = true
     workingToUnreadTracker.markManualTabPick()
@@ -5773,6 +5830,9 @@ reviewListEl.addEventListener('click', (ev) => {
   if (action === 'set-pending-view') {
     ev.stopPropagation()
     const nextView = normalizePendingSubView(btn.dataset.view)
+    if (nextView !== 'snoozed') {
+      lastActivePendingSubView = nextView
+    }
     if (nextView !== pendingSubView) {
       tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
       pendingSubView = nextView
@@ -5783,6 +5843,23 @@ reviewListEl.addEventListener('click', (ev) => {
       pendingRestoreScrollTop = tabScrollMemory.get(getCurrentReviewScrollKey())
       renderReviewView()
     }
+    return
+  }
+  if (action === 'toggle-pending-snoozed') {
+    ev.stopPropagation()
+    tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
+    if (pendingSubView === 'snoozed') {
+      pendingSubView = lastActivePendingSubView
+    } else {
+      lastActivePendingSubView = pendingSubView
+      pendingSubView = 'snoozed'
+    }
+    lastPendingSubViewScopeKey = null
+    lastPendingSubViewVisibleCount = null
+    newPendingAboveCount = 0
+    syncNewAboveBannerDom()
+    pendingRestoreScrollTop = tabScrollMemory.get(getCurrentReviewScrollKey())
+    renderReviewView()
     return
   }
   if (action === 'set-done-view') {
@@ -5930,6 +6007,7 @@ reviewListEl.addEventListener('click', (ev) => {
     void handleResumeCard(id)
   } else if (action === 'snooze') {
     ev.stopPropagation()
+    triggerSnoozedPillPulse()
     void runOptimisticBoardAction(
       id,
       { type: 'snooze', cardId: id, at: Date.now() },
@@ -6483,9 +6561,15 @@ async function boot(): Promise<void> {
     ])) as [unknown, unknown, unknown, unknown, unknown, BoardSnapshot | null]
     const initialLocale = normalizeLocale(savedLangRaw ?? cached?.settings?.language)
     applyLocale(initialLocale, false)
-    const savedTab = normalizeSavedReviewTab(savedTabRaw)
-    if (savedTab && !userPickedTabManually) {
-      activeTab = savedTab
+    const restoredTab = resolveRestoredReviewTab(savedTabRaw)
+    if (restoredTab && !userPickedTabManually) {
+      activeTab = restoredTab.tab
+      if (restoredTab.openSnoozedSubView) {
+        pendingSubView = 'snoozed'
+      }
+      if (restoredTab.migratedFromLegacy) {
+        void orca.storage.set(ACTIVE_TAB_PREF_KEY, 'review').catch(() => undefined)
+      }
     }
     if (savedRunningViewRaw && !userPickedRunningViewManually) {
       runningViewMode = normalizeRunningViewMode(savedRunningViewRaw)

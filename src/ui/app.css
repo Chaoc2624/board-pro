@@ -389,7 +389,7 @@ button:disabled[aria-busy='true'] {
   line-height: 1.45;
 }
 
-/* --- Native-feel 4-tab bar --- */
+/* --- Native-feel 3-tab bar --- */
 .tabbar {
   display: flex;
   align-items: center;
@@ -943,40 +943,6 @@ html.dark .new-above-pill:active {
 .badge-neutral { background: var(--hover); color: var(--text-2); border-color: var(--border); }
 .badge-accent { background: var(--accent-soft); color: var(--accent); }
 .badge-success { background: var(--active-emerald-badge-bg); color: var(--active-emerald-text); border-color: var(--active-emerald-badge-border); }
-/* Clean minimalist active indicator for the currently focused card (soft emerald, compact width) */
-.badge.card-current-badge {
-  height: 18px;
-  min-height: 18px;
-  max-height: 18px;
-  padding: 0 6px;
-  border-radius: 5px;
-  justify-content: center;
-  background: var(--active-emerald-badge-bg);
-  color: var(--active-emerald-text);
-  border-color: var(--active-emerald-badge-border);
-  font-size: 10.5px;
-  font-weight: 600;
-  line-height: 16px;
-  box-sizing: border-box;
-  flex-shrink: 0;
-}
-.subtask-current-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  height: 16px;
-  padding: 0 5px;
-  border-radius: 4px;
-  background: var(--active-emerald-badge-bg);
-  color: var(--active-emerald-text);
-  border: 1px solid var(--active-emerald-badge-border);
-  font-size: 9.5px;
-  font-weight: 600;
-  line-height: 1;
-  white-space: nowrap;
-  flex-shrink: 0;
-  cursor: default;
-}
 .badge-warning { background: var(--amber-soft); color: var(--amber); border-color: var(--amber-border); }
 .badge-danger { background: var(--danger-soft); color: var(--danger); border-color: var(--danger-border); }
 .badge.card-decision-badge { font-weight: 600; }
@@ -3785,30 +3751,40 @@ html.dark .subtask-tree-row[data-duration-tier='critical'] .subtask-dur { color:
   font-variant-numeric: tabular-nums;
 }
 
-/* --- Pending subheader 3-way segmented filter bar (All | Unread | Read) + right Mark all read --- */
+/* --- Pending subheader: left 3-way segmented filter (All | Unread | Read) + right Mark all read & Snoozed toggle --- */
 .subbar.done-subbar.pending-subbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 4px;
   flex-wrap: nowrap;
-  min-height: 26px;
+  min-height: 27px;
+  width: 100%;
+  min-width: 0;
 }
 .pending-view-switch {
   flex: 0 1 auto;
   min-width: 0;
 }
+.pending-subbar-right {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
 .pending-mark-all-read-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 22px;
-  padding: 0 6px;
-  border-radius: var(--radius-xs);
+  height: 25px;
+  padding: 0 5px;
+  border-radius: 6px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-2);
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 500;
   line-height: 1;
   white-space: nowrap;
@@ -3823,6 +3799,102 @@ html.dark .subtask-tree-row[data-duration-tier='critical'] .subtask-dur { color:
   background: var(--hover);
   border-color: var(--border);
   color: var(--text);
+}
+.pending-snoozed-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  height: 27px;
+  padding: 0 7px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  box-sizing: border-box;
+  cursor: pointer;
+  transition:
+    background-color 140ms var(--ease-out),
+    border-color 140ms var(--ease-out),
+    color 140ms var(--ease-out);
+}
+.pending-snoozed-btn .subbar-toggle-num {
+  font-size: 10px;
+}
+.pending-snoozed-ico {
+  width: 10px;
+  height: 10px;
+  flex-shrink: 0;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.pending-snoozed-btn:hover:not(.is-active) {
+  background: var(--hover);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.pending-snoozed-btn.is-muted {
+  color: var(--text-3);
+}
+.pending-snoozed-btn.is-active {
+  background: var(--active);
+  border-color: var(--border-strong);
+  color: var(--text);
+  font-weight: 600;
+}
+.pending-snoozed-btn.is-active .subbar-toggle-num {
+  color: var(--text);
+}
+@keyframes pending-snooze-bump {
+  0% {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  100% {
+    border-color: var(--border);
+    background: var(--surface);
+    color: var(--text-2);
+  }
+}
+.pending-snoozed-btn.is-snooze-pulse {
+  animation: pending-snooze-bump 620ms var(--ease-out);
+}
+@media (prefers-reduced-motion: reduce) {
+  .pending-snoozed-btn.is-snooze-pulse {
+    animation: none;
+    border-color: var(--accent-border);
+  }
+}
+@media (max-width: 345px) {
+  .pending-subbar .done-view-btn {
+    padding: 0 4.5px;
+    gap: 2px;
+    font-size: 10.5px;
+  }
+  .pending-subbar .done-view-btn .subbar-toggle-num {
+    font-size: 9.5px;
+  }
+  .pending-mark-all-read-btn {
+    padding: 0 3.5px;
+    font-size: 10px;
+  }
+  .pending-snoozed-btn {
+    padding: 0 6px;
+    gap: 2.5px;
+    font-size: 10.5px;
+  }
+  .pending-snoozed-btn .subbar-toggle-num {
+    font-size: 9.5px;
+  }
 }
 .pending-batch-bar {
   display: flex;
@@ -4022,8 +4094,8 @@ html.dark .subtask-tree-row[data-duration-tier='critical'] .subtask-dur { color:
   contain: layout style;
 }
 .archived-item.is-current {
-  border-color: var(--green-border);
-  background: var(--green-soft);
+  border-color: var(--active-emerald-border);
+  background: var(--active-emerald-bg);
   cursor: default;
 }
 .archived-item-head {
@@ -4650,29 +4722,44 @@ html.dark .card-unread-new-dot {
   background: var(--danger);
 }
 
-.card.is-read-pending {
+.card.is-read-pending:not(.is-current) {
   background: var(--surface-sub);
   border-color: var(--border);
 }
-.card.is-read-pending:hover {
+.card.is-read-pending:not(.is-current):hover {
   background: var(--surface);
   border-color: var(--border-strong);
 }
-html.dark .card.is-read-pending {
+html.dark .card.is-read-pending:not(.is-current) {
   background: rgba(255, 255, 255, 0.025);
   border-color: rgba(255, 255, 255, 0.07);
 }
-html.dark .card.is-read-pending:hover {
+html.dark .card.is-read-pending:not(.is-current):hover {
   background: var(--surface);
   border-color: rgba(255, 255, 255, 0.14);
 }
 
 .card-mark-unread-btn {
-  opacity: 0.45;
+  width: 22px;
+  height: 20px;
+  min-width: 22px;
+  min-height: 20px;
+  border-radius: 5px;
+  opacity: 0.62;
   transition:
     opacity 120ms var(--ease-out),
     color 120ms var(--ease-out),
-    background-color 120ms var(--ease-out);
+    background-color 120ms var(--ease-out),
+    border-color 120ms var(--ease-out);
+}
+.card-mark-unread-btn svg {
+  width: 14px;
+  height: 14px;
+  stroke-width: 1.5;
+}
+.card-mark-unread-btn svg .mail-unread-dot {
+  fill: currentColor;
+  stroke: none;
 }
 .card:hover .card-mark-unread-btn,
 .card:focus-within .card-mark-unread-btn,
@@ -4680,7 +4767,9 @@ html.dark .card.is-read-pending:hover {
   opacity: 1;
 }
 .card-mark-unread-btn:hover:not(:disabled) {
-  color: var(--green);
+  color: var(--active-emerald-text);
+  background: var(--hover);
+  border-color: transparent;
 }
 
 .reply-submit-wrap {

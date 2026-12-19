@@ -651,42 +651,65 @@ describe('Path B Wave 2B UI — 统一计数口径、多态决策卡、硬异常
     const numRule = css.match(/\.subbar-toggle-num\s*\{[\s\S]*?\}/)?.[0] ?? ''
     assert.ok(numRule.includes('font-variant-numeric: tabular-nums;'))
 
-    // v0.10.1 Pending subbar & NEW badge CSS invariants (single-row at 320px, zero left card bar)
+    // v0.10.1 / v0.10.2 Pending subbar, Snoozed toggle pill, 3-tab HTML & NEW badge CSS invariants
+    const panelHtml = readFileSync(path.join(uiDir, 'panel.html'), 'utf8')
+    const topTabAttrs = [...panelHtml.matchAll(/class="tab-btn[^"]*"[^>]*data-tab="([^"]+)"/g)].map((m) => m[1])
+    assert.deepEqual(topTabAttrs, ['review', 'working', 'done'], 'top tab bar must have exactly 3 tabs (no snoozed tab)')
+    assert.equal(panelHtml.includes('odo-snoozed'), false)
+
     const pendingSubbarRule = css.match(/\.subbar\.done-subbar\.pending-subbar\s*\{[\s\S]*?\}/)?.[0] ?? ''
     assert.ok(pendingSubbarRule.includes('flex-wrap: nowrap;'))
     assert.ok(pendingSubbarRule.includes('justify-content: space-between;'))
     assert.ok(css.includes('.pending-mark-all-read-btn {'))
+    assert.ok(css.includes('.pending-snoozed-btn {'))
+    assert.ok(css.includes('.pending-subbar-right {'))
     const newBadgeRule = css.match(/\.card-unread-new-badge\s*\{[\s\S]*?\}/)?.[0] ?? ''
     assert.ok(newBadgeRule.includes('height: 18px;'))
     assert.equal(css.includes('border-left: 3px'), false, 'must never add thick left card bars')
   })
 
-  test('7. v0.10.1 待处理子筛选条（全部 / 未读 / 已读 + 右侧全部已读）过滤、计数与平滑切回不白屏', () => {
+  test('7. v0.10.1 / v0.10.2 待处理子栏（左 全部/未读/已读 + 右 全部已读 & ⏸ 暂缓独立视图）计数隔离、过滤与平滑切回不白屏', () => {
     assert.equal(DEFAULT_PENDING_SUB_VIEW, 'all')
     assert.equal(normalizePendingSubView('all'), 'all')
     assert.equal(normalizePendingSubView('unread'), 'unread')
     assert.equal(normalizePendingSubView('read'), 'read')
+    assert.equal(normalizePendingSubView('snoozed'), 'snoozed')
     assert.equal(normalizePendingSubView('invalid'), 'all')
 
     const cards = [
       makeCard({ id: 'item:1', cardType: 'decision', kind: 'item', bucket: 'review', needsDecision: true, attention: 'unread', reviewReadState: 'unread' }),
       makeCard({ id: 'chat:u1', bucket: 'review', attention: 'unread', reviewReadState: 'unread' }),
       makeCard({ id: 'chat:r1', bucket: 'review', attention: 'read', reviewReadState: 'read' }),
-      makeCard({ id: 'chat:u2', bucket: 'review', attention: 'unread', reviewReadState: 'unread' })
+      makeCard({ id: 'chat:u2', bucket: 'review', attention: 'unread', reviewReadState: 'unread' }),
+      makeCard({ id: 'chat:s1', bucket: 'snoozed', attention: 'unread', reviewReadState: 'unread' })
     ]
 
     assert.deepEqual(
       filterPendingCardsBySubView(cards, 'all').map((c) => c.id),
       ['item:1', 'chat:u1', 'chat:r1', 'chat:u2'],
-      'default All view keeps exact mixed order without grouping unread/read separately'
+      'default All view keeps exact mixed order and NEVER mixes snoozed cards'
     )
     assert.deepEqual(
       filterPendingCardsBySubView(cards, 'unread').map((c) => c.id),
-      ['item:1', 'chat:u1', 'chat:u2']
+      ['item:1', 'chat:u1', 'chat:u2'],
+      'Unread view NEVER mixes snoozed cards'
     )
     assert.deepEqual(
       filterPendingCardsBySubView(cards, 'read').map((c) => c.id),
-      ['chat:r1']
+      ['chat:r1'],
+      'Read view NEVER mixes snoozed cards'
+    )
+    assert.deepEqual(
+      filterPendingCardsBySubView(cards, 'snoozed').map((c) => c.id),
+      ['chat:s1'],
+      'Snoozed sub-view isolates snoozed cards cleanly'
+    )
+
+    // Snoozed sub-view NEVER auto-bounces back to All even when empty
+    assert.equal(
+      resolvePendingSubViewFallback({ subView: 'snoozed', prevVisibleCount: 1, unreadCount: 2, readCount: 1 }),
+      'snoozed',
+      'clearing last snoozed card while viewing snoozed stays in snoozed sub-view'
     )
 
     // Smooth fallback ONLY when active sub-filter drops live >0 -> 0 while other half is non-empty:
@@ -722,29 +745,52 @@ describe('Path B Wave 2B UI — 统一计数口径、多态决策卡、硬异常
         totalCount: 4,
         unreadCount: 3,
         readCount: 1,
+        snoozedCount: 3,
         markableUnreadCount: 2,
         locale
       })
       const idxAll = htmlWithMarkAll.indexOf('data-view="all"')
       const idxUnread = htmlWithMarkAll.indexOf('data-view="unread"')
       const idxRead = htmlWithMarkAll.indexOf('data-view="read"')
-      assert.ok(idxAll >= 0 && idxAll < idxUnread && idxUnread < idxRead)
+      const idxMarkAll = htmlWithMarkAll.indexOf('data-action="mark-all-read"')
+      const idxSnoozed = htmlWithMarkAll.indexOf('data-action="toggle-pending-snoozed"')
+      assert.ok(idxAll >= 0 && idxAll < idxUnread && idxUnread < idxRead && idxRead < idxMarkAll && idxMarkAll < idxSnoozed)
       assert.ok(htmlWithMarkAll.includes('data-action="set-pending-view" data-view="all" aria-selected="true"'))
-      assert.ok(htmlWithMarkAll.includes('data-action="mark-all-read"'))
+      assert.ok(htmlWithMarkAll.includes('data-action="toggle-pending-snoozed" data-view="snoozed" aria-pressed="false"'))
       assert.ok(htmlWithMarkAll.includes(locale === 'zh' ? '已读待操作' : 'Read pending'))
+      assert.ok(htmlWithMarkAll.includes(locale === 'zh' ? '暂缓' : 'Snoozed'))
       assert.equal(RAW_KEY_PATTERN.test(htmlWithMarkAll), false)
+
+      const htmlSnoozedActive = renderPendingSubbar({
+        subView: 'snoozed',
+        totalCount: 4,
+        unreadCount: 3,
+        readCount: 1,
+        snoozedCount: 3,
+        markableUnreadCount: 2,
+        locale
+      })
+      assert.ok(htmlSnoozedActive.includes('data-action="set-pending-view" data-view="all" aria-selected="false"'))
+      assert.ok(htmlSnoozedActive.includes('data-action="set-pending-view" data-view="unread" aria-selected="false"'))
+      assert.ok(htmlSnoozedActive.includes('data-action="set-pending-view" data-view="read" aria-selected="false"'))
+      assert.ok(htmlSnoozedActive.includes('class="pending-snoozed-btn is-active"'))
+      assert.ok(htmlSnoozedActive.includes('aria-pressed="true"'))
+      assert.equal(htmlSnoozedActive.includes('data-action="mark-all-read"'), false, 'Mark all read must hide inside Snoozed sub-view')
+      assert.equal(RAW_KEY_PATTERN.test(htmlSnoozedActive), false)
 
       const htmlWithoutMarkAll = renderPendingSubbar({
         subView: 'all',
         totalCount: 2,
         unreadCount: 1,
         readCount: 1,
+        snoozedCount: 0,
         markableUnreadCount: 0,
         locale
       })
       assert.equal(htmlWithoutMarkAll.includes('data-action="mark-all-read"'), false)
+      assert.ok(htmlWithoutMarkAll.includes('class="pending-snoozed-btn is-muted"'))
 
-      for (const emptyView of ['unread', 'read'] as const) {
+      for (const emptyView of ['unread', 'read', 'snoozed'] as const) {
         const emptyHtml = renderPendingSubViewEmptyState(emptyView, locale)
         assert.ok(emptyHtml.includes('data-action="set-pending-view" data-view="all"'))
         assert.equal(RAW_KEY_PATTERN.test(emptyHtml), false)

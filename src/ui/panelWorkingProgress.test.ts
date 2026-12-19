@@ -14,7 +14,7 @@ import type { BoardSnapshot, ExecutionTree, ExecutionTreeNode, ReviewBucket, Rev
 import { ACTIVE_TAB_PREF_KEY } from './reviewTabAutoSwitch'
 import { RUNNING_VIEW_MODE_PREF_KEY, WORKING_COLLAPSED_PROGRESS_PREF_KEY } from './runningGrouping'
 
-const BUCKETS: ReviewBucket[] = ['review', 'working', 'snoozed', 'done']
+const BUCKETS: Array<'review' | 'working' | 'done'> = ['review', 'working', 'done']
 
 type Listener = (ev: any) => unknown
 
@@ -641,13 +641,13 @@ describe('panel working tab — 主/子任务进度与详情默认展开、持�
       assert.ok(h1.cardHtml('chat:sub-new').includes('<ul class="task-steps-list"'))
       await h1.clickAction('set-running-view', { mode: 'grouped' })
 
-      // 5. 非「进行中」Tab（待审 / 已完成 / 暂缓）保持原有默认折叠行为不受影响
+      // 5. 非「进行中」Tab（待审 / 暂缓子视图 / 已完成）保持原有默认折叠行为不受影响
       await h1.clickTab('review')
       assert.equal(h1.cardHtml('chat:rev-1').includes('<ul class="task-steps-list"'), false, '待审默认折叠')
+      await h1.clickAction('toggle-pending-snoozed', {})
+      assert.equal(h1.cardHtml('chat:snz-1').includes('<ul class="task-steps-list"'), false, '暂缓子视图默认折叠')
       await h1.clickTab('done')
       assert.equal(h1.cardHtml('chat:done-1').includes('<ul class="task-steps-list"'), false, '已完成默认折叠')
-      await h1.clickTab('snoozed')
-      assert.equal(h1.cardHtml('chat:snz-1').includes('<ul class="task-steps-list"'), false, '暂缓默认折叠')
       await h1.clickTab('working')
     } finally {
       h1.dispose()

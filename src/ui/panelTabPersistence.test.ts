@@ -12,9 +12,10 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { assert, describe, test } from 'orca/testing'
 import type { BoardSnapshot, ReviewBucket, ReviewCard } from '../protocol'
-import { ACTIVE_TAB_PREF_KEY } from './reviewTabAutoSwitch'
+import { ACTIVE_TAB_PREF_KEY, type TopReviewTab } from './reviewTabAutoSwitch'
 
 const BUCKETS: ReviewBucket[] = ['review', 'working', 'snoozed', 'done']
+const TOP_TABS: TopReviewTab[] = ['review', 'working', 'done']
 const VIEW_CACHE_KEY = 'board-view-cache-v1'
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -367,7 +368,7 @@ interface MountOptions {
 
 class PanelHarness {
   readonly els = new Map<string, FakeEl>()
-  readonly tabBtns: FakeEl[] = BUCKETS.map((b) => {
+  readonly tabBtns: FakeEl[] = TOP_TABS.map((b) => {
     const el = new FakeEl('button')
     el.className = 'tab-btn'
     el.setAttribute('data-tab', b)
@@ -513,7 +514,7 @@ class PanelHarness {
     await this.settle()
   }
 
-  async clickTab(bucket: ReviewBucket): Promise<void> {
+  async clickTab(bucket: TopReviewTab): Promise<void> {
     this.tabBtns.find((b) => b.dataset.tab === bucket)!.click()
     await this.settle()
   }
@@ -565,12 +566,12 @@ class PanelHarness {
   }
 
   /** The tab the user sees: the single highlighted tab button (class + aria-selected must agree). */
-  visibleTab(): ReviewBucket {
+  visibleTab(): TopReviewTab {
     const active = this.tabBtns.filter((b) => b.classes.has('active'))
     assert.equal(active.length, 1, 'exactly one tab button must be highlighted')
     assert.equal(active[0].attrs['aria-selected'], 'true')
     for (const b of this.tabBtns) if (b !== active[0]) assert.equal(b.attrs['aria-selected'], 'false')
-    return active[0].dataset.tab as ReviewBucket
+    return active[0].dataset.tab as TopReviewTab
   }
   listCardIds(): string[] {
     return this.el('review-list').children.map((c) => c.dataset.cardId).filter((x): x is string => Boolean(x))
@@ -583,7 +584,7 @@ class PanelHarness {
   }
 
   /** Asserts the panel is still parked on `expected` and renders that bucket's content, not another one's. */
-  assertParkedOn(expected: ReviewBucket, snapshot: BoardSnapshot, label: string): void {
+  assertParkedOn(expected: TopReviewTab, snapshot: BoardSnapshot, label: string): void {
     assert.equal(this.visibleTab(), expected, `${label}: visible tab must stay on ${expected}`)
     const inBucket = snapshot.cards.filter((c) => c.bucket === expected).map((c) => c.id)
     if (inBucket.length === 0) {
@@ -702,35 +703,33 @@ describe('ui/panelTabPersistence — the visible tab only ever follows the user'
     })
   })
 
-  for (const parked of ['snoozed', 'done'] as const) {
-    test(`background refresh rotates every card through all four tabs while the user stays parked on ${parked}`, async () => {
-      const storage = new Map<string, unknown>()
-      let placement = { ...SPREAD }
-      const first = makeSnapshot(placement, 1)
-      await withPanel({ storage, initial: first }, async (h) => {
-        await h.clickTab(parked)
-        h.assertParkedOn(parked, first, 'initial')
-        let rev = 1
-        for (let round = 0; round < 5; round += 1) {
-          placement = rotate(placement)
-          rev += 1
-          const snap = makeSnapshot(placement, rev)
-          await h.push(snap)
-          h.assertParkedOn(parked, snap, `rotation ${round + 1}`)
-        }
-        const others = makeSnapshot(Object.fromEntries(Object.keys(SPREAD).map((id) => [id, BUCKETS[(BUCKETS.indexOf(parked) + 1) % 4]])), ++rev)
-        await h.push(others)
-        h.assertParkedOn(parked, others, 'this bucket empty, others busy')
-        const only = makeSnapshot(Object.fromEntries(Object.keys(SPREAD).map((id) => [id, parked])), ++rev)
-        await h.push(only)
-        h.assertParkedOn(parked, only, 'only this bucket populated')
-        const wiped = makeSnapshot({}, ++rev)
-        await h.push(wiped)
-        h.assertParkedOn(parked, wiped, 'board wiped')
-        assert.deepEqual(h.persistedTabWrites(), [parked], 'only the manual click is persisted')
-      })
+  test('background refresh rotates every card through all four buckets while the user stays parked on done', async () => {
+    const storage = new Map<string, unknown>()
+    let placement = { ...SPREAD }
+    const first = makeSnapshot(placement, 1)
+    await withPanel({ storage, initial: first }, async (h) => {
+      await h.clickTab('done')
+      h.assertParkedOn('done', first, 'initial')
+      let rev = 1
+      for (let round = 0; round < 5; round += 1) {
+        placement = rotate(placement)
+        rev += 1
+        const snap = makeSnapshot(placement, rev)
+        await h.push(snap)
+        h.assertParkedOn('done', snap, `rotation ${round + 1}`)
+      }
+      const others = makeSnapshot(Object.fromEntries(Object.keys(SPREAD).map((id) => [id, 'review' as ReviewBucket])), ++rev)
+      await h.push(others)
+      h.assertParkedOn('done', others, 'this bucket empty, others busy')
+      const only = makeSnapshot(Object.fromEntries(Object.keys(SPREAD).map((id) => [id, 'done' as ReviewBucket])), ++rev)
+      await h.push(only)
+      h.assertParkedOn('done', only, 'only this bucket populated')
+      const wiped = makeSnapshot({}, ++rev)
+      await h.push(wiped)
+      h.assertParkedOn('done', wiped, 'board wiped')
+      assert.deepEqual(h.persistedTabWrites(), ['done'], 'only the manual click is persisted')
     })
-  }
+  })
 
   test('the last manual pick wins across a long mixed sequence of clicks and background changes', async () => {
     const storage = new Map<string, unknown>()
@@ -739,7 +738,7 @@ describe('ui/panelTabPersistence — the visible tab only ever follows the user'
     await withPanel({ storage, initial: first }, async (h) => {
       let rev = 1
       let snap = first
-      const picks: ReviewBucket[] = ['done', 'working', 'snoozed', 'review', 'done', 'review', 'snoozed']
+      const picks: TopReviewTab[] = ['done', 'working', 'review', 'done', 'review', 'working']
       for (const pick of picks) {
         await h.clickTab(pick)
         for (let i = 0; i < 2; i += 1) {
@@ -749,11 +748,11 @@ describe('ui/panelTabPersistence — the visible tab only ever follows the user'
         }
         h.assertParkedOn(pick, snap, `after picking ${pick}`)
       }
-      assert.equal(storage.get(ACTIVE_TAB_PREF_KEY), 'snoozed')
+      assert.equal(storage.get(ACTIVE_TAB_PREF_KEY), 'working')
     })
   })
 
-  for (const parked of BUCKETS) {
+  for (const parked of TOP_TABS) {
     test(`switching to 日志 / 待办 mode and back keeps the ${parked} tab, even when the board changes underneath`, async () => {
       const storage = new Map<string, unknown>()
       let placement = { ...SPREAD }
@@ -786,7 +785,7 @@ describe('ui/panelTabPersistence — the visible tab only ever follows the user'
     })
   }
 
-  for (const parked of BUCKETS) {
+  for (const parked of TOP_TABS) {
     test(`plugin restart restores the persisted ${parked} tab instead of picking a "smart" one`, async () => {
       const storage = new Map<string, unknown>()
       // Session 1: the user picks a tab by hand.
@@ -798,7 +797,7 @@ describe('ui/panelTabPersistence — the visible tab only ever follows the user'
       })
 
       // Session 2 (restart): the parked bucket is EMPTY and another bucket is busy — the old smart pick would jump.
-      const busyElsewhere = BUCKETS.filter((b) => b !== parked)[0]
+      const busyElsewhere = TOP_TABS.filter((b) => b !== parked)[0]
       const restarted = makeSnapshot({ 'demo-x': busyElsewhere, 'demo-y': busyElsewhere }, 10)
       storage.set(VIEW_CACHE_KEY, restarted)
       await withPanel({ storage, initial: restarted }, async (h) => {
@@ -840,12 +839,12 @@ describe('ui/panelTabPersistence — the visible tab only ever follows the user'
       const booting = h.boot()
       for (let i = 0; i < 200 && !h.tabBtns[0].listeners.has('click'); i += 1) await new Promise<void>((r) => setTimeout(r, 5))
       assert.ok(h.tabBtns[0].listeners.has('click'), 'panel module must have mounted')
-      await h.clickTab('snoozed')
+      await h.clickTab('working')
       gate.resolve()
       await booting
       await h.settle()
-      h.assertParkedOn('snoozed', snap, 'late restore must lose to the click')
-      assert.equal(storage.get(ACTIVE_TAB_PREF_KEY), 'snoozed')
+      h.assertParkedOn('working', snap, 'late restore must lose to the click')
+      assert.equal(storage.get(ACTIVE_TAB_PREF_KEY), 'working')
     } finally {
       h.dispose()
     }
@@ -1104,7 +1103,7 @@ describe('ui/panelTabPersistence — the visible tab only ever follows the user'
     })
   })
 
-  for (const parked of ['review', 'done', 'snoozed'] as const) {
+  for (const parked of ['review', 'done'] as const) {
     test(`user parked on ${parked} is unaffected when sole working task finishes into Unread`, async () => {
       const storage = new Map<string, unknown>()
       const oneWorking = makeSnapshot({ 'demo-w1': 'working', 'demo-d1': 'done', 'demo-s1': 'snoozed' }, 1)
@@ -1449,16 +1448,18 @@ describe('ui/panelTabPersistence — unread direct reply composer lifecycle', ()
         assert.equal((footerPart.match(/data-action="snooze"/g) ?? []).length, 1, 'footer bar must render exactly one snooze button')
         assert.ok(footerPart.includes('class="icon-btn reply-snooze-btn"'))
 
-        // Current unread card: top-right header shows Current badge (no quote), footer keeps single snooze button
+        // Current unread card: uses soft emerald `.is-current` highlight with ZERO Current text badge (and hides quote button), footer keeps single snooze button
         const snapCurrent = makeSnapshot({ 'demo-a': 'review', 'demo-b': 'review' }, 10)
         snapCurrent.focusedSessionId = 'demo-a'
         await h.push(snapCurrent)
-        const currentCardAHtml = h.el('review-list').children.find((c) => c.dataset.cardId === 'demo-a')?.innerHTML ?? ''
+        const currentCardAEl = h.el('review-list').children.find((c) => c.dataset.cardId === 'demo-a')!
+        const currentCardAHtml = currentCardAEl?.innerHTML ?? ''
         const currentFooterStart = currentCardAHtml.indexOf('class="reply-direct-bar')
         assert.ok(currentFooterStart > 0)
         const currentHeaderPart = currentCardAHtml.slice(0, currentFooterStart)
         const currentFooterPart = currentCardAHtml.slice(currentFooterStart)
-        assert.ok(currentHeaderPart.includes('card-current-badge'), 'current unread card must render Current badge in top-right header')
+        assert.equal(currentCardAEl.classes.has('is-current'), true, 'current unread card must apply soft emerald .is-current class')
+        assert.equal(currentHeaderPart.includes('card-current-badge'), false, 'v0.10.2 removes Current text pill badge')
         assert.equal((currentCardAHtml.match(/data-action="quote"/g) ?? []).length, 0, 'current unread card must hide quote button')
         assert.equal(currentFooterPart.includes('reply-side-stack'), false)
         assert.equal((currentFooterPart.match(/data-action="snooze"/g) ?? []).length, 1)
@@ -1709,5 +1710,93 @@ describe('ui/panelTabPersistence — unread direct reply composer lifecycle', ()
         assert.ok(emptyUnreadHtml.includes('data-action="set-pending-view" data-view="all"'))
       }
     )
+  })
+
+  test('v0.10.2 3-tab bar, Snoozed inside Pending sub-bar, legacy snoozed persistence migration, and unified .is-current highlight across all tabs', async () => {
+    const renderedHtml = (h: PanelHarness): string => {
+      const listEl = h.el('review-list')
+      return listEl.children.length > 0 ? listEl.children.map((c) => c.innerHTML).join('\n') : listEl.innerHTML
+    }
+    const renderedIds = (h: PanelHarness): string[] =>
+      h
+        .el('review-list')
+        .children.filter((c) => c.tagName === 'ARTICLE' && c.dataset.cardId)
+        .map((c) => c.dataset.cardId!)
+
+    // 1. Cold boot with legacy `board-active-tab-v1 = 'snoozed'` seamlessly maps to `review` + `pendingSubView = 'snoozed'` and writes back `'review'`
+    {
+      const storage = new Map<string, unknown>([[ACTIVE_TAB_PREF_KEY, 'snoozed']])
+      const snap = makeSnapshot({ 'demo-r1': 'review', 'demo-s1': 'snoozed', 'demo-s2': 'snoozed', 'demo-w1': 'working', 'demo-d1': 'done' }, 1)
+      snap.focusedSessionId = 'demo-s1'
+      await withPanel({ storage, initial: snap }, async (h) => {
+        assert.equal(h.visibleTab(), 'review', 'legacy snoozed storage must land on Pending top tab')
+        assert.equal(storage.get(ACTIVE_TAB_PREF_KEY), 'review', 'legacy snoozed storage must be rewritten to review')
+        assert.deepEqual(renderedIds(h).sort(), ['demo-s1', 'demo-s2'], 'snoozed sub-view must show only snoozed cards')
+        const html = renderedHtml(h)
+        assert.ok(html.includes('class="pending-snoozed-btn is-active"'))
+        assert.ok(html.includes('aria-pressed="true"'))
+        assert.ok(html.includes('data-action="set-pending-view" data-view="all" aria-selected="false"'))
+        assert.equal(html.includes('data-action="mark-all-read"'), false, 'mark-all-read hides inside Snoozed sub-view')
+        assert.equal(html.includes('card-current-badge'), false, 'zero Current text badge in Snoozed sub-view')
+        const activeSnoozedEl = h.el('review-list').children.find((c) => c.dataset.cardId === 'demo-s1')!
+        assert.equal(activeSnoozedEl.classes.has('is-current'), true, 'focused snoozed card must carry soft emerald .is-current')
+        assert.equal(activeSnoozedEl.innerHTML.includes('data-action="quote"'), false, 'focused snoozed card hides quote button')
+
+        // Staying parked in Snoozed sub-view when active Pending empties (1 -> 0) MUST NOT yank user away!
+        const pendingCleared = makeSnapshot({ 'demo-r1': 'done', 'demo-s1': 'snoozed', 'demo-s2': 'snoozed', 'demo-w1': 'working', 'demo-d1': 'done' }, 2)
+        await h.push(pendingCleared)
+        assert.equal(h.visibleTab(), 'review', 'staying in Snoozed sub-view must not auto-jump away when active Pending empties')
+        assert.deepEqual(renderedIds(h).sort(), ['demo-s1', 'demo-s2'])
+
+        // Clicking Snoozed toggle pill again returns to active Pending (with subbar preserved even when empty!)
+        await h.clickAction('toggle-pending-snoozed', '')
+        assert.equal(h.visibleTab(), 'review')
+        assert.deepEqual(renderedIds(h), [])
+        assert.ok(renderedHtml(h).includes('data-action="toggle-pending-snoozed"'))
+        assert.ok(renderedHtml(h).includes('No pending items'))
+      })
+    }
+
+    // 2. Active Pending excludes snoozed from All/Unread/Read & top tab count; clearing last active Pending STILL auto-flows to Running even when snoozed > 0;
+    //    and Done + Archived cards get unified `.is-current` highlight with zero text badges
+    {
+      const storage = new Map<string, unknown>()
+      const snap1 = makeSnapshot({ 'demo-r1': 'review', 'demo-s1': 'snoozed', 'demo-w1': 'working', 'demo-d1': 'done' }, 1)
+      snap1.cards.find((c) => c.id === 'demo-r1')!.attention = 'read'
+      snap1.cards.find((c) => c.id === 'demo-r1')!.reviewReadState = 'read'
+      snap1.counts = { ...snap1.counts, review: 1, reviewUnread: 0, reviewRead: 1, snoozed: 1 }
+      snap1.focusedSessionId = 'demo-r1'
+
+      await withPanel({ storage, initial: snap1 }, async (h) => {
+        // Active Pending All view shows ONLY demo-r1 (never demo-s1), displays mail-unread icon & `.is-current`
+        assert.deepEqual(renderedIds(h), ['demo-r1'])
+        const readCardEl = h.el('review-list').children.find((c) => c.dataset.cardId === 'demo-r1')!
+        assert.equal(readCardEl.classes.has('is-current'), true)
+        assert.equal(readCardEl.innerHTML.includes('card-current-badge'), false)
+        assert.ok(readCardEl.innerHTML.includes('class="mail-unread-dot"'))
+        assert.ok(readCardEl.innerHTML.includes('data-hover-tooltip="Mark as unread"'))
+
+        // Toggle into Snoozed -> shows demo-s1; toggle back -> shows demo-r1
+        await h.clickAction('toggle-pending-snoozed', '')
+        assert.deepEqual(renderedIds(h), ['demo-s1'])
+        await h.clickAction('toggle-pending-snoozed', '')
+        assert.deepEqual(renderedIds(h), ['demo-r1'])
+
+        // Snoozing the last active Pending card (counts.review: 1 -> 0 while counts.snoozed: 1 -> 2, working: 1)
+        // MUST still trigger empty-tab auto-flow Pending -> Running (never blocked by snoozed > 0)!
+        await h.clickAction('snooze', 'demo-r1')
+        assert.equal(h.visibleTab(), 'working', 'clearing last active Pending card must auto-flow to Running even when snoozed > 0')
+
+        // Switch to Done tab and verify focused Done card carries `.is-current` with zero Current text pill
+        const snapDoneCurrent = makeSnapshot({ 'demo-s1': 'snoozed', 'demo-r1': 'snoozed', 'demo-w1': 'working', 'demo-d1': 'done' }, 2)
+        snapDoneCurrent.focusedSessionId = 'demo-d1'
+        await h.push(snapDoneCurrent)
+        await h.clickTab('done')
+        const doneCardEl = h.el('review-list').children.find((c) => c.dataset.cardId === 'demo-d1')!
+        assert.equal(doneCardEl.classes.has('is-current'), true, 'focused Done card must carry soft emerald .is-current')
+        assert.equal(doneCardEl.innerHTML.includes('card-current-badge'), false, 'Done card must not render Current text badge')
+        assert.equal(doneCardEl.innerHTML.includes('data-action="quote"'), false, 'focused Done card hides quote button')
+      })
+    }
   })
 })
