@@ -196,12 +196,19 @@ describe('ui/cardOpenInteraction — 点击卡片空白处打开 & 防误跳', (
     const inlineCollapseBtn = makeChild(inlineBody, { tag: 'button', classes: ['inline-expand-btn', 'is-collapse'], dataset: { action: 'toggle-detail', id: 'chat:interactive-1' } })
     const inlineCollapseRow = makeChild(card, { tag: 'div', classes: ['inline-collapse-row'] })
 
-    // 7. 链接 & 路径复制 & 任务清单 & 已完成右上角双图标按钮（移回待审 / 归档）及其容器缝隙
+    // 7. 链接 & 路径复制 & 任务清单头部折叠按钮 & 已完成右上角双图标按钮（移回待审 / 归档）及其容器缝隙
     const extLink = makeChild(card, { tag: 'a', classes: ['md-link'], attrs: { href: 'https://example.com' } })
     const extLinkText = makeChild(extLink, { tag: 'span' })
     const copyPath = makeChild(card, { tag: 'span', classes: ['md-file-link'], dataset: { copyPath: '/tmp/a.ts' } })
-    const taskSteps = makeChild(card, { tag: 'div', classes: ['task-steps-box'] })
-    const taskStepTitle = makeChild(taskSteps, { tag: 'span', classes: ['task-step-title'] })
+    const taskSteps = makeChild(card, { tag: 'div', classes: ['task-steps-box', 'is-expanded'] })
+    const taskStepsToggle = makeChild(taskSteps, {
+      tag: 'button',
+      classes: ['task-steps-toggle'],
+      dataset: { action: 'toggle-steps', id: 'chat:interactive-1', defaultOpen: 'false' }
+    })
+    const taskStepsHead = makeChild(taskStepsToggle, { tag: 'span', classes: ['task-steps-head'] })
+    const taskStepsCount = makeChild(taskStepsHead, { tag: 'span', classes: ['task-steps-count'] })
+    const taskStepsChevron = makeChild(taskStepsToggle, { tag: 'svg', classes: ['chevron-icon', 'task-steps-chevron'] })
     const headActions = makeChild(card, { tag: 'div', classes: ['card-head-actions'] })
     const reopenIconBtn = makeChild(headActions, {
       tag: 'button',
@@ -318,8 +325,10 @@ describe('ui/cardOpenInteraction — 点击卡片空白处打开 & 防误跳', (
       ['external link', extLink],
       ['external link inner span', extLinkText],
       ['copy-path chip', copyPath],
-      ['task-steps-box', taskSteps],
-      ['task-step title', taskStepTitle],
+      ['task-steps toggle button', taskStepsToggle],
+      ['task-steps toggle head', taskStepsHead],
+      ['task-steps toggle count', taskStepsCount],
+      ['task-steps toggle chevron', taskStepsChevron],
       ['done head actions gap', headActions],
       ['done reopen icon button', reopenIconBtn],
       ['done reopen icon svg', reopenIconSvg],
@@ -425,6 +434,184 @@ describe('ui/cardOpenInteraction — 点击卡片空白处打开 & 防误跳', (
     assert.equal(resolveCardOpenIdOnKeydown({ key: 'Enter', target: innerBtn }), null)
     assert.equal(resolveCardOpenIdOnKeydown({ key: ' ', target: innerBtn }), null)
     assert.equal(resolveCardOpenIdOnKeydown({ key: 'Enter', target: innerTa }), null)
+  })
+
+  test('点击任务步骤清单详情正文区域直达对话窗口，仅头部折叠按钮拦截且严守划选/全卡正文区一致性与光标规范 (item #418)', () => {
+    const card = makeClickableCard('chat:steps-body-1')
+
+    // 1. 完整构建 .task-steps-box：头部折叠触发器 .task-steps-toggle + 展开的步骤列表正文 .task-steps-list
+    const stepsBox = makeChild(card, { tag: 'div', classes: ['task-steps-box', 'is-all-done', 'is-expanded'] })
+    const stepsToggle = makeChild(stepsBox, {
+      tag: 'button',
+      classes: ['task-steps-toggle'],
+      attrs: { type: 'button', 'aria-expanded': 'true' },
+      dataset: { action: 'toggle-steps', id: 'chat:steps-body-1', defaultOpen: 'false' }
+    })
+    const stepsHead = makeChild(stepsToggle, { tag: 'span', classes: ['task-steps-head'] })
+    const stepsHeadIco = makeChild(stepsHead, { tag: 'svg', classes: ['task-steps-ico'] })
+    const stepsCount = makeChild(stepsHead, { tag: 'span', classes: ['task-steps-count'] })
+    const stepsNum = makeChild(stepsCount, { tag: 'span', classes: ['task-steps-num'] })
+    const stepsCurrent = makeChild(stepsToggle, { tag: 'span', classes: ['task-steps-current'] })
+    const stepsRight = makeChild(stepsToggle, { tag: 'span', classes: ['task-steps-right'] })
+    const stepsTrack = makeChild(stepsRight, { tag: 'span', classes: ['task-steps-track'] })
+    const stepsFill = makeChild(stepsTrack, { tag: 'span', classes: ['task-steps-fill'] })
+    const stepsChevron = makeChild(stepsRight, { tag: 'svg', classes: ['chevron-icon', 'task-steps-chevron'] })
+
+    const stepsList = makeChild(stepsBox, { tag: 'ul', classes: ['task-steps-list'], attrs: { role: 'list' } })
+    const stepRowDone = makeChild(stepsList, { tag: 'li', classes: ['task-step-row', 'is-done'] })
+    const stepIcoDone = makeChild(stepRowDone, { tag: 'svg', classes: ['task-step-ico', 'is-done'] })
+    const stepTitleDone = makeChild(stepRowDone, { tag: 'span', classes: ['task-step-title'] })
+    const stepTextNodeLike = { parentElement: stepTitleDone }
+
+    // 2. 展开后的步骤详情正文区（容器留白、列表、步骤行、状态图标、步骤标题与文本节点）全部放行，触发 card.open
+    const openableStepTargets: Array<[string, unknown]> = [
+      ['.task-steps-box 留白', stepsBox],
+      ['.task-steps-list 列表容器', stepsList],
+      ['.task-step-row 步骤行', stepRowDone],
+      ['.task-step-ico 勾选图标', stepIcoDone],
+      ['.task-step-title 步骤文案', stepTitleDone],
+      ['步骤标题文本节点', stepTextNodeLike]
+    ]
+    for (const [label, target] of openableStepTargets) {
+      assert.equal(isCardOpenInteractiveTarget(target), false, `${label} 应判定为非交互正文区`)
+      const tracker = createCardPointerGestureTracker()
+      tracker.onPointerDown({ button: 0, clientX: 88, clientY: 140, target })
+      tracker.onPointerMove({ clientX: 89, clientY: 141 })
+      assert.deepEqual(
+        tracker.resolveOpenTargetOnClick({ clientX: 89, clientY: 141, target, selection: '' }),
+        { kind: 'card', id: 'chat:steps-body-1' },
+        `点击 ${label} 必须直接切换打开所在卡片对应对话`
+      )
+    }
+
+    // 3. 在步骤正文文本上拖拽划选、拖动超阈值或按修饰键不误触发打开
+    const selTracker = createCardPointerGestureTracker()
+    selTracker.onPointerDown({ button: 0, clientX: 80, clientY: 140, target: stepTitleDone })
+    assert.equal(
+      selTracker.resolveOpenTargetOnClick({
+        clientX: 82,
+        clientY: 140,
+        target: stepTitleDone,
+        selection: { toString: () => '检查运行环境并调度本轮路线' }
+      }),
+      null
+    )
+    const dragTracker = createCardPointerGestureTracker()
+    dragTracker.onPointerDown({ button: 0, clientX: 80, clientY: 140, target: stepRowDone })
+    dragTracker.onPointerMove({ clientX: 80 + CARD_CLICK_DRAG_THRESHOLD_PX, clientY: 140 })
+    assert.equal(
+      dragTracker.resolveOpenTargetOnClick({
+        clientX: 80 + CARD_CLICK_DRAG_THRESHOLD_PX,
+        clientY: 140,
+        target: stepRowDone,
+        selection: ''
+      }),
+      null
+    )
+    const metaTracker = createCardPointerGestureTracker()
+    metaTracker.onPointerDown({ button: 0, clientX: 80, clientY: 140, target: stepTitleDone })
+    assert.equal(
+      metaTracker.resolveOpenTargetOnClick({
+        clientX: 80,
+        clientY: 140,
+        target: stepTitleDone,
+        metaKey: true,
+        selection: ''
+      }),
+      null
+    )
+
+    // 4. 头部折叠/展开触发器及其所有内部节点仍严格拦截，不触发 card.open 且归属 toggle-steps
+    const blockedHeaderTargets: Array<[string, MockEl]> = [
+      ['.task-steps-toggle 按钮', stepsToggle],
+      ['.task-steps-head', stepsHead],
+      ['.task-steps-ico', stepsHeadIco],
+      ['.task-steps-count', stepsCount],
+      ['.task-steps-num', stepsNum],
+      ['.task-steps-current', stepsCurrent],
+      ['.task-steps-right', stepsRight],
+      ['.task-steps-track', stepsTrack],
+      ['.task-steps-fill', stepsFill],
+      ['.task-steps-chevron', stepsChevron]
+    ]
+    for (const [label, el] of blockedHeaderTargets) {
+      assert.equal(isCardOpenInteractiveTarget(el), true, `点击步骤头部 ${label} 必须保持拦截`)
+      assert.equal(el.closest('[data-action]')?.dataset.action, 'toggle-steps')
+      const tracker = createCardPointerGestureTracker()
+      tracker.onPointerDown({ button: 0, clientX: 40, clientY: 96, target: el })
+      assert.equal(
+        tracker.resolveOpenTargetOnClick({ clientX: 40, clientY: 96, target: el, selection: '' }),
+        null,
+        `点击步骤头部 ${label} 不得触发 card.open`
+      )
+    }
+
+    // 5. 全卡片其余非交互正文区一致性：元信息行、问：提示词、进行中任务摘要、回复摘要正文非链接/非按钮区、中断详情横幅、搜索命中行
+    const metaMain = makeChild(makeChild(card, { tag: 'div', classes: ['card-meta'] }), {
+      tag: 'div',
+      classes: ['card-meta-main']
+    })
+    const metaTime = makeChild(metaMain, { tag: 'span', classes: ['card-time', 'card-meta-time'] })
+    const metaLeft = makeChild(metaMain, { tag: 'span', classes: ['card-meta-left'] })
+    const promptEl = makeChild(card, { tag: 'div', classes: ['card-prompt', 'is-clamped'] })
+    const promptPrefix = makeChild(promptEl, { tag: 'span', classes: ['card-prompt-prefix'] })
+    const taskSummary = makeChild(card, { tag: 'div', classes: ['card-task-summary'] })
+    const previewBox = makeChild(card, { tag: 'div', classes: ['preview-box'] })
+    const previewInlineBody = makeChild(previewBox, { tag: 'div', classes: ['preview-inline-body'] })
+    const previewFull = makeChild(previewBox, { tag: 'div', classes: ['preview-full', 'md-body'] })
+    const previewParagraph = makeChild(previewFull, { tag: 'p' })
+    const previewLink = makeChild(previewParagraph, { tag: 'a', classes: ['md-link'], attrs: { href: 'https://example.com' } })
+    const previewExpandTail = makeChild(previewInlineBody, { tag: 'span', classes: ['inline-expand-tail'] })
+    const previewExpandBtn = makeChild(previewExpandTail, {
+      tag: 'button',
+      classes: ['inline-expand-btn'],
+      dataset: { action: 'toggle-detail', id: 'chat:steps-body-1' }
+    })
+    const interruptionBanner = makeChild(card, { tag: 'div', classes: ['interruption-detail-banner', 'is-danger'] })
+    const interruptionText = makeChild(interruptionBanner, { tag: 'span', classes: ['interruption-detail-text'] })
+    const searchHit = makeChild(card, { tag: 'div', classes: ['card-search-hit'] })
+    const searchHitText = makeChild(searchHit, { tag: 'span', classes: ['card-search-hit-text'] })
+
+    for (const [label, el] of [
+      ['.card-meta-time', metaTime],
+      ['.card-meta-left', metaLeft],
+      ['.card-prompt', promptEl],
+      ['.card-prompt-prefix', promptPrefix],
+      ['.card-task-summary', taskSummary],
+      ['.preview-box 容器', previewBox],
+      ['.preview-inline-body 摘要正文', previewInlineBody],
+      ['.preview-full 段落正文', previewParagraph],
+      ['.interruption-detail-banner', interruptionBanner],
+      ['.interruption-detail-text', interruptionText],
+      ['.card-search-hit-text', searchHitText]
+    ] as const) {
+      assert.equal(isCardOpenInteractiveTarget(el), false, `${label} 应判定为可点击正文区`)
+      const tracker = createCardPointerGestureTracker()
+      tracker.onPointerDown({ button: 0, clientX: 60, clientY: 180, target: el })
+      assert.deepEqual(
+        tracker.resolveOpenTargetOnClick({ clientX: 60, clientY: 180, target: el, selection: '' }),
+        { kind: 'card', id: 'chat:steps-body-1' }
+      )
+    }
+    // 正文区内部的链接与「展开全部 / 收起」按钮仍严格拦截
+    assert.equal(isCardOpenInteractiveTarget(previewLink), true)
+    assert.equal(isCardOpenInteractiveTarget(previewExpandTail), true)
+    assert.equal(isCardOpenInteractiveTarget(previewExpandBtn), true)
+
+    // 6. CSS 光标规范门禁：可点击卡片的步骤正文区继承卡片光标（非当前卡 pointer、当前激活卡 default 禁止手型光标），折叠头保持 pointer
+    const uiDir = path.dirname(fileURLToPath(import.meta.url))
+    const cssSrc = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
+    assert.equal(
+      cssSrc.includes('.card.is-clickable .task-steps-box,'),
+      false,
+      '.card.is-clickable .task-steps-box 不得强制覆盖 cursor: default'
+    )
+    assert.ok(
+      cssSrc.includes('.card.is-clickable .task-steps-box .task-steps-list,\n.card.is-clickable .task-steps-box .task-step-row,'),
+      '可点击卡片内步骤正文列表与步骤行必须 cursor: inherit 以跟随非当前卡 pointer / 当前卡 default'
+    )
+    assert.ok(cssSrc.includes('.card.is-clickable { cursor: pointer; }'))
+    assert.ok(cssSrc.includes('.card.is-clickable.is-current { cursor: default; }'))
   })
 })
 

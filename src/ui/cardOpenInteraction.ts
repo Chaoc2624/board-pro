@@ -73,7 +73,7 @@ export const CARD_OPEN_INTERACTIVE_SELECTOR = [
   '.reply-direct-bar',
   '.reply-submit-wrap',
   '.reply-snooze-btn',
-  '.task-steps-box',
+  '.task-steps-toggle',
   '.option-list',
   '.option-choice',
   '.multi-submit-row',

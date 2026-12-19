@@ -1536,7 +1536,6 @@ html.dark .card.is-subtask.is-running-beam.is-current:not([data-duration-tier='w
 .card.is-clickable .preview-actions,
 .card.is-clickable .inline-expand-tail,
 .card.is-clickable .inline-collapse-row,
-.card.is-clickable .task-steps-box,
 .card.is-clickable .subtask-drawer {
   cursor: default;
 }
@@ -3234,6 +3233,8 @@ html.dark .subtask-tree-row[data-duration-tier='critical'] .subtask-dur { color:
   min-width: 0;
   cursor: default;
 }
+.card.is-clickable .task-steps-box .task-steps-list,
+.card.is-clickable .task-steps-box .task-step-row,
 .subtask-block[data-subtask-open] .subtask-detail-steps-list .task-step-row {
   cursor: inherit;
 }

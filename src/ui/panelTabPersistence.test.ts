@@ -2062,6 +2062,81 @@ describe('ui/panelTabPersistence — Item #411 (v0.10.6) auto-switch to visible 
       })
     }
   })
+
+  test('pending card task-steps body click dispatches card.open and clears NEW badge in place, while toggle-steps header only collapses/expands (item #418)', async () => {
+    const storage = new Map<string, unknown>()
+    const initial = makeSnapshot({ 'demo-steps': 'review' }, 1)
+    initial.cards = initial.cards.map((c) => ({
+      ...c,
+      taskSteps: [
+        { title: '检查运行环境并调度本轮路线', status: 'done' },
+        { title: '写入台账并渲染HTML报告', status: 'done' }
+      ]
+    }))
+    const afterOpen: BoardSnapshot = {
+      ...initial,
+      revision: 2,
+      focusedSessionId: 'demo-steps',
+      cards: initial.cards.map(markCardRead),
+      counts: { ...initial.counts, reviewUnread: 0, reviewRead: 1 }
+    }
+
+    await withPanel({ storage, initial, onOpen: () => afterOpen }, async (h) => {
+      // 1. Click toggle-steps header to expand the checklist -> renders task-steps-list, NEVER dispatches card.open or marks read.
+      await h.clickAction('toggle-steps', 'demo-steps', { defaultOpen: 'false' })
+      assert.equal(h.requests.filter((r) => r === 'card.open').length, 0, 'toggle-steps must not trigger card.open')
+      const expandedHtml = renderedHtml(h)
+      assert.ok(expandedHtml.includes('class="task-steps-list"'), 'task-steps-list must render after expanding')
+      assert.ok(expandedHtml.includes('检查运行环境并调度本轮路线'), 'step row title must be visible')
+      assert.ok(expandedHtml.includes('data-unread-badge="1"'), 'expanding steps must keep unread NEW badge intact')
+
+      // 2. Click inside the expanded .task-step-title inside .task-steps-box -> routes through panel.ts pointerdown + click -> dispatches card.open & clears NEW badge in place.
+      const cardNode = {
+        tag: 'article',
+        classes: new Set(['card', 'is-clickable', 'is-unread-pending']),
+        dataset: { cardId: 'demo-steps', cardOpen: 'demo-steps' },
+        closest(sel: string) {
+          const tokens = sel.split(',').map((s) => s.trim())
+          if (tokens.includes('[data-card-open]')) return this
+          return null
+        }
+      }
+      const stepTitleNode = {
+        tag: 'span',
+        classes: new Set(['task-step-title']),
+        dataset: {},
+        closest(sel: string) {
+          const tokens = sel.split(',').map((s) => s.trim())
+          if (tokens.includes('.task-step-title')) return this
+          if (tokens.includes('.task-step-row')) return { classes: new Set(['task-step-row']) }
+          if (tokens.includes('.task-steps-list')) return { classes: new Set(['task-steps-list']) }
+          if (tokens.includes('.task-steps-box')) return { classes: new Set(['task-steps-box', 'is-expanded']) }
+          return cardNode.closest(sel)
+        }
+      }
+      h.el('review-list').dispatch('pointerdown', { button: 0, clientX: 90, clientY: 160, target: stepTitleNode })
+      h.el('review-list').dispatch('click', {
+        target: stepTitleNode,
+        clientX: 90,
+        clientY: 160,
+        stopPropagation: () => {}
+      })
+      await h.settle()
+
+      assert.equal(h.requests.filter((r) => r === 'card.open').length, 1, 'clicking expanded step body text must dispatch card.open')
+      assert.deepEqual(renderedIds(h), ['demo-steps'], 'card stays in place with 0 displacement')
+      assert.equal(
+        renderedHtml(h).includes('data-unread-badge="1"'),
+        false,
+        'clicking step body to open unread card must clear NEW badge in place'
+      )
+
+      // 3. Click toggle-steps header again to collapse -> hides task-steps-list, NEVER dispatches a second card.open.
+      await h.clickAction('toggle-steps', 'demo-steps', { defaultOpen: 'false' })
+      assert.equal(h.requests.filter((r) => r === 'card.open').length, 1, 'collapsing steps header must not trigger card.open')
+      assert.equal(renderedHtml(h).includes('class="task-steps-list"'), false, 'task-steps-list must collapse cleanly')
+    })
+  })
 })
 
 describe('ui/panelTabPersistence — v0.10.7 pinned secondary subbar & scroll container isolation across all views', () => {
