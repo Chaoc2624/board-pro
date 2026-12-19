@@ -56,20 +56,22 @@
 
         <nav class="tabbar" role="tablist" data-i18n-aria-label="panel.tabsAria" aria-label="Review buckets">
           <button class="tab-btn active" type="button" data-tab="review" role="tab" aria-selected="true">
-            <span data-i18n="panel.tab.review">Unread</span>
-            <span id="odo-review" class="tab-count"></span>
+            <span data-i18n="panel.tab.review">Pending</span>
+            <span id="review-tab-badge" class="tab-count tab-count-review">
+              <span id="review-unread-chip" class="tab-unread-chip" hidden></span><span id="review-count-sep" class="tab-count-sep" hidden>/</span><span id="odo-review" class="tab-odo-host"></span>
+            </span>
           </button>
           <button class="tab-btn" type="button" data-tab="working" role="tab" aria-selected="false">
-            <span data-i18n="panel.tab.working">Working</span>
+            <span data-i18n="panel.tab.working">Running</span>
             <span id="odo-working" class="tab-count"></span>
-          </button>
-          <button class="tab-btn" type="button" data-tab="done" role="tab" aria-selected="false">
-            <span data-i18n="panel.tab.done">Done</span>
-            <span id="odo-done" class="tab-count"></span>
           </button>
           <button class="tab-btn" type="button" data-tab="snoozed" role="tab" aria-selected="false">
             <span data-i18n="panel.tab.snoozed">Snoozed</span>
             <span id="odo-snoozed" class="tab-count"></span>
+          </button>
+          <button class="tab-btn" type="button" data-tab="done" role="tab" aria-selected="false">
+            <span data-i18n="panel.tab.done">Done</span>
+            <span id="odo-done" class="tab-count"></span>
           </button>
         </nav>
 

@@ -522,10 +522,10 @@ describe('ui/cardDomPatch — 流光 CSS 0% 零瞬闪与 panel.ts 接入不变�
     assert.equal(/transition:\s*all\b/i.test(css), false)
   })
 
-  test('panel.ts 全部 3 条卡片列表同步路径均接入 reconcileCardNodeInPlace 且保护已有 --beam-delay', () => {
+  test('panel.ts 全部卡片列表与分段标题同步路径均接入 reconcileCardNodeInPlace 且保护已有 --beam-delay', () => {
     const panelSrc = readFileSync(path.join(UI_DIR, 'panel.ts'), 'utf8')
     const calls = panelSrc.match(/reconcileCardNodeInPlace\(/g) ?? []
-    assert.equal(calls.length, 3, 'syncReviewListDom / paintVirtualWindow / syncCardListDom 3 条路径必须全部接入就地 patch')
+    assert.ok(calls.length >= 3, 'syncReviewListDom / paintVirtualWindow / syncCardListDom 路径必须全部接入就地 patch')
     const beamGuards = panelSrc.match(/!hasWorkingBeamDelay\(beamEl\)/g) ?? []
     assert.equal(beamGuards.length, 2, 'grouped 与 flat 两条运行中路径均须保护已存在的 --beam-delay 不被覆写')
   })

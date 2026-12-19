@@ -232,7 +232,10 @@ function sparseSessionIntent(rec: SessionIntentRecord): SessionIntentRecord {
     id: rec.id,
     ackCursor: rec.ackCursor ? { ...rec.ackCursor } : null
   }
+  if (rec.readCursor) out.readCursor = { ...rec.readCursor }
+  if (rec.readAt != null && rec.readAt > 0) out.readAt = rec.readAt
   if (rec.ackedInterruptionSig) out.ackedInterruptionSig = rec.ackedInterruptionSig
+  if (rec.readInterruptionSig) out.readInterruptionSig = rec.readInterruptionSig
   if (rec.snooze) out.snooze = { ...rec.snooze }
   if (rec.manualReopenAt != null) out.manualReopenAt = rec.manualReopenAt
   if (rec.archivedAt != null) out.archivedAt = rec.archivedAt
@@ -604,19 +607,30 @@ export function fitLedgerV3ToBudget(
     }
   }
 
-  // Pass 2: drop oldest pure-acked anchors (preserving snoozed / reopened / archived intents).
+  const hasActiveReadPending = (rec: SessionIntentRecord): boolean => {
+    if (!rec.readCursor && !rec.readInterruptionSig) return false
+    if (!rec.ackCursor) return true
+    if (rec.readInterruptionSig && rec.readInterruptionSig !== rec.ackedInterruptionSig) return true
+    if (rec.readCursor) {
+      if (rec.readCursor.turnAt > rec.ackCursor.turnAt) return true
+      if (rec.readCursor.replyHash && rec.readCursor.replyHash !== rec.ackCursor.replyHash) return true
+    }
+    return false
+  }
+
+  // Pass 2: drop oldest pure-acked anchors (preserving snoozed / reopened / active read-pending / archived intents).
   for (const id of idsByAge) {
     if (measureUtf8JsonBytes(build()) <= budgetBytes) return build()
     const rec = sessionIntents[id]
-    if (rec.snooze || rec.manualReopenAt != null || rec.archivedAt != null) continue
+    if (rec.snooze || rec.manualReopenAt != null || rec.archivedAt != null || hasActiveReadPending(rec)) continue
     delete sessionIntents[id]
   }
 
-  // Pass 3: last resort, drop oldest archived anchors.
+  // Pass 3: last resort, drop oldest archived anchors (still keeping active snoozes / reopens / read-pending).
   for (const id of idsByAge) {
     if (measureUtf8JsonBytes(build()) <= budgetBytes) return build()
     const rec = sessionIntents[id]
-    if (rec.snooze || rec.manualReopenAt != null) continue
+    if (rec.snooze || rec.manualReopenAt != null || hasActiveReadPending(rec)) continue
     delete sessionIntents[id]
   }
 

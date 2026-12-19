@@ -273,12 +273,21 @@ export interface ReviewCard {
   liveness?: SessionLiveness
   /** Orthogonal domain health axis (populated by Path B domain engine). */
   health?: SessionHealth
+  /** Orthogonal domain attention axis (`'unread' | 'read' | 'snoozed' | 'acked' | 'archived'`). */
+  attention?: SessionAttention
+  /** Read-state discriminator for cards in the Pending (`review`) tab (`'unread' | 'read'`). */
+  reviewReadState?: 'unread' | 'read'
+  /** Wall-clock timestamp when a Pending card was marked read without completing it. */
+  readAt?: number | null
   /** Read-only collapsed summary of an unread linked session attached to an unread `decision` card (never suppresses the underlying SessionEntity). */
   linkedSessionSummary?: LinkedSessionSummary | null
   /** Read-only references to hard-interrupted child sessions residing in `review` while this parent runs in `working`. */
   interruptedChildRefs?: InterruptedChildRef[]
   needsDecision: boolean
   activeChildCount: number
+  /** Active unsettled background commands (`background-task`) currently running on this session (Item #398). */
+  activeBgTaskCount?: number
+  activeBgTaskLabels?: string[]
   waitingForChildren: boolean
   /** True when the card is held in `working` by a cross-Bot pending ask or linked `Waiting` Orca item. */
   waitingForExternal?: boolean
@@ -345,6 +354,8 @@ export interface WorkspaceOption {
   name: string
   repo: string
   reviewCount: number
+  reviewUnreadCount?: number
+  reviewReadCount?: number
   workingCount: number
   snoozedCount: number
 }
@@ -372,7 +383,12 @@ export interface RecentArrivalsView {
 }
 
 export interface BoardSnapshotCounts {
+  /** Authoritative total count in the Pending (`review`) tab (`reviewUnread + reviewRead`). */
   review: number
+  /** Unread cards pinned at the top of Pending (decisions + blocked_on_human + unread sessions). */
+  reviewUnread?: number
+  /** Read-but-still-pending cards shown below the unread section (`reviewUnread + reviewRead === review`). */
+  reviewRead?: number
   needsDecision: number
   /** Authoritative working count shared by status bar and grouped panel tab (`=== workingRoots`). */
   working: number
@@ -983,6 +999,14 @@ declare module 'orca' {
       input: { id: string }
       output: ActionResult
     }
+    'card.markRead': {
+      input: { id: string }
+      output: ActionResult
+    }
+    'card.markUnread': {
+      input: { id: string }
+      output: ActionResult
+    }
     'card.reopen': {
       input: { id: string }
       output: ActionResult
@@ -1004,7 +1028,7 @@ declare module 'orca' {
       output: ActionResult
     }
     'card.open': {
-      input: { id: string }
+      input: { id: string; autoMarkRead?: boolean }
       output: ActionResult
     }
     'card.ackNew': {
@@ -1057,6 +1081,10 @@ declare module 'orca' {
     }
     'board.clearNonBlocking': {
       input: { sessionIds: string[] }
+      output: ClearNonBlockingResult
+    }
+    'board.markAllRead': {
+      input: { sessionIds?: string[] }
       output: ClearNonBlockingResult
     }
     'board.undoClear': {

@@ -332,8 +332,20 @@ describe('Storage v3 — Lossless v2 -> v3 Migration & Independent Key Budgets',
     // FIFO: newest turns kept first.
     assert.equal(fittedTurns.turns[0].id, `turn:s1:p:${MAX_TURN_HISTORY_V3 + 39}`)
 
-    // Ledger fitter preserves snoozed & reopened intents while trimming oldest pure-acked anchors:
-    const sessionIntents: Record<string, { id: string; ackCursor: { replyHash: string; turnAt: number }; snooze?: { mode: 'until_new_reply'; snoozedAt: number; untilAt: null }; manualReopenAt?: number; customTitle?: string }> = {}
+    // Ledger fitter preserves snoozed, reopened, and active read-pending intents while trimming oldest pure-acked anchors:
+    const sessionIntents: Record<
+      string,
+      {
+        id: string
+        ackCursor: { replyHash: string; turnAt: number } | null
+        readCursor?: { replyHash: string; turnAt: number } | null
+        readAt?: number
+        readInterruptionSig?: string
+        snooze?: { mode: 'until_new_reply'; snoozedAt: number; untilAt: null }
+        manualReopenAt?: number
+        customTitle?: string
+      }
+    > = {}
     for (let i = 0; i < 120; i += 1) {
       const id = `s-${String(i).padStart(3, '0')}`
       sessionIntents[id] = {
@@ -344,6 +356,13 @@ describe('Storage v3 — Lossless v2 -> v3 Migration & Independent Key Budgets',
     }
     sessionIntents['s-000'].snooze = { mode: 'until_new_reply', snoozedAt: BASE_TS, untilAt: null }
     sessionIntents['s-001'].manualReopenAt = BASE_TS + 500
+    sessionIntents['s-002'] = {
+      id: 's-002',
+      ackCursor: null,
+      readCursor: { replyHash: 'h:read-active', turnAt: BASE_TS + 2_000 },
+      readAt: BASE_TS + 2_500,
+      readInterruptionSig: 'quota|2000|h:read-active'
+    }
 
     const fittedLedger = fitLedgerV3ToBudget(
       { version: 3, bootstrapped: true, sessionIntents, decisionIntents: {} },
@@ -352,6 +371,10 @@ describe('Storage v3 — Lossless v2 -> v3 Migration & Independent Key Budgets',
     assert.ok(measureUtf8JsonBytes(fittedLedger) <= 8 * 1024)
     assert.ok(fittedLedger.sessionIntents['s-000'], 'Snoozed intent must be preserved under tight budget')
     assert.ok(fittedLedger.sessionIntents['s-001'], 'Manual reopen intent must be preserved under tight budget')
+    assert.ok(fittedLedger.sessionIntents['s-002'], 'Active read-pending intent must be preserved under tight budget')
+    assert.equal(fittedLedger.sessionIntents['s-002'].readCursor?.replyHash, 'h:read-active')
+    assert.equal(fittedLedger.sessionIntents['s-002'].readAt, BASE_TS + 2_500)
+    assert.equal(fittedLedger.sessionIntents['s-002'].readInterruptionSig, 'quota|2000|h:read-active')
     assert.ok(STORAGE_V3_TURNS_BUDGET_BYTES > 0)
   })
 })

@@ -442,20 +442,33 @@ describe('ui/cardOpenInteraction — 待审卡片不再渲染查看按钮且剩�
     assert.equal(html.includes('reply-stack-btn'), false)
     assert.equal(html.includes('data-action="quote"'), false)
     assert.ok(html.includes('class="reply-box reply-box-direct"'))
-    assert.ok(html.includes('class="reply-direct-bar"'))
+    assert.ok(html.includes('class="reply-direct-bar is-unread-bar"'))
     assert.ok(html.includes('data-reply-input="chat:normal"'))
     assert.ok(html.includes('data-reply-direct="1"'))
+    assert.ok(html.includes('data-action="mark-read"'))
     assert.ok(html.includes('data-action="complete"'))
     assert.ok(html.includes('data-action="submit-reply"'))
     assert.ok(html.includes('data-reply-submit="chat:normal"'))
     assert.ok(html.includes('disabled>Send</button>') || html.includes('disabled>发送</button>'))
     assert.ok(html.includes('class="icon-btn reply-snooze-btn"'))
     assert.equal((html.match(/data-action="snooze"/g) ?? []).length, 1)
-    // Order: complete (left) -> submit-reply (middle) -> single snooze (right)
+    // Order: mark-read -> complete -> submit-reply -> single snooze (right)
+    const idxMarkRead = html.indexOf('data-action="mark-read"')
     const idxComplete = html.indexOf('data-action="complete"')
     const idxSubmit = html.indexOf('data-action="submit-reply"')
     const idxSnooze = html.indexOf('data-action="snooze"')
-    assert.ok(idxComplete < idxSubmit && idxSubmit < idxSnooze)
+    assert.ok(idxMarkRead < idxComplete && idxComplete < idxSubmit && idxSubmit < idxSnooze)
+
+    // Read-pending card uses 2-button large CTA (✓ Done + Send) + single snooze (right)
+    const readPendingHtml = renderReviewCardActionRow(
+      { id: 'chat:read-1', needsDecision: false },
+      { isCurrent: false, busy: false, hasPendingQuestions: false, hasInterruption: false, isReadPending: true }
+    )
+    assert.ok(readPendingHtml.includes('class="reply-direct-bar"'))
+    assert.equal(readPendingHtml.includes('data-action="mark-read"'), false)
+    assert.ok(readPendingHtml.includes('data-action="complete"'))
+    assert.ok(readPendingHtml.includes('data-action="submit-reply"'))
+    assert.ok(readPendingHtml.includes('class="icon-btn reply-snooze-btn"'))
 
     // Current card renders the exact same clean single snooze button on the right (no quote in footer)
     const currentHtml = renderReviewCardActionRow(
@@ -673,8 +686,8 @@ describe('ui/cardOpenInteraction — 已完成与暂缓卡片按钮精简', () =
     assert.ok(reopenHtml.includes('class="icon-btn card-head-icon-btn card-reopen-btn"'))
     assert.ok(reopenHtml.includes('data-action="reopen"'))
     assert.ok(reopenHtml.includes('data-id="chat:done-1"'))
-    assert.ok(reopenHtml.includes('title="Move to Unread"'))
-    assert.ok(reopenHtml.includes('aria-label="Move to Unread"'))
+    assert.ok(reopenHtml.includes('title="Move to Pending"'))
+    assert.ok(reopenHtml.includes('aria-label="Move to Pending"'))
     assert.ok(reopenHtml.includes('<svg viewBox="0 0 16 16"'))
 
     const busyReopen = renderDoneReopenIconButton('chat:done-1', { busy: true })
@@ -824,40 +837,47 @@ describe('ui/cardOpenInteraction — 已完成与暂缓卡片按钮精简', () =
 })
 
 describe('ui/cardOpenInteraction — 非阻塞未读「已读」按钮与阻塞决策卡置顶分层', () => {
-  test('非阻塞未读卡渲染常驻回复框大号「✓ 已读 / ✓ Mark read」、hover 快捷键「发送 / Send」与右侧单个暂缓按钮，配额三列仍保留紧凑短文案', () => {
-    const zhNormal = renderReviewCardActionRow(
+  test('非阻塞未读卡渲染 3 枚等高底栏按钮（已读 / 完成 / 发送）与右侧单个暂缓按钮，已读待操作卡渲染大号「✓ 已完成 / ✓ Done」+ 发送', () => {
+    const zhUnread = renderReviewCardActionRow(
       { id: 'chat:unread-1', needsDecision: false },
-      { isCurrent: false, busy: false, hasPendingQuestions: false, hasInterruption: false, locale: 'zh' }
+      { isCurrent: false, busy: false, hasPendingQuestions: false, hasInterruption: false, isReadPending: false, locale: 'zh' }
     )
-    assert.ok(zhNormal.includes('class="btn btn-solid-success btn-mark-read reply-read-btn"'))
-    assert.ok(zhNormal.includes('>✓ 已读</button>'))
-    assert.ok(zhNormal.includes('title="标记为已读（不会终止后台进行中的任务）"'))
-    assert.ok(zhNormal.includes('aria-label="标记为已读（不会终止后台进行中的任务）"'))
-    assert.ok(zhNormal.includes('data-hover-tooltip="⌘/Ctrl + Enter 发送"'))
-    assert.equal(zhNormal.includes('reply-shortcut-hint'), false)
-    assert.ok(zhNormal.includes('data-reply-submit="chat:unread-1" title="⌘/Ctrl + Enter 发送" disabled'))
-    assert.ok(zhNormal.includes('>发送</button>'))
-    assert.equal(zhNormal.includes('data-action="quote"'), false)
-    assert.equal(zhNormal.includes('reply-side-stack'), false)
-    assert.ok(zhNormal.includes('class="icon-btn reply-snooze-btn"'))
-    assert.equal(zhNormal.includes('>✓ 完成<'), false)
+    assert.ok(zhUnread.includes('class="reply-direct-bar is-unread-bar"'))
+    assert.ok(zhUnread.includes('data-action="mark-read"'))
+    assert.ok(zhUnread.includes('>已读</button>'))
+    assert.ok(zhUnread.includes('class="btn btn-solid-success btn-mark-read reply-complete-btn"'))
+    assert.ok(zhUnread.includes('>完成</button>'))
+    assert.ok(zhUnread.includes('data-hover-tooltip="⌘/Ctrl + Enter 发送"'))
+    assert.equal(zhUnread.includes('reply-shortcut-hint'), false)
+    assert.ok(zhUnread.includes('data-reply-submit="chat:unread-1" title="⌘/Ctrl + Enter 发送" disabled'))
+    assert.ok(zhUnread.includes('>发送</button>'))
+    assert.equal(zhUnread.includes('data-action="quote"'), false)
+    assert.equal(zhUnread.includes('reply-side-stack'), false)
+    assert.ok(zhUnread.includes('class="icon-btn reply-snooze-btn"'))
 
-    const enNormal = renderReviewCardActionRow(
-      { id: 'chat:unread-1', needsDecision: false },
-      { isCurrent: false, busy: false, hasPendingQuestions: false, hasInterruption: false, locale: 'en' }
+    const zhReadPending = renderReviewCardActionRow(
+      { id: 'chat:read-1', needsDecision: false },
+      { isCurrent: false, busy: false, hasPendingQuestions: false, hasInterruption: false, isReadPending: true, locale: 'zh' }
     )
-    assert.ok(enNormal.includes('class="btn btn-solid-success btn-mark-read reply-read-btn"'))
-    assert.ok(enNormal.includes('>✓ Mark read</button>'))
-    assert.ok(enNormal.includes('title="Mark as read (does not stop background tasks)"'))
-    assert.ok(enNormal.includes('aria-label="Mark as read (does not stop background tasks)"'))
-    assert.ok(enNormal.includes('data-hover-tooltip="⌘/Ctrl + Enter to send"'))
-    assert.ok(enNormal.includes('data-reply-submit="chat:unread-1" title="⌘/Ctrl + Enter to send" disabled'))
-    assert.ok(enNormal.includes('>Send</button>'))
-    assert.equal(enNormal.includes('data-action="quote"'), false)
-    assert.ok(enNormal.includes('class="icon-btn reply-snooze-btn"'))
+    assert.ok(zhReadPending.includes('class="btn btn-solid-success btn-mark-read reply-read-btn"'))
+    assert.ok(zhReadPending.includes('>✓ 已完成</button>'))
+    assert.equal(zhReadPending.includes('data-action="mark-read"'), false)
+    assert.ok(zhReadPending.includes('class="icon-btn reply-snooze-btn"'))
 
-    // Non-empty draft enables Send primary CTA and transitions Read button to secondary confirmation tone
-    const zhTyped = renderDirectReplyComposer('chat:unread-1', { draft: '继续补齐单测', busy: false, locale: 'zh' })
+    const enReadPending = renderReviewCardActionRow(
+      { id: 'chat:read-1', needsDecision: false },
+      { isCurrent: false, busy: false, hasPendingQuestions: false, hasInterruption: false, isReadPending: true, locale: 'en' }
+    )
+    assert.ok(enReadPending.includes('class="btn btn-solid-success btn-mark-read reply-read-btn"'))
+    assert.ok(enReadPending.includes('>✓ Done</button>'))
+    assert.ok(enReadPending.includes('data-hover-tooltip="⌘/Ctrl + Enter to send"'))
+    assert.ok(enReadPending.includes('data-reply-submit="chat:read-1" title="⌘/Ctrl + Enter to send" disabled'))
+    assert.ok(enReadPending.includes('>Send</button>'))
+    assert.equal(enReadPending.includes('data-action="quote"'), false)
+    assert.ok(enReadPending.includes('class="icon-btn reply-snooze-btn"'))
+
+    // Non-empty draft enables Send primary CTA and transitions Done button to secondary confirmation tone
+    const zhTyped = renderDirectReplyComposer('chat:unread-1', { draft: '继续补齐单测', busy: false, isReadPending: true, locale: 'zh' })
     assert.equal(hasNonEmptyReplyDraft('   \n\t '), false)
     assert.equal(hasNonEmptyReplyDraft('继续补齐单测'), true)
     assert.ok(zhTyped.includes('reply-read-btn is-secondary'))
@@ -866,28 +886,46 @@ describe('ui/cardOpenInteraction — 非阻塞未读「已读」按钮与阻塞�
     assert.ok(zhTyped.includes('继续补齐单测</textarea>'))
 
     // Busy sending state disables textarea, snooze, read, and submit with localized sending label
-    const zhBusy = renderDirectReplyComposer('chat:unread-1', { draft: 'hi', busy: true, locale: 'zh' })
+    const zhBusy = renderDirectReplyComposer('chat:unread-1', { draft: 'hi', busy: true, isReadPending: true, locale: 'zh' })
     assert.ok(zhBusy.includes('>发送中…</button>'))
     assert.ok(zhBusy.includes('data-reply-submit="chat:unread-1" title="⌘/Ctrl + Enter 发送" disabled'))
     assert.ok(zhBusy.includes('data-action="snooze" data-id="chat:unread-1" data-hover-tooltip="暂缓" title="暂缓" aria-label="暂缓" disabled'))
-    assert.ok(zhBusy.includes('data-reply-read="chat:unread-1" title="标记为已读（不会终止后台进行中的任务）" aria-label="标记为已读（不会终止后台进行中的任务）" disabled'))
+    assert.ok(zhBusy.includes('data-reply-read="chat:unread-1"'))
+    assert.ok(zhBusy.includes('disabled>✓ 已完成</button>'))
 
-    // Narrow 3-column quota interruption row uses compact "✓ Read" in English so it never clips or wraps
-    const enQuotaRow = renderReviewCardActionRow(
+    // Narrow 3-column quota interruption row uses compact "Read" when unread and "✓ Done" when read-pending
+    const enQuotaUnread = renderReviewCardActionRow(
       { id: 'chat:quota-1', needsDecision: false },
       {
         isCurrent: false,
         busy: false,
         hasPendingQuestions: false,
         hasInterruption: true,
+        isReadPending: false,
         resumeButtonHtml: '<button class="btn">Continue</button>',
         quotaSwitchHtml: '<button class="btn">Switch quota</button>',
         locale: 'en'
       }
     )
-    assert.ok(enQuotaRow.includes('cols-quota'))
-    assert.ok(enQuotaRow.includes('>✓ Read</button>'))
-    assert.ok(enQuotaRow.includes('class="btn btn-mark-read"'))
+    assert.ok(enQuotaUnread.includes('cols-quota'))
+    assert.ok(enQuotaUnread.includes('data-action="mark-read"'))
+    assert.ok(enQuotaUnread.includes('>Read</button>'))
+
+    const enQuotaRead = renderReviewCardActionRow(
+      { id: 'chat:quota-1', needsDecision: false },
+      {
+        isCurrent: false,
+        busy: false,
+        hasPendingQuestions: false,
+        hasInterruption: true,
+        isReadPending: true,
+        resumeButtonHtml: '<button class="btn">Continue</button>',
+        quotaSwitchHtml: '<button class="btn">Switch quota</button>',
+        locale: 'en'
+      }
+    )
+    assert.ok(enQuotaRead.includes('data-action="complete"'))
+    assert.ok(enQuotaRead.includes('>✓ Done</button>'))
   })
 
   test('阻塞决策卡（Needs you / needsDecision）保留决策操作与「待决策」角标，绝不误改为「已读」，且在未读列表中置顶', () => {
@@ -931,7 +969,7 @@ describe('ui/cardOpenInteraction — 非阻塞未读「已读」按钮与阻塞�
     const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
     const cssSrc = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
 
-    assert.ok(panelSrc.includes('prioritizeBlockingReviewCards(reviewCards)'))
+    assert.ok(panelSrc.includes('prioritizeBlockingReviewCards(unreadCards)'))
     assert.ok(panelSrc.includes('card-decision-badge'))
     assert.ok(panelSrc.includes("t('panel.review.subbar.clearNonBlockingTitle')"))
     assert.ok(panelSrc.includes('class="btn btn-xs subbar-clear-btn"'))

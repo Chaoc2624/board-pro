@@ -447,6 +447,37 @@ button:disabled[aria-busy='true'] {
 }
 .tab-btn.active .tab-count { color: var(--text); }
 .tab-count.has-danger { color: var(--danger); font-weight: 600; }
+.tab-count-review {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  font-variant-numeric: tabular-nums;
+}
+.tab-count-review .tab-unread-chip {
+  color: var(--green);
+  font-weight: 700;
+}
+.tab-count-review.has-danger .tab-unread-chip {
+  color: var(--danger);
+}
+.tab-count-review.has-unread .tab-odo-host {
+  color: var(--green);
+  font-weight: 600;
+}
+.tab-count-review .tab-count-sep {
+  color: var(--text-3);
+  font-weight: 400;
+  margin: 0 0.5px;
+}
+.tab-count-review .tab-unread-chip:not([hidden]) ~ .tab-odo-host {
+  color: var(--text-3);
+  font-weight: 500;
+}
+.tab-count-review.is-read-only,
+.tab-count-review.is-read-only .tab-odo-host {
+  color: var(--text-2);
+  font-weight: 500;
+}
 
 /* --- Unread Review tab: borderless radial feathered strobe (green-slow ready vs red-fast police-strobe triple burst) --- */
 @keyframes tab-flash-radial-breathe {
@@ -3820,9 +3851,6 @@ html.dark .subtask-tree-row[data-duration-tier='critical'] .subtask-dur { color:
   flex-direction: column;
   gap: 7px;
 }
-.turn-history-card.is-source-running {
-  border-color: var(--accent-border);
-}
 .turn-history-card.is-clickable.is-current {
   cursor: pointer;
 }
@@ -3833,10 +3861,18 @@ html.dark .subtask-tree-row[data-duration-tier='critical'] .subtask-dur { color:
   flex-shrink: 0;
   cursor: pointer;
   font-family: inherit;
-  border: 1px solid transparent;
+  border: 1px solid var(--border);
+  background: var(--surface-sub);
+  color: var(--text-2);
+  transition:
+    background-color 120ms var(--ease-out),
+    border-color 120ms var(--ease-out),
+    color 120ms var(--ease-out);
 }
 .turn-source-running-badge:hover {
-  filter: brightness(1.08);
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 
 /* --- Polymorphic DecisionCard collapsed unread linked-session summary --- */
@@ -4437,6 +4473,9 @@ html.dark .reply-direct-input:focus {
   min-width: 0;
   height: 32px;
 }
+.reply-direct-bar.is-unread-bar {
+  gap: 5px;
+}
 .card.compact .reply-direct-bar {
   height: 28px;
 }
@@ -4448,23 +4487,187 @@ html.dark .reply-direct-input:focus {
   padding: 0 10px;
   font-size: 12.5px;
   font-weight: 600;
+  white-space: nowrap;
 }
 .card.compact .reply-direct-bar .reply-read-btn {
   font-size: 12px;
 }
-.reply-read-btn.is-secondary {
+
+/* Unread card 3-button row: Read / Done / Send (equal 32px height, zero wrap at 320px width) */
+.reply-direct-bar.is-unread-bar .reply-mark-read-btn {
+  flex: 0.95 1 0;
+  min-width: 0;
+  height: 100%;
+  padding: 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  background: var(--surface-sub);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.reply-direct-bar.is-unread-bar .reply-mark-read-btn:hover:not(:disabled) {
+  background: var(--hover);
+  border-color: var(--green-border);
+  color: var(--green);
+}
+html.dark .reply-direct-bar.is-unread-bar .reply-mark-read-btn {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: var(--text);
+}
+html.dark .reply-direct-bar.is-unread-bar .reply-mark-read-btn:hover:not(:disabled) {
+  background: rgba(69, 196, 124, 0.14);
+  border-color: var(--green-border);
+  color: var(--green);
+}
+.reply-direct-bar.is-unread-bar .reply-complete-btn {
+  flex: 1.05 1 0;
+  min-width: 0;
+  height: 100%;
+  padding: 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.reply-direct-bar.is-unread-bar .reply-submit-wrap {
+  flex: 1 1 0;
+}
+.reply-direct-bar.is-unread-bar .reply-submit-btn {
+  padding: 0 8px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.reply-read-btn.is-secondary,
+.reply-complete-btn.is-secondary {
   background: var(--green-soft);
   border-color: var(--green-border);
   color: var(--green);
   font-weight: 600;
 }
-.reply-read-btn.is-secondary:hover:not(:disabled) {
+.reply-read-btn.is-secondary:hover:not(:disabled),
+.reply-complete-btn.is-secondary:hover:not(:disabled) {
   background: rgba(34, 154, 87, 0.18);
   border-color: var(--green);
 }
-html.dark .reply-read-btn.is-secondary:hover:not(:disabled) {
+html.dark .reply-read-btn.is-secondary:hover:not(:disabled),
+html.dark .reply-complete-btn.is-secondary:hover:not(:disabled) {
   background: rgba(69, 196, 124, 0.22);
   border-color: var(--green);
+}
+
+/* --- Item #397 Pending Tab sections (Unread vs Read · Pending; strictly zero left card bar) --- */
+.review-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 2px 2px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-2);
+  user-select: none;
+}
+.review-section-head.is-read {
+  margin-top: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  color: var(--text-3);
+}
+.review-section-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.review-section-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--green);
+  flex-shrink: 0;
+}
+.review-section-ring {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  border: 1.5px solid var(--text-3);
+  flex-shrink: 0;
+  box-sizing: border-box;
+}
+.review-section-count {
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
+  font-weight: 500;
+}
+.review-section-action {
+  padding: 2px 7px;
+  border-radius: var(--radius-xs);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color 120ms var(--ease-out),
+    color 120ms var(--ease-out),
+    border-color 120ms var(--ease-out);
+}
+.review-section-action:hover {
+  background: var(--hover);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.card-unread-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--green);
+  flex-shrink: 0;
+  margin-right: 1px;
+}
+.card.is-danger .card-unread-dot {
+  background: var(--danger);
+}
+.card.is-interrupted .card-unread-dot {
+  background: var(--warn);
+}
+
+.card.is-read-pending {
+  background: var(--surface-sub);
+  border-color: var(--border);
+}
+.card.is-read-pending:hover {
+  background: var(--surface);
+  border-color: var(--border-strong);
+}
+html.dark .card.is-read-pending {
+  background: rgba(255, 255, 255, 0.025);
+  border-color: rgba(255, 255, 255, 0.07);
+}
+html.dark .card.is-read-pending:hover {
+  background: var(--surface);
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+.card-mark-unread-btn {
+  opacity: 0.45;
+  transition:
+    opacity 120ms var(--ease-out),
+    color 120ms var(--ease-out),
+    background-color 120ms var(--ease-out);
+}
+.card:hover .card-mark-unread-btn,
+.card:focus-within .card-mark-unread-btn,
+.card-mark-unread-btn:focus-visible {
+  opacity: 1;
+}
+.card-mark-unread-btn:hover:not(:disabled) {
+  color: var(--green);
 }
 
 .reply-submit-wrap {

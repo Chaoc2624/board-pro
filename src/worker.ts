@@ -117,6 +117,7 @@ import {
   createOrcaCliAdapter,
   resumeCatalogFingerprint,
   type CollectedWorldFacts,
+  type EnrichedLiveSession,
   type FocusNativeChatOptions,
   type ListSessionsOptions,
   type OrcaCliAdapter
@@ -136,6 +137,7 @@ import {
   liveSessionsToRawWorldSnapshot,
   migrateV2ToV3,
   normalizeBareSessionId,
+  projectBoardModel,
   type ActiveTurnTracker,
   type BoardModel,
   type EngineCarryState,
@@ -161,6 +163,9 @@ import {
   deriveBoardState,
   isTurnSnapshotId,
   isWorkspaceHidden,
+  markNonBlockingReadIntents,
+  markSessionReadIntent,
+  markSessionUnreadIntent,
   migrateLegacyV1ToV3,
   normalizeLedgerV3,
   normalizeReplyHash,
@@ -486,6 +491,10 @@ function sanitizeHydratedViewCache(raw: BoardSnapshot): BoardSnapshot {
   )
   const workingSubtasks = Math.max(0, workingTotal - workingRoots)
   const reviewCards = cleanCards.filter((c) => c.bucket === 'review')
+  const reviewReadCount = reviewCards.filter(
+    (c) => c.reviewReadState === 'read' || c.attention === 'read'
+  ).length
+  const reviewUnreadCount = Math.max(0, reviewCards.length - reviewReadCount)
   const cleanDoneCount = cleanCards.filter((c) => c.bucket === 'done').length
   const preservedDoneCount =
     typeof raw.counts?.done === 'number'
@@ -497,6 +506,8 @@ function sanitizeHydratedViewCache(raw: BoardSnapshot): BoardSnapshot {
       : turnHistoryCards.length
   const counts: BoardSnapshotCounts = {
     review: reviewCards.length,
+    reviewUnread: reviewUnreadCount,
+    reviewRead: reviewReadCount,
     needsDecision: reviewCards.filter((c) => c.needsDecision).length,
     working: workingRoots,
     workingRoots,
@@ -618,7 +629,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   let titleWorkerRunning = false
   const titleAttemptedAt = new Map<string, number>()
   const titleFailures = new Map<string, { count: number; nextRetryAt: number }>()
-  let liveSessions: LiveSession[] = []
+  let liveSessions: EnrichedLiveSession[] = []
   let liveNeedsYouItems: NeedsYouItem[] = []
   let cachedBots: BotCatalogRow[] = []
   const cachedAgentQuotas: Record<string, { status: 'ok' | 'unknown'; exhausted: boolean; updatedAt: number }> = {}
@@ -2057,11 +2068,15 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   function trackBucketArrivals(
-    cards: readonly { id: string; bucket: string }[],
+    cards: readonly { id: string; bucket: string; reviewReadState?: 'unread' | 'read'; attention?: string }[],
     now: number,
     options?: { suppress?: boolean }
   ): void {
-    const nextReviewIds = new Set(cards.filter((c) => c.bucket === 'review').map((c) => c.id))
+    const nextReviewIds = new Set(
+      cards
+        .filter((c) => c.bucket === 'review' && c.reviewReadState !== 'read' && c.attention !== 'read')
+        .map((c) => c.id)
+    )
     const nextWorkingIds = new Set(cards.filter((c) => c.bucket === 'working').map((c) => c.id))
 
     if (!arrivalBaselineEstablished) {
@@ -3156,19 +3171,92 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   /**
+   * In-process read-only SQLite probe for active unsettled `background-task` records (~2-5ms, zero subprocess).
+   * Patches `liveSessions` and `lastCollectedFacts` in place when fresh background tasks are detected
+   * so `card.complete` / `card.markRead` / `verifyZeroWorkingSnapshotIfStale` never drop running tasks into Done.
+   */
+  async function probeLiveBackgroundTasksForSessionIds(sessionIds: readonly string[]): Promise<boolean> {
+    if (!cli.readBackgroundTasksForSessions || sessionIds.length === 0) return false
+    try {
+      const res = await cli.readBackgroundTasksForSessions(sessionIds)
+      if (!res.ok || res.entries.size === 0) return false
+      let detectedActive = false
+      let mutated = false
+      const liveByBare = new Map<string, number>()
+      liveSessions.forEach((s, idx) => {
+        const bare = bareSessionId(s.id)
+        if (bare) liveByBare.set(bare, idx)
+      })
+      for (const [bare, summary] of res.entries.entries()) {
+        if (summary.activeBgTaskCount > 0) detectedActive = true
+        const idx = liveByBare.get(bare)
+        if (idx !== undefined) {
+          const prev = liveSessions[idx]
+          const prevCount = prev.activeBgTaskCount ?? 0
+          if (prevCount !== summary.activeBgTaskCount) {
+            mutated = true
+            liveSessions[idx] = {
+              ...prev,
+              activeBgTaskCount: summary.activeBgTaskCount,
+              ...(summary.activeBgTaskLabels.length > 0
+                ? { activeBgTaskLabels: summary.activeBgTaskLabels }
+                : {})
+            }
+          }
+        }
+        if (lastCollectedFacts) {
+          for (const raw of lastCollectedFacts.rawSessions) {
+            if (bareSessionId(raw.id) === bare || bareSessionId(raw.rawId) === bare) {
+              if (raw.activeBgTaskCount !== summary.activeBgTaskCount) {
+                mutated = true
+                raw.activeBgTaskCount = summary.activeBgTaskCount
+                raw.activeBgTaskLabels = [...summary.activeBgTaskLabels]
+              }
+            }
+          }
+        }
+      }
+      if (mutated) {
+        const now = Date.now()
+        const derived = deriveBoardState(buildCurrentWorldSnapshot(now), cachedLedger, carryState, {
+          now,
+          turnHistory: cachedTurnHistory.turns
+        })
+        carryState = derived.carryState
+        latestBoardModel = derived.model
+      }
+      return detectedActive
+    } catch {
+      return false
+    }
+  }
+
+  /**
    * When a review-consuming action (`card.complete`, `card.snooze`, `board.clearNonBlocking`) drops
-   * `counts.review` to 0 and cached `counts.working` is also 0, verify live running state against Orca
-   * (bounded fast track, <= 1.5s) if the cached snapshot is stale so a newly running external session
-   * is never missed and the panel never jumps prematurely to Done.
+   * `counts.review` to 0 and cached `counts.working` is also 0, verify live running state against Orca:
+   * 1. Always run the ~2-5ms in-process SQLite `background-task` probe (even within 1200ms cache window)
+   *    so freshly launched or still-running background commands are never missed (Item #398 Root Cause 4).
+   * 2. If still 0 in live runtime and cache is stale or partial, run a bounded live fast refresh (<= 1.5s).
    */
   async function verifyZeroWorkingSnapshotIfStale(snapshot: BoardSnapshot): Promise<BoardSnapshot> {
-    if (
-      isTestAdapter ||
-      disposed ||
-      snapshot.counts.review !== 0 ||
-      snapshot.counts.workingTotal !== 0 ||
-      Date.now() - refreshedAt <= 1200
-    ) {
+    if (disposed || snapshot.counts.review !== 0 || snapshot.counts.workingTotal !== 0) {
+      return snapshot
+    }
+    const candidateIds = liveSessions
+      .filter((s) => s.kind === 'chat' && !s.isBackfilledBotChat)
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+      .slice(0, 40)
+      .map((s) => s.id)
+    if (candidateIds.length > 0) {
+      const foundBg = await probeLiveBackgroundTasksForSessionIds(candidateIds)
+      if (foundBg) {
+        const verified = await commitUserMutation(cachedLedger)
+        if (verified.counts.workingTotal > 0 || verified.counts.review > 0) {
+          return verified
+        }
+      }
+    }
+    if (isTestAdapter || (!lastPartialSnapshot && Date.now() - refreshedAt <= 400)) {
       return snapshot
     }
     const FRESH_VERIFY_TIMEOUT_MS = 1500
@@ -3392,9 +3480,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (session.rawState === 'blocked' || session.rawState === 'waiting') {
       return { ok: false, message: t('worker.err.completeBlocked') }
     }
+    // Live in-process SQLite background-task check (~2-5ms) before mutating so a session with active
+    // background commands stays in Working and NEVER drops into Done / Worklog completed / Todo done (Item #398).
+    await probeLiveBackgroundTasksForSessionIds([session.id])
+    const refreshedSession = liveSessions.find((s) => s.id === id) ?? session
     const now = Date.now()
     activeArrivalReviewMap.delete(id)
-    const nextLedger = completeSessionIntent(cachedLedger, sessionFactForIntent(session), now)
+    const nextLedger = completeSessionIntent(cachedLedger, sessionFactForIntent(refreshedSession), now)
     const snapshot = await verifyZeroWorkingSnapshotIfStale(await commitUserMutation(nextLedger))
     const stillRunning = Boolean(
       latestBoardModel?.sessionsById[id] && isRunningLiveness(latestBoardModel.sessionsById[id].liveness)
@@ -3428,6 +3520,65 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     return { ok: true, message: t('worker.ok.completed'), snapshot }
+  })
+
+  orca.panels.handle('card.markRead', async ({ id }): Promise<ActionResult> => {
+    await ensureStoreLoaded()
+    if (refreshedAt === 0 && liveSessions.length === 0) {
+      await refreshInternal({ track: 'slow', push: false })
+    }
+    const needsYouItem = liveNeedsYouItems.find((item) => item.id === id)
+    if (needsYouItem) {
+      return { ok: false, message: t('worker.err.completeBlocked') }
+    }
+    if (isTurnSnapshotId(id)) {
+      return { ok: false, message: t('worker.err.cardMissing') }
+    }
+    const session = liveSessions.find((s) => s.id === id)
+    if (!session) return { ok: false, message: t('worker.err.chatMissing') }
+    if (session.rawState === 'blocked' || session.rawState === 'waiting') {
+      return { ok: false, message: t('worker.err.completeBlocked') }
+    }
+    const foundActiveBg = await probeLiveBackgroundTasksForSessionIds([session.id])
+    const refreshedSession = liveSessions.find((s) => s.id === id) ?? session
+    const now = Date.now()
+    const model = ensureCurrentBoardModel(now)
+    const entity = model.sessionsById[id]
+    if (
+      !entity ||
+      entity.attention !== 'unread' ||
+      (isRunningLiveness(entity.liveness) && !entity.hasUnreadHardHealth)
+    ) {
+      if (foundActiveBg) {
+        const snapshot = await commitUserMutation(cachedLedger)
+        return { ok: true, snapshot }
+      }
+      return { ok: true, snapshot: latestSnapshot ?? (await buildSnapshot()) }
+    }
+    activeArrivalReviewMap.delete(id)
+    const nextLedger = markSessionReadIntent(cachedLedger, sessionFactForIntent(refreshedSession), now)
+    const snapshot = await commitUserMutation(nextLedger)
+    return { ok: true, snapshot }
+  })
+
+  orca.panels.handle('card.markUnread', async ({ id }): Promise<ActionResult> => {
+    await ensureStoreLoaded()
+    if (refreshedAt === 0 && liveSessions.length === 0) {
+      await refreshInternal({ track: 'slow', push: false })
+    }
+    if (cachedLedger.decisionIntents[id]) {
+      const nextLedger = reopenDecisionIntent(cachedLedger, id)
+      const snapshot = await commitUserMutation(nextLedger)
+      return { ok: true, snapshot }
+    }
+    if (liveNeedsYouItems.some((item) => item.id === id)) {
+      return { ok: true, snapshot: latestSnapshot ?? (await buildSnapshot()) }
+    }
+    const session = liveSessions.find((s) => s.id === id)
+    if (!session) return { ok: false, message: t('worker.err.chatMissing') }
+    const nextLedger = markSessionUnreadIntent(cachedLedger, session.id, Date.now())
+    const snapshot = await commitUserMutation(nextLedger)
+    return { ok: true, snapshot }
   })
 
   orca.panels.handle('card.snooze', async ({ id, mode }): Promise<ActionResult> => {
@@ -3616,6 +3767,57 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
+  orca.panels.handle('board.markAllRead', async ({ sessionIds }): Promise<ClearNonBlockingResult> => {
+    await ensureStoreLoaded()
+    if (refreshedAt === 0 && liveSessions.length === 0) {
+      await refreshInternal({ track: 'slow', push: false })
+    }
+    const now = Date.now()
+    const model = ensureCurrentBoardModel(now)
+    const ids =
+      Array.isArray(sessionIds) && sessionIds.length > 0
+        ? sessionIds
+        : projectBoardModel(model).unreadReviewCards.map((c) => c.id)
+    const outcome = markNonBlockingReadIntents(cachedLedger, model, ids, now)
+    const totalSkippedDecision = outcome.skippedDecisionIds.length
+    if (outcome.clearedIds.length === 0) {
+      return {
+        ok: true,
+        clearedCount: 0,
+        skippedDecisionCount: totalSkippedDecision,
+        message:
+          totalSkippedDecision > 0
+            ? t('worker.clear.skippedOnly', { skipped: totalSkippedDecision })
+            : t('worker.clear.none'),
+        snapshot: latestSnapshot ?? (await buildSnapshot())
+      }
+    }
+
+    for (const cid of outcome.clearedIds) {
+      activeArrivalReviewMap.delete(cid)
+    }
+
+    const batchId = `undo-${now}-${++undoSeq}`
+    const expiresAt = now + UNDO_TTL_MS
+    lastUndoEntry = {
+      batchId,
+      clearedIds: outcome.clearedIds,
+      skippedDecisionCount: totalSkippedDecision,
+      previousIntents: outcome.previousIntents,
+      expiresAt
+    }
+
+    const snapshot = await commitUserMutation(outcome.ledger)
+    return {
+      ok: true,
+      batchId,
+      clearedCount: outcome.clearedIds.length,
+      skippedDecisionCount: totalSkippedDecision,
+      expiresAt,
+      snapshot
+    }
+  })
+
   orca.panels.handle('board.undoClear', async ({ batchId }): Promise<ActionResult> => {
     await ensureStoreLoaded()
     const now = Date.now()
@@ -3632,7 +3834,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { ok: true, message: t('worker.undo.ok'), snapshot }
   })
 
-  async function markOpenedFocus(session: LiveSession, reqSeq?: number): Promise<BoardSnapshot> {
+  async function markOpenedFocus(
+    session: LiveSession,
+    reqSeq?: number,
+    opts?: { autoMarkRead?: boolean }
+  ): Promise<BoardSnapshot> {
     if (reqSeq !== undefined && reqSeq !== openFocusSeq) {
       return latestSnapshot ?? buildSnapshot()
     }
@@ -3647,6 +3853,26 @@ export default function activate(orca: OrcaWorkerApi): void {
     )
     activeArrivalReviewMap.delete(session.id)
     activeArrivalWorkingMap.delete(session.id)
+
+    // Explicit `card.open` automatically clears unread mark -> read-pending (`attention: 'read'`)
+    // for non-blocking unread sessions without touching Done/Snoozed/Working or blocking cards.
+    if (opts?.autoMarkRead !== false && session.rawState !== 'blocked' && session.rawState !== 'waiting') {
+      await ensureStoreLoaded()
+      const now = Date.now()
+      const model = ensureCurrentBoardModel(now)
+      const entity = model.sessionsById[session.id]
+      const canAutoMarkRead = Boolean(
+        entity &&
+          entity.attention === 'unread' &&
+          entity.liveness !== 'blocked_on_human' &&
+          (!isRunningLiveness(entity.liveness) || entity.hasUnreadHardHealth)
+      )
+      if (canAutoMarkRead) {
+        const nextLedger = markSessionReadIntent(cachedLedger, sessionFactForIntent(session), now)
+        return commitUserMutation(nextLedger)
+      }
+    }
+
     const snapshot = await buildSnapshot()
     latestSnapshot = snapshot
     const digest = snapshotSemanticDigest(snapshot)
@@ -3750,9 +3976,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { ok: true }
   })
 
-  orca.panels.handle('card.open', async ({ id }, context): Promise<ActionResult> => {
+  orca.panels.handle('card.open', async ({ id, autoMarkRead }, context): Promise<ActionResult> => {
     const reqSeq = ++openFocusSeq
     activeOpenFocusSeq = reqSeq
+    const shouldAutoMarkRead = autoMarkRead !== false
     cancelPendingSidebarRestore()
     cancelPendingTurnLocate()
     try {
@@ -3917,7 +4144,10 @@ export default function activate(orca: OrcaWorkerApi): void {
         opts?: { restoreSidebarAfter?: boolean }
       ): Promise<ActionResult> => {
         if (reqSeq !== openFocusSeq) return { ok: true }
-        const snapshot = await markOpenedFocus(openedSession, reqSeq)
+        // Opening a historical turn snapshot must never clear unread state on the live session's current turn.
+        const snapshot = await markOpenedFocus(openedSession, reqSeq, {
+          autoMarkRead: turnSnap ? false : shouldAutoMarkRead
+        })
         if (!turnSnap) {
           if (opts?.restoreSidebarAfter) {
             scheduleRestoreBoardProSidebar(reqSeq, context)
@@ -4030,7 +4260,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           if (turnSnap) {
             return buildTurnLocateOutcome(session, false)
           }
-          const snapshot = await markOpenedFocus(session, reqSeq)
+          const snapshot = await markOpenedFocus(session, reqSeq, { autoMarkRead: shouldAutoMarkRead })
           return { ok: true, snapshot }
         }
       }
@@ -4134,8 +4364,11 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (turnSnap) {
           return buildTurnLocateOutcome(session, false)
         }
-        const snapshot = await markOpenedFocus(session, reqSeq)
-        if (session.kind === 'chat' && chatTabNotFound && needsExactChatTabFocus) {
+        const tabTrulyMissed = session.kind === 'chat' && chatTabNotFound && needsExactChatTabFocus
+        const snapshot = await markOpenedFocus(session, reqSeq, {
+          autoMarkRead: tabTrulyMissed ? false : shouldAutoMarkRead
+        })
+        if (tabTrulyMissed) {
           return {
             ok: true,
             snapshot,
@@ -4156,8 +4389,11 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (turnSnap) {
           return buildTurnLocateOutcome(session, false)
         }
-        const snapshot = await markOpenedFocus(session, reqSeq)
-        if (session.kind === 'chat' && chatTabNotFound && needsExactChatTabFocus) {
+        const tabTrulyMissed = session.kind === 'chat' && chatTabNotFound && needsExactChatTabFocus
+        const snapshot = await markOpenedFocus(session, reqSeq, {
+          autoMarkRead: tabTrulyMissed ? false : shouldAutoMarkRead
+        })
+        if (tabTrulyMissed) {
           return {
             ok: true,
             snapshot,

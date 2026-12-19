@@ -9,6 +9,7 @@ import {
   createEmptyCarryState,
   createEmptyLedger,
   deriveBoardModel,
+  markSessionReadInLedger,
   projectBoardModel,
   reopenSessionInLedger,
   snoozeDecisionInLedger,
@@ -856,5 +857,197 @@ describe('Domain Engine — 12 Mandatory Invariants & 04:54:38 Incident Regressi
     assert.equal(rDone.model.sessionsById['chat:reply-race'].liveness, 'idle')
     assert.equal(pDone.counts.workingTotal, 0)
     assert.equal(pDone.counts.unread, 1)
+  })
+
+  test('Item #397 Pending Tab SSOT: markRead decouples read-pending from Done, preserves blocking priority, auto-returns to Unread on new reply, and orders sections deterministically', () => {
+    const sNormal = makeSession({
+      id: 'chat:normal',
+      rawState: 'done',
+      reply: '第一版方案已整理好，请确认。',
+      updatedAt: BASE_TS + 1_000
+    })
+    const sHard = makeSession({
+      id: 'chat:hard',
+      rawState: 'done',
+      reply: '触发配额限制中断',
+      interruption: { kind: 'quota', sig: 'quota|1000|h1', hard: true, detail: '403 quota' },
+      updatedAt: BASE_TS + 1_100
+    })
+    const sBlocked = makeSession({
+      id: 'chat:blocked',
+      rawState: 'waiting',
+      reply: '需要你批准部署命令',
+      updatedAt: BASE_TS + 1_200
+    })
+    const dNeedsYou = makeDecision({
+      id: 'item:397',
+      title: '确认是否合并分支',
+      version: 1,
+      updatedAt: BASE_TS + 1_300
+    })
+
+    const w0 = makeWorld({
+      capturedAt: BASE_TS + 2_000,
+      rawSessions: [sNormal, sHard, sBlocked],
+      needsYouItems: [dNeedsYou]
+    })
+
+    // 1. Initial state: all 4 are in Pending (unread section), strictly ranked Decision -> blocked -> hard -> normal.
+    let ledger = createEmptyLedger(true)
+    const r0 = deriveBoardModel(w0, ledger, createEmptyCarryState(), BASE_TS + 2_000)
+    const p0 = projectBoardModel(r0.model)
+    assertAllTwelveInvariants({ world: w0, prevLedger: ledger, result: r0, projection: p0, now: BASE_TS + 2_000, label: '397-init' })
+    assert.equal(p0.counts.pending, 4)
+    assert.equal(p0.counts.unread, 4)
+    assert.equal(p0.counts.readPending, 0)
+    assert.equal(p0.counts.needsDecision, 2)
+    assert.deepEqual(
+      p0.reviewCards.map((c) => c.id),
+      ['item:397', 'chat:blocked', 'chat:hard', 'chat:normal']
+    )
+
+    // 2. Marking normal & hard-interrupted cards as read moves them to read-pending (still in Pending, NEVER Done!).
+    //    Even attempting markRead on blocked_on_human keeps it pinned in unread.
+    ledger = markSessionReadInLedger(r0.ledger, sNormal, BASE_TS + 3_000)
+    ledger = markSessionReadInLedger(ledger, sHard, BASE_TS + 3_100)
+    ledger = markSessionReadInLedger(ledger, sBlocked, BASE_TS + 3_200)
+    const r1 = deriveBoardModel(w0, ledger, r0.carryState, BASE_TS + 3_500)
+    const p1 = projectBoardModel(r1.model)
+    assertAllTwelveInvariants({ world: w0, prevLedger: ledger, prevCarry: r0.carryState, result: r1, projection: p1, now: BASE_TS + 3_500, label: '397-read' })
+
+    assert.equal(r1.model.sessionsById['chat:normal'].attention, 'read')
+    assert.equal(r1.model.sessionsById['chat:hard'].attention, 'read')
+    assert.equal(r1.model.sessionsById['chat:hard'].hasUnackedHardHealth, true)
+    assert.equal(r1.model.sessionsById['chat:hard'].hasUnreadHardHealth, false)
+    assert.equal(r1.model.sessionsById['chat:blocked'].attention, 'unread', 'blocked_on_human MUST stay pinned in unread')
+    assert.equal(r1.model.decisionsById['item:397'].attention, 'unread', 'DecisionEntity MUST stay pinned in unread')
+
+    assert.equal(p1.counts.pending, 4)
+    assert.equal(p1.counts.unread, 2)
+    assert.equal(p1.counts.readPending, 2)
+    assert.equal(p1.counts.done, 0)
+    // Section 1 (unread): item:397, chat:blocked; Section 2 (read-pending): chat:hard (rank 4) before chat:normal (rank 5)
+    assert.deepEqual(
+      p1.reviewCards.map((c) => c.id),
+      ['item:397', 'chat:blocked', 'chat:hard', 'chat:normal']
+    )
+    assert.deepEqual(
+      p1.unreadReviewCards.map((c) => c.id),
+      ['item:397', 'chat:blocked']
+    )
+    assert.deepEqual(
+      p1.readPendingCards.map((c) => c.id),
+      ['chat:hard', 'chat:normal']
+    )
+
+    // 3. Ellipsis jitter & NO_REPLY on read-pending card MUST NOT resurrect it to unread.
+    const wJitter = makeWorld({
+      capturedAt: BASE_TS + 4_000,
+      rawSessions: [
+        { ...sNormal, reply: '第一版方案已整理好，请确认。…', updatedAt: BASE_TS + 4_000 },
+        sHard,
+        sBlocked
+      ],
+      needsYouItems: [dNeedsYou]
+    })
+    const rJitter = deriveBoardModel(wJitter, r1.ledger, r1.carryState, BASE_TS + 4_000)
+    assert.equal(rJitter.model.sessionsById['chat:normal'].attention, 'read')
+
+    // 4. Genuine new reply on read-pending card automatically bounces back to unread at top!
+    const wNewReply = makeWorld({
+      capturedAt: BASE_TS + 5_000,
+      rawSessions: [
+        { ...sNormal, reply: '补充了第二版性能压测数据，请复查。', updatedAt: BASE_TS + 5_000 },
+        sHard,
+        sBlocked
+      ],
+      needsYouItems: [dNeedsYou]
+    })
+    const rNewReply = deriveBoardModel(wNewReply, rJitter.ledger, rJitter.carryState, BASE_TS + 5_000)
+    const pNewReply = projectBoardModel(rNewReply.model)
+    assertAllTwelveInvariants({ world: wNewReply, prevLedger: rJitter.ledger, prevCarry: rJitter.carryState, result: rNewReply, projection: pNewReply, now: BASE_TS + 5_000, label: '397-new-reply' })
+    assert.equal(rNewReply.model.sessionsById['chat:normal'].attention, 'unread')
+    assert.equal(pNewReply.counts.unread, 3)
+    assert.equal(pNewReply.counts.readPending, 1)
+
+    // 5. Explicit markUnread (reopenSessionInLedger) on read-pending hard-interrupted card bounces it back to unread
+    //    WITHOUT clearing readCursor, and explicit ackSessionInLedger finally moves it into Done!
+    const reopenedLedger = reopenSessionInLedger(rNewReply.ledger, 'chat:hard', BASE_TS + 6_000)
+    assert.ok(reopenedLedger.sessionIntents['chat:hard'].readCursor, 'reopen MUST preserve monotonic readCursor')
+    const rReopened = deriveBoardModel(wNewReply, reopenedLedger, rNewReply.carryState, BASE_TS + 6_000)
+    assert.equal(rReopened.model.sessionsById['chat:hard'].attention, 'unread')
+
+    const ackedLedger = ackSessionInLedger(rReopened.ledger, sHard, BASE_TS + 7_000)
+    const rAcked = deriveBoardModel(wNewReply, ackedLedger, rReopened.carryState, BASE_TS + 7_000)
+    const pAcked = projectBoardModel(rAcked.model)
+    assertAllTwelveInvariants({ world: wNewReply, prevLedger: ackedLedger, prevCarry: rReopened.carryState, result: rAcked, projection: pAcked, now: BASE_TS + 7_000, label: '397-acked' })
+    assert.equal(rAcked.model.sessionsById['chat:hard'].attention, 'acked')
+    assert.equal(pAcked.doneCards.some((c) => c.id === 'chat:hard'), true)
+    assert.equal(pAcked.reviewCards.some((c) => c.id === 'chat:hard'), false)
+
+    // 6. Snoozing a read-pending card with `until_time` wakes into UNREAD on expiry (never silently drops back to read).
+    const readNormalAgain = markSessionReadInLedger(ackedLedger, wNewReply.rawSessions[0], BASE_TS + 7_500)
+    const snoozedNormal = snoozeSessionInLedger(
+      readNormalAgain,
+      wNewReply.rawSessions[0],
+      'until_time',
+      BASE_TS + 10_000,
+      BASE_TS + 8_000
+    )
+    const rSnoozed = deriveBoardModel(wNewReply, snoozedNormal, rAcked.carryState, BASE_TS + 9_000)
+    assert.equal(rSnoozed.model.sessionsById['chat:normal'].attention, 'snoozed')
+    const rWoken = deriveBoardModel(wNewReply, snoozedNormal, rSnoozed.carryState, BASE_TS + 10_000)
+    assert.equal(rWoken.model.sessionsById['chat:normal'].attention, 'unread')
+  })
+
+  test('Item #398 Root Cause 3: Slow Track running_self with activeBgTaskCount/ownActiveChildCount records confirmedBgTasks so Fast Track working->done stays running_bg_tasks and never leaks into Done', () => {
+    const sDiaSlow = makeSession({
+      id: '2a98d053',
+      rawState: 'working',
+      reply: '正在后台下载安装包…',
+      activeBgTaskCount: 1,
+      ownActiveChildCount: 1,
+      updatedAt: BASE_TS + 1_000
+    })
+    const slowWorld = makeWorld({
+      capturedAt: BASE_TS + 1_000,
+      partialSnapshot: false,
+      rawSessions: [sDiaSlow]
+    })
+    const ledger0 = createEmptyLedger(true)
+    const rSlow = deriveBoardModel(slowWorld, ledger0, createEmptyCarryState(), BASE_TS + 1_000)
+    const pSlow = projectBoardModel(rSlow.model)
+    assertAllTwelveInvariants({ world: slowWorld, prevLedger: ledger0, result: rSlow, projection: pSlow, now: BASE_TS + 1_000, label: '398-slow' })
+    assert.equal(rSlow.model.sessionsById['2a98d053'].liveness, 'running_self')
+    assert.ok(rSlow.carryState.confirmedBgTasks['2a98d053'], 'Slow Track MUST save confirmedBgTasks even while liveness is running_self')
+
+    // Fast Track poll drops rawState to 'done' and omits slow bg/child counts:
+    const fastWorld = makeWorld({
+      capturedAt: BASE_TS + 3_000,
+      partialSnapshot: true,
+      rawSessions: [
+        makeSession({
+          id: '2a98d053',
+          rawState: 'done',
+          reply: '后台命令继续运行中',
+          activeBgTaskCount: 0,
+          ownActiveChildCount: 0,
+          updatedAt: BASE_TS + 3_000
+        })
+      ]
+    })
+    const rFast = deriveBoardModel(fastWorld, rSlow.ledger, rSlow.carryState, BASE_TS + 3_000)
+    const pFast = projectBoardModel(rFast.model)
+    assertAllTwelveInvariants({ world: fastWorld, prevLedger: rSlow.ledger, prevCarry: rSlow.carryState, result: rFast, projection: pFast, now: BASE_TS + 3_000, label: '398-fast' })
+    assert.equal(rFast.model.sessionsById['2a98d053'].liveness, 'running_bg_tasks', 'Fast Track must transition smoothly to running_bg_tasks instead of idle')
+    assert.equal(pFast.workingCards.some((c) => c.id === '2a98d053'), true)
+
+    // Even after ackSessionInLedger (clicking Done/Read), running_bg_tasks MUST remain in Working and NEVER enter Done!
+    const acked = ackSessionInLedger(rFast.ledger, fastWorld.rawSessions[0], BASE_TS + 3_500)
+    const rAck = deriveBoardModel(fastWorld, acked, rFast.carryState, BASE_TS + 3_500)
+    const pAck = projectBoardModel(rAck.model)
+    assertAllTwelveInvariants({ world: fastWorld, prevLedger: acked, prevCarry: rFast.carryState, result: rAck, projection: pAck, now: BASE_TS + 3_500, label: '398-ack' })
+    assert.equal(pAck.workingCards.some((c) => c.id === '2a98d053'), true)
+    assert.equal(pAck.doneCards.some((c) => c.id === '2a98d053'), false)
   })
 })

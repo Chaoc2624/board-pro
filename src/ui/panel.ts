@@ -96,6 +96,7 @@ import {
   renderCardQuoteButton,
   renderDoneCardFooter,
   renderDoneHeaderActions,
+  renderMarkUnreadIconButton,
   renderNeedsYouCardFooter,
   renderNeedsYouComposerTriageRow,
   hasNonEmptyReplyDraft,
@@ -531,6 +532,7 @@ function pruneStaleWorkingProgressStates(snapshot: BoardSnapshot): void {
   }
 }
 let userPickedTabManually = false
+let isBootHydrating = true
 let detailCache = new Map<string, { hash: string; text: string; prompt?: string; loading?: boolean }>()
 let detailCacheVersion = 0
 let openReplyCardId: string | null = null
@@ -790,9 +792,20 @@ function getFilteredCards(): ReviewCard[] {
   return filterAndSortCardsBySearch(board.cards, searchQuery, workspaceFilter, activeSearchHitsById)
 }
 
+function isCardReadPending(card: Pick<ReviewCard, 'reviewReadState' | 'attention'>): boolean {
+  return card.reviewReadState === 'read' || card.attention === 'read'
+}
+
 function getOrderedReviewCards(cards: readonly ReviewCard[]): ReviewCard[] {
   const reviewCards = cards.filter((c) => c.bucket === 'review')
-  return searchQuery.trim() ? reviewCards : prioritizeBlockingReviewCards(reviewCards)
+  if (searchQuery.trim()) return reviewCards
+  const unreadCards: ReviewCard[] = []
+  const readCards: ReviewCard[] = []
+  for (const c of reviewCards) {
+    if (isCardReadPending(c)) readCards.push(c)
+    else unreadCards.push(c)
+  }
+  return [...prioritizeBlockingReviewCards(unreadCards), ...readCards]
 }
 
 function getFilteredArchivedCards(): ReviewCard[] {
@@ -872,10 +885,45 @@ function updateTabOdometers(filtered: ReviewCard[], precomputedCounts?: Record<R
   const counts =
     precomputedCounts ?? resolvePanelTabCounts(board, filtered, isFiltered ? getRunningHierarchy() : null, isFiltered)
   const reviewCards = filtered.filter((c) => c.bucket === 'review')
+  const unreadCards = reviewCards.filter((c) => !isCardReadPending(c))
+  const reviewUnreadCount = !isFiltered && board && typeof board.counts.reviewUnread === 'number'
+    ? board.counts.reviewUnread
+    : unreadCards.length
+  const reviewReadCount = !isFiltered && board && typeof board.counts.reviewRead === 'number'
+    ? board.counts.reviewRead
+    : Math.max(0, counts.review - reviewUnreadCount)
+
   for (const key of ['review', 'working', 'snoozed', 'done'] as ReviewBucket[]) {
     const odoEl = odoContainers[key].querySelector<HTMLElement>('.odometer')
     updateOdometerEl(odoEl, counts[key])
   }
+
+  const reviewBadgeEl = document.getElementById('review-tab-badge')
+  const reviewUnreadChipEl = document.getElementById('review-unread-chip')
+  const reviewCountSepEl = document.getElementById('review-count-sep')
+  const hasUnread = reviewUnreadCount > 0
+  const hasBothUnreadAndRead = hasUnread && reviewReadCount > 0
+  if (reviewUnreadChipEl && reviewCountSepEl) {
+    reviewUnreadChipEl.hidden = !hasBothUnreadAndRead
+    reviewCountSepEl.hidden = !hasBothUnreadAndRead
+    if (hasBothUnreadAndRead) {
+      reviewUnreadChipEl.textContent = String(reviewUnreadCount)
+    }
+  }
+
+  const reviewTabBtn = document.querySelector<HTMLButtonElement>('.tab-btn[data-tab="review"]')
+  if (reviewTabBtn) {
+    const reviewTip = hasBothUnreadAndRead
+      ? t('panel.tab.reviewTooltip', { total: counts.review, unread: reviewUnreadCount, read: reviewReadCount })
+      : hasUnread
+        ? t('panel.tab.reviewTooltipUnreadOnly', { unread: reviewUnreadCount })
+        : reviewReadCount > 0
+          ? t('panel.tab.reviewTooltipReadOnly', { read: reviewReadCount })
+          : ''
+    if (reviewTip) reviewTabBtn.setAttribute('title', reviewTip)
+    else reviewTabBtn.removeAttribute('title')
+  }
+
   const workingTabBtn = document.querySelector<HTMLButtonElement>('.tab-btn[data-tab="working"]')
   if (workingTabBtn) {
     const workingTip = !isFiltered && board ? formatWorkingTabTooltip(board.counts) : ''
@@ -888,22 +936,27 @@ function updateTabOdometers(filtered: ReviewCard[], precomputedCounts?: Record<R
     if (doneTip) doneTabBtn.setAttribute('title', doneTip)
     else doneTabBtn.removeAttribute('title')
   }
-  const hasActionRequired = resolveReviewStrobeLevel(reviewCards) === 'red-fast'
-  odoContainers.review.classList.toggle('has-danger', hasActionRequired)
+  const hasActionRequired = resolveReviewStrobeLevel(unreadCards) === 'red-fast'
+  const reviewCountTarget = reviewBadgeEl ?? odoContainers.review
+  reviewCountTarget.classList.toggle('has-danger', hasActionRequired)
+  reviewCountTarget.classList.toggle('has-unread', hasUnread && !hasActionRequired)
+  reviewCountTarget.classList.toggle('is-read-only', !hasUnread && reviewReadCount > 0)
+  if (reviewBadgeEl) {
+    odoContainers.review.classList.toggle('has-danger', hasActionRequired && !hasBothUnreadAndRead)
+  }
 
-  const reviewTabBtn = document.querySelector<HTMLButtonElement>('.tab-btn[data-tab="review"]')
   const isViewingReviewTab = isUserViewingReviewTab({
     activeMode,
     activeTab,
     documentHidden: document.hidden
   })
-  const allLiveReviewIds = new Set<string>()
+  const allLiveUnreadIds = new Set<string>()
   for (const c of board?.cards || []) {
-    if (c.bucket === 'review') allLiveReviewIds.add(c.id)
+    if (c.bucket === 'review' && !isCardReadPending(c)) allLiveUnreadIds.add(c.id)
   }
-  const unread = syncUnreadReviewState(reviewCards, seenReviewIds, isViewingReviewTab, allLiveReviewIds)
+  const unread = syncUnreadReviewState(unreadCards, seenReviewIds, isViewingReviewTab, allLiveUnreadIds)
   if (reviewTabBtn) {
-    applyReviewTabStrobe(reviewTabBtn, unread.strobeLevel)
+    applyReviewTabStrobe(reviewTabBtn, hasUnread ? unread.strobeLevel : 'none')
   }
 }
 
@@ -1340,11 +1393,18 @@ function syncReviewListDom(
   }
 
   let existingSubbar: HTMLElement | null = null
+  const existingSectionHeads = new Map<string, HTMLElement>()
   const existingCards = new Map<string, HTMLElement>()
   for (const child of Array.from(reviewListEl.children) as HTMLElement[]) {
     if (cardExitController.isExitingElement(child) || child.classList.contains('new-above-pill')) continue
     if (child.classList.contains('subbar') && !existingSubbar) {
       existingSubbar = child
+    } else if (child.classList.contains('review-section-head') && child.dataset.reviewSection) {
+      if (existingSectionHeads.has(child.dataset.reviewSection)) {
+        reviewListEl.removeChild(child)
+      } else {
+        existingSectionHeads.set(child.dataset.reviewSection, child)
+      }
     } else if (child.tagName === 'ARTICLE' && child.dataset.cardId) {
       if (existingCards.has(child.dataset.cardId)) {
         reviewListEl.removeChild(child)
@@ -1370,47 +1430,92 @@ function syncReviewListDom(
   const nextCardIds = new Set<string>()
   const nextSessionKeys = new Set<string>()
 
-  for (const card of bucketCards) {
-    nextCardIds.add(card.id)
-    const sessionKey = resolveCardSessionKey(card)
-    if (sessionKey) nextSessionKeys.add(sessionKey)
-    if (cardExitController.isExiting(card.id)) {
-      cardExitController.cancelCard(card.id)
-    }
-    if (sessionKey && cardExitController.isExitingSession(sessionKey)) {
-      cardExitController.cancelSession(sessionKey)
-    }
-    const existingEl = existingCards.get(card.id)
-    if (patchMode === 'preserve_card' && card.id === focusedCardId && existingEl) {
-      const timeEl = existingEl.querySelector<HTMLElement>('.card-meta-time, .card-time')
-      if (timeEl) {
-        const ts =
-          card.kind === 'item' ? card.updatedAt || card.reviewSinceAt || 0 : card.reviewSinceAt || card.updatedAt
-        const nextTime = formatDynamicTimePrefix(ts) || formatRelativeTime(ts)
-        if (timeEl.textContent !== nextTime) timeEl.textContent = nextTime
-        const rel = formatRelativeTime(ts)
-        const nextTitle = rel && rel !== nextTime ? rel : ''
-        if (timeEl.title !== nextTitle) timeEl.title = nextTitle
-      }
-      desiredNodes.push(existingEl)
-      keepSet.add(existingEl)
-      continue
-    }
+  const unreadSectionCards = bucketCards.filter((c) => !isCardReadPending(c))
+  const readSectionCards = bucketCards.filter((c) => isCardReadPending(c))
+  const markableUnreadCount = unreadSectionCards.filter((c) => c.kind !== 'item' && !c.needsDecision).length
 
-    const nextHtml = renderReviewCard(card, currentId)
-    const rec = reconcileCardNodeInPlace(reviewListEl, existingEl, nextHtml, {
+  const mountSectionHead = (sectionKey: 'unread' | 'read', html: string): void => {
+    const prevEl = existingSectionHeads.get(sectionKey)
+    const rec = reconcileCardNodeInPlace(reviewListEl, prevEl, html, {
       cache: cardRenderHtmlCache,
       parseHtml: parseSingleHtmlElement,
-      replaceInPlace: (_parent, freshEl, prevEl) => {
-        const existingEl = prevEl
-        replaceChildInPlace(reviewListEl, freshEl, existingEl)
+      replaceInPlace: (_parent, freshEl, oldEl) => {
+        replaceChildInPlace(reviewListEl, freshEl, oldEl)
       }
     })
-    if (reviewArrivalTracker.consumeDrawAnimation(card.id)) {
-      triggerCardDrawAnimation(rec.el)
-    }
     desiredNodes.push(rec.el)
     keepSet.add(rec.el)
+  }
+
+  const renderSectionCards = (cardsToMount: readonly ReviewCard[]): void => {
+    for (const card of cardsToMount) {
+      nextCardIds.add(card.id)
+      const sessionKey = resolveCardSessionKey(card)
+      if (sessionKey) nextSessionKeys.add(sessionKey)
+      if (cardExitController.isExiting(card.id)) {
+        cardExitController.cancelCard(card.id)
+      }
+      if (sessionKey && cardExitController.isExitingSession(sessionKey)) {
+        cardExitController.cancelSession(sessionKey)
+      }
+      const existingEl = existingCards.get(card.id)
+      if (patchMode === 'preserve_card' && card.id === focusedCardId && existingEl) {
+        const timeEl = existingEl.querySelector<HTMLElement>('.card-meta-time, .card-time')
+        if (timeEl) {
+          const ts =
+            card.kind === 'item' ? card.updatedAt || card.reviewSinceAt || 0 : card.reviewSinceAt || card.updatedAt
+          const nextTime = formatDynamicTimePrefix(ts) || formatRelativeTime(ts)
+          if (timeEl.textContent !== nextTime) timeEl.textContent = nextTime
+          const rel = formatRelativeTime(ts)
+          const nextTitle = rel && rel !== nextTime ? rel : ''
+          if (timeEl.title !== nextTitle) timeEl.title = nextTitle
+        }
+        desiredNodes.push(existingEl)
+        keepSet.add(existingEl)
+        continue
+      }
+
+      const nextHtml = renderReviewCard(card, currentId)
+      const rec = reconcileCardNodeInPlace(reviewListEl, existingEl, nextHtml, {
+        cache: cardRenderHtmlCache,
+        parseHtml: parseSingleHtmlElement,
+        replaceInPlace: (_parent, freshEl, prevEl) => {
+          const prevNode = prevEl
+          replaceChildInPlace(reviewListEl, freshEl, prevNode)
+        }
+      })
+      if (reviewArrivalTracker.consumeDrawAnimation(card.id)) {
+        triggerCardDrawAnimation(rec.el)
+      }
+      desiredNodes.push(rec.el)
+      keepSet.add(rec.el)
+    }
+  }
+
+  if (unreadSectionCards.length > 0) {
+    const markAllReadTitle = esc(t('panel.review.section.markAllReadTitle'))
+    const markAllReadBtn =
+      markableUnreadCount > 0
+        ? `<button class="review-section-action" type="button" data-action="mark-all-read" title="${markAllReadTitle}" aria-label="${markAllReadTitle}">${esc(t('panel.review.section.markAllRead'))}</button>`
+        : ''
+    mountSectionHead(
+      'unread',
+      `<div class="review-section-head is-unread" data-review-section="unread">
+        <span class="review-section-title"><i class="review-section-dot" aria-hidden="true"></i><span>${esc(t('panel.review.section.unread'))}</span><span class="review-section-count">${unreadSectionCards.length}</span></span>
+        ${markAllReadBtn}
+      </div>`
+    )
+    renderSectionCards(unreadSectionCards)
+  }
+
+  if (readSectionCards.length > 0) {
+    mountSectionHead(
+      'read',
+      `<div class="review-section-head is-read" data-review-section="read">
+        <span class="review-section-title"><i class="review-section-ring" aria-hidden="true"></i><span>${esc(t('panel.review.section.readPending'))}</span><span class="review-section-count">${readSectionCards.length}</span></span>
+      </div>`
+    )
+    renderSectionCards(readSectionCards)
   }
 
   const removedCards: Array<{ cardId: string; sessionKey?: string; el: HTMLElement }> = []
@@ -2992,8 +3097,9 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
   if (card.cardType === 'decision' || card.kind === 'item') return renderNeedsYouCard(card, currentId)
 
   const isTurnSnap = Boolean(card.isTurnSnapshot)
+  const isReadPending = isCardReadPending(card)
   const isCurrent = !isTurnSnap && currentId === card.id
-  const isNew = isRecentNew(card.id, 'review')
+  const isNew = !isReadPending && isRecentNew(card.id, 'review')
   const compact = getDensity() === 'compact'
   const busy = busyIds.has(card.id)
   const showReply = openReplyCardId === card.id
@@ -3005,6 +3111,8 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
 
   const classes = ['card', 'is-clickable']
   if (compact) classes.push('compact')
+  if (isReadPending) classes.push('is-read-pending')
+  else classes.push('is-unread-pending')
   if (isNew) classes.push('is-new-review')
   if (isCurrent) classes.push('is-current')
   else if (card.needsDecision) classes.push('is-danger')
@@ -3021,13 +3129,14 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
     busy,
     hasPendingQuestions,
     hasInterruption,
+    isReadPending,
     resumeButtonHtml: hasInterruption ? renderResumeButton(card, busy) : '',
     quotaSwitchHtml: hasInterruption ? renderQuotaButton(card, busy) : '',
     replyDraft: replyDrafts.get(card.id) || '',
     replyFieldError: replyFieldErrors.get(card.id) || ''
   })
 
-  const reviewTs = card.reviewSinceAt || card.updatedAt
+  const reviewTs = isReadPending ? (card.readAt || card.reviewSinceAt || card.updatedAt) : (card.reviewSinceAt || card.updatedAt)
   const searchSnippetHtml = renderCardSearchSnippetRow(getActiveSearchHit(card.id))
   const promptOrSearchHtml =
     !hasPendingQuestions
@@ -3036,17 +3145,22 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
         : renderCardPromptBlock(card, promptText, compact, Boolean(previewBlock))
       : ''
 
+  const unreadDotHtml = !isReadPending ? '<span class="card-unread-dot" aria-hidden="true"></span>' : ''
+  const markUnreadBtnHtml = isReadPending && !isTurnSnap ? renderMarkUnreadIconButton(card.id, { busy }) : ''
+
   return `
-    <article class="${classes.join(' ')}" data-card-id="${esc(card.id)}" data-session-key="${esc(resolveCardSessionKey(card))}" data-question-sig="${esc(buildQuestionSignature(card.pendingQuestions, 0))}"${renderWorkingCardOpenAttrs(card.id, isCurrent)}>
+    <article class="${classes.join(' ')}" data-card-id="${esc(card.id)}" data-read-state="${isReadPending ? 'read' : 'unread'}" data-session-key="${esc(resolveCardSessionKey(card))}" data-question-sig="${esc(buildQuestionSignature(card.pendingQuestions, 0))}"${renderWorkingCardOpenAttrs(card.id, isCurrent)}>
       ${isNew ? `${renderNewReviewBadge3d()}${renderCardDrawSheenLayer()}` : ''}
       <div class="card-meta">
         <div class="card-meta-main">
+          ${unreadDotHtml}
           ${renderCardMetaTimeEl(reviewTs)}
           <span class="card-meta-left">${esc(cardSourceLabel(card))} · ${esc(agentLabel(card.agent))}</span>
         </div>
         <div class="card-tags">
           ${isTurnSnap ? `<span class="badge badge-neutral">${esc(t('card.badge.pastTurn'))}</span>` : ''}
           ${card.needsDecision ? `<span class="badge badge-danger card-decision-badge"><i class="dot"></i>${esc(t('card.badge.needsDecision'))}</span>` : renderInterruptionBadge(card)}
+          ${markUnreadBtnHtml}
           ${
             isCurrent
               ? `<span class="badge badge-success card-current-badge"><span>${esc(t('card.badge.current'))}</span></span>`
@@ -3536,9 +3650,8 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
   const isFiltered = workspaceFilter !== '__all__' || searchQuery.trim().length > 0
   const filteredWorkingSummary = isFiltered ? getRunningHierarchy() : null
   const tabCounts = resolvePanelTabCounts(board, filtered, filteredWorkingSummary, isFiltered)
-  const effectiveWorkingCount = isFiltered
-    ? tabCounts.working
-    : Math.max(tabCounts.working, board.counts.workingTotal ?? 0)
+  const globalWorkingCount = Math.max(board.counts.working, board.counts.workingTotal ?? 0)
+  const effectiveWorkingCount = isFiltered ? tabCounts.working : globalWorkingCount
 
   const autoTargetTab = workingToUnreadTracker.observe({
     activeMode,
@@ -3547,7 +3660,9 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
     searchQuery,
     workingCount: effectiveWorkingCount,
     reviewCount: tabCounts.review,
-    hasPendingOptimisticMutation: boardOverlay.size() > 0
+    hasPendingOptimisticMutation: boardOverlay.size() > 0,
+    isHydrating: isBootHydrating,
+    globalWorkingCount
   })
   if (autoTargetTab && autoTargetTab !== activeTab) {
     tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
@@ -3634,9 +3749,17 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
         : ''
     const actionsGroupHtml =
       batchBtnHtml || clearBtnHtml ? `<div class="subbar-actions">${batchBtnHtml}${clearBtnHtml}</div>` : ''
+    const unreadCountInBucket = bucketCards.filter((c) => !isCardReadPending(c)).length
+    const readCountInBucket = bucketCards.length - unreadCountInBucket
+    const subbarSummary =
+      unreadCountInBucket > 0 && readCountInBucket > 0
+        ? t('panel.review.subbar.pendingSplit', { total: bucketCards.length, unread: unreadCountInBucket })
+        : unreadCountInBucket === 0 && readCountInBucket > 0
+          ? t('panel.review.subbar.readOnly', { count: readCountInBucket })
+          : t('panel.review.subbar.pending', { count: bucketCards.length })
     const subbar = `
       <div class="subbar">
-        <span>${esc(t('panel.review.subbar.pending', { count: bucketCards.length }))}</span>
+        <span>${esc(subbarSummary)}</span>
         ${actionsGroupHtml}
       </div>`
     syncReviewListDom(subbar, bucketCards, currentId, opts?.forceCardId ?? null, allowExitAnimation)
@@ -4247,10 +4370,24 @@ async function openCardFromPanel(
 ): Promise<void> {
   const seq = ++openCardRequestSeq
   const isTurnOpen = openId.startsWith('turn:')
+  const targetCard = !isTurnOpen ? board?.cards.find((c) => c.id === openId && c.bucket === 'review') : undefined
+  const shouldOptimisticMarkRead = Boolean(
+    targetCard &&
+      targetCard.cardType !== 'decision' &&
+      targetCard.kind !== 'item' &&
+      !targetCard.needsDecision &&
+      !isCardReadPending(targetCard)
+  )
   // Dispatch worker RPC immediately so session switch & transcript prefetch run in parallel with optimistic DOM paint.
   const requestPromise = requestFn()
   ackReviewCardInteraction(openId)
   setOptimisticFocus(openId)
+  const optimisticReadOpId = shouldOptimisticMarkRead
+    ? boardOverlay.add({ type: 'mark_read', cardId: openId, at: Date.now() })
+    : null
+  if (optimisticReadOpId) {
+    reprojectBoard()
+  }
   if (isTurnOpen) {
     activeTurnHistoryId = openId
     const turnCard = board?.turnHistoryCards?.find((tc) => tc.id === openId)
@@ -4270,10 +4407,21 @@ async function openCardFromPanel(
   renderReviewView()
   try {
     const res = await requestPromise
-    if (seq !== openCardRequestSeq) return
+    if (optimisticReadOpId) {
+      boardOverlay.remove(optimisticReadOpId)
+    }
+    if (seq !== openCardRequestSeq) {
+      if (optimisticReadOpId) {
+        reprojectBoard()
+        renderReviewView()
+      }
+      return
+    }
     if (res.snapshot) {
       setBaseBoard(res.snapshot)
       syncOptimisticFocusFromSnapshot(res.snapshot)
+    } else if (optimisticReadOpId) {
+      reprojectBoard()
     }
     if (!res.ok) {
       clearOptimisticFocus()
@@ -4322,6 +4470,10 @@ async function openCardFromPanel(
     }
     renderReviewView()
   } catch (err) {
+    if (optimisticReadOpId) {
+      boardOverlay.remove(optimisticReadOpId)
+      reprojectBoard()
+    }
     if (seq !== openCardRequestSeq) return
     clearOptimisticFocus()
     dismissToast('turn-locate-status')
@@ -4959,6 +5111,57 @@ async function toggleDetail(cardId: string): Promise<void> {
   renderReviewView({ forceCardId: cardId })
 }
 
+async function handleMarkAllRead(): Promise<void> {
+  if (!board) return
+  const unreadTargets = getFilteredCards()
+    .filter((c) => c.bucket === 'review' && c.kind !== 'item' && !c.needsDecision && !isCardReadPending(c))
+    .map((c) => c.id)
+  if (unreadTargets.length === 0) return
+
+  await submitGuard.run('board:markAllRead', async () => {
+    const opId = boardOverlay.add({ type: 'mark_all_read', cardIds: unreadTargets, at: Date.now() })
+    reprojectBoard()
+    renderReviewView()
+    try {
+      const res = await orca.plugin.request('board.markAllRead', { sessionIds: unreadTargets })
+      boardOverlay.remove(opId)
+      if (res.snapshot) {
+        setBaseBoard(res.snapshot)
+      } else {
+        reprojectBoard()
+      }
+      renderReviewView()
+      if (!res.ok) {
+        pushToast(res.message || t('toast.markAllReadFailed'), { tone: 'danger' })
+      } else if ((res.clearedCount ?? 0) > 0 && res.batchId) {
+        const undoBatchId = res.batchId
+        pushToast(t('toast.markAllReadOk', { count: res.clearedCount ?? 0 }), {
+          tone: 'success',
+          ttlMs: 8000,
+          replaceId: 'mark-all-read',
+          actionLabel: t('toast.undoAction'),
+          onAction: () => {
+            void orca.plugin.request('board.undoClear', { batchId: undoBatchId }).then((undoRes) => {
+              if (undoRes.snapshot) {
+                setBaseBoard(undoRes.snapshot)
+                renderReviewView()
+              }
+              if (undoRes.ok) {
+                pushToast(t('toast.undoClearOk'), { tone: 'neutral', ttlMs: 2200, replaceId: 'mark-all-read' })
+              }
+            })
+          }
+        })
+      }
+    } catch (err) {
+      boardOverlay.remove(opId)
+      reprojectBoard()
+      renderReviewView()
+      pushToast((err as Error).message || t('toast.markAllReadFailed'), { tone: 'danger' })
+    }
+  })
+}
+
 async function handleClearNonBlocking(): Promise<void> {
   if (!board) return
   const clearable = getFilteredCards()
@@ -5127,6 +5330,7 @@ document.querySelectorAll<HTMLButtonElement>('.tab-btn').forEach((btn) => {
     if (!next || next === activeTab) return
     tabScrollMemory.save(getCurrentReviewScrollKey(), reviewListEl.scrollTop)
     userPickedTabManually = true
+    workingToUnreadTracker.markManualTabPick()
     activeTab = next
     doneSubView = DEFAULT_DONE_SUB_VIEW
     newPendingAboveCount = 0
@@ -5532,6 +5736,11 @@ reviewListEl.addEventListener('click', (ev) => {
     activateNewAboveBanner(ev)
     return
   }
+  if (action === 'mark-all-read') {
+    ev.stopPropagation()
+    void handleMarkAllRead()
+    return
+  }
   if (action === 'clear-non-blocking') {
     void handleClearNonBlocking()
     return
@@ -5664,7 +5873,21 @@ reviewListEl.addEventListener('click', (ev) => {
     void handleQuoteCard(id)
     return
   }
-  if (action === 'complete') {
+  if (action === 'mark-read') {
+    ev.stopPropagation()
+    void runOptimisticBoardAction(
+      id,
+      { type: 'mark_read', cardId: id, at: Date.now() },
+      () => orca.plugin.request('card.markRead', { id })
+    )
+  } else if (action === 'mark-unread') {
+    ev.stopPropagation()
+    void runOptimisticBoardAction(
+      id,
+      { type: 'mark_unread', cardId: id, at: Date.now() },
+      () => orca.plugin.request('card.markUnread', { id })
+    )
+  } else if (action === 'complete') {
     ev.stopPropagation()
     void runOptimisticBoardAction(
       id,
@@ -6268,6 +6491,7 @@ async function boot(): Promise<void> {
   })
 
   orca.plugin.on('board.changed', (next: BoardSnapshot) => {
+    isBootHydrating = false
     latestRequests.invalidate('board.refresh')
     setBaseBoard(next)
     pruneStaleCollapsedWorkingParents(next)
@@ -6389,6 +6613,8 @@ async function boot(): Promise<void> {
     const req = latestRequests.next('board.refresh')
     const snap = await orca.plugin.request('board.get', { refresh: false })
     if (req.isCurrent()) {
+      // Keep `isBootHydrating = true` through the initial live snapshot baseline establishment
+      // so cold-boot cache -> live diff never falsely auto-jumps into Done (Item #398 Root Cause 2).
       setBaseBoard(snap)
       if (snap.settings?.language) {
         applyLocale(normalizeLocale(snap.settings.language))
@@ -6398,8 +6624,10 @@ async function boot(): Promise<void> {
         workspaceFilter = snap.focusedWorkspace
       }
       renderActiveMode()
+      isBootHydrating = false
     }
   } catch (err) {
+    isBootHydrating = false
     pushToast(t('panel.review.initFailed', { error: (err as Error).message }), { tone: 'danger' })
   }
 

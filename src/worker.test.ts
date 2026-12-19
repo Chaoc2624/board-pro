@@ -651,7 +651,7 @@ test('tracks focusedWorkspaceId/focusedSessionId across workspace.changed and ca
   assert.deepEqual(snapWithWorking.recentArrivals?.workingIds, ['s-2'])
   const statusCalls = host.callsOf('statusBar.update')
   const lastStatusText = (statusCalls[statusCalls.length - 1] as { text?: string } | undefined)?.text || ''
-  assert.equal(lastStatusText, 'Unread 1 / Working 1')
+  assert.equal(lastStatusText, 'Pending 1 / Running 1')
 
   // 3. Opening s-2 via card.open immediately updates focusedSessionId to s-2 and clears its arrival highlight.
   const openRes = await worker.request('card.open', { id: 's-2' })
@@ -5855,6 +5855,359 @@ test('v0.9.3: Scheme A manual stop transitions working->done without Unread, whi
     })
     assert.equal(ans.ok, true)
     assert.equal(ans.snapshot?.counts.working, 1, 'relay answer must immediately populate Working with newly launched session')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('Item #397 Pending Tab E2E: explicit card.open auto-marks read without completing, passive focus/refresh never mis-clears, blocking stays unread, and new reply returns to unread', async () => {
+  const now = Date.now()
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 's-unread-1',
+        kind: 'chat',
+        agent: 'antigravity',
+        rawState: 'done',
+        worktreeId: 'wt-main',
+        workspace: 'MainWS',
+        repo: 'demo',
+        paneKey: 'pane-1',
+        title: '普通未读卡片 1',
+        lastAssistantMessage: '方案 A 第一轮回复已完成。',
+        updatedAt: now - 5_000
+      },
+      {
+        id: 's-unread-2',
+        kind: 'chat',
+        agent: 'codex',
+        rawState: 'done',
+        worktreeId: 'wt-main',
+        workspace: 'MainWS',
+        repo: 'demo',
+        paneKey: 'pane-2',
+        title: '普通未读卡片 2',
+        lastAssistantMessage: '第二张卡片的回复内容。',
+        updatedAt: now - 4_000
+      },
+      {
+        id: 's-blocked',
+        kind: 'chat',
+        agent: 'claude',
+        rawState: 'waiting',
+        worktreeId: 'wt-main',
+        workspace: 'MainWS',
+        repo: 'demo',
+        paneKey: 'pane-3',
+        title: '待批准阻塞卡',
+        lastAssistantMessage: '需要你确认是否执行迁移？',
+        updatedAt: now - 3_000
+      },
+      {
+        id: 's-bot-home',
+        kind: 'chat',
+        agent: 'antigravity',
+        rawState: 'done',
+        isBotChat: true,
+        isHomeChat: true,
+        botName: 'OpsBot',
+        worktreeId: 'folder:bot-ops',
+        workspace: 'OpsBot',
+        repo: 'Bots',
+        paneKey: 'pane-bot',
+        title: 'OpsBot',
+        lastAssistantMessage: '等待决策中',
+        updatedAt: now - 2_000
+      }
+    ]
+  }
+  const itemsRef: { list: NeedsYouItem[] } = {
+    list: [
+      {
+        id: 'item:397',
+        number: 397,
+        uid: 'uid-397',
+        botName: 'OpsBot',
+        title: '需要你拍板发布窗口',
+        version: 1,
+        chatId: 's-bot-home',
+        chatTitle: 'OpsBot',
+        questions: [{ prompt: '今晚发还是明天？', options: [{ label: '今晚' }, { label: '明天' }] }],
+        updatedAt: now - 1_000
+      }
+    ]
+  }
+
+  let failTabFocus = false
+  const cli = makeMockCli(sessionsRef, itemsRef)
+  cli.focusNativeChatTab = async (title) => {
+    cli.focusedTabs.push(title)
+    if (failTabFocus) return { ok: false, error: 'Tab not found' }
+    return { ok: true }
+  }
+  cli.probeActiveChatTab = async () => ({
+    kind: 'chat_content',
+    messagePrompts: ['普通未读卡片 1'],
+    transcriptText: '方案 A 第一轮回复已完成。'
+  })
+
+  workerModule.__setCliAdapterForTests(cli)
+  const host = mockHost({
+    settings: { seedExistingDoneOnFirstRun: false },
+    results: {
+      'workspace.list': {
+        workspaces: [
+          { id: 'wt-main', name: 'MainWS', project: 'demo', kind: 'git', path: '/tmp/demo', branch: 'main', hostId: 'local' },
+          { id: 'folder:bot-ops', name: 'OpsBot', project: 'Bots', kind: 'folder', path: '/tmp/ops', branch: null, hostId: 'local' }
+        ],
+        truncated: false
+      },
+      'workspace.open': { opened: true }
+    }
+  })
+  const worker = await mountWorker(workerModule, { host })
+
+  try {
+    // 1. Baseline: 4 pending cards (item:397, s-blocked, s-unread-2, s-unread-1; s-bot-home collapsed onto item:397), all unread.
+    const snap0 = await worker.request('board.get', { refresh: true })
+    assert.equal(snap0.counts.review, 4)
+    assert.equal(snap0.counts.reviewUnread, 4)
+    assert.equal(snap0.counts.reviewRead, 0)
+    assert.equal(snap0.counts.done, 0)
+
+    // 2. Anti-false-clear: passive active-chat sync (even when active tab matches s-unread-1) MUST NOT mark read!
+    await worker.emit('workspace.changed', {
+      context: { workspaceId: 'wt-main', branch: 'main', displayName: 'MainWS', terminals: [] }
+    })
+    await worker.request('panel.syncActiveChat', { force: true })
+    const afterPassive = await worker.request('board.get', { refresh: true })
+    assert.equal(afterPassive.counts.reviewUnread, 4, 'passive focus/refresh must NEVER auto-mark unread cards as read')
+    assert.equal(afterPassive.counts.reviewRead, 0)
+
+    // 3. Anti-false-clear: card.open with autoMarkRead:false or when target chat tab is not found MUST NOT mark read!
+    const previewOpen = await worker.request('card.open', { id: 's-unread-1', autoMarkRead: false })
+    assert.equal(previewOpen.ok, true)
+    assert.equal(previewOpen.snapshot?.counts.reviewUnread, 4)
+
+    failTabFocus = true
+    const missedTabOpen = await worker.request('card.open', { id: 's-unread-1' })
+    assert.equal(missedTabOpen.ok, true)
+    assert.ok(missedTabOpen.openWarning)
+    assert.equal(missedTabOpen.snapshot?.counts.reviewUnread, 4, 'missing chat tab must NOT clear unread state')
+    failTabFocus = false
+
+    // 4. Explicit card.open on unread normal card auto-marks read -> stays in Pending (`review`) as `read`, NOT Done!
+    const openNormal = await worker.request('card.open', { id: 's-unread-1' })
+    assert.equal(openNormal.ok, true)
+    assert.equal(openNormal.snapshot?.counts.review, 4)
+    assert.equal(openNormal.snapshot?.counts.reviewUnread, 3)
+    assert.equal(openNormal.snapshot?.counts.reviewRead, 1)
+    assert.equal(openNormal.snapshot?.counts.done, 0)
+    const openedCard = openNormal.snapshot?.cards.find((c) => c.id === 's-unread-1')
+    assert.equal(openedCard?.bucket, 'review')
+    assert.equal(openedCard?.attention, 'read')
+    assert.equal(openedCard?.reviewReadState, 'read')
+
+    // 5. Strong blockers: card.open on Needs you & blocked_on_human focuses normally but NEVER clears unread;
+    //    explicit card.markRead rejects both.
+    const openItem = await worker.request('card.open', { id: 'item:397' })
+    assert.equal(openItem.ok, true)
+    assert.equal(openItem.snapshot?.cards.find((c) => c.id === 'item:397')?.reviewReadState, 'unread')
+
+    const openBlocked = await worker.request('card.open', { id: 's-blocked' })
+    assert.equal(openBlocked.ok, true)
+    assert.equal(openBlocked.snapshot?.cards.find((c) => c.id === 's-blocked')?.reviewReadState, 'unread')
+
+    const markReadItem = await worker.request('card.markRead', { id: 'item:397' })
+    assert.equal(markReadItem.ok, false)
+    const markReadBlocked = await worker.request('card.markRead', { id: 's-blocked' })
+    assert.equal(markReadBlocked.ok, false)
+
+    // 6. Explicit card.markRead on s-unread-2 + card.markUnread restores unread without losing ledger continuity.
+    const markRead2 = await worker.request('card.markRead', { id: 's-unread-2' })
+    assert.equal(markRead2.ok, true)
+    assert.equal(markRead2.snapshot?.counts.reviewUnread, 2)
+    assert.equal(markRead2.snapshot?.counts.reviewRead, 2)
+    assert.equal(markRead2.snapshot?.counts.done, 0)
+
+    const markUnread2 = await worker.request('card.markUnread', { id: 's-unread-2' })
+    assert.equal(markUnread2.ok, true)
+    assert.equal(markUnread2.snapshot?.counts.reviewUnread, 3)
+    assert.equal(markUnread2.snapshot?.counts.reviewRead, 1)
+
+    // 7. Batch board.markAllRead marks remaining non-blocking unread cards read, skips blockers, and supports undoClear!
+    const batchRead = await worker.request('board.markAllRead', {})
+    assert.equal(batchRead.ok, true)
+    assert.equal(batchRead.clearedCount, 1)
+    assert.equal(batchRead.skippedDecisionCount, 2)
+    assert.equal(batchRead.snapshot?.counts.reviewUnread, 2)
+    assert.equal(batchRead.snapshot?.counts.reviewRead, 2)
+
+    const undoBatch = await worker.request('board.undoClear', { batchId: batchRead.batchId! })
+    assert.equal(undoBatch.ok, true)
+    assert.equal(undoBatch.snapshot?.counts.reviewUnread, 3)
+    assert.equal(undoBatch.snapshot?.counts.reviewRead, 1)
+
+    // 8. Even while user stays focused on s-unread-1, a brand-new reply arriving in background bounces it back to UNREAD
+    //    and triggers recentArrivals.reviewIds!
+    sessionsRef.list = sessionsRef.list.map((s) =>
+      s.id === 's-unread-1'
+        ? { ...s, lastAssistantMessage: '第二轮全新回复：已补齐基准测试。', updatedAt: now + 5_000 }
+        : s
+    )
+    const snapBounce = await worker.request('board.get', { refresh: true })
+    assert.equal(snapBounce.counts.reviewUnread, 4)
+    assert.equal(snapBounce.counts.reviewRead, 0)
+    assert.equal(snapBounce.cards.find((c) => c.id === 's-unread-1')?.reviewReadState, 'unread')
+    assert.equal(snapBounce.recentArrivals?.reviewIds.includes('s-unread-1'), true)
+
+    // 9. From read-pending: card.reply enters Working -> new reply returns to Pending (Unread);
+    //    card.complete explicitly finishes into Done!
+    await worker.request('card.markRead', { id: 's-unread-1' })
+    const replied = await worker.request('card.reply', { id: 's-unread-1', text: '再加一组边界测试' })
+    assert.equal(replied.ok, true)
+    assert.equal(replied.snapshot?.counts.working, 1)
+
+    sessionsRef.list = sessionsRef.list.map((s) =>
+      s.id === 's-unread-1'
+        ? { ...s, rawState: 'done', lastAssistantMessage: '边界测试已补齐并全部通过！', updatedAt: now + 10_000 }
+        : s
+    )
+    const snapAfterReply = await worker.request('board.get', { refresh: true })
+    assert.equal(snapAfterReply.counts.working, 0)
+    assert.equal(snapAfterReply.cards.find((c) => c.id === 's-unread-1')?.reviewReadState, 'unread')
+
+    await worker.request('card.markRead', { id: 's-unread-1' })
+    const completed = await worker.request('card.complete', { id: 's-unread-1' })
+    assert.equal(completed.ok, true)
+    assert.equal(completed.snapshot?.counts.done, 1)
+    assert.equal(completed.snapshot?.counts.review, 3)
+    assert.equal(completed.snapshot?.cards.find((c) => c.id === 's-unread-1')?.bucket, 'done')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('Item #398 Root Cause 4: card.complete & verifyZeroWorkingSnapshotIfStale probe live SQLite background-tasks so active bg commands stay in Working and never write completed Worklog / close Todo', async () => {
+  const now = Date.now()
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'chat:dia-bg',
+        kind: 'chat',
+        agent: 'antigravity',
+        rawState: 'done',
+        worktreeId: 'wt-dia',
+        workspace: 'DiaWS',
+        repo: 'demo',
+        paneKey: 'pane-dia',
+        title: '在电脑上安装 Dia 浏览器',
+        lastAssistantMessage: '已拉起后台下载脚本，稍候汇报。',
+        updatedAt: now - 1_000
+      },
+      {
+        id: 'chat:other-done',
+        kind: 'chat',
+        agent: 'codex',
+        rawState: 'done',
+        worktreeId: 'wt-dia',
+        workspace: 'DiaWS',
+        repo: 'demo',
+        paneKey: 'pane-other',
+        title: '另一张未读卡',
+        lastAssistantMessage: '已完成普通回复。',
+        updatedAt: now - 500
+      }
+    ]
+  }
+  const itemsRef: { list: NeedsYouItem[] } = { list: [] }
+  const activeBgMap = new Map<
+    string,
+    {
+      activeBgTaskCount: number
+      activeBgTaskLabels: string[]
+      activeTasks: Array<{ taskId: string; state: 'running'; label: string }>
+    }
+  >([
+    [
+      'dia-bg',
+      {
+        activeBgTaskCount: 1,
+        activeBgTaskLabels: ['python3 dl_dia.py'],
+        activeTasks: [{ taskId: 'call_bg_1', state: 'running', label: 'python3 dl_dia.py' }]
+      }
+    ]
+  ])
+
+  const cli = makeMockCli(sessionsRef, itemsRef)
+  cli.readBackgroundTasksForSessions = async (ids) => {
+    const entries = new Map<
+      string,
+      {
+        activeBgTaskCount: number
+        activeBgTaskLabels: string[]
+        activeTasks: Array<{ taskId: string; state: 'running'; label: string }>
+      }
+    >()
+    for (const id of ids) {
+      const bare = id.replace(/^chat:/, '')
+      const found = activeBgMap.get(bare)
+      if (found) entries.set(bare, found)
+    }
+    return { ok: true, entries }
+  }
+
+  workerModule.__setCliAdapterForTests(cli)
+  const host = mockHost({
+    settings: { seedExistingDoneOnFirstRun: false },
+    storage: {
+      [workerModule.TODO_STORE_KEY]: {
+        version: 1,
+        items: {
+          'todo-dia': {
+            id: 'todo-dia',
+            title: '安装 Dia 浏览器',
+            notes: '',
+            status: 'doing',
+            priority: 'high',
+            labels: [],
+            linkedSessionId: 'chat:dia-bg',
+            createdAt: now - 10_000,
+            updatedAt: now - 10_000
+          }
+        }
+      }
+    }
+  })
+  const worker = await mountWorker(workerModule, { host })
+
+  try {
+    // 1. Initial stale memory has rawState='done' & activeBgTaskCount=0 for both cards.
+    const snap0 = await worker.request('board.get', { refresh: true })
+    assert.equal(snap0.counts.review, 2)
+    assert.equal(snap0.counts.working, 0)
+
+    // 2. Clicking Done (`card.complete`) on chat:dia-bg triggers live ~2ms SQLite probe -> discovers activeBgTaskCount=1!
+    //    Must stay in Working (activeBgTaskCount: 1), NOT Done, NOT mark Todo done, NOT write completed worklog!
+    const completeDia = await worker.request('card.complete', { id: 'chat:dia-bg' })
+    assert.equal(completeDia.ok, true)
+    assert.equal(completeDia.snapshot?.counts.working, 1)
+    assert.equal(completeDia.snapshot?.counts.done, 0)
+    const diaCard = completeDia.snapshot?.cards.find((c) => c.id === 'chat:dia-bg')
+    assert.equal(diaCard?.bucket, 'working')
+    assert.equal(diaCard?.activeBgTaskCount, 1)
+
+    const todos = await worker.request('todo.get')
+    assert.equal(todos.items.find((t) => t.id === 'todo-dia')?.status, 'doing', 'linked todo must remain doing when SQLite detects active bg task')
+
+    // 3. Verify `verifyZeroWorkingSnapshotIfStale`: even within 1200ms cache window when completing the last review card
+    //    (`chat:other-done`) while cached `workingTotal === 0` (resetting liveSessions bg count to 0), SQLite probe still
+    //    catches `chat:dia-bg` running in background and prevents a false `working=0` snapshot!
+    const completeOther = await worker.request('card.complete', { id: 'chat:other-done' })
+    assert.equal(completeOther.ok, true)
+    assert.equal(completeOther.snapshot?.counts.review, 0)
+    assert.equal(completeOther.snapshot?.counts.working, 1)
+    assert.equal(completeOther.snapshot?.counts.done, 1)
   } finally {
     await worker.deactivate()
   }

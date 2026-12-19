@@ -140,7 +140,7 @@ export type SessionHealth =
       label?: string
     }
 
-export type SessionAttention = 'unread' | 'snoozed' | 'acked' | 'archived'
+export type SessionAttention = 'unread' | 'read' | 'snoozed' | 'acked' | 'archived'
 
 export type DecisionAttention = 'unread' | 'snoozed' | 'done' | 'archived'
 
@@ -225,9 +225,13 @@ export interface SessionEntity {
   // Derived flags & stable timestamps
   hiddenInDone: boolean
   hasUnackedHardHealth: boolean
+  /** True when the session has a hard interruption that has neither been acked nor marked read (always populated by `deriveBoardModel`). */
+  hasUnreadHardHealth?: boolean
   hasGenuineNewReply: boolean
   workingSinceAt: number | null
   reviewSinceAt: number | null
+  /** Wall-clock timestamp when the user explicitly marked this pending turn as read (only non-null when `attention === 'read'`). */
+  readAt?: number | null
   completedAt: number | null
   archivedAt: number | null
   snooze: IntentSnooze | null
@@ -279,7 +283,13 @@ export interface HistoricalTurn {
 export interface SessionIntentRecord {
   id: SessionId
   ackCursor: IntentAckCursor | null
+  /** Monotonic read cursor: clears unread state while keeping the card in Pending (`read`). Never cleared once set. */
+  readCursor?: IntentAckCursor | null
+  /** Wall-clock timestamp of the latest explicit mark-read action (resolves precedence against manual reopen & expired snooze). */
+  readAt?: number | null
   ackedInterruptionSig?: string | null
+  /** Interruption signature acknowledged as read without completing (`ackedInterruptionSig`). */
+  readInterruptionSig?: string | null
   snooze?: IntentSnooze | null
   manualReopenAt?: number | null
   archivedAt?: number | null
@@ -335,6 +345,7 @@ export interface EngineCarryState {
   confirmedBgTasks: Record<SessionId, ConfirmedBgTaskCarry>
   workingSinceById: Record<SessionId, number>
   reviewSinceById: Record<SessionId, number>
+  unreadSinceById?: Record<SessionId, number>
   activeTurns: Record<SessionId, ActiveTurnTracker>
   turnHistory: HistoricalTurn[]
 }
@@ -412,6 +423,8 @@ export interface SessionCard {
   needsDecision: boolean
   /** True when the session has an unacknowledged hard interruption. */
   hasUnackedHardHealth: boolean
+  /** True when the session is in the read-pending section of `review` (`attention === 'read'`; always populated by `projectBoardModel`). */
+  isReadPending?: boolean
 }
 
 export interface DecisionCard {
@@ -459,7 +472,12 @@ export interface ExecutionTree {
 }
 
 export interface UnifiedCounts {
+  /** Total cards in the Pending (`review`) tab (`unread + readPending === reviewCards.length`). */
+  pending: number
+  /** Unread cards pinned at the top of Pending (decisions + blocked_on_human + unread sessions). */
   unread: number
+  /** Read-but-still-pending cards shown below the unread section (`attention === 'read'`). */
+  readPending: number
   needsDecision: number
   workingTotal: number
   workingRoots: number
@@ -474,6 +492,8 @@ export interface BoardProjection {
   workingTree: ExecutionTree
   workingCards: SessionCard[]
   reviewCards: Array<DecisionCard | SessionCard>
+  unreadReviewCards: Array<DecisionCard | SessionCard>
+  readPendingCards: SessionCard[]
   snoozedCards: Array<DecisionCard | SessionCard>
   doneCards: Array<DecisionCard | SessionCard>
   archivedCards: Array<DecisionCard | SessionCard>

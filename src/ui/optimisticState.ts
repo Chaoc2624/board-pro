@@ -6,6 +6,9 @@ import type { BoardSnapshot, ReviewCard, TodoItem, TodoPriority, TodoSnapshot, T
 
 export type OptimisticBoardMutation =
   | { type: 'complete'; cardId: string; at: number }
+  | { type: 'mark_read'; cardId: string; at: number }
+  | { type: 'mark_unread'; cardId: string; at: number }
+  | { type: 'mark_all_read'; cardIds: readonly string[]; at: number }
   | { type: 'reopen'; cardId: string; at: number }
   | { type: 'snooze'; cardId: string; at: number }
   | { type: 'unsnooze'; cardId: string; at: number }
@@ -31,12 +34,18 @@ export interface OptimisticBoardOverlay {
   project(base: BoardSnapshot | null): BoardSnapshot | null
 }
 
+function isReviewCardReadPending(c: Pick<ReviewCard, 'reviewReadState' | 'attention'>): boolean {
+  return c.reviewReadState === 'read' || c.attention === 'read'
+}
+
 function recomputeCounts(
   cards: readonly ReviewCard[],
   archivedCount: number,
   baseCounts?: BoardSnapshot['counts']
 ): BoardSnapshot['counts'] {
   let review = 0
+  let reviewUnread = 0
+  let reviewRead = 0
   let needsDecision = 0
   let workingTotal = 0
   let snoozed = 0
@@ -44,6 +53,11 @@ function recomputeCounts(
   for (const c of cards) {
     if (c.bucket === 'review') {
       review += 1
+      if (isReviewCardReadPending(c)) {
+        reviewRead += 1
+      } else {
+        reviewUnread += 1
+      }
       if (c.needsDecision) needsDecision += 1
     } else if (c.bucket === 'working') {
       workingTotal += 1
@@ -58,6 +72,8 @@ function recomputeCounts(
   const workingSubtasks = sameWorking ? baseCounts.workingSubtasks : 0
   return {
     review,
+    reviewUnread,
+    reviewRead,
     needsDecision,
     working: workingRoots,
     workingRoots,
@@ -68,6 +84,31 @@ function recomputeCounts(
     turnHistory: baseCounts?.turnHistory ?? 0,
     archived: archivedCount
   }
+}
+
+function sortOptimisticReviewCards(cards: readonly ReviewCard[]): ReviewCard[] {
+  const rank = (c: ReviewCard): number => {
+    if (c.cardType === 'decision' || c.kind === 'item') return 0
+    if (c.needsDecision) return 1
+    const isRead = isReviewCardReadPending(c)
+    const hasHard = Boolean(c.interruption && c.health?.kind !== 'ok')
+    if (!isRead) return hasHard ? 2 : 3
+    return hasHard ? 4 : 5
+  }
+  return [...cards].sort((a, b) => {
+    const ra = rank(a)
+    const rb = rank(b)
+    if (ra !== rb) return ra - rb
+    const isRead = ra >= 4
+    const ta = isRead
+      ? (a.readAt ?? a.reviewSinceAt ?? a.updatedAt ?? 0)
+      : (a.reviewSinceAt ?? a.updatedAt ?? 0)
+    const tb = isRead
+      ? (b.readAt ?? b.reviewSinceAt ?? b.updatedAt ?? 0)
+      : (b.reviewSinceAt ?? b.updatedAt ?? 0)
+    if (tb !== ta) return tb - ta
+    return a.id.localeCompare(b.id)
+  })
 }
 
 function materializeLinkedSessionCard(decisionCard: ReviewCard): ReviewCard | null {
@@ -115,6 +156,7 @@ function isCardRunningLike(c: ReviewCard): boolean {
   if (c.rawState === 'working') return true
   if (c.waitingForChildren || c.waitingForExternal) return true
   if ((c.activeChildCount ?? 0) > 0) return true
+  if ((c.activeBgTaskCount ?? 0) > 0) return true
   return false
 }
 
@@ -163,12 +205,69 @@ export function applyOptimisticBoardMutation(
       nextCards.push({
         ...c,
         bucket: 'done',
+        attention: 'acked',
+        reviewReadState: undefined,
+        readAt: null,
         linkedSessionSummary: null,
         completedAt: mutation.at,
         snooze: undefined
       })
     }
     cards = nextCards
+  } else if (mutation.type === 'mark_read') {
+    cards = cards.map((c) => {
+      if (c.id !== mutation.cardId || c.bucket !== 'review') return c
+      if (c.cardType === 'decision' || c.kind === 'item' || c.needsDecision) return c
+      if (isReviewCardReadPending(c)) return c
+      if (isCardRunningLike(c) && !c.interruption) return c
+      changed = true
+      return {
+        ...c,
+        attention: 'read' as const,
+        reviewReadState: 'read' as const,
+        readAt: mutation.at
+      }
+    })
+  } else if (mutation.type === 'mark_unread') {
+    cards = cards.map((c) => {
+      if (c.id !== mutation.cardId || c.bucket === 'working') return c
+      if (c.bucket === 'review' && !isReviewCardReadPending(c)) return c
+      changed = true
+      return {
+        ...c,
+        bucket: 'review' as const,
+        attention: 'unread' as const,
+        reviewReadState: 'unread' as const,
+        readAt: null,
+        reviewSinceAt: mutation.at,
+        completedAt: null,
+        snooze: undefined
+      }
+    })
+  } else if (mutation.type === 'mark_all_read') {
+    const idSet = new Set(mutation.cardIds)
+    if (idSet.size > 0) {
+      cards = cards.map((c) => {
+        if (
+          !idSet.has(c.id) ||
+          c.bucket !== 'review' ||
+          c.cardType === 'decision' ||
+          c.kind === 'item' ||
+          c.needsDecision ||
+          isReviewCardReadPending(c) ||
+          (isCardRunningLike(c) && !c.interruption)
+        ) {
+          return c
+        }
+        changed = true
+        return {
+          ...c,
+          attention: 'read' as const,
+          reviewReadState: 'read' as const,
+          readAt: mutation.at
+        }
+      })
+    }
   } else if (mutation.type === 'reopen') {
     cards = cards.map((c) => {
       if (c.id !== mutation.cardId || c.bucket === 'working') return c
@@ -176,6 +275,9 @@ export function applyOptimisticBoardMutation(
       return {
         ...c,
         bucket: 'review',
+        attention: 'unread' as const,
+        reviewReadState: 'unread' as const,
+        readAt: null,
         reviewSinceAt: mutation.at,
         completedAt: null,
         snooze: undefined
@@ -215,6 +317,9 @@ export function applyOptimisticBoardMutation(
       return {
         ...c,
         bucket: 'review',
+        attention: 'unread' as const,
+        reviewReadState: 'unread' as const,
+        readAt: null,
         reviewSinceAt: mutation.at,
         snooze: undefined
       }
@@ -275,6 +380,9 @@ export function applyOptimisticBoardMutation(
         nextCards.push({
           ...c,
           bucket: 'done',
+          attention: 'acked',
+          reviewReadState: undefined,
+          readAt: null,
           completedAt: mutation.at,
           snooze: undefined
         })
@@ -291,18 +399,14 @@ export function applyOptimisticBoardMutation(
     cards = [restoredLinkedSession, ...cards]
   }
 
-  if (mutation.type === 'reopen' || mutation.type === 'unsnooze') {
-    const review = cards
-      .filter((c) => c.bucket === 'review')
-      .sort((a, b) => {
-        const bArrival = b.reviewSinceAt ?? b.updatedAt ?? 0
-        const aArrival = a.reviewSinceAt ?? a.updatedAt ?? 0
-        if (bArrival !== aArrival) return bArrival - aArrival
-        const bUpd = b.updatedAt ?? 0
-        const aUpd = a.updatedAt ?? 0
-        if (bUpd !== aUpd) return bUpd - aUpd
-        return a.id.localeCompare(b.id)
-      })
+  if (
+    mutation.type === 'reopen' ||
+    mutation.type === 'unsnooze' ||
+    mutation.type === 'mark_read' ||
+    mutation.type === 'mark_unread' ||
+    mutation.type === 'mark_all_read'
+  ) {
+    const review = sortOptimisticReviewCards(cards.filter((c) => c.bucket === 'review'))
     const rest = cards.filter((c) => c.bucket !== 'review')
     cards = [...review, ...rest]
   }

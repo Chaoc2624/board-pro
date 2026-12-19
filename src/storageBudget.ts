@@ -314,8 +314,12 @@ function slimBoardSnapshotForWire(snapshot: BoardSnapshot): BoardSnapshot {
     if (c.bucket !== 'done') return c
     const next: Record<string, unknown> = { ...c }
     delete next.taskSteps
+    delete next.reviewReadState
+    delete next.activeBgTaskCount
+    delete next.activeBgTaskLabels
     if (next.workingSinceAt === null) delete next.workingSinceAt
     if (next.reviewSinceAt === null) delete next.reviewSinceAt
+    if (next.readAt === null) delete next.readAt
     if (next.snooze === null) delete next.snooze
     if (typeof next.promptPreview === 'string' && next.promptPreview.length > 140) {
       next.promptPreview = slimText(next.promptPreview, 140)

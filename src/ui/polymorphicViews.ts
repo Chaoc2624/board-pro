@@ -113,6 +113,10 @@ export function buildDoneUnifiedList(
 
   for (const turnCard of dedupeTurnHistoryCards(turnHistoryCards)) {
     if (turnCard.turn.archivedAt != null || seenIds.has(turnCard.id)) continue
+    // Item #398 Root Cause 1: exclude historical turns whose source session is currently active/running
+    // from the default "Done -> All" feed so they never mislead users into thinking an active task was completed.
+    // Users can still inspect them in the dedicated "Past Turns" (`turn_history`) sub-view.
+    if (isTurnHistorySourceActive(turnCard)) continue
     seenIds.add(turnCard.id)
     items.push({
       kind: 'turn_history',
@@ -149,10 +153,17 @@ export function sanitizeCachedBoardSnapshot(
   )
 
   const rawCounts = raw.counts
-  const reviewCount =
-    typeof rawCounts?.review === 'number'
-      ? rawCounts.review
-      : cleanCards.filter((c) => c.bucket === 'review').length
+  const reviewCards = cleanCards.filter((c) => c.bucket === 'review')
+  const reviewCount = typeof rawCounts?.review === 'number' ? rawCounts.review : reviewCards.length
+  const fallbackReadCount = reviewCards.filter(
+    (c) => c.reviewReadState === 'read' || c.attention === 'read'
+  ).length
+  const reviewReadCount =
+    typeof rawCounts?.reviewRead === 'number' ? rawCounts.reviewRead : fallbackReadCount
+  const reviewUnreadCount =
+    typeof rawCounts?.reviewUnread === 'number'
+      ? rawCounts.reviewUnread
+      : Math.max(0, reviewCount - reviewReadCount)
   const needsDecisionCount =
     typeof rawCounts?.needsDecision === 'number'
       ? rawCounts.needsDecision
@@ -193,6 +204,8 @@ export function sanitizeCachedBoardSnapshot(
     turnHistoryCards,
     counts: {
       review: reviewCount,
+      reviewUnread: reviewUnreadCount,
+      reviewRead: reviewReadCount,
       needsDecision: needsDecisionCount,
       working: workingRoots,
       workingRoots,
@@ -471,17 +484,20 @@ export function renderTurnHistoryCard(
     ? `<span class="badge badge-neutral turn-history-bot-badge">${esc(t('card.turnHistory.botBadge', undefined, locale))}</span>`
     : ''
 
+  // Item #398 Root Cause 1: always keep the visible "Past turn" (`旧回合`) badge even when
+  // the source session is currently running, adding a secondary jump pill beside it instead of replacing it.
+  const pastTurnBadgeHtml = `<span class="badge badge-neutral">${esc(t('card.badge.pastTurn', undefined, locale))}</span>`
   const stateBadgeHtml = sourceRunning
-    ? `<button class="badge badge-running turn-source-running-badge" type="button" data-action="open" data-id="${esc(
+    ? `${pastTurnBadgeHtml}<button class="badge badge-neutral turn-source-running-badge" type="button" data-action="open" data-id="${esc(
         turn.sessionId
       )}" data-source-running="1" title="${esc(
         t('card.badge.sourceSessionRunningTitle', undefined, locale)
       )}" aria-label="${esc(
         t('card.badge.sourceSessionRunningTitle', undefined, locale)
-      )}"><i class="dot" aria-hidden="true"></i><span>${esc(
-        t('card.badge.sourceSessionRunning', undefined, locale)
+      )}"><span>${esc(
+        t('card.badge.goToRunning', undefined, locale)
       )}</span></button>`
-    : `<span class="badge badge-neutral">${esc(t('card.badge.pastTurn', undefined, locale))}</span>`
+    : pastTurnBadgeHtml
 
   const classes = ['card', 'is-clickable', 'turn-history-card']
   if (compact) classes.push('compact')

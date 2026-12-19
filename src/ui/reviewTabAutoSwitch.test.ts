@@ -542,4 +542,177 @@ describe('ui/reviewTabAutoSwitch', () => {
     assert.ok(panelSrc.includes('const rowCardId = resolveCardListRowId(child)'))
     assert.ok(panelSrc.includes("el.querySelector<HTMLElement>('.card.is-running-beam')"))
   })
+
+  test('Item #398 Root Cause 2: auto-entered Done self-heals back to Working/Review within 10s, while manual Done pick, hydration & globalWorkingCount guard stay protected', () => {
+    const tracker = createWorkingToUnreadAutoSwitchTracker()
+    const t0 = 1_797_600_000_000
+
+    // 1. Cold-boot hydration (cache review=1 -> live review=0, working=0) MUST NOT auto-jump into Done!
+    assert.equal(
+      tracker.observe({
+        activeMode: 'review',
+        activeTab: 'review',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 0,
+        reviewCount: 1,
+        isHydrating: true,
+        now: t0
+      }),
+      null
+    )
+    assert.equal(
+      tracker.observe({
+        activeMode: 'review',
+        activeTab: 'review',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 0,
+        reviewCount: 0,
+        isHydrating: true,
+        now: t0 + 50
+      }),
+      null
+    )
+
+    // 2. Filtered view with workingCount=0 while globalWorkingCount=4 MUST NOT jump global board to Done!
+    assert.equal(
+      tracker.observe({
+        activeMode: 'review',
+        activeTab: 'review',
+        workspaceFilter: 'ws-a',
+        searchQuery: '',
+        workingCount: 0,
+        reviewCount: 1,
+        globalWorkingCount: 4,
+        now: t0 + 100
+      }),
+      null
+    )
+    assert.equal(
+      tracker.observe({
+        activeMode: 'review',
+        activeTab: 'review',
+        workspaceFilter: 'ws-a',
+        searchQuery: '',
+        workingCount: 0,
+        reviewCount: 0,
+        globalWorkingCount: 4,
+        now: t0 + 200
+      }),
+      null
+    )
+
+    // 3. Transient working=0 causes auto-switch to Done -> 300ms later live Slow Track restores working=4 -> self-heals to Working!
+    tracker.reset()
+    tracker.observe({
+      activeMode: 'review',
+      activeTab: 'review',
+      workspaceFilter: '__all__',
+      searchQuery: '',
+      workingCount: 0,
+      reviewCount: 1,
+      now: t0 + 1_000
+    })
+    assert.equal(
+      tracker.observe({
+        activeMode: 'review',
+        activeTab: 'review',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 0,
+        reviewCount: 0,
+        now: t0 + 1_100
+      }),
+      'done'
+    )
+    assert.equal(
+      tracker.observe({
+        activeMode: 'review',
+        activeTab: 'done',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 4,
+        reviewCount: 0,
+        now: t0 + 1_400
+      }),
+      'working',
+      'auto-entered Done MUST self-heal back to Working when authoritative workingCount recovers'
+    )
+
+    // 4. Manual Done tab click clears auto-heal so user-selected Done NEVER bounces away.
+    tracker.reset()
+    tracker.observe({
+      activeMode: 'review',
+      activeTab: 'review',
+      workspaceFilter: '__all__',
+      searchQuery: '',
+      workingCount: 0,
+      reviewCount: 1,
+      now: t0 + 2_000
+    })
+    assert.equal(
+      tracker.observe({
+        activeMode: 'review',
+        activeTab: 'review',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 0,
+        reviewCount: 0,
+        now: t0 + 2_100
+      }),
+      'done'
+    )
+    tracker.markManualTabPick()
+    assert.equal(
+      tracker.observe({
+        activeMode: 'review',
+        activeTab: 'done',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 4,
+        reviewCount: 2,
+        now: t0 + 2_200
+      }),
+      null,
+      'manual tab pick MUST disable self-heal bounce'
+    )
+
+    // 5. After 10s self-heal window expires, auto-entered Done settles peacefully.
+    tracker.reset()
+    tracker.observe({
+      activeMode: 'review',
+      activeTab: 'review',
+      workspaceFilter: '__all__',
+      searchQuery: '',
+      workingCount: 0,
+      reviewCount: 1,
+      now: t0 + 3_000
+    })
+    assert.equal(
+      tracker.observe({
+        activeMode: 'review',
+        activeTab: 'review',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 0,
+        reviewCount: 0,
+        now: t0 + 3_100
+      }),
+      'done'
+    )
+    assert.equal(
+      tracker.observe({
+        activeMode: 'review',
+        activeTab: 'done',
+        workspaceFilter: '__all__',
+        searchQuery: '',
+        workingCount: 2,
+        reviewCount: 0,
+        now: t0 + 15_000
+      }),
+      null,
+      'expired self-heal window (>10s) must not disturb user'
+    )
+  })
 })

@@ -127,7 +127,7 @@ describe('Path B Wave 2B UI — 统一计数口径、多态决策卡、硬异常
     const zhTip = formatWorkingTabTooltip(snap.counts, 'zh')
     const enTip = formatWorkingTabTooltip(snap.counts, 'en')
     assert.equal(zhTip, '进行中：2 个主任务（含 2 个子任务）')
-    assert.equal(enTip, 'Working: 2 main (+2 subtasks)')
+    assert.equal(enTip, 'Running: 2 main (+2 subtasks)')
     assert.equal(RAW_KEY_PATTERN.test(zhTip), false)
     assert.equal(RAW_KEY_PATTERN.test(enTip), false)
     assert.equal(formatWorkingTabTooltip({ working: 2, workingRoots: 2, workingSubtasks: 0 }, 'zh'), '')
@@ -501,7 +501,9 @@ describe('Path B Wave 2B UI — 统一计数口径、多态决策卡、硬异常
         'running source badge MUST provide a dedicated button to jump directly to the live running session'
       )
       assert.ok(runningHtml.includes('turn-history-bot-badge'))
-      assert.ok(runningHtml.includes(locale === 'zh' ? '该会话正在进行中' : 'Session running'))
+      // Item #398 Root Cause 1: must keep visible Past badge AND secondary Go to Running pill
+      assert.ok(runningHtml.includes(locale === 'zh' ? '>旧回合<' : '>Past<'))
+      assert.ok(runningHtml.includes(locale === 'zh' ? '前往进行中 ↗' : 'Go to Running ↗'))
       assert.equal(runningHtml.includes('>查看<'), false, 'must NOT add redundant View button')
       assert.equal(RAW_KEY_PATTERN.test(runningHtml), false)
 
@@ -541,12 +543,12 @@ describe('Path B Wave 2B UI — 统一计数口径、多态决策卡、硬异常
     )
     assert.deepEqual(
       unified.map((item) => item.id),
-      ['chat:done-new', 'turn:chat:live-1:fp1', 'chat:done-old', 'turn:chat:idle-2:fp2'],
-      'All view must interleave done + non-archived deduped past turns by completion time desc'
+      ['chat:done-new', 'chat:done-old', 'turn:chat:idle-2:fp2'],
+      'All view must interleave done + non-archived idle past turns (filtering out running-source turns per Item #398)'
     )
     assert.deepEqual(
       unified.map((item) => item.kind),
-      ['done', 'turn_history', 'done', 'turn_history']
+      ['done', 'done', 'turn_history']
     )
     assert.equal(dedupeTurnHistoryCards([runningTurn, duplicateRunningTurn, idleTurn]).length, 2)
 

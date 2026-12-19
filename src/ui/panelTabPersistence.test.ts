@@ -307,7 +307,7 @@ function makeSnapshot(placement: Record<string, ReviewBucket>, revision: number,
 }
 
 const EMPTY_TITLE: Record<ReviewBucket, string> = {
-  review: 'No unread messages',
+  review: 'No pending items',
   working: 'No active sessions',
   snoozed: 'No snoozed sessions',
   done: 'No completed items'
@@ -676,11 +676,17 @@ describe('ui/panelTabPersistence — the visible tab only ever follows the user'
       await h.push(s4)
       h.assertParkedOn('done', s4, 'working 3->0 with review === 0 -> auto-flow to done')
 
-      // Once on Done, subsequent changes stay on Done (never jumps away from Done).
+      // Item #398 self-heal: auto-entered Done bounces back immediately if live Pending/Working items arrive within window.
       const s5 = makeSnapshot({ 'demo-a': 'review' }, 5)
       await h.push(s5)
-      h.assertParkedOn('done', s5, 'parked on done never auto-jumps')
-      assert.deepEqual(h.persistedTabWrites(), [], 'no manual click happened, so nothing may be persisted')
+      h.assertParkedOn('review', s5, 'auto-entered done self-heals back to review when live items arrive')
+
+      // Manual click onto Done always sticks permanently (never auto-jumps away from user-selected Done).
+      await h.clickTab('done')
+      const s6 = makeSnapshot({ 'demo-a': 'review', 'demo-w': 'working' }, 6)
+      await h.push(s6)
+      h.assertParkedOn('done', s6, 'manually parked on done never auto-jumps')
+      assert.deepEqual(h.persistedTabWrites(), ['done'], 'only the explicit manual click may be persisted')
     })
   })
 
@@ -1313,36 +1319,34 @@ describe('ui/panelTabPersistence — the visible tab only ever follows the user'
     await withPanel({ storage, initial: snap }, async (h) => {
       assert.equal(h.visibleTab(), 'done')
 
-      // 1. Default sub-view is "All" with count 4 (2 done + 2 deduped turns; archived excluded).
+      // 1. Default sub-view is "All" with count 3 (2 done + 1 idle past turn; running-source turn & archived excluded per Item #398).
       let html = getRenderedHtml(h)
-      assert.deepEqual(extractSubBtn(html, 'all'), { selected: 'true', count: '4' })
+      assert.deepEqual(extractSubBtn(html, 'all'), { selected: 'true', count: '3' })
       assert.deepEqual(extractSubBtn(html, 'done'), { selected: 'false', count: '2' })
       assert.deepEqual(extractSubBtn(html, 'turn_history'), { selected: 'false', count: '2' })
       assert.deepEqual(extractSubBtn(html, 'archived'), { selected: 'false', count: '1' })
       assert.deepEqual(
         extractCardIds(h),
-        ['done-alpha', 'turn:sess-alpha:a:160:h1', 'turn:sess-beta:p:20:h2', 'done-beta'],
-        'All view renders done + deduped turns in descending time order and excludes archived'
+        ['done-alpha', 'turn:sess-beta:p:20:h2', 'done-beta'],
+        'All view renders done + idle deduped turns in descending time order and excludes running-source turns & archived'
       )
-      // Verify past-turn card body always locates its historical turn id while the running badge button opens live session.
-      assert.ok(html.includes('data-card-id="turn:sess-alpha:a:160:h1"'))
-      assert.ok(html.includes('data-card-open="turn:sess-alpha:a:160:h1"'))
-      assert.ok(html.includes('data-action="open" data-id="sess-alpha"'))
       assert.ok(html.includes('data-card-open="turn:sess-beta:p:20:h2"'))
 
       // 2. Switch to "Done" only -> shows only the 2 completed sessions (no toast).
       await h.clickDoneSubView('done')
       html = getRenderedHtml(h)
       assert.deepEqual(extractSubBtn(html, 'done'), { selected: 'true', count: '2' })
-      assert.deepEqual(extractSubBtn(html, 'all'), { selected: 'false', count: '4' })
+      assert.deepEqual(extractSubBtn(html, 'all'), { selected: 'false', count: '3' })
       assert.deepEqual(extractCardIds(h), ['done-alpha', 'done-beta'])
       assert.equal(h.el('toast-wrap').children.length, 0, 'switching done sub-views must not emit bottom toasts')
 
-      // 3. Switch to "Past Turns" only -> shows only the 2 deduped turns.
+      // 3. Switch to "Past Turns" only -> shows both deduped turns including running-source turn with visible Past badge + Go to Running pill.
       await h.clickDoneSubView('turn_history')
       html = getRenderedHtml(h)
       assert.deepEqual(extractSubBtn(html, 'turn_history'), { selected: 'true', count: '2' })
       assert.deepEqual(extractCardIds(h), ['turn:sess-alpha:a:160:h1', 'turn:sess-beta:p:20:h2'])
+      assert.ok(html.includes('data-card-open="turn:sess-alpha:a:160:h1"'))
+      assert.ok(html.includes('data-action="open" data-id="sess-alpha"'))
 
       // 4. Switch to "Archived" only -> shows only the archived session.
       await h.clickDoneSubView('archived')
@@ -1357,29 +1361,28 @@ describe('ui/panelTabPersistence — the visible tab only ever follows the user'
       wsSelect.dispatch('change')
       await h.settle()
       html = getRenderedHtml(h)
-      assert.deepEqual(extractSubBtn(html, 'all'), { selected: 'true', count: '2' })
+      assert.deepEqual(extractSubBtn(html, 'all'), { selected: 'true', count: '1' })
       assert.deepEqual(extractSubBtn(html, 'done'), { selected: 'false', count: '1' })
       assert.deepEqual(extractSubBtn(html, 'turn_history'), { selected: 'false', count: '1' })
       assert.deepEqual(extractSubBtn(html, 'archived'), { selected: 'false', count: '1' })
-      assert.deepEqual(extractCardIds(h), ['done-alpha', 'turn:sess-alpha:a:160:h1'])
+      assert.deepEqual(extractCardIds(h), ['done-alpha'])
 
-      // Search filters both done and past turns in All view and updates counts synchronously.
+      // Search filters both done and past turns cleanly.
       const searchInput = h.el('review-search')
       searchInput.value = 'rollout'
       searchInput.dispatch('input')
       await h.settle()
       html = getRenderedHtml(h)
-      assert.deepEqual(extractSubBtn(html, 'all'), { selected: 'true', count: '1' })
+      assert.deepEqual(extractSubBtn(html, 'all'), { selected: 'true', count: '0' })
       assert.deepEqual(extractSubBtn(html, 'done'), { selected: 'false', count: '0' })
       assert.deepEqual(extractSubBtn(html, 'turn_history'), { selected: 'false', count: '1' })
-      assert.deepEqual(extractCardIds(h), ['turn:sess-alpha:a:160:h1'])
 
       // Clear search query to verify counts restore cleanly and cancel pending debounce timer before teardown.
       searchInput.value = ''
       searchInput.dispatch('input')
       await h.settle()
       html = getRenderedHtml(h)
-      assert.deepEqual(extractSubBtn(html, 'all'), { selected: 'true', count: '2' })
+      assert.deepEqual(extractSubBtn(html, 'all'), { selected: 'true', count: '1' })
     })
   })
 })
@@ -1411,7 +1414,8 @@ describe('ui/panelTabPersistence — unread direct reply composer lifecycle', ()
         const initialHtml = renderedHtml(h)
         assert.ok(initialHtml.includes('data-reply-input="demo-a"'))
         assert.ok(initialHtml.includes('data-reply-direct="1"'))
-        assert.ok(initialHtml.includes('class="reply-direct-bar"'))
+        assert.ok(initialHtml.includes('class="reply-direct-bar is-unread-bar"'))
+        assert.ok(initialHtml.includes('data-action="mark-read" data-id="demo-a"'))
         assert.equal(initialHtml.includes('reply-shortcut-hint'), false, 'footer must not render static shortcut text')
         assert.ok(initialHtml.includes('data-hover-tooltip="⌘/Ctrl + Enter to send"'))
         assert.ok(initialHtml.includes('data-reply-submit="demo-a" title="⌘/Ctrl + Enter to send" disabled'))
@@ -1422,7 +1426,7 @@ describe('ui/panelTabPersistence — unread direct reply composer lifecycle', ()
 
         // Non-current unread card: top-right header renders quote button, footer has NO quote and only a single snooze button
         const cardAHtml = h.el('review-list').children.find((c) => c.dataset.cardId === 'demo-a')?.innerHTML ?? ''
-        const footerStart = cardAHtml.indexOf('class="reply-direct-bar"')
+        const footerStart = cardAHtml.indexOf('class="reply-direct-bar')
         assert.ok(footerStart > 0, 'unread card must render reply-direct-bar')
         const headerPart = cardAHtml.slice(0, footerStart)
         const footerPart = cardAHtml.slice(footerStart)
@@ -1438,7 +1442,7 @@ describe('ui/panelTabPersistence — unread direct reply composer lifecycle', ()
         snapCurrent.focusedSessionId = 'demo-a'
         await h.push(snapCurrent)
         const currentCardAHtml = h.el('review-list').children.find((c) => c.dataset.cardId === 'demo-a')?.innerHTML ?? ''
-        const currentFooterStart = currentCardAHtml.indexOf('class="reply-direct-bar"')
+        const currentFooterStart = currentCardAHtml.indexOf('class="reply-direct-bar')
         assert.ok(currentFooterStart > 0)
         const currentHeaderPart = currentCardAHtml.slice(0, currentFooterStart)
         const currentFooterPart = currentCardAHtml.slice(currentFooterStart)

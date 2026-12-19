@@ -22,6 +22,7 @@ import {
   hashDomainText,
   isSameAckedInterruptionSig,
   isSilentDomainReply,
+  markSessionReadInLedger,
   mergeIntentAckCursor,
   normalizeBareSessionId,
   normalizeDomainReplyHash,
@@ -511,7 +512,10 @@ export function normalizeLedgerV3(raw: unknown): UserIntentLedger {
       const customTitle = asNonEmptyString(r.customTitle)
       if (customTitle && isTidyUpBotChat(customTitle)) continue
       const ackCursor = normalizeAckCursorV3(r.ackCursor)
+      const readCursor = normalizeAckCursorV3(r.readCursor)
+      const readAt = asFiniteNumber(r.readAt)
       const ackedInterruptionSig = asNonEmptyString(r.ackedInterruptionSig)
+      const readInterruptionSig = asNonEmptyString(r.readInterruptionSig)
       const snooze = normalizeSnoozeV3(r.snooze)
       const manualReopenAt = asFiniteNumber(r.manualReopenAt)
       const archivedAt = asFiniteNumber(r.archivedAt)
@@ -519,7 +523,10 @@ export function normalizeLedgerV3(raw: unknown): UserIntentLedger {
       sessionIntents[id] = {
         id,
         ackCursor,
+        ...(readCursor ? { readCursor } : {}),
+        ...(readAt !== null && readAt > 0 ? { readAt } : {}),
         ...(ackedInterruptionSig ? { ackedInterruptionSig } : {}),
+        ...(readInterruptionSig ? { readInterruptionSig } : {}),
         ...(snooze ? { snooze } : {}),
         ...(manualReopenAt !== null ? { manualReopenAt } : {}),
         ...(archivedAt !== null ? { archivedAt } : {}),
@@ -615,6 +622,22 @@ export function completeSessionIntent(
   now: number
 ): UserIntentLedger {
   return ackSessionInLedger(ledger, session, now)
+}
+
+export function markSessionReadIntent(
+  ledger: UserIntentLedger,
+  session: Pick<RawSessionFact, 'id' | 'reply' | 'replyHash' | 'normalizedReplyHash' | 'prompt' | 'updatedAt' | 'interruption'>,
+  now: number
+): UserIntentLedger {
+  return markSessionReadInLedger(ledger, session, now)
+}
+
+export function markSessionUnreadIntent(
+  ledger: UserIntentLedger,
+  sessionId: string,
+  now: number
+): UserIntentLedger {
+  return reopenSessionInLedger(ledger, sessionId, now)
 }
 
 export function snoozeSessionIntent(
@@ -780,7 +803,8 @@ export function clearNonBlockingIntents(
       continue
     }
     const isReviewable =
-      session.hasUnackedHardHealth || (session.liveness === 'idle' && session.attention === 'unread')
+      session.hasUnackedHardHealth ||
+      (session.liveness === 'idle' && (session.attention === 'unread' || session.attention === 'read'))
     if (!isReviewable) continue
 
     const prev = nextLedger.sessionIntents[id]
@@ -788,11 +812,78 @@ export function clearNonBlockingIntents(
       ? {
           ...prev,
           ackCursor: prev.ackCursor ? { ...prev.ackCursor } : null,
+          ...(prev.readCursor ? { readCursor: { ...prev.readCursor } } : {}),
           snooze: prev.snooze ? { ...prev.snooze } : null
         }
       : null
 
     nextLedger = ackSessionInLedger(
+      nextLedger,
+      {
+        id: session.id,
+        reply: session.reply,
+        replyHash: session.replyHash,
+        normalizedReplyHash: session.normalizedReplyHash,
+        prompt: session.prompt,
+        updatedAt: session.updatedAt,
+        interruption:
+          session.health.kind !== 'ok'
+            ? {
+                kind: session.health.kind,
+                sig: session.health.sig,
+                hard: session.health.hard,
+                detail: session.health.detail,
+                label: session.health.label
+              }
+            : null
+      },
+      now
+    )
+    clearedIds.push(id)
+  }
+
+  return { ledger: nextLedger, clearedIds, skippedDecisionIds, previousIntents }
+}
+
+export function markNonBlockingReadIntents(
+  ledger: UserIntentLedger,
+  model: BoardModel,
+  targetIds: readonly string[],
+  now: number
+): ClearNonBlockingIntentsOutcome {
+  let nextLedger = ledger
+  const clearedIds: string[] = []
+  const skippedDecisionIds: string[] = []
+  const previousIntents: Record<string, SessionIntentRecord | null> = {}
+  const targetSet = new Set(targetIds)
+
+  for (const id of targetSet) {
+    const decision = model.decisionsById[id]
+    if (decision && decision.attention === 'unread') {
+      skippedDecisionIds.push(id)
+      continue
+    }
+    const session = model.sessionsById[id]
+    if (!session) continue
+    if (session.liveness === 'blocked_on_human') {
+      skippedDecisionIds.push(id)
+      continue
+    }
+    const isUnreadReviewable =
+      session.hasUnreadHardHealth || (session.liveness === 'idle' && session.attention === 'unread')
+    if (!isUnreadReviewable) continue
+
+    const prev = nextLedger.sessionIntents[id]
+    previousIntents[id] = prev
+      ? {
+          ...prev,
+          ackCursor: prev.ackCursor ? { ...prev.ackCursor } : null,
+          ...(prev.readCursor ? { readCursor: { ...prev.readCursor } } : {}),
+          snooze: prev.snooze ? { ...prev.snooze } : null
+        }
+      : null
+
+    nextLedger = markSessionReadInLedger(
       nextLedger,
       {
         id: session.id,
@@ -832,6 +923,7 @@ export function undoClearIntents(
       nextSessionIntents[id] = {
         ...snapshot,
         ackCursor: snapshot.ackCursor ? { ...snapshot.ackCursor } : null,
+        ...(snapshot.readCursor ? { readCursor: { ...snapshot.readCursor } } : {}),
         snooze: snapshot.snooze ? { ...snapshot.snooze } : null
       }
     }
@@ -899,7 +991,9 @@ export function deriveBoardState(
   options: DeriveOptions & { now?: number } = {}
 ): DeriveBoardStateResult {
   const now = options.now ?? world.capturedAt
-  const prevReviewIds = new Set(Object.keys(prevCarryState.reviewSinceById))
+  const prevUnreadIds = new Set(
+    Object.keys(prevCarryState.unreadSinceById ?? prevCarryState.reviewSinceById)
+  )
   const hadPriorBaseline =
     ledger.bootstrapped ||
     Object.keys(prevCarryState.reviewSinceById).length > 0 ||
@@ -911,11 +1005,11 @@ export function deriveBoardState(
   const newlyInReview: SessionEntity[] = []
   if (hadPriorBaseline) {
     for (const s of result.model.sessions) {
-      const inReviewNow =
+      const inUnreadNow =
         s.liveness === 'blocked_on_human' ||
-        s.hasUnackedHardHealth ||
+        s.hasUnreadHardHealth ||
         (s.liveness === 'idle' && s.attention === 'unread')
-      if (inReviewNow && !prevReviewIds.has(s.id)) {
+      if (inUnreadNow && !prevUnreadIds.has(s.id)) {
         newlyInReview.push(s)
       }
     }
@@ -1084,6 +1178,15 @@ function toReviewCardFromDecision(
   const itemReplyRoute = options.itemReplyRoutes?.get(d.id)
   const resolvedChatId = rawItem?.chatId || d.linkedSessionId || undefined
 
+  const mappedAttention =
+    d.attention === 'unread'
+      ? 'unread'
+      : d.attention === 'snoozed'
+        ? 'snoozed'
+        : d.attention === 'archived'
+          ? 'archived'
+          : 'acked'
+
   return {
     id: d.id,
     cardType: 'decision',
@@ -1091,6 +1194,8 @@ function toReviewCardFromDecision(
     agent: matchedSession?.agent || 'antigravity',
     rawState: 'waiting',
     bucket,
+    attention: mappedAttention,
+    ...(bucket === 'review' ? { reviewReadState: 'unread' as const } : {}),
     linkedSessionSummary: card.linkedSessionSummary,
     needsDecision: true,
     activeChildCount: 0,
@@ -1173,6 +1278,9 @@ function toReviewCardFromSession(
     s.activeBgTaskCount,
     s.subtreeStats.running
   )
+  const activeBgTaskLabels = Array.isArray(meta.activeBgTaskLabels)
+    ? (meta.activeBgTaskLabels as string[]).filter((x) => typeof x === 'string' && x.trim().length > 0).slice(0, 4)
+    : undefined
   const waitingForExternal = s.liveness === 'waiting_external'
   const waitingForChildren = s.liveness === 'running_bg_tasks' || waitingForExternal
 
@@ -1248,11 +1356,18 @@ function toReviewCardFromSession(
     bucket,
     liveness: s.liveness,
     health: s.health,
+    attention: s.attention,
+    ...(bucket === 'review' ? { reviewReadState: card.isReadPending ? ('read' as const) : ('unread' as const) } : {}),
+    ...(s.readAt != null ? { readAt: s.readAt } : {}),
     ...(treeNode && treeNode.interruptedChildRefs.length > 0
       ? { interruptedChildRefs: treeNode.interruptedChildRefs }
       : {}),
     needsDecision: card.needsDecision,
     activeChildCount,
+    ...(s.activeBgTaskCount > 0 ? { activeBgTaskCount: s.activeBgTaskCount } : {}),
+    ...(s.activeBgTaskCount > 0 && activeBgTaskLabels && activeBgTaskLabels.length > 0
+      ? { activeBgTaskLabels }
+      : {}),
     waitingForChildren,
     ...(waitingForExternal ? { waitingForExternal: true } : {}),
     ...(workingPhase ? { workingPhase } : {}),
@@ -1395,15 +1510,29 @@ export function projectBoardSnapshotData(
   const ensureWs = (name: string, repo: string): WorkspaceOption => {
     let ws = wsMap.get(name)
     if (!ws) {
-      ws = { name, repo, reviewCount: 0, workingCount: 0, snoozedCount: 0 }
+      ws = {
+        name,
+        repo,
+        reviewCount: 0,
+        reviewUnreadCount: 0,
+        reviewReadCount: 0,
+        workingCount: 0,
+        snoozedCount: 0
+      }
       wsMap.set(name, ws)
     }
     return ws
   }
   for (const c of cards) {
     const ws = ensureWs(c.workspace, c.repo)
-    if (c.bucket === 'review') ws.reviewCount += 1
-    else if (c.bucket === 'working') ws.workingCount += 1
+    if (c.bucket === 'review') {
+      ws.reviewCount += 1
+      if (c.reviewReadState === 'read') {
+        ws.reviewReadCount = (ws.reviewReadCount ?? 0) + 1
+      } else {
+        ws.reviewUnreadCount = (ws.reviewUnreadCount ?? 0) + 1
+      }
+    } else if (c.bucket === 'working') ws.workingCount += 1
     else if (c.bucket === 'snoozed') ws.snoozedCount += 1
   }
   const workspaces = [...wsMap.values()].sort((a, b) => {
@@ -1414,9 +1543,12 @@ export function projectBoardSnapshotData(
   })
 
   // Unified authoritative counts directly from `projection.counts`:
+  // `review === reviewUnread + reviewRead` (total Pending tab count), and
   // `working === workingRoots` so status bar and grouped panel header always agree.
   const counts: BoardSnapshotCounts = {
-    review: projection.counts.unread,
+    review: projection.counts.pending,
+    reviewUnread: projection.counts.unread,
+    reviewRead: projection.counts.readPending,
     needsDecision: projection.counts.needsDecision,
     working: projection.counts.workingRoots,
     workingRoots: projection.counts.workingRoots,

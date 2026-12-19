@@ -130,10 +130,18 @@ export interface EmptyTabAutoSwitchInput {
    * waits until the worker confirms `working === 0` so a live running session can never be skipped.
    */
   hasPendingOptimisticMutation?: boolean
+  /**
+   * Authoritative global working count across all workspaces/filters. When filtered view has `workingCount === 0`
+   * while `globalWorkingCount > 0`, never auto-jump the entire board into `'done'` (Item #398 Root Cause 2).
+   */
+  globalWorkingCount?: number
 }
 
+/** Window (ms) during which an auto-entered `'done'` tab self-heals back to `'working'` or `'review'` if live items arrive. */
+export const AUTO_DONE_SELF_HEAL_WINDOW_MS = 10_000
+
 /**
- * Unified empty-tab auto-flow state machine (priority: `review` (Unread) > `working` (In Progress) > `done` (Done)).
+ * Unified empty-tab auto-flow state machine (priority: `review` (Pending) > `working` (Running) > `done` (Done)).
  *
  * Strictly anti-disruption:
  * - Triggers ONLY at the exact moment the user's CURRENT tab drops live from `> 0` to `0` within the same context.
@@ -142,21 +150,25 @@ export interface EmptyTabAutoSwitchInput {
  * - Priority matrix:
  *   - On `'review'` (`review: >0 -> 0`):
  *     - `nextWorkingCount > 0` -> `'working'`
- *     - `nextWorkingCount === 0` -> `null` while optimistic mutation is in flight, else `'done'`
+ *     - `nextWorkingCount === 0` -> `null` while optimistic mutation is in flight or global working > 0, else `'done'`
  *   - On `'working'` (`working: >0 -> 0`):
  *     - `nextReviewCount > 0` -> `'review'`
- *     - `nextReviewCount === 0` -> `null` while optimistic mutation is in flight, else `'done'`
+ *     - `nextReviewCount === 0` -> `null` while optimistic mutation is in flight or global working > 0, else `'done'`
  *   - On `'snoozed'` or `'done'`, or outside `'review'` sidebar mode -> `null`.
  */
 export function resolveEmptyTabAutoSwitch(input: EmptyTabAutoSwitchInput): ReviewBucket | null {
   if (input.activeMode !== 'review') return null
   if (input.contextChanged) return null
 
+  const blockedByGlobalWorking =
+    typeof input.globalWorkingCount === 'number' && input.globalWorkingCount > 0
+
   if (input.activeTab === 'review') {
     if (input.prevReviewCount === null || input.prevReviewCount <= 0 || input.nextReviewCount !== 0) {
       return null
     }
     if (input.nextWorkingCount > 0) return 'working'
+    if (blockedByGlobalWorking) return null
     return input.hasPendingOptimisticMutation ? null : 'done'
   }
 
@@ -165,6 +177,7 @@ export function resolveEmptyTabAutoSwitch(input: EmptyTabAutoSwitchInput): Revie
       return null
     }
     if (input.nextReviewCount > 0) return 'review'
+    if (blockedByGlobalWorking) return null
     return input.hasPendingOptimisticMutation ? null : 'done'
   }
 
@@ -180,17 +193,24 @@ export interface WorkingToUnreadObservation {
   reviewCount: number
   /** True while an optimistic UI board mutation is awaiting authoritative worker confirmation. */
   hasPendingOptimisticMutation?: boolean
+  /** True during cold-boot cached snapshot hydration before the first live `board.get` resolves (never auto-switches). */
+  isHydrating?: boolean
+  /** Authoritative global `workingTotal` (guards filtered views from falsely jumping to `'done'`). */
+  globalWorkingCount?: number
+  /** Current timestamp in ms (defaults to `Date.now()`; injectable for deterministic unit tests). */
+  now?: number
 }
 
 export interface WorkingToUnreadAutoSwitchTracker {
   /**
    * Evaluates authoritative tab counts and returns the target bucket (`'review' | 'working' | 'done'`)
-   * when an active-tab `> 0 -> 0` transition fires, otherwise `null`. Automatically scopes baselines per
-   * `(activeMode, activeTab, workspaceFilter, searchQuery)` context so filter or tab changes never false-trigger.
-   * When an optimistic mutation empties the current tab while `done` would be chosen, preserves the pre-empty
-   * baseline until the authoritative snapshot settles so a real running session is never skipped.
+   * when an active-tab `> 0 -> 0` transition fires or when a recently auto-entered `'done'` tab self-heals,
+   * otherwise `null`. Automatically scopes baselines per `(activeMode, activeTab, workspaceFilter, searchQuery)`
+   * context so filter or tab changes never false-trigger.
    */
   observe(obs: WorkingToUnreadObservation): ReviewBucket | null
+  /** Clears auto-entered `'done'` self-heal state when the user explicitly clicks a tab. */
+  markManualTabPick(): void
   /** Resets the stored baseline (e.g. when leaving review mode or when board snapshot is cleared). */
   reset(): void
 }
@@ -199,15 +219,53 @@ export function createEmptyTabAutoSwitchTracker(): WorkingToUnreadAutoSwitchTrac
   let lastContextKey: string | null = null
   let lastWorkingCount: number | null = null
   let lastReviewCount: number | null = null
+  let autoEnteredDoneAt: number | null = null
+  let autoEnteredDoneFilterKey: string | null = null
 
   return {
     observe(obs: WorkingToUnreadObservation): ReviewBucket | null {
       const normalizedSearch = obs.searchQuery.trim()
+      const filterKey = `${obs.activeMode}\0${obs.workspaceFilter}\0${normalizedSearch}`
       const contextKey = `${obs.activeMode}\0${obs.activeTab}\0${obs.workspaceFilter}\0${normalizedSearch}`
+      const now = obs.now ?? Date.now()
+      const hasPendingOptimisticMutation = Boolean(obs.hasPendingOptimisticMutation)
+
+      // Never trigger auto-switches while hydrating persisted boot cache before first live snapshot.
+      if (obs.isHydrating) {
+        lastContextKey = contextKey
+        lastWorkingCount = obs.workingCount
+        lastReviewCount = obs.reviewCount
+        autoEnteredDoneAt = null
+        autoEnteredDoneFilterKey = null
+        return null
+      }
+
+      // Break one-way deadlock (Item #398 Root Cause 2): if we auto-entered `'done'` within the
+      // self-heal window (and user has not manually clicked a tab or changed filters), immediately
+      // bounce back to `'review'` or `'working'` as soon as authoritative live items appear.
+      if (autoEnteredDoneAt !== null) {
+        const withinWindow = now - autoEnteredDoneAt <= AUTO_DONE_SELF_HEAL_WINDOW_MS
+        const sameScope = obs.activeTab === 'done' && obs.activeMode === 'review' && autoEnteredDoneFilterKey === filterKey
+        if (!withinWindow || !sameScope) {
+          autoEnteredDoneAt = null
+          autoEnteredDoneFilterKey = null
+        } else if (!hasPendingOptimisticMutation) {
+          const healTarget: ReviewBucket | null =
+            obs.reviewCount > 0 ? 'review' : obs.workingCount > 0 ? 'working' : null
+          if (healTarget) {
+            autoEnteredDoneAt = null
+            autoEnteredDoneFilterKey = null
+            lastContextKey = `${obs.activeMode}\0${healTarget}\0${obs.workspaceFilter}\0${normalizedSearch}`
+            lastWorkingCount = obs.workingCount
+            lastReviewCount = obs.reviewCount
+            return healTarget
+          }
+        }
+      }
+
       const contextChanged = lastContextKey !== contextKey
       const prevReviewCount = contextChanged ? null : lastReviewCount
       const prevWorkingCount = contextChanged ? null : lastWorkingCount
-      const hasPendingOptimisticMutation = Boolean(obs.hasPendingOptimisticMutation)
 
       const target = resolveEmptyTabAutoSwitch({
         activeMode: obs.activeMode,
@@ -217,13 +275,21 @@ export function createEmptyTabAutoSwitchTracker(): WorkingToUnreadAutoSwitchTrac
         prevWorkingCount,
         nextWorkingCount: obs.workingCount,
         contextChanged,
-        hasPendingOptimisticMutation
+        hasPendingOptimisticMutation,
+        globalWorkingCount: obs.globalWorkingCount
       })
 
       if (target && target !== obs.activeTab) {
         lastContextKey = `${obs.activeMode}\0${target}\0${obs.workspaceFilter}\0${normalizedSearch}`
         lastWorkingCount = obs.workingCount
         lastReviewCount = obs.reviewCount
+        if (target === 'done') {
+          autoEnteredDoneAt = now
+          autoEnteredDoneFilterKey = filterKey
+        } else {
+          autoEnteredDoneAt = null
+          autoEnteredDoneFilterKey = null
+        }
         return target
       }
 
@@ -259,10 +325,16 @@ export function createEmptyTabAutoSwitchTracker(): WorkingToUnreadAutoSwitchTrac
       lastReviewCount = obs.reviewCount
       return null
     },
+    markManualTabPick(): void {
+      autoEnteredDoneAt = null
+      autoEnteredDoneFilterKey = null
+    },
     reset(): void {
       lastContextKey = null
       lastWorkingCount = null
       lastReviewCount = null
+      autoEnteredDoneAt = null
+      autoEnteredDoneFilterKey = null
     }
   }
 }

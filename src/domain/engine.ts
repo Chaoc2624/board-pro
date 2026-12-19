@@ -63,6 +63,7 @@ export function createEmptyCarryState(): EngineCarryState {
     confirmedBgTasks: {},
     workingSinceById: {},
     reviewSinceById: {},
+    unreadSinceById: {},
     activeTurns: {},
     turnHistory: []
   }
@@ -474,6 +475,7 @@ export function deriveBoardModel(
   const nextConfirmedBgTasks: Record<SessionId, ConfirmedBgTaskCarry> = {}
   const nextWorkingSinceById: Record<SessionId, number> = {}
   const nextReviewSinceById: Record<SessionId, number> = {}
+  const nextUnreadSinceById: Record<SessionId, number> = {}
   const nextActiveTurns: Record<SessionId, ActiveTurnTracker> = {}
   const newlyCapturedTurns: HistoricalTurn[] = []
 
@@ -495,6 +497,8 @@ export function deriveBoardModel(
     const hardHealthSig = health.kind !== 'ok' && health.hard ? health.sig : null
     const hasUnackedHardHealth =
       hardHealthSig !== null && !isSameAckedInterruptionSig(intent?.ackedInterruptionSig, hardHealthSig)
+    const hasUnreadHardHealth =
+      hasUnackedHardHealth && !isSameAckedInterruptionSig(intent?.readInterruptionSig, hardHealthSig)
 
     const ackCursor = intent?.ackCursor ?? null
     const hasGenuineNewReply = ackCursor
@@ -505,6 +509,18 @@ export function deriveBoardModel(
           ackCursor.replyHash,
           ackCursor.rawReplyHash ?? null,
           ackCursor.turnAt
+        )
+      : Boolean(normalizedReplyHash)
+
+    const readCursor = intent?.readCursor ?? null
+    const hasNewReplySinceRead = readCursor
+      ? hasNewReplySince(
+          normalizedReplyHash,
+          replyHash,
+          raw.updatedAt,
+          readCursor.replyHash,
+          readCursor.rawReplyHash ?? null,
+          readCursor.turnAt
         )
       : Boolean(normalizedReplyHash)
 
@@ -536,8 +552,13 @@ export function deriveBoardModel(
     }
 
     // Update Fast/Slow non-degradation carry memory.
+    // Record confirmed bg/child tasks even when `liveness === 'running_self'` so a subsequent
+    // Fast Track `rawState: 'working' -> 'done'` transition smoothly hands over to `running_bg_tasks`
+    // instead of dropping to `idle` and leaking into Done (Item #398 Root Cause 3).
+    const hasConfirmedBgOrChild =
+      raw.ownActiveChildCount > 0 || raw.activeBgTaskCount > 0 || hasActiveDescendant
     if (!world.partialSnapshot) {
-      if (liveness === 'running_bg_tasks') {
+      if (liveness === 'running_bg_tasks' || (liveness === 'running_self' && hasConfirmedBgOrChild)) {
         nextConfirmedBgTasks[id] = {
           ownActiveChildCount: raw.ownActiveChildCount,
           activeBgTaskCount: raw.activeBgTaskCount,
@@ -557,11 +578,13 @@ export function deriveBoardModel(
       intent?.manualReopenAt != null && intent.manualReopenAt > (ackCursor?.turnAt ?? 0)
 
     const snooze = intent?.snooze ?? null
+    const snoozeExpired =
+      snooze != null && snooze.mode === 'until_time' && snooze.untilAt != null && now >= snooze.untilAt
     const snoozeStillValid =
       snooze != null &&
       liveness !== 'blocked_on_human' &&
       !hasUnackedHardHealth &&
-      !(snooze.mode === 'until_time' && snooze.untilAt != null && now >= snooze.untilAt) &&
+      !snoozeExpired &&
       !hasNewReplySince(
         normalizedReplyHash,
         replyHash,
@@ -571,6 +594,18 @@ export function deriveBoardModel(
         snooze.baselineTurnAt ?? snooze.snoozedAt
       ) &&
       !(manualReopenActive && (intent?.manualReopenAt ?? 0) > snooze.snoozedAt)
+
+    const readAfterReopen =
+      !manualReopenActive || (intent?.readAt != null && intent.readAt >= (intent.manualReopenAt ?? 0))
+    const readAfterSnoozeExpiry =
+      !snoozeExpired || (intent?.readAt != null && intent.readAt >= (snooze?.untilAt ?? 0))
+    const readCoversCurrentTurn =
+      readCursor != null &&
+      liveness !== 'blocked_on_human' &&
+      !hasUnreadHardHealth &&
+      !hasNewReplySinceRead &&
+      readAfterReopen &&
+      readAfterSnoozeExpiry
 
     const ackCoversCurrentTurn =
       ackCursor != null &&
@@ -586,12 +621,16 @@ export function deriveBoardModel(
     let attention: SessionAttention
     let hiddenInDone = false
 
-    if (liveness === 'blocked_on_human' || hasUnackedHardHealth) {
+    if (liveness === 'blocked_on_human') {
+      // Strong human-decision blocker: always stays pinned in unread until answered/approved.
       attention = 'unread'
+    } else if (hasUnackedHardHealth) {
+      // Uncompleted hard interruption: stays in Pending, moving unread -> read once explicitly viewed/marked read.
+      attention = hasUnreadHardHealth ? 'unread' : 'read'
     } else if (snoozeStillValid) {
       attention = 'snoozed'
     } else if (manualReopenActive) {
-      attention = 'unread'
+      attention = readCoversCurrentTurn ? 'read' : 'unread'
     } else if (ackCoversCurrentTurn) {
       attention = intent?.archivedAt != null ? 'archived' : 'acked'
     } else if (isManualCancelled) {
@@ -603,6 +642,8 @@ export function deriveBoardModel(
       hiddenInDone = true
     } else if (!normalizedReplyHash) {
       attention = 'acked'
+    } else if (readCoversCurrentTurn) {
+      attention = 'read'
     } else {
       attention = 'unread'
     }
@@ -616,14 +657,24 @@ export function deriveBoardModel(
     }
 
     let reviewSinceAt: number | null = null
-    const inReviewLike =
+    const inUnreadReview =
       liveness === 'blocked_on_human' ||
-      hasUnackedHardHealth ||
+      hasUnreadHardHealth ||
       (liveness === 'idle' && attention === 'unread')
+    const inReviewLike =
+      inUnreadReview ||
+      hasUnackedHardHealth ||
+      (liveness === 'idle' && attention === 'read')
     if (inReviewLike) {
       reviewSinceAt = prevState?.reviewSinceById[id] ?? raw.updatedAt ?? now
       nextReviewSinceById[id] = reviewSinceAt
     }
+    if (inUnreadReview) {
+      nextUnreadSinceById[id] = prevState?.unreadSinceById?.[id] ?? raw.updatedAt ?? now
+    }
+
+    const readAt =
+      attention === 'read' ? (intent?.readAt ?? readCursor?.turnAt ?? raw.updatedAt ?? null) : null
 
     const completedAt =
       attention === 'acked' || attention === 'archived'
@@ -671,9 +722,11 @@ export function deriveBoardModel(
       ...(isManualCancelled ? { userCancelled: true } : {}),
       hiddenInDone,
       hasUnackedHardHealth,
+      hasUnreadHardHealth,
       hasGenuineNewReply,
       workingSinceAt,
       reviewSinceAt,
+      readAt,
       completedAt,
       archivedAt: attention === 'archived' ? (intent?.archivedAt ?? null) : null,
       snooze: attention === 'snoozed' ? snooze : null,
@@ -792,6 +845,7 @@ export function deriveBoardModel(
     confirmedBgTasks: nextConfirmedBgTasks,
     workingSinceById: nextWorkingSinceById,
     reviewSinceById: nextReviewSinceById,
+    unreadSinceById: nextUnreadSinceById,
     activeTurns: nextActiveTurns,
     turnHistory: mergedTurns.turns
   }
@@ -831,23 +885,75 @@ export function ackSessionInLedger(
   const prev = ledger.sessionIntents[session.id]
   const { normalizedReplyHash, replyHash } = resolveReplyHashes(session as RawSessionFact)
   const promptHash = session.prompt?.trim() ? hashDomainText(session.prompt) : null
-  const nextCursor = mergeIntentAckCursor(prev?.ackCursor, {
+  const cursorPatch: IntentAckCursor = {
     replyHash: normalizedReplyHash || null,
     rawReplyHash: replyHash || null,
     turnAt: session.updatedAt > 0 ? session.updatedAt : now,
     promptHash
-  })!
+  }
+  const nextCursor = mergeIntentAckCursor(prev?.ackCursor, cursorPatch)!
+  const nextReadCursor = mergeIntentAckCursor(prev?.readCursor, nextCursor)
   const nextRecord: SessionIntentRecord = {
     ...(prev ?? { id: session.id, ackCursor: null }),
     id: session.id,
     ackCursor: nextCursor,
+    ...(nextReadCursor ? { readCursor: nextReadCursor } : {}),
+    ...(prev?.readAt != null ? { readAt: Math.max(prev.readAt, now) } : {}),
     ...(session.interruption?.hard
-      ? { ackedInterruptionSig: session.interruption.sig }
+      ? {
+          ackedInterruptionSig: session.interruption.sig,
+          readInterruptionSig: session.interruption.sig
+        }
       : prev?.ackedInterruptionSig
         ? { ackedInterruptionSig: prev.ackedInterruptionSig }
         : {}),
     snooze: null,
     manualReopenAt: null,
+    lastSeenAt: now
+  }
+  return {
+    ...ledger,
+    bootstrapped: true,
+    sessionIntents: {
+      ...ledger.sessionIntents,
+      [session.id]: nextRecord
+    }
+  }
+}
+
+/**
+ * Marks a session's current reply / hard interruption as read without completing it (`ackCursor` stays intact).
+ * Moves an unread Pending card into the `read` (已读待操作) section without touching Done/Snoozed/Archived states.
+ */
+export function markSessionReadInLedger(
+  ledger: UserIntentLedger,
+  session: Pick<
+    RawSessionFact,
+    'id' | 'reply' | 'replyHash' | 'normalizedReplyHash' | 'prompt' | 'updatedAt' | 'interruption'
+  >,
+  now: number
+): UserIntentLedger {
+  const prev = ledger.sessionIntents[session.id]
+  const { normalizedReplyHash, replyHash } = resolveReplyHashes(session as RawSessionFact)
+  const promptHash = session.prompt?.trim() ? hashDomainText(session.prompt) : null
+  const nextReadCursor = mergeIntentAckCursor(prev?.readCursor, {
+    replyHash: normalizedReplyHash || null,
+    rawReplyHash: replyHash || null,
+    turnAt: session.updatedAt > 0 ? session.updatedAt : now,
+    promptHash
+  })!
+  const nextReadAt = Math.max(now, prev?.readAt ?? 0, prev?.manualReopenAt ?? 0)
+  const nextRecord: SessionIntentRecord = {
+    ...(prev ?? { id: session.id, ackCursor: null }),
+    id: session.id,
+    ackCursor: prev?.ackCursor ?? null,
+    readCursor: nextReadCursor,
+    readAt: nextReadAt,
+    ...(session.interruption?.hard
+      ? { readInterruptionSig: session.interruption.sig }
+      : prev?.readInterruptionSig
+        ? { readInterruptionSig: prev.readInterruptionSig }
+        : {}),
     lastSeenAt: now
   }
   return {
@@ -909,12 +1015,14 @@ export function reopenSessionInLedger(
   now: number
 ): UserIntentLedger {
   const prev = ledger.sessionIntents[sessionId]
-  const minReopenAt = Math.max(now, (prev?.ackCursor?.turnAt ?? 0) + 1)
+  const minReopenAt = Math.max(now, (prev?.ackCursor?.turnAt ?? 0) + 1, (prev?.readAt ?? 0) + 1)
   const nextRecord: SessionIntentRecord = {
     ...(prev ?? { id: sessionId, ackCursor: null }),
     id: sessionId,
-    // Monotonic invariant: NEVER clear `ackCursor` on manual reopen!
+    // Monotonic invariant: NEVER clear `ackCursor` or `readCursor` on manual reopen!
     ackCursor: prev?.ackCursor ?? null,
+    ...(prev?.readCursor ? { readCursor: prev.readCursor } : {}),
+    readInterruptionSig: null,
     snooze: null,
     archivedAt: null,
     manualReopenAt: minReopenAt,

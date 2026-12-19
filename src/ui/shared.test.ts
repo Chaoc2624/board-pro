@@ -840,9 +840,9 @@ describe('ui/shared helpers', () => {
     assert.ok(flashSection.includes('.tab-btn.is-unread-review:not(.active)::before {\n    animation: none;'))
     assert.ok(flashSection.includes('.tab-btn.is-unread-review.is-unread-danger:not(.active)::before {\n    animation: none;'))
 
-    // 4. Panel wires strobe classes/attributes through applyReviewTabStrobe + resolveReviewStrobeLevel
-    assert.ok(panelSrc.includes('applyReviewTabStrobe(reviewTabBtn, unread.strobeLevel)'))
-    assert.ok(panelSrc.includes("resolveReviewStrobeLevel(reviewCards) === 'red-fast'"))
+    // 4. Panel wires strobe classes/attributes through applyReviewTabStrobe + resolveReviewStrobeLevel (strictly on unread cards)
+    assert.ok(panelSrc.includes("applyReviewTabStrobe(reviewTabBtn, hasUnread ? unread.strobeLevel : 'none')"))
+    assert.ok(panelSrc.includes("resolveReviewStrobeLevel(unreadCards) === 'red-fast'"))
   })
 
   test('interrupted card UI invariants: resume button, warning badge, and zero left accent bars', () => {

@@ -14,6 +14,7 @@ import {
   createEmptyCarryState,
   createEmptyLedger,
   deriveBoardModel,
+  markSessionReadInLedger,
   projectBoardModel,
   reopenSessionInLedger,
   snoozeDecisionInLedger,
@@ -275,11 +276,13 @@ describe('Domain Engine — 500-Sequence Property-Based Fuzz Replay (20-50 steps
             break
           }
           case 7: {
-            // User ledger actions on session: ack / snooze / reopen / archive
-            const action = randInt(rng, 0, 3)
+            // User ledger actions on session: ack / markRead / snooze / reopen / archive
+            const action = randInt(rng, 0, 4)
             if (action === 0) {
               ledger = ackSessionInLedger(ledger, target, now)
             } else if (action === 1) {
+              ledger = markSessionReadInLedger(ledger, target, now)
+            } else if (action === 2) {
               const untilAt = rng() < 0.5 ? now + randInt(rng, 5_000, 120_000) : null
               ledger = snoozeSessionInLedger(
                 ledger,
@@ -288,7 +291,7 @@ describe('Domain Engine — 500-Sequence Property-Based Fuzz Replay (20-50 steps
                 untilAt,
                 now
               )
-            } else if (action === 2) {
+            } else if (action === 3) {
               ledger = reopenSessionInLedger(ledger, target.id, now)
             } else {
               ledger = archiveSessionInLedger(ledger, target, now)

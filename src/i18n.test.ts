@@ -261,8 +261,8 @@ describe('i18n dictionary integrity & strict key parity gate', () => {
     assert.equal(htmlLangForLocale('en'), 'en')
     assert.equal(htmlLangForLocale('zh'), 'zh-CN')
 
-    assert.equal(t('panel.review.subbar.pending', { count: 4 }, 'en'), '4 unread')
-    assert.equal(t('panel.review.subbar.pending', { count: 4 }, 'zh'), '共 4 条未读')
+    assert.equal(t('panel.review.subbar.pending', { count: 4 }, 'en'), '4 pending')
+    assert.equal(t('panel.review.subbar.pending', { count: 4 }, 'zh'), '共 4 条待处理')
 
     // Legacy Chinese sentinel titles/workspaces localize dynamically in English without mutating stored data
     assert.equal(localizeSentinelText('主聊天', 'en'), 'Home Chat')
@@ -391,9 +391,10 @@ describe('i18n bilingual rendering gates (en & zh, zero raw-key leaks)', () => {
         assertNoRawKeyLeak(html, `panel.${locale}`)
       }
       if (locale === 'en') {
-        assert.ok(reviewRow.includes('✓ Mark read'))
-        assert.ok(reviewRow.includes('title="Mark as read (does not stop background tasks)"'))
-        assert.ok(reviewRow.includes('aria-label="Mark as read (does not stop background tasks)"'))
+        assert.ok(reviewRow.includes('>Read</button>'))
+        assert.ok(reviewRow.includes('>Done</button>'))
+        assert.ok(reviewRow.includes('title="Mark as completed and move to Done (does not stop background tasks)"'))
+        assert.ok(reviewRow.includes('aria-label="Mark as completed and move to Done (does not stop background tasks)"'))
         assert.ok(reviewRow.includes('data-reply-input="c1"'))
         assert.ok(reviewRow.includes('data-reply-direct="1"'))
         assert.ok(reviewRow.includes('Send a follow-up or instruction…'))
@@ -410,14 +411,15 @@ describe('i18n bilingual rendering gates (en & zh, zero raw-key leaks)', () => {
         assert.equal(needsYouFooter.includes('Mark read'), false)
         assert.ok(snoozedRow.includes('Wake'))
         assert.ok(snoozedRow.includes('Mark Done'))
-        assert.ok(doneHead.includes('Move to Unread'))
+        assert.ok(doneHead.includes('Move to Pending'))
         assert.ok(doneHead.includes('Archive'))
         assert.ok(mdHtml.includes('Recommended'))
         assert.equal(toolLbl, 'Running · Shell')
       } else {
-        assert.ok(reviewRow.includes('✓ 已读'))
-        assert.ok(reviewRow.includes('title="标记为已读（不会终止后台进行中的任务）"'))
-        assert.ok(reviewRow.includes('aria-label="标记为已读（不会终止后台进行中的任务）"'))
+        assert.ok(reviewRow.includes('>已读</button>'))
+        assert.ok(reviewRow.includes('>完成</button>'))
+        assert.ok(reviewRow.includes('title="明确标记为已完成并移入「已完成」（不会终止后台进行中的任务）"'))
+        assert.ok(reviewRow.includes('aria-label="明确标记为已完成并移入「已完成」（不会终止后台进行中的任务）"'))
         assert.ok(reviewRow.includes('data-reply-input="c1"'))
         assert.ok(reviewRow.includes('data-reply-direct="1"'))
         assert.ok(reviewRow.includes('直接向该对话发送追问或指令…'))
@@ -434,7 +436,7 @@ describe('i18n bilingual rendering gates (en & zh, zero raw-key leaks)', () => {
         assert.equal(needsYouFooter.includes('已读'), false)
         assert.ok(snoozedRow.includes('唤醒'))
         assert.ok(snoozedRow.includes('标记为已完成'))
-        assert.ok(doneHead.includes('移回未读'))
+        assert.ok(doneHead.includes('移回待处理'))
         assert.ok(doneHead.includes('归档'))
         assert.ok(mdHtml.includes('推荐'))
         assert.equal(toolLbl, '执行中 · 命令')
@@ -443,39 +445,43 @@ describe('i18n bilingual rendering gates (en & zh, zero raw-key leaks)', () => {
   })
 
   test('Unread vs Needs-you blocking copy hierarchy is consistent across en & zh (tabs, subbar, floating pill, status bar, badges)', () => {
-    // 1. Tab, subbar summary, floating new-above pill, batch mark-all-read, Hub stat, empty states
-    assert.equal(t('panel.tab.review', undefined, 'zh'), '未读')
-    assert.equal(t('panel.tab.review', undefined, 'en'), 'Unread')
-    assert.equal(t('panel.review.subbar.pending', { count: 3 }, 'zh'), '共 3 条未读')
-    assert.equal(t('panel.review.subbar.pending', { count: 3 }, 'en'), '3 unread')
+    // 1. Tab, subbar summary, floating new-above pill, batch actions, Hub stat, empty states
+    assert.equal(t('panel.tab.review', undefined, 'zh'), '待处理')
+    assert.equal(t('panel.tab.review', undefined, 'en'), 'Pending')
+    assert.equal(t('panel.tab.working', undefined, 'zh'), '进行中')
+    assert.equal(t('panel.tab.working', undefined, 'en'), 'Running')
+    assert.equal(t('panel.review.subbar.pending', { count: 3 }, 'zh'), '共 3 条待处理')
+    assert.equal(t('panel.review.subbar.pending', { count: 3 }, 'en'), '3 pending')
     assert.equal(t('panel.review.newAboveBanner', { count: 2 }, 'zh'), '↑ 新增 2 条未读')
     assert.equal(t('panel.review.newAboveBanner', { count: 2 }, 'en'), '↑ 2 new unread')
-    assert.equal(t('panel.review.subbar.clearNonBlocking', { count: 5 }, 'zh'), '✓ 全部已读（非阻塞）(5)')
-    assert.equal(t('panel.review.subbar.clearNonBlocking', { count: 5 }, 'en'), '✓ Mark all read (non-blocking, 5)')
+    assert.equal(t('panel.review.subbar.clearNonBlocking', { count: 5 }, 'zh'), '✓ 全部完成 (5)')
+    assert.equal(t('panel.review.subbar.clearNonBlocking', { count: 5 }, 'en'), '✓ Done all (5)')
     assert.equal(t('hub.stat.review', undefined, 'zh'), '未读')
     assert.equal(t('hub.stat.review', undefined, 'en'), 'Unread')
-    assert.equal(t('panel.review.empty.review.title', undefined, 'zh'), '当前没有未读消息')
-    assert.equal(t('panel.review.empty.review.title', undefined, 'en'), 'No unread messages')
+    assert.equal(t('panel.review.empty.review.title', undefined, 'zh'), '当前没有待处理事项')
+    assert.equal(t('panel.review.empty.review.title', undefined, 'en'), 'No pending items')
 
-    // 2. Status bar text & tooltips distinguish unread messages from blocking decisions
-    assert.equal(t('worker.status.reviewWorking', { review: 2, working: 1 }, 'zh'), '未读 2 / 进行中 1')
-    assert.equal(t('worker.status.reviewWorking', { review: 2, working: 1 }, 'en'), 'Unread 2 / Working 1')
-    assert.equal(t('worker.status.reviewOnly', { review: 2 }, 'zh'), '未读 2')
-    assert.equal(t('worker.status.reviewOnly', { review: 2 }, 'en'), 'Unread 2')
+    // 2. Status bar text & tooltips distinguish pending items from blocking decisions
+    assert.equal(t('worker.status.reviewWorking', { review: 2, working: 1 }, 'zh'), '待处理 2 / 进行中 1')
+    assert.equal(t('worker.status.reviewWorking', { review: 2, working: 1 }, 'en'), 'Pending 2 / Running 1')
+    assert.equal(t('worker.status.reviewOnly', { review: 2 }, 'zh'), '待处理 2')
+    assert.equal(t('worker.status.reviewOnly', { review: 2 }, 'en'), 'Pending 2')
     assert.ok(t('worker.status.tooltipDecision', { decisions: 1, review: 3 }, 'zh').includes('待决策'))
-    assert.ok(t('worker.status.tooltipDecision', { decisions: 1, review: 3 }, 'zh').includes('未读'))
+    assert.ok(t('worker.status.tooltipDecision', { decisions: 1, review: 3 }, 'zh').includes('待处理'))
     assert.ok(t('worker.status.tooltipDecision', { decisions: 1, review: 3 }, 'en').includes('need decision'))
-    assert.ok(t('worker.status.tooltipDecision', { decisions: 1, review: 3 }, 'en').includes('unread'))
+    assert.ok(t('worker.status.tooltipDecision', { decisions: 1, review: 3 }, 'en').includes('pending'))
 
-    // 3. Blocking decision badges & submit actions stay distinct from non-blocking mark-read copy
+    // 3. Blocking decision badges & submit actions stay distinct from read/complete copy
     assert.equal(t('card.badge.needsYou', undefined, 'zh'), '待决策')
     assert.equal(t('card.badge.needsDecision', undefined, 'zh'), '待决策')
     assert.equal(t('card.badge.needsYou', undefined, 'en'), 'Needs you')
     assert.equal(t('card.badge.needsDecision', undefined, 'en'), 'Needs decision')
-    assert.equal(t('card.action.complete', undefined, 'zh'), '✓ 已读')
-    assert.equal(t('card.action.complete', undefined, 'en'), '✓ Mark read')
-    assert.equal(t('card.action.completeShort', undefined, 'zh'), '✓ 已读')
-    assert.equal(t('card.action.completeShort', undefined, 'en'), '✓ Read')
+    assert.equal(t('card.action.markRead', undefined, 'zh'), '已读')
+    assert.equal(t('card.action.markRead', undefined, 'en'), 'Read')
+    assert.equal(t('card.action.complete', undefined, 'zh'), '✓ 已完成')
+    assert.equal(t('card.action.complete', undefined, 'en'), '✓ Done')
+    assert.equal(t('card.action.completeShort', undefined, 'zh'), '✓ 完成')
+    assert.equal(t('card.action.completeShort', undefined, 'en'), '✓ Done')
     assert.equal(t('question.submitSingle', undefined, 'zh'), '确认拍板')
     assert.equal(t('question.submitSingle', undefined, 'en'), 'Confirm Decision')
     assert.equal(t('card.decisionSubmit', undefined, 'zh'), '提交拍板')
@@ -680,7 +686,7 @@ describe('i18n end-to-end persistence & live synchronization (Worker + Panel inv
     assert.equal(bootSnap.settings.language, 'en')
     assert.equal(getLocale(), 'en')
     const statusBoot = host1.callsOf('statusBar.update')
-    assert.equal((statusBoot[statusBoot.length - 1] as { text?: string } | undefined)?.text, 'Unread 1 / Working 1')
+    assert.equal((statusBoot[statusBoot.length - 1] as { text?: string } | undefined)?.text, 'Pending 1 / Running 1')
 
     // 2. Switch to Chinese via RPC -> persists to storage, pushes language.changed + board.changed, updates statusBar
     const switchedZh = await worker1.request('settings.setLanguage', { language: 'zh' })
@@ -690,7 +696,7 @@ describe('i18n end-to-end persistence & live synchronization (Worker + Panel inv
     assert.equal(host1.data().storage[LANGUAGE_STORAGE_KEY], 'zh')
 
     const statusZh = host1.callsOf('statusBar.update')
-    assert.equal((statusZh[statusZh.length - 1] as { text?: string } | undefined)?.text, '未读 1 / 进行中 1')
+    assert.equal((statusZh[statusZh.length - 1] as { text?: string } | undefined)?.text, '待处理 1 / 进行中 1')
 
     assert.ok(
       worker1.posts.some((p) => p.event === 'language.changed' && (p.payload as { language?: string })?.language === 'zh'),
@@ -715,7 +721,7 @@ describe('i18n end-to-end persistence & live synchronization (Worker + Panel inv
     assert.equal(rebootSnap.settings.language, 'zh')
     assert.equal(getLocale(), 'zh')
     const statusReboot = host2.callsOf('statusBar.update')
-    assert.equal((statusReboot[statusReboot.length - 1] as { text?: string } | undefined)?.text, '未读 1 / 进行中 1')
+    assert.equal((statusReboot[statusReboot.length - 1] as { text?: string } | undefined)?.text, '待处理 1 / 进行中 1')
 
     // 4. Switch back to English cleanly
     const switchedEn = await worker2.request('settings.setLanguage', { language: 'en' })
@@ -723,7 +729,7 @@ describe('i18n end-to-end persistence & live synchronization (Worker + Panel inv
     assert.equal(switchedEn.language, 'en')
     assert.equal(host2.data().storage[LANGUAGE_STORAGE_KEY], 'en')
     const statusBackEn = host2.callsOf('statusBar.update')
-    assert.equal((statusBackEn[statusBackEn.length - 1] as { text?: string } | undefined)?.text, 'Unread 1 / Working 1')
+    assert.equal((statusBackEn[statusBackEn.length - 1] as { text?: string } | undefined)?.text, 'Pending 1 / Running 1')
 
     assert.deepEqual(worker1.refusals, [])
     assert.deepEqual(worker2.refusals, [])

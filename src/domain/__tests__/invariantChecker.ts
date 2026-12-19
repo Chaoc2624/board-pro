@@ -167,6 +167,20 @@ export function assertAllTwelveInvariants(ctx: InvariantCheckContext): void {
       projectedArchivedSessionIds.has(s.id) ||
       (s.hiddenInDone && s.attention === 'acked')
     assert.ok(accounted, `${tag}I1: session ${s.id} was silently swallowed from projection`)
+    // Running-priority invariant (Item #398): any running session MUST NEVER appear in doneCards or archivedCards,
+    // regardless of whether the user acknowledged (`acked`) or marked it read (`read`).
+    if (isRunningLiveness(s.liveness)) {
+      assert.equal(
+        projectedDoneSessionIds.has(s.id),
+        false,
+        `${tag}I1/RunningPriority: running session ${s.id} (${s.liveness}) leaked into doneCards`
+      )
+      assert.equal(
+        projectedArchivedSessionIds.has(s.id),
+        false,
+        `${tag}I1/RunningPriority: running session ${s.id} (${s.liveness}) leaked into archivedCards`
+      )
+    }
   }
 
   // --- Invariant 2: Decision Dual-Track Orthogonality ---
@@ -335,15 +349,23 @@ export function assertAllTwelveInvariants(ctx: InvariantCheckContext): void {
     }
   }
 
-  // --- Invariant 9: Monotonic AckCursor ---
+  // --- Invariant 9: Monotonic AckCursor & ReadCursor ---
   for (const [sid, prevRec] of Object.entries(prevLedger.sessionIntents)) {
-    if (!prevRec.ackCursor) continue
     const nextRec = result.ledger.sessionIntents[sid]
-    assert.ok(nextRec?.ackCursor, `${tag}I9: ackCursor cleared on ${sid}`)
-    assert.ok(
-      nextRec.ackCursor.turnAt >= prevRec.ackCursor.turnAt,
-      `${tag}I9: ackCursor.turnAt regressed on ${sid}`
-    )
+    if (prevRec.ackCursor) {
+      assert.ok(nextRec?.ackCursor, `${tag}I9: ackCursor cleared on ${sid}`)
+      assert.ok(
+        nextRec.ackCursor.turnAt >= prevRec.ackCursor.turnAt,
+        `${tag}I9: ackCursor.turnAt regressed on ${sid}`
+      )
+    }
+    if (prevRec.readCursor) {
+      assert.ok(nextRec?.readCursor, `${tag}I9: readCursor cleared on ${sid}`)
+      assert.ok(
+        nextRec.readCursor.turnAt >= prevRec.readCursor.turnAt,
+        `${tag}I9: readCursor.turnAt regressed on ${sid}`
+      )
+    }
   }
 
   // --- Invariant 10: Idempotence (Zero Dirty Write on Repeat) ---
@@ -382,8 +404,27 @@ export function assertAllTwelveInvariants(ctx: InvariantCheckContext): void {
     workingTree.counts.workingSubtasks,
     `${tag}I11: workingSubtasks mismatch`
   )
+  assert.equal(counts.unread + counts.readPending, counts.pending, `${tag}I11: unread + readPending !== pending`)
+  assert.equal(counts.pending, projection.reviewCards.length, `${tag}I11: pending !== reviewCards.length`)
+  assert.equal(counts.unread, projection.unreadReviewCards.length, `${tag}I11: unread !== unreadReviewCards.length`)
+  assert.equal(counts.readPending, projection.readPendingCards.length, `${tag}I11: readPending !== readPendingCards.length`)
   assert.ok(counts.needsDecision <= counts.unread, `${tag}I11: needsDecision > unread`)
   assert.equal(counts.turnHistory, projection.turnHistoryCards.length, `${tag}I11: turnHistory count mismatch`)
+
+  // Pending section ordering invariant: every unread/blocking card MUST precede every read-pending card.
+  let seenReadPending = false
+  for (const c of projection.reviewCards) {
+    const isRead = c.cardType === 'session' && Boolean(c.isReadPending)
+    if (isRead) {
+      seenReadPending = true
+    } else {
+      assert.equal(
+        seenReadPending,
+        false,
+        `${tag}I11: unread/blocking card ${c.id} appeared after a read-pending card in reviewCards`
+      )
+    }
+  }
 
   // --- Invariant 12: Closed Soft Edge Auto-Severing ---
   for (const edge of world.crossBotEdges) {

@@ -1,6 +1,6 @@
 // Exhaustive Cartesian state-transition truth-table test:
 // selfState (5) × hasActiveBgChildren (2) × hasOpenExternalWait (2) × hasUnreadDecision (2)
-// × selfHardHealth (2) × userLedgerState (4) = 320 valid cells.
+// × selfHardHealth (2) × userLedgerState (5: fresh/read/acked/snoozed/archived) = 400 valid cells.
 // Every single cell asserts exact (liveness, health, attention, visibleTabs) + all 12 invariants.
 
 import assert from 'node:assert/strict'
@@ -10,6 +10,7 @@ import {
   archiveSessionInLedger,
   createEmptyLedger,
   deriveBoardModel,
+  markSessionReadInLedger,
   projectBoardModel,
   snoozeSessionInLedger,
   type RawSessionState,
@@ -25,12 +26,12 @@ import {
   makeWorld
 } from './invariantChecker'
 
-type MatrixLedgerKind = 'fresh' | 'acked' | 'snoozed' | 'archived'
+type MatrixLedgerKind = 'fresh' | 'read' | 'acked' | 'snoozed' | 'archived'
 type VisibleTab = 'working' | 'review' | 'snoozed' | 'done' | 'archived'
 
 const SELF_STATES: readonly RawSessionState[] = ['working', 'blocked', 'waiting', 'done', 'unknown']
 const BOOLS: readonly boolean[] = [false, true]
-const LEDGER_STATES: readonly MatrixLedgerKind[] = ['fresh', 'acked', 'snoozed', 'archived']
+const LEDGER_STATES: readonly MatrixLedgerKind[] = ['fresh', 'read', 'acked', 'snoozed', 'archived']
 
 function expectedCell(params: {
   selfState: RawSessionState
@@ -81,6 +82,8 @@ function expectedCell(params: {
     attention = 'archived'
   } else if (ledgerState === 'acked') {
     attention = 'acked'
+  } else if (ledgerState === 'read') {
+    attention = 'read'
   } else {
     attention = 'unread'
   }
@@ -92,7 +95,9 @@ function expectedCell(params: {
   const isRunning =
     liveness === 'running_self' || liveness === 'running_bg_tasks' || liveness === 'waiting_external'
   const isReviewEligible =
-    liveness === 'blocked_on_human' || selfHardHealth || (liveness === 'idle' && attention === 'unread')
+    liveness === 'blocked_on_human' ||
+    selfHardHealth ||
+    (liveness === 'idle' && (attention === 'unread' || attention === 'read'))
 
   if (isRunning) tabs.push('working')
   if (isReviewEligible) {
@@ -115,6 +120,7 @@ function buildLedgerForCell(
   // Important: user previously acked/snoozed/archived WITHOUT the new hard interruption so
   // `selfHardHealth === true` represents an unacknowledged interruption that MUST wake unread.
   const withoutInterruption = { ...baseSession, interruption: null }
+  if (kind === 'read') return markSessionReadInLedger(empty, withoutInterruption, BASE_TS - 5_000)
   if (kind === 'acked') return ackSessionInLedger(empty, withoutInterruption, BASE_TS - 5_000)
   if (kind === 'snoozed') {
     return snoozeSessionInLedger(empty, withoutInterruption, 'until_time', BASE_TS + 3_600_000, BASE_TS - 5_000)
@@ -122,8 +128,8 @@ function buildLedgerForCell(
   return archiveSessionInLedger(empty, withoutInterruption, BASE_TS - 5_000)
 }
 
-describe('Domain Engine — Cartesian State Transition Truth-Table Matrix (320 cells)', () => {
-  test('all 320 Cartesian combinations match exact (liveness, health, attention, visibleTabs) and satisfy all 12 invariants', () => {
+describe('Domain Engine — Cartesian State Transition Truth-Table Matrix (400 cells)', () => {
+  test('all 400 Cartesian combinations match exact (liveness, health, attention, visibleTabs) and satisfy all 12 invariants', () => {
     let checkedCells = 0
 
     for (const selfState of SELF_STATES) {
@@ -212,6 +218,6 @@ describe('Domain Engine — Cartesian State Transition Truth-Table Matrix (320 c
       }
     }
 
-    assert.equal(checkedCells, 320)
+    assert.equal(checkedCells, 400)
   })
 })

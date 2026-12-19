@@ -385,4 +385,90 @@ describe('safeStorageSet never throws', () => {
     assert.equal(bad.ok, false)
     assert.equal(bad.skipped, true)
   })
+
+  test('Item #397 snapshot with unread + read-pending cards stays well below 220 KiB IPC guard and preserves all pending cards & counts', () => {
+    const makePendingCard = (i: number, read: boolean): ReviewCard =>
+      ({
+        id: `pending-${i}`,
+        cardType: 'session',
+        kind: 'chat',
+        agent: 'antigravity',
+        rawState: 'done',
+        bucket: 'review',
+        liveness: 'idle',
+        health: { kind: 'ok' },
+        attention: read ? 'read' : 'unread',
+        reviewReadState: read ? 'read' : 'unread',
+        readAt: read ? T0 + i : null,
+        needsDecision: false,
+        activeChildCount: 0,
+        waitingForChildren: false,
+        worktreeId: 'wt-1',
+        workspace: 'ws-1',
+        repo: 'repo-1',
+        paneKey: 'pane-1',
+        title: `待处理任务 #${i}`,
+        replyPreview: '回复摘要内容。'.repeat(20),
+        updatedAt: T0 + i,
+        reviewSinceAt: T0 + i,
+        completedAt: null
+      }) as ReviewCard
+
+    const pendingCards = [
+      ...Array.from({ length: 15 }, (_, i) => makePendingCard(i, false)),
+      ...Array.from({ length: 15 }, (_, i) => makePendingCard(i + 15, true))
+    ]
+    const doneCards = Array.from({ length: 120 }, (_, i) => ({
+      ...makePendingCard(i + 100, false),
+      id: `done-${i}`,
+      bucket: 'done' as const,
+      attention: 'acked' as const,
+      reviewReadState: undefined,
+      readAt: null,
+      replyPreview: '已完成摘要'.repeat(30),
+      completedAt: T0 - i * 1000
+    }))
+
+    const snap = {
+      cards: [...pendingCards, ...doneCards],
+      archivedCards: doneCards.slice(0, 20),
+      turnHistoryCards: [],
+      workspaces: [{ name: 'ws-1', repo: 'repo-1', reviewCount: 30, reviewUnreadCount: 15, reviewReadCount: 15, workingCount: 0, snoozedCount: 0 }],
+      focusedWorkspace: null,
+      settings: {
+        workspaceScope: 'all',
+        defaultDensity: 'compact',
+        defaultSnoozeMode: 'until_new_reply',
+        showLastReply: true,
+        notifyOnReviewReady: true,
+        hiddenWorkspaces: []
+      },
+      counts: {
+        review: 30,
+        reviewUnread: 15,
+        reviewRead: 15,
+        needsDecision: 0,
+        working: 0,
+        workingRoots: 0,
+        workingSubtasks: 0,
+        workingTotal: 0,
+        snoozed: 0,
+        done: 120,
+        turnHistory: 0,
+        archived: 20
+      },
+      revision: 1,
+      refreshedAt: T0,
+      error: null
+    } as unknown as BoardSnapshot
+
+    const fitted = fitBoardViewCacheForStorage(snap, 220 * KIB)
+    const bytes = measureJsonBytes(fitted)
+    assert.ok(bytes <= 220 * KIB, `fitted IPC snapshot must stay <= 220 KiB (got ${bytes} bytes)`)
+    const survivingPending = fitted.cards.filter((c) => c.bucket === 'review')
+    assert.equal(survivingPending.length, 30, 'all unread and read-pending cards must survive wire fit')
+    assert.equal(fitted.counts.review, 30)
+    assert.equal(fitted.counts.reviewUnread, 15)
+    assert.equal(fitted.counts.reviewRead, 15)
+  })
 })

@@ -42,6 +42,9 @@ export const CARD_OPEN_INTERACTIVE_SELECTOR = [
   '.card-title-edit-btn',
   '.card-title-input',
   '.card-quote-btn',
+  '.card-mark-unread-btn',
+  '.review-section-head',
+  '.review-section-action',
   '.subtask-drawer',
   '.subtask-tree-row',
   '.subtask-steps-hit',
@@ -403,6 +406,8 @@ export interface DirectReplyComposerOptions {
   draft?: string
   busy?: boolean
   fieldError?: string
+  /** True when rendered for a card in the `Read · Pending` (`已读待操作`) section of Pending. */
+  isReadPending?: boolean
   locale?: Locale
 }
 
@@ -415,6 +420,7 @@ export function renderDirectReplyComposer(cardId: string, opts: DirectReplyCompo
   const draft = opts.draft ?? ''
   const busy = Boolean(opts.busy)
   const fieldErr = opts.fieldError ?? ''
+  const isReadPending = Boolean(opts.isReadPending)
   const hasText = hasNonEmptyReplyDraft(draft)
   const submitDisabled = busy || !hasText
   const idAttr = esc(cardId)
@@ -425,12 +431,30 @@ export function renderDirectReplyComposer(cardId: string, opts: DirectReplyCompo
   const shortcutText = t('card.replyShortcut', undefined, locale)
   const shortcutAttr = esc(shortcutText)
   const snoozeLbl = esc(t('card.action.snooze', undefined, locale))
-  const readLbl = esc(t('card.action.complete', undefined, locale))
-  const readTitle = esc(t('card.action.completeTitle', undefined, locale))
-  const readBtnClass = hasText
-    ? 'btn btn-mark-read reply-read-btn is-secondary'
-    : 'btn btn-solid-success btn-mark-read reply-read-btn'
   const submitLabel = busy ? t('card.replySending', undefined, locale) : t('card.replySend', undefined, locale)
+
+  let leftButtonsHtml = ''
+  let barClass = 'reply-direct-bar'
+  if (isReadPending) {
+    // Read-pending card: large ✓ Done CTA + Send + right-aligned single full-height Snooze button (v0.9.10).
+    const doneLbl = esc(t('card.action.complete', undefined, locale))
+    const doneTitle = esc(t('card.action.completeTitle', undefined, locale))
+    const doneBtnClass = hasText
+      ? 'btn btn-mark-read reply-read-btn is-secondary'
+      : 'btn btn-solid-success btn-mark-read reply-read-btn'
+    leftButtonsHtml = `<button class="${doneBtnClass}" type="button" data-action="complete" data-id="${idAttr}" data-reply-read="${idAttr}" title="${doneTitle}" aria-label="${doneTitle}" ${disabledAttr}>${doneLbl}</button>`
+  } else {
+    // Unread card: 3 equal-height 32px buttons (Read / Done / Send) + right-aligned single full-height Snooze button (v0.9.10).
+    barClass = 'reply-direct-bar is-unread-bar'
+    const markReadLbl = esc(t('card.action.markRead', undefined, locale))
+    const markReadTitle = esc(t('card.action.markReadTitle', undefined, locale))
+    const doneShortLbl = esc(t('card.action.doneShort', undefined, locale))
+    const doneTitle = esc(t('card.action.completeTitle', undefined, locale))
+    const doneBtnClass = hasText
+      ? 'btn btn-mark-read reply-complete-btn is-secondary'
+      : 'btn btn-solid-success btn-mark-read reply-complete-btn'
+    leftButtonsHtml = `<button class="btn reply-mark-read-btn" type="button" data-action="mark-read" data-id="${idAttr}" title="${markReadTitle}" aria-label="${markReadTitle}" ${disabledAttr}>${markReadLbl}</button><button class="${doneBtnClass}" type="button" data-action="complete" data-id="${idAttr}" data-reply-read="${idAttr}" title="${doneTitle}" aria-label="${doneTitle}" ${disabledAttr}>${doneShortLbl}</button>`
+  }
   return `<div class="reply-box reply-box-direct">
       <textarea
         class="textarea-input reply-direct-input${fieldErr ? ' is-field-invalid' : ''}"
@@ -442,8 +466,8 @@ export function renderDirectReplyComposer(cardId: string, opts: DirectReplyCompo
         ${disabledAttr}
       >${esc(draft)}</textarea>
       ${renderInlineFieldError(errId, fieldErr)}
-      <div class="reply-direct-bar">
-        <button class="${readBtnClass}" type="button" data-action="complete" data-id="${idAttr}" data-reply-read="${idAttr}" title="${readTitle}" aria-label="${readTitle}" ${disabledAttr}>${readLbl}</button>
+      <div class="${barClass}">
+        ${leftButtonsHtml}
         <span class="reply-submit-wrap" data-hover-tooltip="${shortcutAttr}" title="${shortcutAttr}">
           <button class="btn btn-solid-accent reply-submit-btn" type="button" data-action="submit-reply" data-id="${idAttr}" data-reply-submit="${idAttr}" title="${shortcutAttr}" ${submitDisabled ? 'disabled' : ''}>${esc(submitLabel)}</button>
         </span>
@@ -452,11 +476,24 @@ export function renderDirectReplyComposer(cardId: string, opts: DirectReplyCompo
     </div>`
 }
 
+export function renderMarkUnreadIconButton(
+  cardId: string,
+  opts: { busy?: boolean; locale?: Locale } = {}
+): string {
+  const locale = opts.locale ?? getLocale()
+  const idAttr = esc(cardId)
+  const disabledAttr = opts.busy ? 'disabled' : ''
+  const label = t('card.action.markUnread', undefined, locale)
+  const title = t('card.action.markUnreadTitle', undefined, locale)
+  return `<button class="icon-btn card-head-icon-btn card-mark-unread-btn" type="button" data-action="mark-unread" data-id="${idAttr}" title="${esc(title)}" aria-label="${esc(label)}" ${disabledAttr}><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3.4" /><path d="M8 2v1.6M8 12.4V14M2 8h1.6M12.4 8H14" /></svg></button>`
+}
+
 export interface ReviewCardActionRowOptions {
   isCurrent: boolean
   busy: boolean
   hasPendingQuestions: boolean
   hasInterruption: boolean
+  isReadPending?: boolean
   resumeButtonHtml?: string
   /** 「切换额度并继续」 — rendered right after「继续」on quota-failed cards. */
   quotaSwitchHtml?: string
@@ -469,7 +506,15 @@ export function renderReviewCardActionRow(
   card: Pick<ReviewCard, 'id' | 'needsDecision'>,
   opts: ReviewCardActionRowOptions
 ): string {
-  const { isCurrent, busy, hasPendingQuestions, hasInterruption, resumeButtonHtml = '', quotaSwitchHtml = '' } = opts
+  const {
+    isCurrent,
+    busy,
+    hasPendingQuestions,
+    hasInterruption,
+    isReadPending = false,
+    resumeButtonHtml = '',
+    quotaSwitchHtml = ''
+  } = opts
   const locale = opts.locale ?? getLocale()
   const idAttr = esc(card.id)
   const disabledAttr = busy ? 'disabled' : ''
@@ -493,12 +538,30 @@ export function renderReviewCardActionRow(
 
   if (hasInterruption) {
     const replyLbl = esc(t('card.action.reply', undefined, locale))
-    const readLbl = esc(t(quotaSwitchHtml ? 'card.action.completeShort' : 'card.action.complete', undefined, locale))
-    const readTitle = esc(t('card.action.completeTitle', undefined, locale))
+    if (!isReadPending) {
+      const readLbl = esc(t('card.action.markRead', undefined, locale))
+      const readTitle = esc(t('card.action.markReadTitle', undefined, locale))
+      const doneTitle = esc(t('card.action.completeTitle', undefined, locale))
+      const doneLabel = esc(t('card.action.markDoneShort', undefined, locale))
+      return `<div class="btn-row">
+           <div class="btn-grid ${quotaSwitchHtml ? 'cols-quota' : 'cols-2'}">
+             ${resumeButtonHtml}${quotaSwitchHtml}
+             <button class="btn btn-mark-read" type="button" data-action="mark-read" data-id="${idAttr}" title="${readTitle}" aria-label="${readTitle}" ${disabledAttr}>${readLbl}</button>
+           </div>
+           <button class="icon-btn" type="button" data-action="complete" data-id="${idAttr}" title="${doneTitle}" aria-label="${doneLabel}" ${disabledAttr}>
+             <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4 6.4 11.6 12.8 4.8" /></svg>
+           </button>
+           <button class="icon-btn" type="button" data-action="open-reply" data-id="${idAttr}" title="${replyLbl}" aria-label="${replyLbl}" ${disabledAttr}>
+             <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3.5h10a1 1 0 0 1 1 1v6.2a1 1 0 0 1-1 1H6.8L3.5 14v-2.3H3a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1Z" /></svg>
+           </button>
+         </div>`
+    }
+    const doneLbl = esc(t(quotaSwitchHtml ? 'card.action.completeShort' : 'card.action.complete', undefined, locale))
+    const doneTitle = esc(t('card.action.completeTitle', undefined, locale))
     return `<div class="btn-row">
          <div class="btn-grid ${quotaSwitchHtml ? 'cols-quota' : 'cols-2'}">
            ${resumeButtonHtml}${quotaSwitchHtml}
-           <button class="btn btn-mark-read" type="button" data-action="complete" data-id="${idAttr}" title="${readTitle}" aria-label="${readTitle}" ${disabledAttr}>${readLbl}</button>
+           <button class="btn btn-mark-read" type="button" data-action="complete" data-id="${idAttr}" title="${doneTitle}" aria-label="${doneTitle}" ${disabledAttr}>${doneLbl}</button>
          </div>
          <button class="icon-btn" type="button" data-action="open-reply" data-id="${idAttr}" title="${replyLbl}" aria-label="${replyLbl}" ${disabledAttr}>
            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3.5h10a1 1 0 0 1 1 1v6.2a1 1 0 0 1-1 1H6.8L3.5 14v-2.3H3a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1Z" /></svg>
@@ -510,6 +573,7 @@ export function renderReviewCardActionRow(
     draft: opts.replyDraft,
     busy,
     fieldError: opts.replyFieldError,
+    isReadPending,
     locale
   })
 }

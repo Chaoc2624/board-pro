@@ -21,6 +21,10 @@ import {
   completeSessionIntent,
   deriveBoardState,
   isSameAckedInterruption,
+  markNonBlockingReadIntents,
+  markSessionReadIntent,
+  markSessionUnreadIntent,
+  normalizeLedgerV3,
   parseHiddenWorkspaces,
   projectBoardSnapshotData,
   renameHistoricalTurn,
@@ -544,5 +548,74 @@ describe('Path B SSOT state bridge, polymorphic cards & Storage v3 projection', 
     for (const id of Object.keys(v2.itemTriage ?? {})) {
       assert.ok(res.ledger.decisionIntents[id], `decision intent ${id} must be preserved`)
     }
+  })
+
+  test('Item #397 Pending Tab bridge: normalizeLedgerV3, markRead/markAllRead + undo, newlyInReview on read->unread, and snapshot counts/workspaces', () => {
+    const s1 = session({ id: 'sess-1', title: '任务 1', lastAssistantMessage: '首轮回复 A', updatedAt: 2000 })
+    const s2 = session({ id: 'sess-2', title: '任务 2', lastAssistantMessage: '首轮回复 B', updatedAt: 2100 })
+    const sBlocked = session({ id: 'sess-block', title: '待批准', rawState: 'waiting', lastAssistantMessage: '请确认？', updatedAt: 2200 })
+
+    const step0 = deriveAndProject([s1, s2, sBlocked], emptyLedgerV3(true), createEmptyCarryState(), { now: 2500 })
+    assert.equal(step0.projected.counts.review, 3)
+    assert.equal(step0.projected.counts.reviewUnread, 3)
+    assert.equal(step0.projected.counts.reviewRead, 0)
+    assert.equal(step0.projected.workspaces[0].reviewCount, 3)
+    assert.equal(step0.projected.workspaces[0].reviewUnreadCount, 3)
+    assert.equal(step0.projected.workspaces[0].reviewReadCount, 0)
+
+    // 1. Mark s1 read via markSessionReadIntent -> stays in review bucket with reviewReadState='read'
+    const readLedger = markSessionReadIntent(
+      step0.derived.ledger,
+      { id: s1.id, reply: s1.lastAssistantMessage, updatedAt: s1.updatedAt, interruption: null },
+      3000
+    )
+    // Round-trip through normalizeLedgerV3 preserves readCursor & readAt losslessly.
+    const roundTripped = normalizeLedgerV3(JSON.parse(JSON.stringify(readLedger)))
+    assert.equal(roundTripped.sessionIntents['sess-1'].readAt, 3000)
+    assert.ok(roundTripped.sessionIntents['sess-1'].readCursor?.replyHash)
+
+    const step1 = deriveAndProject([s1, s2, sBlocked], roundTripped, step0.derived.carryState, { now: 3100 })
+    assert.equal(step1.derived.newlyInReview.length, 0, 'unread -> read must NOT trigger newlyInReview notification')
+    assert.equal(step1.projected.counts.review, 3)
+    assert.equal(step1.projected.counts.reviewUnread, 2)
+    assert.equal(step1.projected.counts.reviewRead, 1)
+    assert.equal(step1.projected.workspaces[0].reviewUnreadCount, 2)
+    assert.equal(step1.projected.workspaces[0].reviewReadCount, 1)
+    const c1 = step1.projected.cards.find((c) => c.id === 'sess-1')!
+    assert.equal(c1.bucket, 'review')
+    assert.equal(c1.attention, 'read')
+    assert.equal(c1.reviewReadState, 'read')
+    assert.equal(c1.readAt, 3000)
+
+    // 2. Batch markAllRead skips blocked card and supports lossless undoClearIntents.
+    const markAll = markNonBlockingReadIntents(step1.derived.ledger, step1.derived.model, ['sess-1', 'sess-2', 'sess-block'], 3500)
+    assert.deepEqual(markAll.clearedIds, ['sess-2'])
+    assert.deepEqual(markAll.skippedDecisionIds, ['sess-block'])
+    const step2 = deriveAndProject([s1, s2, sBlocked], markAll.ledger, step1.derived.carryState, { now: 3600 })
+    assert.equal(step2.projected.counts.reviewUnread, 1)
+    assert.equal(step2.projected.counts.reviewRead, 2)
+
+    const undone = undoClearIntents(markAll.ledger, markAll.previousIntents)
+    const stepUndo = deriveAndProject([s1, s2, sBlocked], undone, step2.derived.carryState, { now: 3700 })
+    assert.equal(stepUndo.projected.counts.reviewUnread, 2)
+    assert.equal(stepUndo.projected.counts.reviewRead, 1)
+
+    // 3. New reply arriving on read-pending card s1 bounces it back to unread AND triggers newlyInReview!
+    const s1NewReply = { ...s1, lastAssistantMessage: '第二轮全新回复！', updatedAt: 4000 }
+    const step3 = deriveAndProject([s1NewReply, s2, sBlocked], stepUndo.derived.ledger, stepUndo.derived.carryState, { now: 4100 })
+    assert.equal(step3.derived.newlyInReview.some((e) => e.id === 'sess-1'), true)
+    assert.equal(step3.projected.counts.reviewUnread, 3)
+    assert.equal(step3.projected.counts.reviewRead, 0)
+
+    // 4. markSessionUnreadIntent moves a read card back to unread without losing readCursor.
+    const readAgain = markSessionReadIntent(
+      step3.derived.ledger,
+      { id: s1.id, reply: s1NewReply.lastAssistantMessage, updatedAt: s1NewReply.updatedAt, interruption: null },
+      4500
+    )
+    const unreadAgain = markSessionUnreadIntent(readAgain, s1.id, 4600)
+    assert.ok(unreadAgain.sessionIntents[s1.id].readCursor)
+    const step4 = deriveAndProject([s1NewReply, s2, sBlocked], unreadAgain, step3.derived.carryState, { now: 4700 })
+    assert.equal(step4.projected.cards.find((c) => c.id === 'sess-1')?.reviewReadState, 'unread')
   })
 })

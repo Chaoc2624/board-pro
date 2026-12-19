@@ -185,6 +185,10 @@ export interface OrcaCliAdapter {
   /** Launch facts (provider / model / account home) the conversation itself runs on; `null` when unknown. Never throws. */
   readSessionLaunchInfo?(sessionId: string): Promise<SessionLaunchInfo | null>
   readOwnerUtterancesSince?(afterRowId: number, limit?: number): Promise<UtteranceIndexDelta | null>
+  /** Zero-subprocess read-only SQLite lookup of unsettled active `background-task` items per session. */
+  readBackgroundTasksForSessions?(
+    sessionIds: readonly string[]
+  ): Promise<{ ok: boolean; entries: Map<string, SessionBackgroundTasksSummary> }>
   inspectNonOwnerSnapshotHints?(sessionIds: readonly string[]): Promise<{
     automationSessionIds: string[]
     nonOwnerPromptsBySession: Record<string, string[]>
@@ -6784,6 +6788,9 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
     const liveBareIds = new Set<string>()
     const waitingIds: string[] = []
     const stepQueryIds: string[] = []
+    const fastBgProbeIds: string[] = []
+    const FAST_BG_PROBE_WINDOW_MS = 30 * 60 * 1000
+    const bgProbeNow = Date.now()
     const updatedAtByBare = new Map<string, number>()
     const rawStateByBare = new Map<string, RawAgentState>()
     const psByPane = new Map<string, RawPsAgent>()
@@ -6816,6 +6823,14 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
           cached.rawState !== s.rawState
         ) {
           stepQueryIds.push(s.id)
+        } else if (
+          !s.isBackfilledBotChat &&
+          s.updatedAt > 0 &&
+          bgProbeNow - s.updatedAt <= FAST_BG_PROBE_WINDOW_MS
+        ) {
+          // Lightweight in-process SQLite probe on Fast Track for recently active chats whose
+          // `rawState` is 'done' with unchanged `updatedAt` (Item #398 Root Cause 4).
+          fastBgProbeIds.push(s.id)
         }
       }
     }
@@ -6824,14 +6839,39 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
       if (!liveBareIds.has(cachedBare)) taskStepsCache.delete(cachedBare)
     }
 
-    const [pendingMap, freshStepsRes] = await Promise.all([
+    const [pendingMap, freshStepsRes, fastBgRes] = await Promise.all([
       waitingIds.length > 0 ? readPendingQuestionsForSessions(waitingIds) : Promise.resolve(new Map<string, NeedsYouQuestion[]>()),
       stepQueryIds.length > 0
         ? readTaskStepsForSessions(stepQueryIds)
-        : Promise.resolve<TaskStepsLookupBatchResult>({ ok: true, entries: new Map() })
+        : Promise.resolve<TaskStepsLookupBatchResult>({ ok: true, entries: new Map() }),
+      fastBgProbeIds.length > 0
+        ? readBackgroundTasksForSessions(fastBgProbeIds).catch(() => ({ ok: false, entries: new Map<string, SessionBackgroundTasksSummary>() }))
+        : Promise.resolve({ ok: true, entries: new Map<string, SessionBackgroundTasksSummary>() })
     ])
 
     applyTaskStepsLookupToCache(taskStepsCache, stepQueryIds, freshStepsRes, updatedAtByBare, rawStateByBare)
+    if (fastBgRes.ok && fastBgRes.entries.size > 0) {
+      for (const [bare, bgSummary] of fastBgRes.entries.entries()) {
+        if (bgSummary.activeBgTaskCount <= 0) continue
+        const prev = taskStepsCache.get(bare)
+        const prevEntry = prev?.entry
+        taskStepsCache.set(bare, {
+          updatedAt: updatedAtByBare.get(bare) ?? prev?.updatedAt ?? 0,
+          rawState: rawStateByBare.get(bare) ?? prev?.rawState ?? 'done',
+          entry: {
+            steps: prevEntry?.steps ?? [],
+            turnItemId: prevEntry?.turnItemId ?? null,
+            derivedTurnItemId: prevEntry?.derivedTurnItemId ?? null,
+            latestTurnItemId: prevEntry?.latestTurnItemId ?? null,
+            stepPos: prevEntry?.stepPos ?? null,
+            latestTurnPos: prevEntry?.latestTurnPos ?? null,
+            latestUserPromptPos: prevEntry?.latestUserPromptPos ?? null,
+            activeBgTaskCount: bgSummary.activeBgTaskCount,
+            activeBgTaskLabels: bgSummary.activeBgTaskLabels
+          }
+        })
+      }
+    }
 
     const failedWorkerBySession = collectFailedWorkerSignalsBySession(cachedWorkers)
 
@@ -8965,6 +9005,10 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
           cachedOrcaWindowId = winId
         }
       })
+    },
+
+    async readBackgroundTasksForSessions(sessionIds: readonly string[]) {
+      return readBackgroundTasksForSessions(sessionIds)
     },
 
     async probeActiveChatTab(): Promise<ActiveChatTabProbeResult> {

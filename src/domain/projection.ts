@@ -30,7 +30,8 @@ function makeSessionCard(session: SessionEntity): SessionCard {
     id: session.id,
     session,
     needsDecision: session.liveness === 'blocked_on_human',
-    hasUnackedHardHealth: session.hasUnackedHardHealth
+    hasUnackedHardHealth: session.hasUnackedHardHealth,
+    isReadPending: session.attention === 'read'
   }
 }
 
@@ -65,18 +66,37 @@ function sortReviewCards(
   cards: Array<DecisionCard | SessionCard>
 ): Array<DecisionCard | SessionCard> {
   return [...cards].sort((a, b) => {
-    // Unread decisions first, then blocked_on_human, then hard interruptions, then recency.
+    // Section 1 (Unread / Blocking pinned on top):
+    //   0: Unread DecisionCard (Needs you)
+    //   1: blocked_on_human SessionCard
+    //   2: Unread hard-interrupted SessionCard
+    //   3: Normal unread SessionCard
+    // Section 2 (Read-pending / 已读待操作 below):
+    //   4: Read hard-interrupted SessionCard (uncompleted)
+    //   5: Normal read-pending SessionCard
     const rank = (c: DecisionCard | SessionCard): number => {
       if (c.cardType === 'decision') return 0
       if (c.needsDecision) return 1
-      if (c.hasUnackedHardHealth) return 2
-      return 3
+      if (!c.isReadPending) {
+        return c.hasUnackedHardHealth ? 2 : 3
+      }
+      return c.hasUnackedHardHealth ? 4 : 5
     }
     const ra = rank(a)
     const rb = rank(b)
     if (ra !== rb) return ra - rb
-    const ta = a.cardType === 'decision' ? a.decision.updatedAt : a.session.reviewSinceAt ?? a.session.updatedAt
-    const tb = b.cardType === 'decision' ? b.decision.updatedAt : b.session.reviewSinceAt ?? b.session.updatedAt
+    const ta =
+      a.cardType === 'decision'
+        ? a.decision.updatedAt
+        : a.isReadPending
+          ? a.session.readAt ?? a.session.reviewSinceAt ?? a.session.updatedAt
+          : a.session.reviewSinceAt ?? a.session.updatedAt
+    const tb =
+      b.cardType === 'decision'
+        ? b.decision.updatedAt
+        : b.isReadPending
+          ? b.session.readAt ?? b.session.reviewSinceAt ?? b.session.updatedAt
+          : b.session.reviewSinceAt ?? b.session.updatedAt
     if (ta !== tb) return tb - ta
     return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
   })
@@ -255,7 +275,7 @@ export function projectBoardModel(model: BoardModel): BoardProjection {
     const isReviewEligible =
       s.liveness === 'blocked_on_human' ||
       s.hasUnackedHardHealth ||
-      (s.liveness === 'idle' && s.attention === 'unread')
+      (s.liveness === 'idle' && (s.attention === 'unread' || s.attention === 'read'))
     if (isReviewEligible) {
       reviewEligibleSessionIds.add(s.id)
     }
@@ -348,7 +368,17 @@ export function projectBoardModel(model: BoardModel): BoardProjection {
       }
     })
 
-  const needsDecision = sortedReview.reduce((acc, card) => {
+  const unreadReviewCards: Array<DecisionCard | SessionCard> = []
+  const readPendingCards: SessionCard[] = []
+  for (const card of sortedReview) {
+    if (card.cardType === 'session' && card.isReadPending) {
+      readPendingCards.push(card)
+    } else {
+      unreadReviewCards.push(card)
+    }
+  }
+
+  const needsDecision = unreadReviewCards.reduce((acc, card) => {
     if (card.cardType === 'decision') return acc + 1
     return acc + (card.needsDecision ? 1 : 0)
   }, 0)
@@ -357,12 +387,16 @@ export function projectBoardModel(model: BoardModel): BoardProjection {
     workingTree,
     workingCards,
     reviewCards: sortedReview,
+    unreadReviewCards,
+    readPendingCards,
     snoozedCards: sortedSnoozed,
     doneCards: sortedDone,
     archivedCards: sortedArchived,
     turnHistoryCards,
     counts: {
-      unread: sortedReview.length,
+      pending: sortedReview.length,
+      unread: unreadReviewCards.length,
+      readPending: readPendingCards.length,
       needsDecision,
       workingTotal: workingTree.counts.workingTotal,
       workingRoots: workingTree.counts.workingRoots,
