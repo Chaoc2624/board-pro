@@ -152,6 +152,23 @@ function isCardRunningLike(c: ReviewCard): boolean {
   return false
 }
 
+function isCardOrSubtreeRunning(c: ReviewCard, snapshot: BoardSnapshot): boolean {
+  if (isCardRunningLike(c)) return true
+  const treeNode = snapshot.workingTree?.nodesById?.[c.id]
+  if (treeNode) {
+    if (treeNode.subtreeStats.running > 0) return true
+    if (isRunningLiveness(treeNode.card.session.liveness)) return true
+  }
+  const childIdSet = c.childSessionIds && c.childSessionIds.length > 0 ? new Set(c.childSessionIds) : null
+  for (const other of snapshot.cards) {
+    if (other.id === c.id) continue
+    if (other.parentSessionId === c.id || (childIdSet && childIdSet.has(other.id))) {
+      if (isCardRunningLike(other)) return true
+    }
+  }
+  return false
+}
+
 export function applyOptimisticBoardMutation(
   snapshot: BoardSnapshot,
   mutation: OptimisticBoardMutation
@@ -182,7 +199,7 @@ export function applyOptimisticBoardMutation(
         // Drop only the unread/review twin; the live working card stays intact in `working`.
         continue
       }
-      if (c.cardType !== 'decision' && c.kind !== 'item' && isCardRunningLike(c)) {
+      if (c.cardType !== 'decision' && c.kind !== 'item' && isCardOrSubtreeRunning(c, snapshot)) {
         // Defensive guard: a session still running itself or waiting on children stays in `working`, never `done`.
         nextCards.push({
           ...c,
@@ -211,7 +228,7 @@ export function applyOptimisticBoardMutation(
       if (c.id !== mutation.cardId || c.bucket !== 'review') return c
       if (c.cardType === 'decision' || c.kind === 'item' || c.needsDecision) return c
       if (isReviewCardReadPending(c)) return c
-      if (isCardRunningLike(c) && !c.interruption) return c
+      if (isCardOrSubtreeRunning(c, snapshot) && !c.interruption) return c
       changed = true
       return {
         ...c,
@@ -248,7 +265,7 @@ export function applyOptimisticBoardMutation(
           c.kind === 'item' ||
           c.needsDecision ||
           isReviewCardReadPending(c) ||
-          (isCardRunningLike(c) && !c.interruption)
+          (isCardOrSubtreeRunning(c, snapshot) && !c.interruption)
         ) {
           return c
         }

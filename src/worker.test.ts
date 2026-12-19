@@ -6221,3 +6221,116 @@ test('Item #398 Root Cause 4: card.complete & verifyZeroWorkingSnapshotIfStale p
     await worker.deactivate()
   }
 })
+
+test('Item #405: card.complete & card.markRead probe live orchestration worker_dock_facts + cross-Bot handoff so parent stays in Working, never drops to Done, and never writes completed Worklog / closes Todo', async () => {
+  const now = Date.now()
+  const PARENT_BOT = 'aaaaaaaa-1111-4111-8111-111111111111'
+  const DELEGATE_BOT = 'bbbbbbbb-2222-4222-8222-222222222222'
+  const WORKER1 = 'cccccccc-3333-4333-8333-333333333333'
+
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: PARENT_BOT,
+        kind: 'chat',
+        agent: 'antigravity',
+        rawState: 'done',
+        isBotChat: true,
+        botName: 'AtlasBot',
+        worktreeId: 'folder:atlas',
+        workspace: 'AtlasBot',
+        repo: '',
+        paneKey: `structured-agent-session-${PARENT_BOT}:p1`,
+        title: 'Migrate legacy skills and trim summaries',
+        lastAssistantMessage: '1. Local cleanup done; 2. Delegated core migration to RelayBot.',
+        updatedAt: now - 10_000
+      }
+    ]
+  }
+  const itemsRef: { list: NeedsYouItem[] } = { list: [] }
+  const cli = makeMockCli(sessionsRef, itemsRef)
+  cli.readActiveDockSubtasksForSessions = async () => ({
+    ok: true,
+    dockDelegations: [
+      {
+        source: PARENT_BOT,
+        target: DELEGATE_BOT,
+        lastAt: now - 180_000,
+        messageId: 'msg_handoff_active_1',
+        msgType: 'handoff',
+        purpose: 'handoff',
+        outcome: 'answered',
+        isOpenRequest: false,
+        answersRequest: null,
+        endedAt: null,
+        rootKey: `${PARENT_BOT}:orca:rk1`,
+        depth: 1,
+        hasReply: true,
+        repliedAt: now - 12_000,
+        createdAt: now - 180_000
+      }
+    ],
+    pendingBotAsks: [],
+    activeDockWorkers: [
+      {
+        dispatchId: 'ctx_live_worker_1',
+        sourceSessionId: DELEGATE_BOT,
+        childSessionId: WORKER1,
+        state: 'ready',
+        changedAt: now - 120_000
+      }
+    ]
+  })
+
+  workerModule.__setCliAdapterForTests(cli)
+  const host = mockHost({
+    settings: { seedExistingDoneOnFirstRun: false },
+    storage: {
+      [workerModule.TODO_STORE_KEY]: {
+        version: 1,
+        items: {
+          'todo-migrate': {
+            id: 'todo-migrate',
+            title: 'Migrate legacy skills',
+            notes: '',
+            status: 'doing',
+            priority: 'high',
+            labels: [],
+            linkedSessionId: PARENT_BOT,
+            createdAt: now - 60_000,
+            updatedAt: now - 60_000
+          }
+        }
+      }
+    }
+  })
+  const worker = await mountWorker(workerModule, { host })
+
+  try {
+    // 1. Stale snapshot initially misplaces parentBot into Review (Pending) with working=0.
+    const snap0 = await worker.request('board.get', { refresh: true })
+    assert.equal(snap0.counts.review, 1)
+    assert.equal(snap0.counts.working, 0)
+
+    // 2. Clicking Done (`card.complete`) triggers live dock probe -> detects active delegated Worker!
+    //    parentBot MUST stay in Working (NEVER Done), Todo MUST stay doing, Worklog MUST NOT record `completed`.
+    const res = await worker.request('card.complete', { id: PARENT_BOT })
+    assert.equal(res.ok, true)
+    assert.equal(res.snapshot?.counts.working, 1)
+    assert.equal(res.snapshot?.counts.done, 0)
+    assert.equal(res.snapshot?.cards.find((c) => c.id === PARENT_BOT)?.bucket, 'working')
+
+    const todos = await worker.request('todo.get')
+    assert.equal(
+      todos.items.find((t) => t.id === 'todo-migrate')?.status,
+      'doing',
+      'linked todo must remain doing when live dock probe detects delegated running worker'
+    )
+
+    const wl = await worker.request('worklog.get', { days: 7 })
+    const completedEntry = wl.entries.find((e) => e.sessionId === PARENT_BOT && e.source === 'completed')
+    assert.equal(completedEntry, undefined, 'worklog must NOT record source=completed while delegated worker runs')
+  } finally {
+    await worker.deactivate()
+  }
+})

@@ -3232,6 +3232,289 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   /**
+   * In-process read-only SQLite probe for live `worker_dock_facts` + cross-Bot `worker_dock_delegations` (~1-3ms).
+   * Patches `lastCollectedFacts` and `liveSessions` in place so `card.complete` / `card.markRead` /
+   * `verifyZeroWorkingSnapshotIfStale` never drop a session with running direct or cross-Bot delegated
+   * child workers into Done / Worklog completed / Todo done (Item #405).
+   */
+  async function probeLiveActiveDockSubtasksForSessionIds(sessionIds: readonly string[]): Promise<boolean> {
+    if (!cli.readActiveDockSubtasksForSessions || sessionIds.length === 0) return false
+    try {
+      const res = await cli.readActiveDockSubtasksForSessions(sessionIds)
+      if (!res.ok) return false
+      const activeWorkers = Array.isArray(res.activeDockWorkers) ? res.activeDockWorkers : []
+      const delegations = Array.isArray(res.dockDelegations) ? res.dockDelegations : []
+      if (activeWorkers.length === 0 && delegations.length === 0) return false
+
+      const terminalStates = new Set([
+        'succeeded',
+        'failed',
+        'stopped',
+        'abandoned',
+        'cancelled',
+        'canceled',
+        'done',
+        'completed',
+        'gone'
+      ])
+      const directDispatchesBySource = new Map<string, Set<string>>()
+      for (const w of activeWorkers) {
+        const src = bareSessionId(w.sourceSessionId)
+        const did = (w.dispatchId || '').trim()
+        const st = (w.state || '').trim().toLowerCase()
+        if (!src || !did || !st || terminalStates.has(st)) continue
+        let set = directDispatchesBySource.get(src)
+        if (!set) {
+          set = new Set<string>()
+          directDispatchesBySource.set(src, set)
+        }
+        set.add(did)
+      }
+
+      const liveByBare = new Map<string, number>()
+      liveSessions.forEach((s, idx) => {
+        const bare = bareSessionId(s.id)
+        if (bare) liveByBare.set(bare, idx)
+      })
+      const queriedBareSet = new Set(sessionIds.map((id) => bareSessionId(id)).filter(Boolean))
+
+      let mutated = false
+
+      // 1. Merge fresh active worker orchestration edges, cross-Bot handoff edges, and direct child counts into `lastCollectedFacts`.
+      if (lastCollectedFacts) {
+        const factByBare = new Map<string, (typeof lastCollectedFacts.rawSessions)[number]>()
+        for (const raw of lastCollectedFacts.rawSessions) {
+          const b = bareSessionId(raw.id) || bareSessionId(raw.rawId)
+          if (b) factByBare.set(b, raw)
+        }
+        for (const w of activeWorkers) {
+          const src = bareSessionId(w.sourceSessionId)
+          const did = (w.dispatchId || '').trim()
+          const st = (w.state || '').trim().toLowerCase()
+          if (!src || !did || !st || terminalStates.has(st)) continue
+          const child = bareSessionId(w.childSessionId || '')
+          if (child && child !== src) {
+            const exists = lastCollectedFacts.orchestrationEdges.some(
+              (e) =>
+                bareSessionId(e.parentSessionId) === src &&
+                bareSessionId(e.childSessionId) === child &&
+                e.active
+            )
+            if (!exists) {
+              lastCollectedFacts.orchestrationEdges.push({
+                id: `orch:dock:${did}`,
+                parentSessionId: src,
+                childSessionId: child,
+                runId: null,
+                dispatchId: did,
+                active: true,
+                createdAt: w.changedAt > 0 ? w.changedAt : null
+              })
+              mutated = true
+            }
+          }
+        }
+        for (const d of delegations) {
+          const src = bareSessionId(d.source)
+          const tgt = bareSessionId(d.target)
+          if (!src || !tgt || src === tgt) continue
+          const lastAt = typeof d.lastAt === 'number' && Number.isFinite(d.lastAt) ? d.lastAt : 0
+          const eid = (d.messageId || '').trim() || `dock:${src}->${tgt}:${lastAt}`
+          const endedAt = typeof d.endedAt === 'number' && Number.isFinite(d.endedAt) && d.endedAt > 0 ? d.endedAt : null
+          const repliedAt =
+            typeof d.repliedAt === 'number' && Number.isFinite(d.repliedAt) && d.repliedAt > 0 ? d.repliedAt : null
+          const createdAt =
+            typeof d.createdAt === 'number' && Number.isFinite(d.createdAt) && d.createdAt > 0
+              ? d.createdAt
+              : lastAt > 0
+                ? lastAt
+                : null
+          const nextEdge = {
+            id: eid,
+            sourceSessionId: src,
+            targetSessionId: tgt,
+            purpose: (d.purpose || d.msgType || '').trim() || null,
+            rootKey: (d.rootKey || '').trim() || null,
+            depth: typeof d.depth === 'number' && Number.isFinite(d.depth) ? d.depth : null,
+            answersRequest: (d.answersRequest || '').trim() || null,
+            hasReply: Boolean(d.hasReply),
+            repliedAt,
+            endedAt,
+            createdAt,
+            lastAt
+          }
+          const existingIdx = lastCollectedFacts.crossBotEdges.findIndex((e) => e.id === eid)
+          if (existingIdx === -1) {
+            lastCollectedFacts.crossBotEdges.push(nextEdge)
+            mutated = true
+          } else {
+            const prev = lastCollectedFacts.crossBotEdges[existingIdx]
+            if (
+              prev.endedAt !== nextEdge.endedAt ||
+              prev.hasReply !== nextEdge.hasReply ||
+              prev.repliedAt !== nextEdge.repliedAt
+            ) {
+              lastCollectedFacts.crossBotEdges[existingIdx] = nextEdge
+              mutated = true
+            }
+          }
+        }
+        for (const [src, dispatches] of directDispatchesBySource.entries()) {
+          const raw = factByBare.get(src)
+          if (raw && raw.ownActiveChildCount < dispatches.size) {
+            raw.ownActiveChildCount = dispatches.size
+            mutated = true
+          }
+        }
+        // Propagate active dock workers from off-window delegated targets back to in-window parents.
+        const offWindowParentsByTarget = new Map<string, Set<string>>()
+        for (const edge of lastCollectedFacts.crossBotEdges) {
+          if (edge.purpose !== 'handoff' || edge.endedAt != null) continue
+          if (factByBare.has(edge.targetSessionId)) continue
+          let set = offWindowParentsByTarget.get(edge.targetSessionId)
+          if (!set) {
+            set = new Set<string>()
+            offWindowParentsByTarget.set(edge.targetSessionId, set)
+          }
+          set.add(edge.sourceSessionId)
+        }
+        for (const [ownerSid, dispatches] of directDispatchesBySource.entries()) {
+          if (factByBare.has(ownerSid)) continue
+          const visited = new Set<string>([ownerSid])
+          const queue: string[] = [ownerSid]
+          while (queue.length > 0) {
+            const cur = queue.shift()!
+            for (const parentSid of offWindowParentsByTarget.get(cur) ?? []) {
+              if (visited.has(parentSid)) continue
+              visited.add(parentSid)
+              const parentRaw = factByBare.get(parentSid)
+              if (parentRaw) {
+                if (parentRaw.ownActiveChildCount < dispatches.size) {
+                  parentRaw.ownActiveChildCount = dispatches.size
+                  mutated = true
+                }
+              } else {
+                queue.push(parentSid)
+              }
+            }
+          }
+        }
+      }
+
+      // 2. Patch `liveSessions` direct active child counts (and transitive handoff counts when `lastCollectedFacts`
+      //    is absent or target is off-window) so fallback `liveSessionsToRawWorldSnapshot` stays authoritative too.
+      const delegatedActiveCountBySource = new Map<string, Set<string>>()
+      if (directDispatchesBySource.size > 0 && delegations.length > 0) {
+        const handoffParentsByTarget = new Map<string, Set<string>>()
+        for (const d of delegations) {
+          const src = bareSessionId(d.source)
+          const tgt = bareSessionId(d.target)
+          if (!src || !tgt || src === tgt) continue
+          const purpose = (d.purpose || d.msgType || '').trim().toLowerCase()
+          if (purpose && purpose !== 'handoff') continue
+          const endedAt = typeof d.endedAt === 'number' && Number.isFinite(d.endedAt) && d.endedAt > 0 ? d.endedAt : 0
+          if (endedAt > 0) continue
+          const tgtIdx = liveByBare.get(tgt)
+          if (lastCollectedFacts && tgtIdx !== undefined) {
+            // In-window targets are adjudicated by the domain DAG with full reuse guards.
+            continue
+          }
+          if (tgtIdx !== undefined) {
+            const tgtSess = liveSessions[tgtIdx]
+            const replyTs =
+              typeof d.repliedAt === 'number' && Number.isFinite(d.repliedAt) && d.repliedAt > 0 ? d.repliedAt : 0
+            if (d.hasReply && tgtSess.isHomeChat && replyTs > 0 && (tgtSess.stateStartedAt ?? tgtSess.updatedAt) > replyTs) {
+              continue
+            }
+          }
+          let set = handoffParentsByTarget.get(tgt)
+          if (!set) {
+            set = new Set<string>()
+            handoffParentsByTarget.set(tgt, set)
+          }
+          set.add(src)
+        }
+        for (const [ownerSid, dispatches] of directDispatchesBySource.entries()) {
+          const visited = new Set<string>([ownerSid])
+          const queue: string[] = [ownerSid]
+          while (queue.length > 0) {
+            const cur = queue.shift()!
+            for (const parentSid of handoffParentsByTarget.get(cur) ?? []) {
+              if (visited.has(parentSid)) continue
+              visited.add(parentSid)
+              let set = delegatedActiveCountBySource.get(parentSid)
+              if (!set) {
+                set = new Set<string>()
+                delegatedActiveCountBySource.set(parentSid, set)
+              }
+              for (const did of dispatches) set.add(did)
+              queue.push(parentSid)
+            }
+          }
+        }
+      }
+
+      for (const [bare, idx] of liveByBare.entries()) {
+        const directCount = directDispatchesBySource.get(bare)?.size ?? 0
+        const delegatedCount = delegatedActiveCountBySource.get(bare)?.size ?? 0
+        const minCount = Math.max(directCount, delegatedCount)
+        if (minCount > 0) {
+          const prev = liveSessions[idx]
+          const prevCount = prev.activeChildCount ?? 0
+          if (prevCount < minCount) {
+            liveSessions[idx] = {
+              ...prev,
+              activeChildCount: minCount
+            }
+            mutated = true
+          }
+        }
+      }
+
+      if (mutated) {
+        const now = Date.now()
+        const derived = deriveBoardState(buildCurrentWorldSnapshot(now), cachedLedger, carryState, {
+          now,
+          turnHistory: cachedTurnHistory.turns
+        })
+        carryState = derived.carryState
+        latestBoardModel = derived.model
+      }
+
+      let detectedActive = false
+      for (const sid of sessionIds) {
+        const bare = bareSessionId(sid)
+        const entity =
+          latestBoardModel?.sessionsById[sid] ??
+          (bare ? latestBoardModel?.sessionsById[bare] : undefined)
+        if (entity && isRunningLiveness(entity.liveness)) {
+          detectedActive = true
+          break
+        }
+        if (
+          queriedBareSet.has(bare) &&
+          ((directDispatchesBySource.get(bare)?.size ?? 0) > 0 ||
+            (delegatedActiveCountBySource.get(bare)?.size ?? 0) > 0)
+        ) {
+          detectedActive = true
+          break
+        }
+      }
+      return detectedActive
+    } catch {
+      return false
+    }
+  }
+
+  async function probeLiveRuntimeForSessionIds(sessionIds: readonly string[]): Promise<boolean> {
+    const [bgActive, dockActive] = await Promise.all([
+      probeLiveBackgroundTasksForSessionIds(sessionIds),
+      probeLiveActiveDockSubtasksForSessionIds(sessionIds)
+    ])
+    return bgActive || dockActive
+  }
+
+  /**
    * When a review-consuming action (`card.complete`, `card.snooze`, `board.clearNonBlocking`) drops
    * `counts.review` to 0 and cached `counts.working` is also 0, verify live running state against Orca:
    * 1. Always run the ~2-5ms in-process SQLite `background-task` probe (even within 1200ms cache window)
@@ -3248,8 +3531,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       .slice(0, 40)
       .map((s) => s.id)
     if (candidateIds.length > 0) {
-      const foundBg = await probeLiveBackgroundTasksForSessionIds(candidateIds)
-      if (foundBg) {
+      const foundActive = await probeLiveRuntimeForSessionIds(candidateIds)
+      if (foundActive) {
         const verified = await commitUserMutation(cachedLedger)
         if (verified.counts.workingTotal > 0 || verified.counts.review > 0) {
           return verified
@@ -3480,9 +3763,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (session.rawState === 'blocked' || session.rawState === 'waiting') {
       return { ok: false, message: t('worker.err.completeBlocked') }
     }
-    // Live in-process SQLite background-task check (~2-5ms) before mutating so a session with active
-    // background commands stays in Working and NEVER drops into Done / Worklog completed / Todo done (Item #398).
-    await probeLiveBackgroundTasksForSessionIds([session.id])
+    // Live in-process SQLite runtime check (~2-5ms) before mutating: probes BOTH unsettled
+    // background commands (`background-task`, Item #398) AND active direct/cross-Bot delegated
+    // workers (`worker_dock_facts` + `worker_dock_delegations`, Item #405) so running tasks
+    // stay in Working and NEVER drop into Done / Worklog completed / Todo done.
+    await probeLiveRuntimeForSessionIds([session.id])
     const refreshedSession = liveSessions.find((s) => s.id === id) ?? session
     const now = Date.now()
     activeArrivalReviewMap.delete(id)
@@ -3539,7 +3824,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (session.rawState === 'blocked' || session.rawState === 'waiting') {
       return { ok: false, message: t('worker.err.completeBlocked') }
     }
-    const foundActiveBg = await probeLiveBackgroundTasksForSessionIds([session.id])
+    const foundActiveRuntime = await probeLiveRuntimeForSessionIds([session.id])
     const refreshedSession = liveSessions.find((s) => s.id === id) ?? session
     const now = Date.now()
     const model = ensureCurrentBoardModel(now)
@@ -3549,7 +3834,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       entity.attention !== 'unread' ||
       (isRunningLiveness(entity.liveness) && !entity.hasUnreadHardHealth)
     ) {
-      if (foundActiveBg) {
+      if (foundActiveRuntime) {
         const snapshot = await commitUserMutation(cachedLedger)
         return { ok: true, snapshot }
       }

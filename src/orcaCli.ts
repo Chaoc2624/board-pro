@@ -189,6 +189,10 @@ export interface OrcaCliAdapter {
   readBackgroundTasksForSessions?(
     sessionIds: readonly string[]
   ): Promise<{ ok: boolean; entries: Map<string, SessionBackgroundTasksSummary> }>
+  /** Zero-subprocess read-only SQLite lookup of live `worker_dock_facts` & cross-Bot `worker_dock_delegations`. */
+  readActiveDockSubtasksForSessions?(
+    sessionIds: readonly string[]
+  ): Promise<OrchestrationCrossBotSignalsResult>
   inspectNonOwnerSnapshotHints?(sessionIds: readonly string[]): Promise<{
     automationSessionIds: string[]
     nonOwnerPromptsBySession: Record<string, string[]>
@@ -1748,6 +1752,19 @@ export interface RawDockDelegation {
   createdAt?: number | null
 }
 
+/**
+ * Active (non-terminal) worker row from Orca's native `orchestration.db` (`worker_dock_facts`
+ * optionally joined with `worker_terminal_resources.pane_key`), backing Orca's bottom
+ * `::: N 个运行中 ^` capsule.
+ */
+export interface RawActiveDockWorkerFact {
+  dispatchId: string
+  sourceSessionId: string
+  childSessionId: string | null
+  state: string
+  changedAt: number
+}
+
 export interface RawPendingBotAsk {
   fromHandle: string
   messageId: string
@@ -2578,6 +2595,7 @@ export function applyWorktreeHierarchy(
       source: string
       target: string
       lastAt: number
+      purpose: string
       messageId: string
       answersRequest: string
       rootKey: string
@@ -2614,6 +2632,7 @@ export function applyWorktreeHierarchy(
         source,
         target,
         lastAt,
+        purpose: purpose || msgType,
         messageId: (raw.messageId || '').trim(),
         answersRequest: (raw.answersRequest || '').trim(),
         rootKey,
@@ -2755,8 +2774,21 @@ export function applyWorktreeHierarchy(
 
       // Once Orca records an explicit `ended_at` on the outcome OR a matching `messages.reply_to` reply closes the ask,
       // a fresh turn started afterwards is an independent reuse (never locked by 12h topic-stale window).
+      // Exception: an un-ended cross-Bot `handoff` (`endedAt === 0`) whose dedicated non-home Bot topic target
+      // was woken by a non-human callback (e.g. `worker_done` while sibling workers keep running) stays attached.
+      const targetPromptText = (targetPs?.prompt ?? targetSess.prompt ?? '').trim()
+      const isDedicatedUnendedHandoffTarget =
+        edge.purpose === 'handoff' &&
+        edge.endedAt === 0 &&
+        !isHomeChatById.get(edge.target) &&
+        Boolean(targetSess.isBotChat || botChatBySessionId.has(edge.target)) &&
+        Boolean(
+          targetPromptText &&
+            (parseInterAgentPrompt(targetPromptText) || isNonOwnerTurnPrompt(targetPromptText))
+        )
       if (
         !edge.isOpenHandoff &&
+        !isDedicatedUnendedHandoffTarget &&
         edge.effectiveEndedAt > 0 &&
         targetTurnAt &&
         targetTurnAt > edge.effectiveEndedAt + 60_000
@@ -3442,23 +3474,43 @@ export interface OrchestrationCrossBotSignalsResult {
   ok: boolean
   dockDelegations: RawDockDelegation[]
   pendingBotAsks: RawPendingBotAsk[]
+  activeDockWorkers: RawActiveDockWorkerFact[]
 }
 
+const TERMINAL_DOCK_WORKER_STATES = new Set([
+  'succeeded',
+  'failed',
+  'stopped',
+  'abandoned',
+  'cancelled',
+  'canceled',
+  'done',
+  'completed',
+  'gone'
+])
+
 /**
- * Strictly read-only batch lookup of cross-Bot signals from Orca's native `orchestration.db`:
- * 1. `worker_dock_delegations` (handoff parent/child edges), and
- * 2. `open_bot_requests` joined with `bot_requests` / `messages` / `bot_request_outcomes` (unanswered cross-Bot asks).
+ * Strictly read-only batch lookup of cross-Bot and worker-dock signals from Orca's native `orchestration.db`:
+ * 1. `worker_dock_delegations` (handoff parent/child edges, both incoming & outgoing),
+ * 2. `worker_dock_facts` + `worker_terminal_resources` (live running worker dispatches backing Orca's `N 个运行中`), and
+ * 3. `open_bot_requests` joined with `bot_requests` / `messages` / `bot_request_outcomes` (unanswered cross-Bot asks).
  * Uses in-process `node:sqlite` (`readOnly: true`, zero subprocesses) with read-only `python3` (`?mode=ro`) fallback.
- * Gracefully degrades to `{ ok: true, dockDelegations: [], pendingBotAsks: [] }` on older Orca versions lacking these tables.
+ * Gracefully degrades to `{ ok: true, dockDelegations: [], pendingBotAsks: [], activeDockWorkers: [] }` on older Orca versions.
  */
 export async function readOrchestrationCrossBotSignals(
   sessionIds: readonly string[]
 ): Promise<OrchestrationCrossBotSignalsResult> {
-  if (sessionIds.length === 0) return { ok: true, dockDelegations: [], pendingBotAsks: [] }
+  if (sessionIds.length === 0) {
+    return { ok: true, dockDelegations: [], pendingBotAsks: [], activeDockWorkers: [] }
+  }
   const dbPath = resolveOrchestrationDbPath()
-  if (!dbPath) return { ok: true, dockDelegations: [], pendingBotAsks: [] }
+  if (!dbPath) {
+    return { ok: true, dockDelegations: [], pendingBotAsks: [], activeDockWorkers: [] }
+  }
   const bareIds = [...new Set(sessionIds.map((id) => bareSessionId(id)).filter(Boolean))]
-  if (bareIds.length === 0) return { ok: true, dockDelegations: [], pendingBotAsks: [] }
+  if (bareIds.length === 0) {
+    return { ok: true, dockDelegations: [], pendingBotAsks: [], activeDockWorkers: [] }
+  }
   const fromHandles = bareIds.map((id) => `orca_session_id:${id}`)
 
   // Tier 1: Zero-subprocess in-process read-only SQLite (~1ms) when runtime provides `node:sqlite`.
@@ -3474,6 +3526,8 @@ export async function readOrchestrationCrossBotSignals(
       const hasBro = tables.has('bot_request_outcomes')
       const hasObr = tables.has('open_bot_requests')
       const hasRuns = tables.has('runs')
+      const hasDockFacts = tables.has('worker_dock_facts')
+      const hasWtr = tables.has('worker_terminal_resources')
       const getTableCols = (tbl: string): Set<string> => {
         try {
           return new Set(db!.prepare(`PRAGMA table_info(${tbl})`).all().map((r) => String(r.name || '')))
@@ -3485,6 +3539,8 @@ export async function readOrchestrationCrossBotSignals(
       const broCols = hasBro ? getTableCols('bot_request_outcomes') : new Set<string>()
       const runsCols = hasRuns ? getTableCols('runs') : new Set<string>()
       const msgCols = hasMsg ? getTableCols('messages') : new Set<string>()
+      const dockFactsCols = hasDockFacts ? getTableCols('worker_dock_facts') : new Set<string>()
+      const wtrCols = hasWtr ? getTableCols('worker_terminal_resources') : new Set<string>()
       const hasBrTakenBy = brCols.has('taken_by')
       const hasBrRootKey = brCols.has('root_key')
       const hasBrDepth = brCols.has('depth')
@@ -3495,9 +3551,48 @@ export async function readOrchestrationCrossBotSignals(
       const hasMsgReplyTo = hasMsg && msgCols.has('reply_to')
       const hasMsgCreatedAt = hasMsg && msgCols.has('created_at')
 
+      const activeDockWorkers: RawActiveDockWorkerFact[] = []
+      const activeDockSourceIds = new Set<string>()
+      if (
+        hasDockFacts &&
+        dockFactsCols.has('dispatch_id') &&
+        dockFactsCols.has('source') &&
+        dockFactsCols.has('state')
+      ) {
+        const hasWtrJoin = hasWtr && wtrCols.has('owner_dispatch_id') && wtrCols.has('pane_key')
+        const changedCol = dockFactsCols.has('changed_at') ? 'f.changed_at' : '0'
+        const sql = hasWtrJoin
+          ? `SELECT f.dispatch_id AS dispatch_id, f.source AS source, f.state AS state, ${changedCol} AS changed_at, wtr.pane_key AS pane_key FROM worker_dock_facts f LEFT JOIN worker_terminal_resources wtr ON wtr.owner_dispatch_id = f.dispatch_id WHERE f.source IS NOT NULL AND f.source != '' AND LOWER(COALESCE(f.state, '')) NOT IN ('succeeded','failed','stopped','abandoned','cancelled','canceled','done','completed','gone') LIMIT 200`
+          : `SELECT f.dispatch_id AS dispatch_id, f.source AS source, f.state AS state, ${changedCol} AS changed_at, NULL AS pane_key FROM worker_dock_facts f WHERE f.source IS NOT NULL AND f.source != '' AND LOWER(COALESCE(f.state, '')) NOT IN ('succeeded','failed','stopped','abandoned','cancelled','canceled','done','completed','gone') LIMIT 200`
+        const seenDispatches = new Set<string>()
+        for (const row of db.prepare(sql).all()) {
+          const dispatchId = typeof row.dispatch_id === 'string' ? row.dispatch_id.trim() : ''
+          const src = bareSessionId(typeof row.source === 'string' ? row.source : '')
+          const state = typeof row.state === 'string' ? row.state.trim().toLowerCase() : ''
+          if (!dispatchId || !src || !state || TERMINAL_DOCK_WORKER_STATES.has(state)) continue
+          if (seenDispatches.has(dispatchId)) continue
+          seenDispatches.add(dispatchId)
+          const paneKey = typeof row.pane_key === 'string' ? row.pane_key : ''
+          const childSessionId = extractSessionIdFromPaneKey(paneKey) || null
+          const changedAt = parseSqliteTimestampMs(
+            typeof row.changed_at === 'string' || typeof row.changed_at === 'number' ? row.changed_at : null
+          )
+          activeDockWorkers.push({
+            dispatchId,
+            sourceSessionId: src,
+            childSessionId,
+            state,
+            changedAt
+          })
+          activeDockSourceIds.add(src)
+        }
+      }
+
+      const dockQueryIds = [...new Set([...bareIds, ...activeDockSourceIds])]
       const dockDelegations: RawDockDelegation[] = []
       const seenDockMessageIds = new Set<string>()
-      const CHUNK = 400
+      const seenDockPairs = new Set<string>()
+      const CHUNK = 200
       if (tables.has('worker_dock_delegations')) {
         const cols = ['d.source AS source', 'd.target AS target', 'd.last_at AS last_at', 'd.message_id AS message_id']
         const joins: string[] = []
@@ -3548,15 +3643,18 @@ export async function readOrchestrationCrossBotSignals(
         } else {
           cols.push('0 AS is_open')
         }
-        for (let i = 0; i < bareIds.length; i += CHUNK) {
-          const chunk = bareIds.slice(i, i + CHUNK)
+        for (let i = 0; i < dockQueryIds.length; i += CHUNK) {
+          const chunk = dockQueryIds.slice(i, i + CHUNK)
           const ph = chunk.map(() => '?').join(',')
-          const sql = `SELECT ${cols.join(', ')} FROM worker_dock_delegations d ${joins.join(' ')} WHERE d.target IN (${ph}) ORDER BY d.last_at DESC LIMIT 200`
-          for (const row of db.prepare(sql).all(...chunk)) {
+          const sql = `SELECT ${cols.join(', ')} FROM worker_dock_delegations d ${joins.join(' ')} WHERE d.target IN (${ph}) OR d.source IN (${ph}) ORDER BY d.last_at DESC LIMIT 200`
+          for (const row of db.prepare(sql).all(...chunk, ...chunk)) {
             const src = typeof row.source === 'string' ? row.source : ''
             const tgt = typeof row.target === 'string' ? row.target : ''
             if (!src || !tgt) continue
             const mid = typeof row.message_id === 'string' ? row.message_id : ''
+            const pairKey = `${src}\0${tgt}\0${mid}`
+            if (seenDockPairs.has(pairKey)) continue
+            seenDockPairs.add(pairKey)
             if (mid) seenDockMessageIds.add(mid)
             const lastAtNum = Number(row.last_at || 0)
             const endedAtMs = parseSqliteTimestampMs(
@@ -3781,7 +3879,7 @@ export async function readOrchestrationCrossBotSignals(
           }
         }
       }
-      return { ok: true, dockDelegations, pendingBotAsks }
+      return { ok: true, dockDelegations, pendingBotAsks, activeDockWorkers }
     } catch {
       // Fall through to python3 read-only sqlite3 fallback.
     } finally {
@@ -3807,6 +3905,8 @@ export async function readOrchestrationCrossBotSignals(
     'has_bro = "bot_request_outcomes" in tables',
     'has_obr = "open_bot_requests" in tables',
     'has_runs = "runs" in tables',
+    'has_dock_facts = "worker_dock_facts" in tables',
+    'has_wtr = "worker_terminal_resources" in tables',
     'def get_cols(tbl):',
     '    try:',
     '        return {r[1] for r in con.execute(f"PRAGMA table_info({tbl})")}',
@@ -3840,6 +3940,8 @@ export async function readOrchestrationCrossBotSignals(
     'bro_cols = get_cols("bot_request_outcomes") if has_bro else set()',
     'runs_cols = get_cols("runs") if has_runs else set()',
     'msg_cols = get_cols("messages") if has_msg else set()',
+    'df_cols = get_cols("worker_dock_facts") if has_dock_facts else set()',
+    'wtr_cols = get_cols("worker_terminal_resources") if has_wtr else set()',
     'has_br_taken = "taken_by" in br_cols',
     'has_br_rk = "root_key" in br_cols',
     'has_br_depth = "depth" in br_cols',
@@ -3851,8 +3953,30 @@ export async function readOrchestrationCrossBotSignals(
     'has_msg_cat = has_msg and ("created_at" in msg_cols)',
     'dock = []',
     'seen_dock_mids = set()',
+    'seen_dock_pairs = set()',
     'asks = []',
-    'CHUNK = 400',
+    'active_workers = []',
+    'active_worker_sources = set()',
+    'if has_dock_facts and {"dispatch_id", "source", "state"}.issubset(df_cols):',
+    '    has_wtr_join = has_wtr and {"owner_dispatch_id", "pane_key"}.issubset(wtr_cols)',
+    '    ch_col = "f.changed_at" if "changed_at" in df_cols else "0"',
+    '    sql = (f"SELECT f.dispatch_id, f.source, f.state, {ch_col}, wtr.pane_key FROM worker_dock_facts f LEFT JOIN worker_terminal_resources wtr ON wtr.owner_dispatch_id = f.dispatch_id WHERE f.source IS NOT NULL AND f.source != \'\' AND LOWER(COALESCE(f.state, \'\')) NOT IN (\'succeeded\',\'failed\',\'stopped\',\'abandoned\',\'cancelled\',\'canceled\',\'done\',\'completed\',\'gone\') LIMIT 200") if has_wtr_join else (f"SELECT f.dispatch_id, f.source, f.state, {ch_col}, NULL FROM worker_dock_facts f WHERE f.source IS NOT NULL AND f.source != \'\' AND LOWER(COALESCE(f.state, \'\')) NOT IN (\'succeeded\',\'failed\',\'stopped\',\'abandoned\',\'cancelled\',\'canceled\',\'done\',\'completed\',\'gone\') LIMIT 200")',
+    '    seen_disp = set()',
+    '    for did, src, st, cat, pk in con.execute(sql):',
+    '        did_s = (did or "").strip() if isinstance(did, str) else ""',
+    '        src_s = (src or "").strip().lower() if isinstance(src, str) else ""',
+    '        st_s = (st or "").strip().lower() if isinstance(st, str) else ""',
+    '        if not did_s or not src_s or not st_s or did_s in seen_disp:',
+    '            continue',
+    '        seen_disp.add(did_s)',
+    '        child_s = None',
+    '        if isinstance(pk, str) and pk.lower().startswith("structured-agent-session-"):',
+    '            rest = pk[len("structured-agent-session-"):]',
+    '            child_s = rest.split(":", 1)[0].strip().lower() or None',
+    '        active_workers.append({"dispatchId": did_s, "sourceSessionId": src_s, "childSessionId": child_s, "state": st_s, "changedAt": parse_ts_ms(cat)})',
+    '        active_worker_sources.add(src_s)',
+    'dock_query_ids = list(dict.fromkeys(list(ids) + list(active_worker_sources)))',
+    'CHUNK = 200',
     'if "worker_dock_delegations" in tables:',
     '    cols = ["d.source", "d.target", "d.last_at", "d.message_id"]',
     '    joins = []',
@@ -3879,12 +4003,16 @@ export async function readOrchestrationCrossBotSignals(
     '        cols.append("EXISTS(SELECT 1 FROM open_bot_requests obr WHERE obr.message_id = d.message_id)")',
     '    else:',
     '        cols.append("0")',
-    '    for i in range(0, len(ids), CHUNK):',
-    '        chunk = ids[i:i+CHUNK]',
+    '    for i in range(0, len(dock_query_ids), CHUNK):',
+    '        chunk = dock_query_ids[i:i+CHUNK]',
     '        ph = ",".join("?" for _ in chunk)',
-    '        sql = f"SELECT {\', \'.join(cols)} FROM worker_dock_delegations d {\' \'.join(joins)} WHERE d.target IN ({ph}) ORDER BY d.last_at DESC LIMIT 200"',
-    '        for src, tgt, last_at, mid, mtype, mcat, has_rep, rep_at, purp, rec, rk, depth, ans_col, bcat, outcome, ended_at, is_open in con.execute(sql, chunk):',
+    '        sql = f"SELECT {\', \'.join(cols)} FROM worker_dock_delegations d {\' \'.join(joins)} WHERE d.target IN ({ph}) OR d.source IN ({ph}) ORDER BY d.last_at DESC LIMIT 200"',
+    '        for src, tgt, last_at, mid, mtype, mcat, has_rep, rep_at, purp, rec, rk, depth, ans_col, bcat, outcome, ended_at, is_open in con.execute(sql, chunk + chunk):',
     '            if src and tgt:',
+    '                pair_k = (src, tgt, mid or "")',
+    '                if pair_k in seen_dock_pairs:',
+    '                    continue',
+    '                seen_dock_pairs.add(pair_k)',
     '                if mid:',
     '                    seen_dock_mids.add(mid)',
     '                last_ms = int(last_at or 0)',
@@ -3981,7 +4109,7 @@ export async function readOrchestrationCrossBotSignals(
     '                except Exception:',
     '                    pass',
     '            asks.append({"fromHandle": fh, "messageId": mid, "fromBotId": fbot, "toBotId": tbot, "purpose": purp, "msgType": mtype, "toHandle": toh, "createdAt": cat or mcat, "outcome": outcome, "read": mread, "answersRequest": ans_req, "hasReplyMessage": bool(has_rep), "hasAnsweringRequest": bool(has_ans)})',
-    'print(json.dumps({"dockDelegations": dock, "pendingBotAsks": asks}, ensure_ascii=False))'
+    'print(json.dumps({"dockDelegations": dock, "pendingBotAsks": asks, "activeDockWorkers": active_workers}, ensure_ascii=False))'
   ].join('\n')
 
   return new Promise((resolve) => {
@@ -3991,25 +4119,27 @@ export async function readOrchestrationCrossBotSignals(
       { timeout: 2000, maxBuffer: 2 * 1024 * 1024 },
       (err, stdout) => {
         if (err || !stdout?.trim()) {
-          resolve({ ok: false, dockDelegations: [], pendingBotAsks: [] })
+          resolve({ ok: false, dockDelegations: [], pendingBotAsks: [], activeDockWorkers: [] })
           return
         }
         try {
           const parsed = JSON.parse(stdout) as {
             dockDelegations?: RawDockDelegation[]
             pendingBotAsks?: RawPendingBotAsk[]
+            activeDockWorkers?: RawActiveDockWorkerFact[]
           } | null
           if (!parsed || !Array.isArray(parsed.dockDelegations) || !Array.isArray(parsed.pendingBotAsks)) {
-            resolve({ ok: false, dockDelegations: [], pendingBotAsks: [] })
+            resolve({ ok: false, dockDelegations: [], pendingBotAsks: [], activeDockWorkers: [] })
             return
           }
           resolve({
             ok: true,
             dockDelegations: parsed.dockDelegations,
-            pendingBotAsks: parsed.pendingBotAsks
+            pendingBotAsks: parsed.pendingBotAsks,
+            activeDockWorkers: Array.isArray(parsed.activeDockWorkers) ? parsed.activeDockWorkers : []
           })
         } catch {
-          resolve({ ok: false, dockDelegations: [], pendingBotAsks: [] })
+          resolve({ ok: false, dockDelegations: [], pendingBotAsks: [], activeDockWorkers: [] })
         }
       }
     )
@@ -5696,6 +5826,7 @@ export interface BuildCollectedWorldFactsInput {
   botMetaByName?: ReadonlyMap<string, BotChatsMeta>
   dockDelegations?: readonly RawDockDelegation[]
   pendingBotAsks?: readonly RawPendingBotAsk[]
+  activeDockWorkers?: readonly RawActiveDockWorkerFact[]
   botItemChatStates?: readonly RawBotItemChatState[]
   needsYouItems?: readonly NeedsYouItem[]
   bgTasksBySessionId?: ReadonlyMap<string, SessionBackgroundTasksSummary>
@@ -5719,6 +5850,7 @@ export function buildCollectedWorldFacts(input: BuildCollectedWorldFactsInput): 
   const botMetaByName = input.botMetaByName ?? new Map<string, BotChatsMeta>()
   const dockDelegations = input.dockDelegations ?? []
   const pendingBotAsks = input.pendingBotAsks ?? []
+  const activeDockWorkers = input.activeDockWorkers ?? []
   const botItemChatStates = input.botItemChatStates ?? []
   const needsYouItems = [...(input.needsYouItems ?? [])]
   const bgTasksBySessionId = input.bgTasksBySessionId ?? new Map<string, SessionBackgroundTasksSummary>()
@@ -6137,6 +6269,39 @@ export function buildCollectedWorldFacts(input: BuildCollectedWorldFactsInput): 
     })
   }
 
+  // Supplement active orchestration worker edges and direct active worker counts from Orca's native
+  // `worker_dock_facts` (+ `worker_terminal_resources`), matching Orca's bottom `::: N 个运行中 ^` capsule.
+  const directActiveDockDispatchesBySource = new Map<string, Set<string>>()
+  for (const dockWorker of activeDockWorkers) {
+    const srcSid = bareSessionId(dockWorker.sourceSessionId)
+    const dispatchId = (dockWorker.dispatchId || '').trim()
+    const st = (dockWorker.state || '').trim().toLowerCase()
+    if (!srcSid || !dispatchId || !st || TERMINAL_DOCK_WORKER_STATES.has(st)) continue
+    let dispSet = directActiveDockDispatchesBySource.get(srcSid)
+    if (!dispSet) {
+      dispSet = new Set<string>()
+      directActiveDockDispatchesBySource.set(srcSid, dispSet)
+    }
+    dispSet.add(dispatchId)
+    const childSid = bareSessionId(dockWorker.childSessionId || '')
+    if (childSid && childSid !== srcSid) {
+      const alreadyCovered = [...orchestrationEdgeMap.values()].some(
+        (e) => e.parentSessionId === srcSid && e.childSessionId === childSid && e.active
+      )
+      if (!alreadyCovered) {
+        upsertOrchEdge({
+          id: `orch:dock:${dispatchId}`,
+          parentSessionId: srcSid,
+          childSessionId: childSid,
+          runId: null,
+          dispatchId,
+          active: true,
+          createdAt: dockWorker.changedAt > 0 ? dockWorker.changedAt : null
+        })
+      }
+    }
+  }
+
   // 3. Raw cross-Bot soft edges from `orchestration.db` (unfiltered, preserving full causal topology).
   const crossBotEdges: CollectedCrossBotEdge[] = []
   const seenCrossBotIds = new Set<string>()
@@ -6172,6 +6337,51 @@ export function buildCollectedWorldFacts(input: BuildCollectedWorldFactsInput): 
       createdAt,
       lastAt
     })
+  }
+
+  // Transitive fallback for off-window delegated targets: when an un-ended cross-Bot `handoff` points to
+  // an intermediate Bot session NOT present in the current `sessionById` window, propagate its live
+  // `worker_dock_facts` count upward so the delegating parent still stays in Working (`running_bg_tasks`).
+  // (When the target IS present in `sessionById`, the domain DAG handles propagation & reuse guards directly.)
+  const offWindowDelegatedDispatchesBySource = new Map<string, Set<string>>()
+  if (directActiveDockDispatchesBySource.size > 0 && crossBotEdges.length > 0) {
+    const activeHandoffParentsByTarget = new Map<string, Set<string>>()
+    for (const edge of crossBotEdges) {
+      if (edge.purpose !== 'handoff' || edge.endedAt != null) continue
+      if (sessionById.has(edge.targetSessionId)) continue
+      let parents = activeHandoffParentsByTarget.get(edge.targetSessionId)
+      if (!parents) {
+        parents = new Set<string>()
+        activeHandoffParentsByTarget.set(edge.targetSessionId, parents)
+      }
+      parents.add(edge.sourceSessionId)
+    }
+    if (activeHandoffParentsByTarget.size > 0) {
+      for (const [workerOwnerSid, dispatches] of directActiveDockDispatchesBySource.entries()) {
+        if (sessionById.has(workerOwnerSid)) continue
+        const visited = new Set<string>([workerOwnerSid])
+        const queue: string[] = [workerOwnerSid]
+        while (queue.length > 0) {
+          const cur = queue.shift()!
+          const parents = activeHandoffParentsByTarget.get(cur)
+          if (!parents) continue
+          for (const parentSid of parents) {
+            if (visited.has(parentSid)) continue
+            visited.add(parentSid)
+            if (sessionById.has(parentSid)) {
+              let set = offWindowDelegatedDispatchesBySource.get(parentSid)
+              if (!set) {
+                set = new Set<string>()
+                offWindowDelegatedDispatchesBySource.set(parentSid, set)
+              }
+              for (const d of dispatches) set.add(d)
+            } else {
+              queue.push(parentSid)
+            }
+          }
+        }
+      }
+    }
   }
 
   // 4. External wait session IDs from `bot-items.sqlite` (`status='waiting'`) and unanswered `open_bot_requests`.
@@ -6242,7 +6452,11 @@ export function buildCollectedWorldFacts(input: BuildCollectedWorldFactsInput): 
       bgSummary?.activeBgTaskLabels ??
       dbStepEntry?.activeBgTaskLabels ??
       (Array.isArray(s.activeBgTaskLabels) ? [...s.activeBgTaskLabels] : [])
-    const ownActiveChildCount = (ps?.children ?? []).filter(isChildActive).length
+    const ownActiveChildCount = Math.max(
+      (ps?.children ?? []).filter(isChildActive).length,
+      directActiveDockDispatchesBySource.get(sid)?.size ?? 0,
+      offWindowDelegatedDispatchesBySource.get(sid)?.size ?? 0
+    )
     const isSupervisedWorker = Boolean(s.isSupervisedWorker || supervisedWorkerIds.has(sid))
     const isDispatchedWorkerPrompt = Boolean(s.isDispatchedWorkerPrompt || (prompt && isOrcaWorkerPreamble(prompt)))
     const isAutomationRun = Boolean(s.isAutomationRun || dbStepEntry?.latestPromptIsAutomation)
@@ -6585,6 +6799,7 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
   let cachedRuns: RawRunRow[] = []
   let cachedDockDelegations: RawDockDelegation[] = []
   let cachedPendingBotAsks: RawPendingBotAsk[] = []
+  let cachedActiveDockWorkers: RawActiveDockWorkerFact[] = []
   let cachedBotItemChatStates: RawBotItemChatState[] = []
   let lastCollectedFacts: CollectedWorldFacts | null = null
   let hasSlowBaseline = false
@@ -7038,6 +7253,7 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
       botMetaByName: botMetaCache,
       dockDelegations: cachedDockDelegations,
       pendingBotAsks: cachedPendingBotAsks,
+      activeDockWorkers: cachedActiveDockWorkers,
       botItemChatStates: cachedBotItemChatStates,
       needsYouItems: cachedNeedsYouItems,
       taskStepsBySessionId
@@ -7050,7 +7266,8 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
     const track = options?.track ?? (hasSlowBaseline ? 'slow' : 'slow')
     const nowMs = Date.now()
 
-    // Fast track: 1 single subprocess (`agent list --json`, ~43 KB) overlaid with cached slow hierarchy.
+    // Fast track: 1 single subprocess (`agent list --json`, ~43 KB) overlaid with cached slow hierarchy
+    // plus zero-subprocess in-process SQLite `worker_dock_facts` / `worker_dock_delegations` (~1-2ms).
     // Explicitly tagged `partialSnapshot: true` so downstream engines never downgrade `running_bg_tasks` before slow confirmation.
     if (track === 'fast' && hasSlowBaseline) {
       const listRes = await runJson(['agent', 'list', '--json'])
@@ -7058,6 +7275,17 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
       const { sessions, liveIds } = parseAgentListRows(listRes.result)
       for (const cachedId of launchPromptCache.keys()) {
         if (!liveIds.has(cachedId)) launchPromptCache.delete(cachedId)
+      }
+      const fastCrossBotSignals = await readOrchestrationCrossBotSignals(sessions.map((s) => s.id)).catch(() => ({
+        ok: false,
+        dockDelegations: [] as RawDockDelegation[],
+        pendingBotAsks: [] as RawPendingBotAsk[],
+        activeDockWorkers: [] as RawActiveDockWorkerFact[]
+      }))
+      if (fastCrossBotSignals.ok) {
+        cachedDockDelegations = fastCrossBotSignals.dockDelegations
+        cachedPendingBotAsks = fastCrossBotSignals.pendingBotAsks
+        cachedActiveDockWorkers = fastCrossBotSignals.activeDockWorkers
       }
       const cachedLaunchDelegations = new Map<string, ParsedDelegatedLaunchPrompt>()
       for (const [sid, entry] of launchPromptCache.entries()) {
@@ -7184,6 +7412,7 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
     if (crossBotSignalsRes.ok) {
       cachedDockDelegations = crossBotSignalsRes.dockDelegations
       cachedPendingBotAsks = crossBotSignalsRes.pendingBotAsks
+      cachedActiveDockWorkers = crossBotSignalsRes.activeDockWorkers
     }
     if (botItemChatStatesRes.ok) {
       cachedBotItemChatStates = botItemChatStatesRes.rows
@@ -9009,6 +9238,10 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
 
     async readBackgroundTasksForSessions(sessionIds: readonly string[]) {
       return readBackgroundTasksForSessions(sessionIds)
+    },
+
+    async readActiveDockSubtasksForSessions(sessionIds: readonly string[]) {
+      return readOrchestrationCrossBotSignals(sessionIds)
     },
 
     async probeActiveChatTab(): Promise<ActiveChatTabProbeResult> {

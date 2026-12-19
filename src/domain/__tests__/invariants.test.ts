@@ -1121,4 +1121,202 @@ describe('Domain Engine — 12 Mandatory Invariants & 04:54:38 Incident Regressi
     assert.equal(pAck.workingCards.some((c) => c.id === '2a98d053'), true)
     assert.equal(pAck.doneCards.some((c) => c.id === '2a98d053'), false)
   })
+
+  test('Item #405: multi-hop & single-hop cross-Bot handoff with acceptance status reply keeps parent in Working until all delegated workers finish, never leaks into Pending/Done, and severs cleanly on endedAt or human takeover', () => {
+    const tHandoff = BASE_TS
+    const tWorkerStart = BASE_TS + 141_000
+    const tAckReply = BASE_TS + 170_000
+    const tParentReply = BASE_TS + 177_000
+    const tWorker2DoneCallback = BASE_TS + 216_000
+    const tMid = BASE_TS + 250_000
+    const tFinal = BASE_TS + 600_000
+
+    const PARENT_BOT = 'aaaaaaaa-1111-4111-8111-111111111111'
+    const DELEGATE_BOT = 'bbbbbbbb-2222-4222-8222-222222222222'
+    const WORKER1 = 'cccccccc-3333-4333-8333-333333333333'
+    const OLD_PARENT = 'dddddddd-4444-4444-8444-444444444444'
+    const REUSED_BOT = 'eeeeeeee-5555-4555-8555-555555555555'
+    const REUSED_WORKER = 'ffffffff-6666-4666-8666-666666666666'
+
+    const parentBot = makeSession({
+      id: PARENT_BOT,
+      title: 'Migrate legacy skills and trim summaries',
+      isBotChat: true,
+      botName: 'AtlasBot',
+      origin: 'bot_topic',
+      hadHumanInteraction: true,
+      rawState: 'done',
+      updatedAt: tParentReply,
+      reply: '1. Local cleanup done; 2. Delegated core migration to RelayBot.'
+    })
+    const delegateBot = makeSession({
+      id: DELEGATE_BOT,
+      title: 'AtlasBot: Core migration task',
+      isBotChat: true,
+      botName: 'RelayBot',
+      origin: 'bot_topic',
+      hadHumanInteraction: false,
+      rawState: 'done',
+      stateStartedAt: tWorker2DoneCallback,
+      updatedAt: tWorker2DoneCallback,
+      reply: '',
+      prompt: '──── From: STRUCTWORKER_0001 (worker_done) ──── Subject: Worker 2 finished'
+    })
+    const worker1 = makeSession({
+      id: WORKER1,
+      title: 'Worker 1: Implement core audit module',
+      isBotChat: false,
+      origin: 'worker',
+      isSupervisedWorker: true,
+      isDispatchedWorkerPrompt: true,
+      hadHumanInteraction: false,
+      rawState: 'working',
+      stateStartedAt: tWorkerStart,
+      updatedAt: tMid,
+      reply: 'Phase A complete, continuing implementation…'
+    })
+
+    // Negative control: endedAt != null AND human took over target later.
+    const oldParent = makeSession({
+      id: OLD_PARENT,
+      title: 'Earlier finished parent topic',
+      isBotChat: true,
+      botName: 'AtlasBot',
+      origin: 'bot_topic',
+      hadHumanInteraction: true,
+      rawState: 'done',
+      updatedAt: tHandoff - 120_000,
+      reply: 'Previous topic completed.'
+    })
+    const reusedBot = makeSession({
+      id: REUSED_BOT,
+      title: 'Independent follow-up topic',
+      isBotChat: true,
+      botName: 'RelayBot',
+      origin: 'bot_topic',
+      hadHumanInteraction: true,
+      rawState: 'done',
+      stateStartedAt: tMid - 10_000,
+      updatedAt: tMid - 5_000,
+      prompt: 'Please also enlarge the clear button hitbox',
+      reply: 'Dispatched worker for the follow-up.'
+    })
+    const reusedWorker = makeSession({
+      id: REUSED_WORKER,
+      title: 'Worker for reused bot',
+      origin: 'worker',
+      isSupervisedWorker: true,
+      isDispatchedWorkerPrompt: true,
+      hadHumanInteraction: false,
+      rawState: 'working',
+      stateStartedAt: tMid - 4_000,
+      updatedAt: tMid
+    })
+
+    const activeHandoffEdge = makeCrossBotEdge({
+      id: 'msg_handoff_active_1',
+      sourceSessionId: PARENT_BOT,
+      targetSessionId: DELEGATE_BOT,
+      purpose: 'handoff',
+      rootKey: `${PARENT_BOT}:orca:rk1`,
+      depth: 1,
+      hasReply: true,
+      repliedAt: tAckReply,
+      endedAt: null,
+      createdAt: tHandoff,
+      lastAt: tHandoff
+    })
+    const endedHandoffEdge = makeCrossBotEdge({
+      id: 'msg_handoff_ended_0',
+      sourceSessionId: OLD_PARENT,
+      targetSessionId: REUSED_BOT,
+      purpose: 'handoff',
+      rootKey: `${OLD_PARENT}:orca:rk0`,
+      depth: 1,
+      hasReply: true,
+      repliedAt: tHandoff - 60_000,
+      endedAt: tHandoff - 52_000,
+      createdAt: tHandoff - 180_000,
+      lastAt: tHandoff - 180_000
+    })
+
+    const worldActive = makeWorld({
+      capturedAt: tMid,
+      rawSessions: [parentBot, delegateBot, worker1, oldParent, reusedBot, reusedWorker],
+      processEdges: [
+        { parentId: DELEGATE_BOT, childId: WORKER1, active: true, createdAt: tWorkerStart },
+        { parentId: REUSED_BOT, childId: REUSED_WORKER, active: true, createdAt: tMid - 4_000 }
+      ],
+      crossBotEdges: [activeHandoffEdge, endedHandoffEdge]
+    })
+
+    let ledger = ackSessionInLedger(createEmptyLedger(true), oldParent, tHandoff - 100_000)
+
+    // 1. Multi-hop active handoff: parentBot MUST stay in Working (never Pending), nesting delegateBot -> Worker1.
+    //    Meanwhile OLD_PARENT MUST stay idle (Done), completely severed from REUSED_BOT!
+    const r1 = deriveBoardModel(worldActive, ledger, createEmptyCarryState(), tMid)
+    const p1 = projectBoardModel(r1.model)
+    assertAllTwelveInvariants({ world: worldActive, prevLedger: ledger, result: r1, projection: p1, now: tMid, label: '405-multihop' })
+
+    assert.equal(r1.model.sessionsById[PARENT_BOT].liveness, 'running_bg_tasks')
+    assert.equal(r1.model.sessionsById[DELEGATE_BOT].parentEdge?.parentId, PARENT_BOT)
+    assert.equal(r1.model.sessionsById[WORKER1].parentEdge?.parentId, DELEGATE_BOT)
+    assert.equal(p1.workingCards.some((c) => c.id === PARENT_BOT), true)
+    assert.equal(p1.reviewCards.some((c) => c.id === PARENT_BOT), false, 'parentBot must NOT leak into Pending while delegated worker runs')
+    assert.equal(r1.model.sessionsById[REUSED_BOT].parentEdge, null, 'ended + human-reused handoff must stay severed')
+    assert.equal(r1.model.sessionsById[OLD_PARENT].liveness, 'idle', 'old finished handoff parent must NOT be revived')
+
+    // 2. Even if user clicks Done (`ackSessionInLedger`) on parentBot while Worker1 runs, it stays in Working (NEVER Done).
+    const ackedParent = ackSessionInLedger(r1.ledger, parentBot, tMid + 1_000)
+    const r2 = deriveBoardModel(worldActive, ackedParent, r1.carryState, tMid + 1_000)
+    const p2 = projectBoardModel(r2.model)
+    assertAllTwelveInvariants({ world: worldActive, prevLedger: ackedParent, prevCarry: r1.carryState, result: r2, projection: p2, now: tMid + 1_000, label: '405-ack-while-running' })
+    assert.equal(p2.workingCards.some((c) => c.id === PARENT_BOT), true)
+    assert.equal(p2.doneCards.some((c) => c.id === PARENT_BOT), false)
+
+    // 3. Single-hop active handoff (delegateBot itself working after acceptance reply, no worker yet) also keeps parentBot in Working.
+    const worldSingleHop = makeWorld({
+      capturedAt: tMid + 2_000,
+      rawSessions: [parentBot, { ...delegateBot, rawState: 'working', updatedAt: tMid + 2_000 }],
+      crossBotEdges: [activeHandoffEdge]
+    })
+    const r3 = deriveBoardModel(worldSingleHop, r2.ledger, r2.carryState, tMid + 2_000)
+    const p3 = projectBoardModel(r3.model)
+    assertAllTwelveInvariants({ world: worldSingleHop, prevLedger: r2.ledger, prevCarry: r2.carryState, result: r3, projection: p3, now: tMid + 2_000, label: '405-singlehop' })
+    assert.equal(r3.model.sessionsById[PARENT_BOT].liveness, 'running_bg_tasks')
+    assert.equal(p3.workingCards.some((c) => c.id === PARENT_BOT), true)
+
+    // 4. Once all delegated workers & delegateBot finish and parentBot receives final completion reply,
+    //    parentBot transitions cleanly back to Pending (`reviewCards`) as Unread!
+    const parentDone = makeSession({
+      ...parentBot,
+      rawState: 'done',
+      updatedAt: tFinal,
+      reply: 'RelayBot finished the delegated migration and merged to main.'
+    })
+    const delegateDone = makeSession({
+      ...delegateBot,
+      rawState: 'done',
+      updatedAt: tFinal - 2_000,
+      reply: 'All verified and merged to main.'
+    })
+    const worker1Done = makeSession({
+      ...worker1,
+      rawState: 'done',
+      updatedAt: tFinal - 5_000
+    })
+    const worldFinished = makeWorld({
+      capturedAt: tFinal,
+      rawSessions: [parentDone, delegateDone, worker1Done],
+      processEdges: [{ parentId: DELEGATE_BOT, childId: WORKER1, active: false, createdAt: tWorkerStart }],
+      crossBotEdges: [activeHandoffEdge]
+    })
+    const r4 = deriveBoardModel(worldFinished, r3.ledger, r3.carryState, tFinal)
+    const p4 = projectBoardModel(r4.model)
+    assertAllTwelveInvariants({ world: worldFinished, prevLedger: r3.ledger, prevCarry: r3.carryState, result: r4, projection: p4, now: tFinal, label: '405-finished-return' })
+    assert.equal(r4.model.sessionsById[PARENT_BOT].liveness, 'idle')
+    assert.equal(r4.model.sessionsById[PARENT_BOT].attention, 'unread')
+    assert.equal(p4.workingCards.some((c) => c.id === PARENT_BOT), false)
+    assert.equal(p4.reviewCards.some((c) => c.id === PARENT_BOT), true, 'parentBot must return to Pending once all delegated work completes and final reply arrives')
+  })
 })

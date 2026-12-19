@@ -3,8 +3,10 @@
 // Design invariants:
 // - Edge priority: process_child (strong) > active orchestration_worker (strong) > open cross_bot_delegation (soft).
 // - N-hop reverse callbacks along `answersRequest` or shallower `rootKey`/`depth` ancestors are NEVER treated as parent edges.
-// - Closed cross-Bot edges (`hasReply || repliedAt != null || endedAt != null`) never propagate liveness upward,
-//   and are completely severed once the target opens a newer human/work turn.
+// - Closed cross-Bot edges (`endedAt != null`, answered `question`, or replied `handoff` superseded by
+//   Bot Home Chat / human / automation reuse) never propagate liveness upward and sever on newer target turns.
+// - Un-ended `handoff` edges (`endedAt == null`) to a dedicated non-home Bot topic (`!hadHumanInteraction`)
+//   stay active across initial acceptance `status` replies and child `worker_done` callbacks while subtasks run.
 // - Each node receives at most one parent edge; incremental reachability guarantees zero cycles.
 
 import {
@@ -53,8 +55,36 @@ const PRIORITY_ORCHESTRATION_ACTIVE = 80
 const PRIORITY_CROSS_BOT_OPEN = 50
 const PRIORITY_CROSS_BOT_CLOSED = 10
 
-function isClosedCrossBot(edge: RawCrossBotEdge): boolean {
-  return Boolean(edge.hasReply || edge.repliedAt != null || edge.endedAt != null)
+function isClosedCrossBotForTarget(
+  edge: RawCrossBotEdge,
+  target: RawSessionFact | undefined
+): boolean {
+  // 1. Explicit lifecycle end (`bot_request_outcomes.ended_at`) always closes the delegation.
+  if (edge.endedAt != null) return true
+  // 2. Questions close as soon as any answer/reply arrives.
+  if (edge.purpose === 'question') {
+    return Boolean(edge.hasReply || edge.repliedAt != null)
+  }
+  // 3. Handoffs without `endedAt`: an initial `status` reply ("已接手并启动隔离 Worker...") marks
+  //    `hasReply = true` while the receiving dedicated Bot topic continues supervising running workers.
+  //    Close only once the target has been independently reused (Bot Home Chat, human takeover, or automation).
+  if (!edge.hasReply && edge.repliedAt == null) return false
+  if (!target) return true
+  const replyTs = closedTimestamp(edge)
+  const turnStart = target.stateStartedAt ?? 0
+  if (target.isHomeChat) {
+    if (replyTs <= 0) return true
+    if (turnStart > replyTs) return true
+    if (target.updatedAt > replyTs && (target.hadHumanInteraction || target.rawState === 'working')) {
+      return true
+    }
+    return false
+  }
+  if (target.origin === 'human' || target.origin === 'automation' || target.hadHumanInteraction) {
+    if (replyTs <= 0) return true
+    if (Math.max(turnStart, target.updatedAt) > replyTs) return true
+  }
+  return false
 }
 
 function closedTimestamp(edge: RawCrossBotEdge): number {
@@ -322,7 +352,7 @@ export function buildExecutionDAG(input: BuildExecutionDAGInput): ExecutionDAG {
     const sourceId = resolveId(raw.sourceSessionId) ?? normalizeBareSessionId(raw.sourceSessionId)
     const targetId = resolveId(raw.targetSessionId) ?? normalizeBareSessionId(raw.targetSessionId)
     if (!sourceId || !targetId || sourceId === targetId) continue
-    const isClosed = isClosedCrossBot(raw)
+    const isClosed = isClosedCrossBotForTarget(raw, sessionById.get(targetId))
     const resolved: ResolvedCrossBotEdge = {
       raw,
       sourceId,

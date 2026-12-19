@@ -444,18 +444,25 @@ export function assertAllTwelveInvariants(ctx: InvariantCheckContext): void {
 
   // --- Invariant 12: Closed Soft Edge Auto-Severing ---
   for (const edge of world.crossBotEdges) {
-    const isClosed = Boolean(edge.hasReply || edge.repliedAt != null || edge.endedAt != null)
-    if (!isClosed) continue
-    const closedAt = Math.max(
-      edge.repliedAt ?? 0,
-      edge.endedAt ?? 0,
-      edge.hasReply && edge.repliedAt == null && edge.endedAt == null ? edge.lastAt : 0
-    )
     const srcId = resolveId(edge.sourceSessionId)
     const tgtId = resolveId(edge.targetSessionId)
     if (!srcId || !tgtId) continue
     const tgtRaw = expectedSessions.get(tgtId)
     if (!tgtRaw) continue
+    const closedAt = Math.max(
+      edge.repliedAt ?? 0,
+      edge.endedAt ?? 0,
+      edge.hasReply && edge.repliedAt == null && edge.endedAt == null ? edge.lastAt : 0
+    )
+    const isClosed =
+      edge.endedAt != null ||
+      (edge.purpose === 'question' && Boolean(edge.hasReply || edge.repliedAt != null)) ||
+      (Boolean(edge.hasReply || edge.repliedAt != null) &&
+        (tgtRaw.isHomeChat ||
+          tgtRaw.origin === 'human' ||
+          tgtRaw.origin === 'automation' ||
+          tgtRaw.hadHumanInteraction))
+    if (!isClosed) continue
     const startedNewTurn =
       (tgtRaw.stateStartedAt ?? 0) > closedAt ||
       (tgtRaw.origin === 'human' && tgtRaw.updatedAt > closedAt)

@@ -243,4 +243,56 @@ describe('ui/optimisticState — live working session guards', () => {
     assert.equal(afterCompleteBg.counts.done, 0)
     assert.equal(afterCompleteBg.cards.find((c) => c.id === 'sess-bg')?.bucket, 'working')
   })
+
+  test('Item #405: optimistic complete & mark_read NEVER flash a parent card with a running child card into Done', () => {
+    const base = makeSnapshot(
+      [
+        makeCard({
+          id: 'parent-handoff',
+          bucket: 'review',
+          liveness: 'idle',
+          attention: 'unread',
+          reviewReadState: 'unread',
+          activeChildCount: 0,
+          childSessionIds: ['child-bot'],
+          updatedAt: 3_000,
+          reviewSinceAt: 3_000
+        }),
+        makeCard({
+          id: 'child-bot',
+          bucket: 'working',
+          liveness: 'running_bg_tasks',
+          parentSessionId: 'parent-handoff',
+          activeChildCount: 1,
+          waitingForChildren: true,
+          updatedAt: 3_100
+        })
+      ],
+      1,
+      0
+    )
+
+    const afterComplete = applyOptimisticBoardMutation(base, {
+      type: 'complete',
+      cardId: 'parent-handoff',
+      at: 4_000
+    })
+    assert.equal(
+      afterComplete.cards.find((c) => c.id === 'parent-handoff')?.bucket,
+      'working',
+      'parent with running child in snapshot must project to working, never done'
+    )
+    assert.equal(afterComplete.counts.done, 0)
+
+    const afterMarkRead = applyOptimisticBoardMutation(base, {
+      type: 'mark_read',
+      cardId: 'parent-handoff',
+      at: 4_100
+    })
+    assert.equal(
+      afterMarkRead.cards.find((c) => c.id === 'parent-handoff')?.attention,
+      'unread',
+      'mark_read must skip parent whose child subtree is running'
+    )
+  })
 })

@@ -857,4 +857,109 @@ describe('Board Pro collector facts and cross-Bot topology guardrails', () => {
     ])
     assert.equal(summary.activeBgTaskCount, 0)
   })
+
+  test('Item #405: reads live worker_dock_facts + bidirectional worker_dock_delegations from orchestration.db and propagates off-window active handoff workers cleanly', async () => {
+    const tmpDir = mkdtempSync(path.join(tmpdir(), 'board-pro-dock-facts-405-'))
+    const prevUserData = process.env.ORCA_USER_DATA_PATH
+    try {
+      const orchPath = path.join(tmpDir, 'orchestration.db')
+      const parentSid = 'aaaaaaaa-1111-4111-8111-111111111111'
+      const delegateSid = 'bbbbbbbb-2222-4222-8222-222222222222'
+      const workerSid = 'cccccccc-3333-4333-8333-333333333333'
+      const endedParentSid = 'dddddddd-4444-4444-8444-444444444444'
+      const endedTargetSid = 'eeeeeeee-5555-4555-8555-555555555555'
+      const t0 = Date.parse('2026-12-19T16:39:13Z')
+
+      await runPython(
+        [
+          'import json, sqlite3, sys',
+          'db = sqlite3.connect(sys.argv[1])',
+          'cb, sb, wk, ep, et = sys.argv[2:7]',
+          't0 = int(sys.argv[7])',
+          'db.executescript("""',
+          '  CREATE TABLE worker_dock_delegations (source TEXT NOT NULL, target TEXT NOT NULL, last_at INTEGER NOT NULL, message_id TEXT NOT NULL, PRIMARY KEY(source, target));',
+          '  CREATE TABLE worker_dock_facts (dispatch_id TEXT PRIMARY KEY, source TEXT, home TEXT NOT NULL, state TEXT NOT NULL, changed_at INTEGER);',
+          '  CREATE TABLE worker_terminal_resources (id TEXT PRIMARY KEY, owner_dispatch_id TEXT NOT NULL, pane_key TEXT);',
+          '  CREATE TABLE bot_requests (message_id TEXT PRIMARY KEY, root_key TEXT NOT NULL, from_bot_id TEXT, to_bot_id TEXT NOT NULL, purpose TEXT NOT NULL, depth INTEGER NOT NULL, record TEXT NOT NULL, created_at TEXT NOT NULL);',
+          '  CREATE TABLE bot_request_outcomes (message_id TEXT PRIMARY KEY, outcome TEXT NOT NULL, ended_at TEXT);',
+          '  CREATE TABLE messages (id TEXT NOT NULL, from_handle TEXT NOT NULL, to_handle TEXT NOT NULL, type TEXT NOT NULL, read INTEGER NOT NULL DEFAULT 0, thread_id TEXT, reply_to TEXT, created_at TEXT NOT NULL);',
+          '""")',
+          // Active handoff: cb -> sb (answered with status receipt, ended_at = NULL) + sb has 1 ready & 1 succeeded worker
+          'db.execute("INSERT INTO worker_dock_delegations VALUES (?, ?, ?, ?)", (cb, sb, t0, "msg_active_ho"))',
+          'db.execute("INSERT INTO bot_requests VALUES (?, ?, ?, ?, ?, ?, ?, ?)", ("msg_active_ho", f"{cb}:rk1", "b1", "b2", "handoff", 1, json.dumps({"purpose":"handoff"}), "2026-12-19 16:39:13"))',
+          'db.execute("INSERT INTO bot_request_outcomes VALUES (?, ?, ?)", ("msg_active_ho", "answered", None))',
+          'db.execute("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?)", ("msg_active_ho", f"orca_session_id:{cb}", f"orca_session_id:{sb}", "handoff", 1, None, None, "2026-12-19 16:39:13"))',
+          'db.execute("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?)", ("msg_ack_1", f"orca_session_id:{sb}", f"orca_session_id:{cb}", "status", 1, "msg_active_ho", "msg_active_ho", "2026-12-19 16:42:03"))',
+          'db.execute("INSERT INTO worker_dock_facts VALUES (?, ?, ?, ?, ?)", ("ctx_live_1", sb, "home1", "ready", t0 + 141000))',
+          'db.execute("INSERT INTO worker_dock_facts VALUES (?, ?, ?, ?, ?)", ("ctx_done_2", sb, "home1", "succeeded", t0 + 202000))',
+          'db.execute("INSERT INTO worker_terminal_resources VALUES (?, ?, ?)", ("wtr_1", "ctx_live_1", f"structured-agent-session-{wk}:tab1"))',
+          // Ended handoff: ep -> et (ended_at != NULL) + et has active worker
+          'db.execute("INSERT INTO worker_dock_delegations VALUES (?, ?, ?, ?)", (ep, et, t0 - 300000, "msg_ended_ho"))',
+          'db.execute("INSERT INTO bot_requests VALUES (?, ?, ?, ?, ?, ?, ?, ?)", ("msg_ended_ho", f"{ep}:rk0", "b1", "b2", "handoff", 1, json.dumps({"purpose":"handoff"}), "2026-12-19 14:26:30"))',
+          'db.execute("INSERT INTO bot_request_outcomes VALUES (?, ?, ?)", ("msg_ended_ho", "answered", "2026-12-19 14:29:17"))',
+          'db.execute("INSERT INTO worker_dock_facts VALUES (?, ?, ?, ?, ?)", ("ctx_live_et", et, "home1", "ready", t0 + 100000))',
+          'db.commit(); db.close()'
+        ].join('\n'),
+        [orchPath, parentSid, delegateSid, workerSid, endedParentSid, endedTargetSid, String(t0)]
+      )
+
+      process.env.ORCA_USER_DATA_PATH = tmpDir
+      // Probing ONLY parent parentSid MUST still discover activeDockWorkers AND parentSid -> delegateSid handoff!
+      const signals = await readOrchestrationCrossBotSignals([parentSid, endedParentSid])
+      assert.equal(signals.ok, true)
+      assert.equal(
+        signals.activeDockWorkers.some((w) => w.dispatchId === 'ctx_live_1' && w.sourceSessionId === delegateSid && w.childSessionId === workerSid),
+        true,
+        'must collect ready worker_dock_facts with extracted childSessionId'
+      )
+      assert.equal(
+        signals.activeDockWorkers.some((w) => w.dispatchId === 'ctx_done_2'),
+        false,
+        'terminal succeeded worker_dock_facts must be excluded'
+      )
+      assert.equal(
+        signals.dockDelegations.some((d) => d.messageId === 'msg_active_ho' && d.source === parentSid && d.target === delegateSid),
+        true,
+        'bidirectional worker_dock_delegations lookup must find outgoing handoff from queried parent'
+      )
+
+      // Case A: In-window intermediate Bot (delegateSid present) -> active orchestrationEdge(delegateSid -> worker) + ownActiveChildCount >= 1.
+      const inWindowFacts = buildCollectedWorldFacts({
+        capturedAt: t0 + 250_000,
+        partialSnapshot: false,
+        sessions: [
+          makeSession(parentSid, { rawState: 'done', workspace: 'AtlasBot' }),
+          makeSession(delegateSid, { rawState: 'done', workspace: 'RelayBot', prompt: '──── From: STRUCTWORKER (worker_done) ──── done' }),
+          makeSession(workerSid, { rawState: 'working', workspace: 'feat-demo' })
+        ],
+        dockDelegations: signals.dockDelegations,
+        activeDockWorkers: signals.activeDockWorkers
+      })
+      assert.equal(
+        inWindowFacts.orchestrationEdges.some(
+          (e) => e.parentSessionId === delegateSid && e.childSessionId === workerSid && e.active
+        ),
+        true
+      )
+      assert.equal(inWindowFacts.rawSessions.find((s) => s.id === delegateSid)?.ownActiveChildCount, 1)
+
+      // Case B: Off-window intermediate Bot (delegateSid absent) -> parentSid still inherits active count, while endedParent does NOT!
+      const offWindowFacts = buildCollectedWorldFacts({
+        capturedAt: t0 + 250_000,
+        partialSnapshot: true,
+        sessions: [
+          makeSession(parentSid, { rawState: 'done', workspace: 'AtlasBot' }),
+          makeSession(endedParentSid, { rawState: 'done', workspace: 'AtlasBot' })
+        ],
+        dockDelegations: signals.dockDelegations,
+        activeDockWorkers: signals.activeDockWorkers
+      })
+      assert.equal(offWindowFacts.rawSessions.find((s) => s.id === parentSid)?.ownActiveChildCount, 1)
+      assert.equal(offWindowFacts.rawSessions.find((s) => s.id === endedParentSid)?.ownActiveChildCount, 0)
+    } finally {
+      if (prevUserData === undefined) delete process.env.ORCA_USER_DATA_PATH
+      else process.env.ORCA_USER_DATA_PATH = prevUserData
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
 })
