@@ -145,7 +145,7 @@ export const zh: Record<MessageKey, string> = {
   'card.badge.new': '新',
   'card.badge.pastTurn': '旧回合',
   'card.badge.sourceSessionRunning': '该会话正在进行中',
-  'card.badge.sourceSessionRunningTitle': '该历史回合对应的源会话仍在运行中，点击直达当前进行中的会话',
+  'card.badge.sourceSessionRunningTitle': '该源会话仍在运行中：点卡片定位此旧回合，点此标签直达进行中的最新回复',
   'card.badge.snoozed': '暂缓',
   'card.badge.subtask': '子任务',
   'card.badge.cli': '命令行',
@@ -787,6 +787,10 @@ export const zh: Record<MessageKey, string> = {
   'turnLocate.prefixGeneric': '这是历史旧任务',
   'turnLocate.scrollUp': '{prefix}，请在原聊天中向上翻找',
   'turnLocate.findQuery': '{prefix}，⌘F 搜「{query}」',
+  'turnLocate.locating': '正在定位「{source}」{hm} 旧回合…',
+  'turnLocate.locatingGeneric': '正在定位「{source}」历史旧回合…',
+  'turnLocate.located': '已定位至「{source}」{hm} 旧回合',
+  'turnLocate.locatedGeneric': '已定位至「{source}」历史旧回合',
 
   // Orca CLI error fallbacks
   'cli.cmdFailed': 'Orca 命令执行失败',

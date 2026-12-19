@@ -416,11 +416,10 @@ export function renderDoneSubbar(opts: {
 }
 
 /**
- * Renders a single `TurnHistoryCard` in the dedicated "Past Turns" view.
- * Whole card clicks straight through (no redundant "View" button):
- * - When `sourceSessionRunning === true` (or live liveness), highlights "Session running" badge
- *   and jumps directly to the live running source session (`turn.sessionId`).
- * - Otherwise opens the historical turn (`turn.id`) in its conversation.
+ * Renders a single `TurnHistoryCard` in the dedicated "Past Turns" / unified "All" view.
+ * Whole card clicks always locate that specific historical turn (`turnCard.id`) in its conversation.
+ * When `sourceSessionRunning === true`, renders an interactive "Session running" badge button
+ * (`data-action="open" data-id="<turn.sessionId>"`) to jump straight to the live bottom when desired.
  */
 export function renderTurnHistoryCard(
   turnCard: TurnHistoryCard,
@@ -429,16 +428,18 @@ export function renderTurnHistoryCard(
     searchQuery?: string
     locale?: Locale
     now?: number
+    isCurrent?: boolean
   }
 ): string {
   const locale = opts?.locale ?? getLocale()
   const compact = Boolean(opts?.compact)
+  const isCurrent = Boolean(opts?.isCurrent)
   const query = (opts?.searchQuery || '').trim()
   const now = opts?.now ?? Date.now()
   const { turn } = turnCard
 
   const sourceRunning = isTurnHistorySourceActive(turnCard)
-  const openTargetId = sourceRunning ? turn.sessionId : turnCard.id
+  const openTargetId = turnCard.id
   const rawTitle = stripLegacyTitlePrefix(turn.title) || turn.title
   const displayTitle = localizeSentinelText(rawTitle, locale) || t('common.untitledChat', undefined, locale)
   const sourceLabel = turn.botName || localizeSentinelText(turn.workspace, locale) || turn.workspace
@@ -446,9 +447,7 @@ export function renderTurnHistoryCard(
   const timeText = turn.completedAt > 0 ? formatDynamicTimePrefix(turn.completedAt, now, locale) : ''
   const timeTitle = turn.completedAt > 0 ? new Date(turn.completedAt).toLocaleString(locale === 'zh' ? 'zh-CN' : 'en-US') : ''
 
-  const openTitle = sourceRunning
-    ? t('card.badge.sourceSessionRunningTitle', undefined, locale)
-    : t('card.turnHistory.openTitle', { title: displayTitle }, locale)
+  const openTitle = t('card.turnHistory.openTitle', { title: displayTitle }, locale)
 
   const titleHtml = renderHighlightedTitleText(displayTitle, query, null)
   const promptText = cleanCardPrompt(turn.prompt)
@@ -473,16 +472,21 @@ export function renderTurnHistoryCard(
     : ''
 
   const stateBadgeHtml = sourceRunning
-    ? `<span class="badge badge-running turn-source-running-badge" data-source-running="1" title="${esc(
+    ? `<button class="badge badge-running turn-source-running-badge" type="button" data-action="open" data-id="${esc(
+        turn.sessionId
+      )}" data-source-running="1" title="${esc(
+        t('card.badge.sourceSessionRunningTitle', undefined, locale)
+      )}" aria-label="${esc(
         t('card.badge.sourceSessionRunningTitle', undefined, locale)
       )}"><i class="dot" aria-hidden="true"></i><span>${esc(
         t('card.badge.sourceSessionRunning', undefined, locale)
-      )}</span></span>`
+      )}</span></button>`
     : `<span class="badge badge-neutral">${esc(t('card.badge.pastTurn', undefined, locale))}</span>`
 
   const classes = ['card', 'is-clickable', 'turn-history-card']
   if (compact) classes.push('compact')
   if (sourceRunning) classes.push('is-source-running')
+  if (isCurrent) classes.push('is-current')
 
   return `
     <article class="${classes.join(' ')}" data-card-id="${esc(turnCard.id)}" data-turn-history-id="${esc(turnCard.id)}" data-source-session-id="${esc(turn.sessionId)}" data-card-open="${esc(openTargetId)}" role="button" tabindex="0" title="${esc(openTitle)}" aria-label="${esc(openTitle)}">

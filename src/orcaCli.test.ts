@@ -1866,6 +1866,36 @@ describe('locateTurnInActiveChat auto-close Find bar & cancellation guards', () 
     assert.equal(noRes.reason, 'no_results')
     assert.equal(noResCmds.some((c) => c[1] === 'click' && c.includes('55')), false)
     assert.equal(noResCmds.some((c) => c[1] === 'press-key' && c.includes('Escape')), false)
+
+    // 4. Track B must NEVER blind-click transcript container center (`20 container 对话`) when composer is missing
+    //    (clicking transcript center can accidentally toggle collapsible "工作了 22s >" tool blocks).
+    const noComposerCmds: string[][] = []
+    const noComposerTree = [
+      '1 window Orca',
+      '\t10 container Main',
+      '\t\t20 container 对话',
+      '\t\t30 pop up button 聊天设置',
+      '\t40 container Board Pro',
+      '\t\t41 button 旧回合卡片',
+      'The focused UI element is 41 button 旧回合卡片.'
+    ].join('\n')
+    const noComposerCli = createOrcaCliAdapter({
+      platform: 'darwin',
+      sleep: async () => undefined,
+      runNativeTurnLocate: async () => ({ ok: false, matched: false, fallbackRequired: true, detail: 'forced_track_b' }),
+      runOrcaJson: async (args) => {
+        noComposerCmds.push(args)
+        if (args[1] === 'list-windows') return listWindowsOk
+        if (args[1] === 'get-app-state') return snapOk(noComposerTree)
+        return { ok: true, result: null }
+      }
+    })
+    await noComposerCli.locateTurnInActiveChat!({ query })
+    assert.equal(
+      noComposerCmds.some((c) => c[1] === 'click' && c.includes('20')),
+      false,
+      'Track B must never blind-click transcript container index 20'
+    )
   })
 
   test('aborts cleanly during settle delay without closing, and newer locate supersedes older in-flight locate', async () => {

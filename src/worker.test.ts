@@ -2439,10 +2439,35 @@ test('card.open triggers Find-in-chat locate ONLY for historical turn snapshot c
   assert.equal(locateCalls.length, 0)
   assert.equal(transcriptCalls, 0)
 
-  // 2. Opening the historical turn snapshot card triggers Find-in-chat with a unique 15–30 char snippet.
+  // 2. Opening the historical turn snapshot card triggers Find-in-chat with a unique 15–30 char snippet
+  //    AND returns locateSuccess metadata while deferring sidebar restore until after locate completes.
+  const openEvents: string[] = []
+  cli.openPluginPanel = async () => {
+    openEvents.push('restore_sidebar')
+    return { ok: true, pluginKey: 'local.board-pro' }
+  }
+  const origLocate = cli.locateTurnInActiveChat!
+  cli.locateTurnInActiveChat = async (opts) => {
+    openEvents.push('locate_start')
+    await new Promise((r) => setTimeout(r, 25))
+    const out = await origLocate(opts)
+    openEvents.push('locate_end')
+    return out
+  }
   const openOld = await worker.request('card.open', { id: snapId })
+  await new Promise((r) => setTimeout(r, 40))
   assert.equal(openOld.ok, true)
   assert.equal(openOld.locateFallback, undefined)
+  assert.ok(openOld.locateSuccess, 'successful historical turn locate must return locateSuccess destination metadata')
+  assert.equal(openOld.locateSuccess.sourceLabel, 'Echo')
+  assert.equal(openOld.locateSuccess.completedAt, completedAt2220)
+  const locateEndIdx = openEvents.indexOf('locate_end')
+  const restoreIdx = openEvents.indexOf('restore_sidebar')
+  assert.ok(
+    restoreIdx === -1 || (locateEndIdx >= 0 && restoreIdx > locateEndIdx),
+    `sidebar restore must never race ahead of locateTurnInActiveChat (events=${JSON.stringify(openEvents)})`
+  )
+  cli.locateTurnInActiveChat = origLocate
   assert.equal(locateCalls.length, 1)
   assert.equal(transcriptCalls, 1)
   const pickedLen = Array.from(locateCalls[0].query).length

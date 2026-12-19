@@ -85,5 +85,28 @@ describe('nativeTurnLocate macOS single-process AX helper', () => {
     assert.ok(script.includes('native_orca_ax_unavailable'), 'unresolved Orca AX must request Track B fallback')
     assert.ok(script.includes('native_visible_window_not_found'), 'missing AX window must request Track B fallback')
     assert.ok(script.includes('native_chat_not_ready'), 'unready pruned AX scan must request Track B fallback')
+    // Regression: scan_native_chat_pruned must NEVER retain an already-CFRelease'd parent pointer (UAF SIGKILL)
+    assert.equal(script.includes('cf.CFRetain(parent)'), false, 'must not retain unretained parent pointer after CFRelease')
+    assert.equal(script.includes('stack.append((ch, el))'), false, 'must not push unretained parent ref into DFS stack')
+    // Regression: Tier 0 direct AXScrollToVisible fast-path + post-close viewport snap-back recovery
+    assert.ok(script.includes('AXScrollToVisible'), 'must use AXScrollToVisible for direct locate and post-close rebound recovery')
+    assert.ok(script.includes('scroll_to_query_in_conversation'), 'must expose direct/post-close conversation AXScrollToVisible helper')
+  })
+
+  test('parseNativeTurnLocateOutput preserves scrollMethod metadata', () => {
+    const direct = parseNativeTurnLocateOutput(
+      JSON.stringify({
+        ok: true,
+        matched: true,
+        matchText: '1/1',
+        findBarClosed: true,
+        closeMethod: 'already_closed',
+        scrollMethod: 'direct_ax',
+        orcaPid: 703
+      })
+    )
+    assert.equal(direct.ok, true)
+    assert.equal(direct.matched, true)
+    assert.equal((direct as { scrollMethod?: string }).scrollMethod, 'direct_ax')
   })
 })

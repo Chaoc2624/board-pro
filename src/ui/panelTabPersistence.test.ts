@@ -1325,9 +1325,10 @@ describe('ui/panelTabPersistence — the visible tab only ever follows the user'
         ['done-alpha', 'turn:sess-alpha:a:160:h1', 'turn:sess-beta:p:20:h2', 'done-beta'],
         'All view renders done + deduped turns in descending time order and excludes archived'
       )
-      // Verify running past-turn card clicks through to live source session while idle past-turn card opens turn id.
+      // Verify past-turn card body always locates its historical turn id while the running badge button opens live session.
       assert.ok(html.includes('data-card-id="turn:sess-alpha:a:160:h1"'))
-      assert.ok(html.includes('data-card-open="sess-alpha"'))
+      assert.ok(html.includes('data-card-open="turn:sess-alpha:a:160:h1"'))
+      assert.ok(html.includes('data-action="open" data-id="sess-alpha"'))
       assert.ok(html.includes('data-card-open="turn:sess-beta:p:20:h2"'))
 
       // 2. Switch to "Done" only -> shows only the 2 completed sessions (no toast).

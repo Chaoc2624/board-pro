@@ -15,12 +15,14 @@ import type {
   TodoItem,
   TodoSnapshot,
   TurnLocateFallback,
+  TurnLocateSuccess,
   WorklogEntry,
   WorklogSnapshot
 } from '../protocol'
 import { buildBatchRelayPlan, isBatchRelayEligibleInterruption } from '../batchRelay'
 import { isQuotaFailure } from '../quotaErrors'
 import { pickRecommendedAgent } from '../resumeSwitch'
+import { formatTurnClockHm } from '../turnLocate'
 
 declare const orca: OrcaFrameApi
 import {
@@ -359,6 +361,7 @@ let doneSubView: DoneSubView = DEFAULT_DONE_SUB_VIEW
 let optimisticFocus: OptimisticFocusState | null = null
 let optimisticFocusTimer: number | null = null
 let openCardRequestSeq = 0
+let activeTurnHistoryId: string | null = null
 let editingTitleCardId: string | null = null
 let editingTitleDraft = ''
 let editingTitleInitial = ''
@@ -1453,7 +1456,7 @@ function buildDoneUnifiedListFingerprint(
   let h = 0x811c9dc5
   h = hashFingerprintStep(
     h,
-    `${listKey}|${density}|${locale}|${showLastReply}|${currentId || ''}|${minuteBucket}|${detailCacheVersion}|${optSig}|${switcherSig}|${quotaSig}|${titlingSig}|${renameSig}|${searchSig}|${subbarHtml}|`
+    `${listKey}|${density}|${locale}|${showLastReply}|${currentId || ''}|${activeTurnHistoryId || ''}|${minuteBucket}|${detailCacheVersion}|${optSig}|${switcherSig}|${quotaSig}|${titlingSig}|${renameSig}|${searchSig}|${subbarHtml}|`
   )
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i]
@@ -3690,7 +3693,11 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
       (item) =>
         item.kind === 'done'
           ? renderDoneCard(item.card, currentId)
-          : renderTurnHistoryCard(item.turnCard, { compact, searchQuery }),
+          : renderTurnHistoryCard(item.turnCard, {
+              compact,
+              searchQuery,
+              isCurrent: activeTurnHistoryId === item.turnCard.id
+            }),
       '',
       undefined,
       {
@@ -3714,7 +3721,13 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
       filteredTurnHistory.length === 0
         ? renderTurnHistoryEmptyState()
         : `<div class="turn-history-list">${filteredTurnHistory
-            .map((tc) => renderTurnHistoryCard(tc, { compact, searchQuery }))
+            .map((tc) =>
+              renderTurnHistoryCard(tc, {
+                compact,
+                searchQuery,
+                isCurrent: activeTurnHistoryId === tc.id
+              })
+            )
             .join('')}</div>`
     const nextHtml = doneSubbar + turnBodyHtml
     if (lastStaticListHtml !== nextHtml) {
@@ -4123,13 +4136,31 @@ async function openCardFromPanel(
     openWarning?: string
     snapshot?: BoardSnapshot
     locateFallback?: TurnLocateFallback
+    locateSuccess?: TurnLocateSuccess
   }>
 ): Promise<void> {
   const seq = ++openCardRequestSeq
+  const isTurnOpen = openId.startsWith('turn:')
   // Dispatch worker RPC immediately so session switch & transcript prefetch run in parallel with optimistic DOM paint.
   const requestPromise = requestFn()
   ackReviewCardInteraction(openId)
   setOptimisticFocus(openId)
+  if (isTurnOpen) {
+    activeTurnHistoryId = openId
+    const turnCard = board?.turnHistoryCards?.find((tc) => tc.id === openId)
+    if (turnCard) {
+      const source =
+        turnCard.turn.botName || localizeSentinelText(turnCard.turn.workspace) || turnCard.turn.workspace
+      const hm = formatTurnClockHm(turnCard.turn.completedAt)
+      const locatingText = hm
+        ? t('turnLocate.locating', { source, hm })
+        : t('turnLocate.locatingGeneric', { source })
+      pushToast(locatingText, { tone: 'neutral', ttlMs: 8000, replaceId: 'turn-locate-status' })
+    }
+  } else {
+    activeTurnHistoryId = null
+    dismissToast('turn-locate-status')
+  }
   renderReviewView()
   try {
     const res = await requestPromise
@@ -4140,11 +4171,13 @@ async function openCardFromPanel(
     }
     if (!res.ok) {
       clearOptimisticFocus()
+      dismissToast('turn-locate-status')
       const toast = resolveCardOpenToast(res)
       if (toast) {
         pushToast(toast.text, { tone: toast.tone, replaceId: toast.replaceId, ttlMs: 3600 })
       }
     } else if (res.locateFallback) {
+      dismissToast('turn-locate-status')
       const fb = res.locateFallback
       const copyText = fb.copyText?.trim() || ''
       pushToast(fb.message, {
@@ -4166,7 +4199,16 @@ async function openCardFromPanel(
             }
           : {})
       })
+    } else if (res.locateSuccess) {
+      const ls = res.locateSuccess
+      const hm = formatTurnClockHm(ls.completedAt)
+      const source = localizeSentinelText(ls.sourceLabel) || ls.sourceLabel
+      const locatedText = hm
+        ? t('turnLocate.located', { source, hm })
+        : t('turnLocate.locatedGeneric', { source })
+      pushToast(locatedText, { tone: 'success', ttlMs: 2800, replaceId: 'turn-locate-status' })
     } else {
+      dismissToast('turn-locate-status')
       const toast = resolveCardOpenToast(res)
       if (toast) {
         pushToast(toast.text, { tone: toast.tone, replaceId: toast.replaceId, ttlMs: 4200 })
@@ -4176,6 +4218,7 @@ async function openCardFromPanel(
   } catch (err) {
     if (seq !== openCardRequestSeq) return
     clearOptimisticFocus()
+    dismissToast('turn-locate-status')
     const toast = resolveCardOpenToast({ ok: false, message: (err as Error).message || t('toast.openChatFailed') })
     if (toast) {
       pushToast(toast.text, { tone: toast.tone, replaceId: toast.replaceId, ttlMs: 3600 })

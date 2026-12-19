@@ -422,6 +422,17 @@ export interface TurnLocateFallback {
   reason?: string
 }
 
+export interface TurnLocateSuccess {
+  /** Human-readable source workspace or Bot name where the historical turn lives. */
+  sourceLabel: string
+  /** Optional source conversation title for orientation. */
+  sessionTitle?: string
+  /** Completion timestamp (epoch ms) of the located historical turn. */
+  completedAt: number
+  /** Title of the located historical turn. */
+  turnTitle?: string
+}
+
 export interface ActionResult {
   ok: boolean
   message?: string
@@ -429,6 +440,7 @@ export interface ActionResult {
   openWarning?: string
   snapshot?: BoardSnapshot
   locateFallback?: TurnLocateFallback
+  locateSuccess?: TurnLocateSuccess
 }
 
 export interface ClearNonBlockingResult extends ActionResult {

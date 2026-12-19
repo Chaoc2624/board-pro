@@ -3817,11 +3817,20 @@ html.dark .subtask-tree-row[data-duration-tier='critical'] .subtask-dur { color:
 .turn-history-card.is-source-running {
   border-color: var(--accent-border);
 }
+.turn-history-card.is-clickable.is-current {
+  cursor: pointer;
+}
 .turn-history-bot-badge {
   font-weight: 600;
 }
 .turn-source-running-badge {
   flex-shrink: 0;
+  cursor: pointer;
+  font-family: inherit;
+  border: 1px solid transparent;
+}
+.turn-source-running-badge:hover {
+  filter: brightness(1.08);
 }
 
 /* --- Polymorphic DecisionCard collapsed unread linked-session summary --- */

@@ -29,6 +29,8 @@ export interface NativeTurnLocateOutcome extends LocateTurnInChatResult {
   fallbackRequired?: boolean
   /** Resolved Orca app PID to cache across calls (skips `pgrep` on subsequent jumps). */
   orcaPid?: number | null
+  /** How viewport positioning succeeded (`direct_ax` skipped Find bar; `find_bar_recentered` recovered post-close snap-back). */
+  scrollMethod?: 'direct_ax' | 'find_bar' | 'find_bar_recentered'
   /** Optional internal millisecond breakdown for diagnostics/benchmarking. */
   timingsMs?: Record<string, number>
 }
@@ -51,6 +53,12 @@ const VALID_CLOSE_METHODS = new Set<NonNullable<LocateTurnInChatResult['closeMet
   'escape',
   'already_closed',
   'skipped'
+])
+
+const VALID_SCROLL_METHODS = new Set<NonNullable<NativeTurnLocateOutcome['scrollMethod']>>([
+  'direct_ax',
+  'find_bar',
+  'find_bar_recentered'
 ])
 
 export function parseNativeTurnLocateOutput(stdout: string): NativeTurnLocateOutcome {
@@ -108,6 +116,11 @@ export function parseNativeTurnLocateOutput(stdout: string): NativeTurnLocateOut
       ? (parsed.closeMethod as NonNullable<LocateTurnInChatResult['closeMethod']>)
       : undefined
   const closeMethod = closeMethodRaw && VALID_CLOSE_METHODS.has(closeMethodRaw) ? closeMethodRaw : undefined
+  const scrollMethodRaw =
+    typeof parsed.scrollMethod === 'string'
+      ? (parsed.scrollMethod as NonNullable<NativeTurnLocateOutcome['scrollMethod']>)
+      : undefined
+  const scrollMethod = scrollMethodRaw && VALID_SCROLL_METHODS.has(scrollMethodRaw) ? scrollMethodRaw : undefined
 
   return {
     ok,
@@ -117,6 +130,7 @@ export function parseNativeTurnLocateOutput(stdout: string): NativeTurnLocateOut
     ...(detail ? { detail } : {}),
     ...(findBarClosed !== undefined ? { findBarClosed } : {}),
     ...(closeMethod ? { closeMethod } : {}),
+    ...(scrollMethod ? { scrollMethod } : {}),
     orcaPid,
     ...(timingsMs ? { timingsMs } : {})
   }
@@ -124,7 +138,7 @@ export function parseNativeTurnLocateOutput(stdout: string): NativeTurnLocateOut
 
 const NATIVE_AX_TURN_LOCATE_PYTHON = String.raw`
 import ctypes, json, os, re, signal, subprocess, sys, time
-from ctypes import c_void_p, c_int32, c_uint16, c_uint32, c_uint64, c_bool, c_char_p, c_long, byref, POINTER
+from ctypes import c_void_p, c_int32, c_uint16, c_uint32, c_uint64, c_bool, c_char_p, c_long, c_double, byref, POINTER, Structure
 
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
 
@@ -204,6 +218,11 @@ as_lib.AXUIElementSetAttributeValue.argtypes = [c_void_p, c_void_p, c_void_p]
 as_lib.AXUIElementSetAttributeValue.restype = c_int32
 as_lib.AXUIElementPerformAction.argtypes = [c_void_p, c_void_p]
 as_lib.AXUIElementPerformAction.restype = c_int32
+as_lib.AXValueGetValue.argtypes = [c_void_p, c_int32, c_void_p]
+as_lib.AXValueGetValue.restype = c_bool
+
+class CGRect(Structure):
+    _fields_ = [("x", c_double), ("y", c_double), ("w", c_double), ("h", c_double)]
 
 cg.CGEventCreateKeyboardEvent.argtypes = [c_void_p, c_uint16, c_bool]
 cg.CGEventCreateKeyboardEvent.restype = c_void_p
@@ -263,6 +282,28 @@ def ax_bool(el, name):
     val = bool(cf.CFBooleanGetValue(ref)) if cf.CFGetTypeID(ref) == BOOL_TYPE_ID else None
     cf.CFRelease(ref)
     return val
+
+def ax_rect(el):
+    ref = ax_attr(el, "AXFrame")
+    if not ref:
+        return None
+    rect = CGRect()
+    ok = as_lib.AXValueGetValue(ref, 3, byref(rect))
+    cf.CFRelease(ref)
+    return (float(rect.x), float(rect.y), float(rect.w), float(rect.h)) if ok else None
+
+def norm_ws(text):
+    return re.sub(r"\s+", " ", (text or "")).strip().lower()
+
+def is_frame_cleanly_visible(fr, vrect):
+    if not fr or not vrect:
+        return False
+    _, y, _, h = fr
+    _, vy, _, vh = vrect
+    if h < 8.0 or vh < 40.0:
+        return False
+    margin = min(14.0, vh * 0.05)
+    return (y >= vy + margin) and ((y + h) <= (vy + vh - margin))
 
 def ax_children(el):
     ref = ax_attr(el, "AXChildren")
@@ -577,16 +618,17 @@ def resolve_bar_container(find_input):
 
 def scan_native_chat_pruned(win):
     # Pruned DFS: completely skips Board Pro plugin panel, Conversation message bodies, and tables/lists/outlines.
+    # IMPORTANT: Never store raw unretained parent refs in stack (el is CFRelease'd right after expanding children).
     transcript = None
     composer = None
     chat_settings = False
     find_input = None
     find_bar = None
 
-    stack = [(win, None)]
+    stack = [win]
     visited = 0
     while stack and visited < 1600:
-        el, parent = stack.pop()
+        el = stack.pop()
         visited += 1
         role = ax_str(el, "AXRole") or ""
         lbl = ax_label(el)
@@ -608,8 +650,6 @@ def scan_native_chat_pruned(win):
         elif role in ("AXTextField", "AXSearchField", "AXTextArea", "AXComboBox"):
             if find_input is None and RE_FIND_INPUT.search(lbl):
                 cf.CFRetain(el); find_input = el
-                if parent:
-                    cf.CFRetain(parent); find_bar = parent
             elif composer is None and role == "AXTextArea" and not RE_SEARCH_SKIP.search(lbl):
                 cf.CFRetain(el); composer = el
             skip_children = True
@@ -617,27 +657,17 @@ def scan_native_chat_pruned(win):
         if not skip_children:
             children = ax_children(el)
             for ch in reversed(children):
-                stack.append((ch, el))
+                stack.append(ch)
 
         if el is not win:
             cf.CFRelease(el)
 
-    for rem, _ in stack:
+    for rem in stack:
         if rem is not win:
             cf.CFRelease(rem)
 
-    if find_input and not find_bar:
+    if find_input:
         find_bar = resolve_bar_container(find_input)
-    elif find_input and find_bar:
-        # Verify parent has the buttons; otherwise walk up once.
-        info = inspect_find_bar(find_bar, find_input)
-        has_controls = bool(info["closeBtn"] or info["nextBtn"] or info["prevBtn"])
-        release_bar_info(info)
-        if not has_controls:
-            better = resolve_bar_container(find_input)
-            if better:
-                cf.CFRelease(find_bar)
-                find_bar = better
 
     chat_ready = (transcript is not None) or (composer is not None and chat_settings)
     return {
@@ -647,6 +677,75 @@ def scan_native_chat_pruned(win):
         "findInput": find_input,
         "findBar": find_bar,
     }
+
+def scroll_to_query_in_conversation(win, conv, needle_raw, only_if_out_of_view=False):
+    # Locates needle_raw inside the mounted Orca Conversation container and brings it cleanly into view via
+    # native AXScrollToVisible (zero Find bar flash, zero focus theft, and recovers Orca's Find-bar close snap-back).
+    needle = norm_ws(needle_raw)
+    if not needle:
+        return "not_found", False
+
+    owned_conv = None
+    target_conv = conv
+    if not target_conv or not ax_str(target_conv, "AXRole"):
+        rescan = scan_native_chat_pruned(win)
+        owned_conv = rescan["transcript"]
+        rescan["transcript"] = None
+        release_scan(rescan)
+        target_conv = owned_conv
+    if not target_conv:
+        return "not_found", False
+
+    try:
+        crect = ax_rect(target_conv)
+        parent = ax_attr(target_conv, "AXParent")
+        prect = ax_rect(parent) if parent else None
+        if parent:
+            cf.CFRelease(parent)
+        vrect = prect if (prect and crect and prect[3] < crect[3]) else crect
+
+        hit_el = None
+        stack = [target_conv]
+        visited = 0
+        while stack and visited < 4800:
+            el = stack.pop()
+            visited += 1
+            r = ax_str(el, "AXRole") or ""
+            if r == "AXStaticText":
+                txt = norm_ws(ax_str(el, "AXValue") or ax_str(el, "AXTitle") or "")
+                if txt and needle in txt:
+                    cf.CFRetain(el)
+                    hit_el = el
+                    if el is not target_conv:
+                        cf.CFRelease(el)
+                    break
+            else:
+                children = ax_children(el)
+                for ch in reversed(children):
+                    stack.append(ch)
+            if el is not target_conv:
+                cf.CFRelease(el)
+
+        for rem in stack:
+            if rem is not target_conv:
+                cf.CFRelease(rem)
+
+        if not hit_el:
+            return "not_found", False
+
+        try:
+            fr_before = ax_rect(hit_el)
+            if only_if_out_of_view and is_frame_cleanly_visible(fr_before, vrect):
+                return "visible", True
+            as_lib.AXUIElementPerformAction(hit_el, k("AXScrollToVisible"))
+            time.sleep(0.05)
+            fr_after = ax_rect(hit_el)
+            return "scrolled", is_frame_cleanly_visible(fr_after, vrect)
+        finally:
+            cf.CFRelease(hit_el)
+    finally:
+        if owned_conv:
+            cf.CFRelease(owned_conv)
 
 def release_scan(s):
     for key in ("transcript", "composer", "findInput", "findBar"):
@@ -706,6 +805,24 @@ find_bar = scan["findBar"]
 composer = scan["composer"]
 transcript = scan["transcript"]
 
+# 2b. Tier 0 fast-path: if target turn is already mounted in Orca's Conversation AX subtree,
+# scroll it cleanly to center via native AXScrollToVisible (~40ms, zero Find bar flash,
+# zero tool-block flicker, zero cross-webview focus lock, zero close-bar rebound).
+if transcript is not None and find_input is None:
+    t_step = time.perf_counter()
+    st_direct, vis_direct = scroll_to_query_in_conversation(win, transcript, query, only_if_out_of_view=False)
+    mark("directScroll", t_step)
+    if st_direct in ("scrolled", "visible") and vis_direct:
+        emit({
+            "ok": True,
+            "matched": True,
+            "matchText": "1/1",
+            "findBarClosed": True,
+            "closeMethod": "already_closed",
+            "scrollMethod": "direct_ax",
+            "orcaPid": orca_pid,
+        })
+
 # 3. Open Find-in-chat bar (Cmd+F) safely if not already visible
 t_step = time.perf_counter()
 if not find_input:
@@ -756,6 +873,7 @@ already_applied = bool(init_info["alive"] and init_info["value"] is not None and
 if already_applied:
     if init_info["nextBtn"] is not None:
         as_lib.AXUIElementPerformAction(init_info["nextBtn"], k("AXPress"))
+        time.sleep(0.09)
     release_bar_info(init_info)
 else:
     release_bar_info(init_info)
@@ -882,23 +1000,34 @@ def wait_until_find_bar_gone(timeout_s=0.16):
             return True
     return not bool(ax_str(find_input, "AXRole"))
 
+def verify_and_recenter_after_close():
+    # Orca's Find-bar close can collapse expanded tool blocks / reflow virtualized items and snap
+    # the matched turn 200-411px out of view. Verify AXFrame and recover cleanly via AXScrollToVisible.
+    time.sleep(0.085)
+    st_post, vis_post = scroll_to_query_in_conversation(win, transcript, query, only_if_out_of_view=True)
+    if st_post == "scrolled" and vis_post:
+        return "find_bar_recentered"
+    return "find_bar"
+
 # Tier 1: press dedicated Find bar Close button (never touches composer -> zero viewport rebound).
 if pre_close["closeBtn"] is not None:
     err_c = as_lib.AXUIElementPerformAction(pre_close["closeBtn"], k("AXPress"))
     release_bar_info(pre_close)
     if err_c == 0 and wait_until_find_bar_gone(0.16):
+        scroll_method = verify_and_recenter_after_close()
         mark("closeFindBar", t_step)
-        emit({"ok": True, "matched": True, "matchText": matched_text, "findBarClosed": True, "closeMethod": "close_button", "orcaPid": orca_pid})
+        emit({"ok": True, "matched": True, "matchText": matched_text, "findBarClosed": True, "closeMethod": "close_button", "scrollMethod": scroll_method, "orcaPid": orca_pid})
     # Re-check ownership before considering Tier 2 Escape.
     recheck = inspect_find_bar(find_bar, find_input)
     if not recheck["alive"]:
         release_bar_info(recheck)
+        scroll_method = verify_and_recenter_after_close()
         mark("closeFindBar", t_step)
-        emit({"ok": True, "matched": True, "matchText": matched_text, "findBarClosed": True, "closeMethod": "close_button", "orcaPid": orca_pid})
+        emit({"ok": True, "matched": True, "matchText": matched_text, "findBarClosed": True, "closeMethod": "close_button", "scrollMethod": scroll_method, "orcaPid": orca_pid})
     if (recheck["value"] or "").strip() != query or recheck["status"] != "matched":
         release_bar_info(recheck)
         mark("closeFindBar", t_step)
-        emit({"ok": True, "matched": True, "matchText": matched_text, "findBarClosed": False, "closeMethod": "skipped", "orcaPid": orca_pid})
+        emit({"ok": True, "matched": True, "matchText": matched_text, "findBarClosed": False, "closeMethod": "skipped", "scrollMethod": "find_bar", "orcaPid": orca_pid})
     release_bar_info(recheck)
 else:
     release_bar_info(pre_close)
@@ -906,10 +1035,11 @@ else:
 # Tier 2 (strictly guarded fallback): Escape ONLY when AX focus is strictly inside the Find input.
 if not is_focus_on_find_input(app, find_input):
     mark("closeFindBar", t_step)
-    emit({"ok": True, "matched": True, "matchText": matched_text, "findBarClosed": False, "closeMethod": "skipped", "orcaPid": orca_pid})
+    emit({"ok": True, "matched": True, "matchText": matched_text, "findBarClosed": False, "closeMethod": "skipped", "scrollMethod": "find_bar", "orcaPid": orca_pid})
 
 post_key(orca_pid, 53, 0)  # Escape
 closed_esc = wait_until_find_bar_gone(0.16)
+scroll_method = verify_and_recenter_after_close() if closed_esc else "find_bar"
 mark("closeFindBar", t_step)
 emit({
     "ok": True,
@@ -917,6 +1047,7 @@ emit({
     "matchText": matched_text,
     "findBarClosed": closed_esc,
     "closeMethod": "escape" if closed_esc else "skipped",
+    "scrollMethod": scroll_method,
     "orcaPid": orca_pid,
 })
 `

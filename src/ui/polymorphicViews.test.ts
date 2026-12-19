@@ -493,16 +493,21 @@ describe('Path B Wave 2B UI — 统一计数口径、多态决策卡、硬异常
       assert.ok(runningHtml.includes('is-source-running'))
       assert.ok(runningHtml.includes('data-source-running="1"'))
       assert.ok(
-        runningHtml.includes('data-card-open="chat:live-1"'),
-        'running source turn card MUST click directly through to the live source session'
+        runningHtml.includes('data-card-open="turn:chat:live-1:fp1"'),
+        'clicking a historical turn card body MUST always locate that historical turn even when source session is running'
+      )
+      assert.ok(
+        runningHtml.includes('data-action="open" data-id="chat:live-1"'),
+        'running source badge MUST provide a dedicated button to jump directly to the live running session'
       )
       assert.ok(runningHtml.includes('turn-history-bot-badge'))
       assert.ok(runningHtml.includes(locale === 'zh' ? '该会话正在进行中' : 'Session running'))
       assert.equal(runningHtml.includes('>查看<'), false, 'must NOT add redundant View button')
       assert.equal(RAW_KEY_PATTERN.test(runningHtml), false)
 
-      const idleHtml = renderTurnHistoryCard(idleTurn, { locale, now: 1_797_500_000_000 })
+      const idleHtml = renderTurnHistoryCard(idleTurn, { locale, now: 1_797_500_000_000, isCurrent: true })
       assert.equal(idleHtml.includes('is-source-running'), false)
+      assert.ok(idleHtml.includes('is-current'), 'active historical turn card must carry is-current highlight class')
       assert.ok(
         idleHtml.includes('data-card-open="turn:chat:idle-2:fp2"'),
         'idle past turn card clicks through to the historical turn id'

@@ -3913,11 +3913,15 @@ export default function activate(orca: OrcaWorkerApi): void {
 
       const buildTurnLocateOutcome = async (
         openedSession: LiveSession,
-        chatTabFocused: boolean
+        chatTabFocused: boolean,
+        opts?: { restoreSidebarAfter?: boolean }
       ): Promise<ActionResult> => {
         if (reqSeq !== openFocusSeq) return { ok: true }
         const snapshot = await markOpenedFocus(openedSession, reqSeq)
         if (!turnSnap) {
+          if (opts?.restoreSidebarAfter) {
+            scheduleRestoreBoardProSidebar(reqSeq, context)
+          }
           return { ok: true, snapshot }
         }
 
@@ -3941,13 +3945,22 @@ export default function activate(orca: OrcaWorkerApi): void {
           reason
         })
 
+        const finishSidebarRestore = (): void => {
+          if (opts?.restoreSidebarAfter && !disposed && reqSeq === openFocusSeq) {
+            scheduleRestoreBoardProSidebar(reqSeq, context)
+          }
+        }
+
         if (!chatTabFocused) {
+          finishSidebarRestore()
           return { ok: true, snapshot, locateFallback: makeFallback('chat_not_focused') }
         }
         if (!query) {
+          finishSidebarRestore()
           return { ok: true, snapshot, locateFallback: makeFallback('empty_query') }
         }
         if (!cli.locateTurnInActiveChat) {
+          finishSidebarRestore()
           return { ok: true, snapshot, locateFallback: makeFallback('locator_unavailable') }
         }
 
@@ -3963,7 +3976,17 @@ export default function activate(orca: OrcaWorkerApi): void {
             return { ok: true }
           }
           if (loc.ok && loc.matched) {
-            return { ok: true, snapshot }
+            const sourceLabel = (turnSnap.botName || turnSnap.workspace || openedSession.workspace || '').trim()
+            return {
+              ok: true,
+              snapshot,
+              locateSuccess: {
+                sourceLabel: sourceLabel || openedSession.title || t('common.untitledChat'),
+                ...(openedSession.title ? { sessionTitle: openedSession.title } : {}),
+                completedAt: turnSnap.completedAt,
+                ...(turnSnap.title ? { turnTitle: turnSnap.title } : {})
+              }
+            }
           }
           orca.log(
             `locateTurnInActiveChat degraded (${turnSnap.id}, reason=${loc.reason || 'unknown'}): ${loc.detail || loc.matchText || ''}`
@@ -3979,6 +4002,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           if (activeLocateAbort === locateAbort) {
             activeLocateAbort = null
           }
+          finishSidebarRestore()
         }
       }
 
@@ -3992,8 +4016,10 @@ export default function activate(orca: OrcaWorkerApi): void {
         const botFocused = await cli.focusBotChat(session.botName, session.id)
         if (reqSeq !== openFocusSeq) return { ok: true }
         if (botFocused.ok) {
-          scheduleRestoreBoardProSidebar(reqSeq, context)
-          return buildTurnLocateOutcome(session, true)
+          if (!turnSnap) {
+            scheduleRestoreBoardProSidebar(reqSeq, context)
+          }
+          return buildTurnLocateOutcome(session, true, { restoreSidebarAfter: Boolean(turnSnap) })
         }
         orca.log(`focusBotChat fallback (${session.botName}/${session.id}): ${botFocused.error || 'failed'}`)
       }
@@ -4022,7 +4048,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           await orca.host.call('workspace.open', { workspaceId: target.id })
           if (reqSeq !== openFocusSeq) return { ok: true }
           openedWorkspace = true
-          if (isRealBotChat) {
+          if (isRealBotChat && !turnSnap) {
             scheduleRestoreBoardProSidebar(reqSeq, context)
           }
         }
@@ -4084,7 +4110,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           const tabFocus = await cli.focusNativeChatTab(candidate, focusOpts)
           if (reqSeq !== openFocusSeq) return { ok: true }
           if (tabFocus.ok) {
-            return buildTurnLocateOutcome(session, true)
+            return buildTurnLocateOutcome(session, true, { restoreSidebarAfter: isRealBotChat && Boolean(turnSnap) })
           }
           lastTabFocusError = (tabFocus.error || '').trim()
           orca.log(`focusNativeChatTab fallback (${candidate}): ${lastTabFocusError || 'not found'}`)

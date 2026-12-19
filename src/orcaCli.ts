@@ -7700,7 +7700,9 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
         if (!findBar) {
           const focused = parseFocusedElementFromTree(latestTree)
           if (!focused || focused.inPluginPanel || !focused.inNativeChat) {
-            const focusTargetIndex = anchor.composerIndex ?? anchor.transcriptIndex
+            // ONLY focus the chat composer (`composerIndex`); NEVER blind-click `transcriptIndex` center
+            // because clicking Conversation center can toggle collapsible "工作了 XXs >" tool blocks.
+            const focusTargetIndex = anchor.composerIndex
             if (focusTargetIndex !== null) {
               const clickArgs = [
                 'computer',
@@ -7985,6 +7987,10 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
               findBar = parsedBar
               inlineMatchBar = parsedBar
             }
+          }
+          await wait(100, signal)
+          if (isAborted()) {
+            return { ok: false, matched: false, reason: 'aborted' }
           }
         } else if (!valueAlreadyApplied(findBar)) {
           // Tier A: AX set-value directly on the Find input index (zero clipboard impact).

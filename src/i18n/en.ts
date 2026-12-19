@@ -143,7 +143,7 @@ export const en = {
   'card.badge.new': 'New',
   'card.badge.pastTurn': 'Past',
   'card.badge.sourceSessionRunning': 'Session running',
-  'card.badge.sourceSessionRunningTitle': 'Source session is still active — click to jump directly to the live conversation',
+  'card.badge.sourceSessionRunningTitle': 'Source session is still active — click card to locate this past turn, or click badge to jump to live bottom',
   'card.badge.snoozed': 'Snoozed',
   'card.badge.subtask': 'Subtask',
   'card.badge.cli': 'CLI',
@@ -785,6 +785,10 @@ export const en = {
   'turnLocate.prefixGeneric': 'Past task',
   'turnLocate.scrollUp': '{prefix} — scroll up in the chat to find it',
   'turnLocate.findQuery': '{prefix} — press ⌘F for "{query}"',
+  'turnLocate.locating': 'Locating {hm} past turn in "{source}"…',
+  'turnLocate.locatingGeneric': 'Locating past turn in "{source}"…',
+  'turnLocate.located': 'Located {hm} past turn in "{source}"',
+  'turnLocate.locatedGeneric': 'Located past turn in "{source}"',
 
   // Orca CLI error fallbacks
   'cli.cmdFailed': 'Orca command failed',
