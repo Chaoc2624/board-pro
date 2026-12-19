@@ -27,6 +27,7 @@ import {
   type DeriveOptions,
   type DeriveResult,
   type EngineCarryState,
+  type ExecutionEdge,
   type HistoricalTurn,
   type IntentAckCursor,
   type IntentSnooze,
@@ -171,6 +172,20 @@ function isManagedSubordinateSession(
     raw.isDispatchedWorkerPrompt ||
     hasStrongParent
   )
+}
+
+/**
+ * Dedicated non-home Bot topic spawned via cross-Bot `handoff` without direct owner messages.
+ * Its normal completion rolls back into its parent task instead of popping an independent Pending review card
+ * (while Needs-you DecisionEntities, `blocked_on_human`, and unacked hard interruptions still surface in Pending).
+ */
+function isDelegatedBotSubtaskSession(
+  raw: RawSessionFact,
+  parentEdge: ExecutionEdge | null
+): boolean {
+  if (!raw.isBotChat || raw.isHomeChat || raw.hadHumanInteraction) return false
+  if (!parentEdge || parentEdge.kind !== 'cross_bot_delegation') return false
+  return parentEdge.purpose === 'handoff'
 }
 
 function evaluateSessionHealth(
@@ -490,6 +505,7 @@ export function deriveBoardModel(
     const depth = initialDag.depthById[id] ?? 0
     const health = healthById[id]
     const isSubordinate = managedSubordinateById[id]
+    const isDelegatedBotSubtask = isDelegatedBotSubtaskSession(raw, parentEdge)
     const { normalizedReplyHash, replyHash } = resolveReplyHashes(raw)
     const effBg = effectiveBgById[id]
     const hasActiveDescendant = Boolean(initialDag.hasActiveDescendantById[id])
@@ -640,6 +656,8 @@ export function deriveBoardModel(
     } else if (isSubordinate) {
       attention = 'acked'
       hiddenInDone = true
+    } else if (isDelegatedBotSubtask) {
+      attention = intent?.archivedAt != null ? 'archived' : 'acked'
     } else if (!normalizedReplyHash) {
       attention = 'acked'
     } else if (readCoversCurrentTurn) {

@@ -962,4 +962,250 @@ describe('Board Pro collector facts and cross-Bot topology guardrails', () => {
       rmSync(tmpDir, { recursive: true, force: true })
     }
   })
+
+  test('Regression (Case A / 4300ff4c): stale unanswered open_bot_requests to an already-idle child never pin finished parent in waitingExternalSessionIds, while active multi-hop & grace-window requests still protect parent', () => {
+    const now = 1_797_706_250_000
+    const parentDoneSid = '4300ff4c-73db-4210-9530-2e78e47df2c5'
+    const childIdleSid = '8e85af80-fafe-4151-99dd-a6e30088a737'
+    const parentActiveSid = 'aaaaaaaa-1111-4111-8111-111111111111'
+    const childMidIdleSid = 'bbbbbbbb-2222-4222-8222-222222222222'
+    const grandWorkerSid = 'cccccccc-3333-4333-8333-333333333333'
+    const parentGraceSid = 'dddddddd-4444-4444-8444-444444444444'
+    const childGraceSid = 'eeeeeeee-5555-4555-8555-555555555555'
+    const parentRemoteSid = 'ffffffff-6666-4666-8666-666666666666'
+
+    const sessions: EnrichedLiveSession[] = [
+      // Finished parent (including NO_REPLY silent end) whose earlier stacked handoff stayed in open_bot_requests
+      makeSession(parentDoneSid, {
+        workspace: 'ChaoBao',
+        repo: 'Bots',
+        isBotChat: true,
+        botName: 'ChaoBao',
+        rawState: 'done',
+        lastAssistantMessage: 'NO_REPLY',
+        updatedAt: now - 33_000
+      }),
+      makeSession(childIdleSid, {
+        workspace: 'SoyBot',
+        repo: 'Bots',
+        isBotChat: true,
+        botName: 'SoyBot',
+        rawState: 'done',
+        lastAssistantMessage: 'All merged and deployed.',
+        updatedAt: now - 194_000
+      }),
+      // Positive protection: parent -> idle intermediate Bot -> STILL RUNNING grandchild worker
+      makeSession(parentActiveSid, {
+        workspace: 'ChaoBao',
+        repo: 'Bots',
+        isBotChat: true,
+        botName: 'ChaoBao',
+        rawState: 'done',
+        updatedAt: now - 120_000
+      }),
+      makeSession(childMidIdleSid, {
+        workspace: 'SoyBot',
+        repo: 'Bots',
+        isBotChat: true,
+        botName: 'SoyBot',
+        rawState: 'done',
+        updatedAt: now - 110_000
+      }),
+      makeSession(grandWorkerSid, {
+        workspace: 'app-repo',
+        repo: 'app-repo',
+        rawState: 'working',
+        isSupervisedWorker: true,
+        updatedAt: now - 2_000
+      }),
+      // Positive protection: brand-new handoff (10s old) before target wakes up
+      makeSession(parentGraceSid, {
+        workspace: 'ChaoBao',
+        repo: 'Bots',
+        isBotChat: true,
+        botName: 'ChaoBao',
+        rawState: 'done',
+        updatedAt: now - 10_000
+      }),
+      makeSession(childGraceSid, {
+        workspace: 'SoyBot',
+        repo: 'Bots',
+        isBotChat: true,
+        botName: 'SoyBot',
+        rawState: 'done',
+        updatedAt: now - 90_000 // older than the ask -> has not woken up yet
+      }),
+      // Positive protection: remote / off-window target not in sessionById
+      makeSession(parentRemoteSid, {
+        workspace: 'ChaoBao',
+        repo: 'Bots',
+        isBotChat: true,
+        botName: 'ChaoBao',
+        rawState: 'done',
+        updatedAt: now - 120_000
+      })
+    ]
+
+    const dockDelegations: RawDockDelegation[] = [
+      // Later handoff on the same (parentDone -> childIdle) pair was answered & settled
+      {
+        source: parentDoneSid,
+        target: childIdleSid,
+        lastAt: now - 2_940_000,
+        createdAt: now - 2_940_000,
+        messageId: 'msg_104bb4264c47',
+        msgType: 'handoff',
+        purpose: 'handoff',
+        outcome: 'answered',
+        isOpenRequest: false,
+        answersRequest: null,
+        endedAt: now - 2_386_000,
+        rootKey: `${parentDoneSid}:orca:rk2`,
+        depth: 1,
+        hasReply: true,
+        repliedAt: now - 200_000
+      },
+      {
+        source: parentDoneSid,
+        target: childIdleSid,
+        lastAt: now - 2_994_000,
+        createdAt: now - 2_994_000,
+        messageId: 'msg_ac7ccc1d0551',
+        msgType: 'handoff',
+        purpose: 'handoff',
+        outcome: null,
+        isOpenRequest: true,
+        answersRequest: null,
+        endedAt: null,
+        rootKey: `${parentDoneSid}:orca:rk1`,
+        depth: 1,
+        hasReply: false,
+        repliedAt: null
+      },
+      {
+        source: parentActiveSid,
+        target: childMidIdleSid,
+        lastAt: now - 150_000,
+        createdAt: now - 150_000,
+        messageId: 'msg_active_multihop',
+        msgType: 'handoff',
+        purpose: 'handoff',
+        outcome: null,
+        isOpenRequest: true,
+        answersRequest: null,
+        endedAt: null,
+        rootKey: `${parentActiveSid}:orca:rk_act`,
+        depth: 1,
+        hasReply: false,
+        repliedAt: null
+      }
+    ]
+
+    const pendingBotAsks: RawPendingBotAsk[] = [
+      // Stale orphaned open_bot_request whose target is completely idle & superseded
+      {
+        fromHandle: `orca_session_id:${parentDoneSid}`,
+        messageId: 'msg_ac7ccc1d0551',
+        fromBotId: 'botA',
+        toBotId: 'botB',
+        purpose: 'handoff',
+        msgType: 'handoff',
+        toHandle: `orca_session_id:${childIdleSid}`,
+        createdAt: now - 2_994_000,
+        outcome: null,
+        read: 1,
+        answersRequest: null,
+        hasReplyMessage: false,
+        hasAnsweringRequest: false
+      },
+      // Active multi-hop target (childMidIdle supervises running grandWorker)
+      {
+        fromHandle: `orca_session_id:${parentActiveSid}`,
+        messageId: 'msg_active_multihop',
+        fromBotId: 'botA',
+        toBotId: 'botB',
+        purpose: 'handoff',
+        msgType: 'handoff',
+        toHandle: `orca_session_id:${childMidIdleSid}`,
+        createdAt: now - 150_000,
+        outcome: null,
+        read: 1,
+        answersRequest: null,
+        hasReplyMessage: false,
+        hasAnsweringRequest: false
+      },
+      // Fresh ask still inside launch grace window before target wakes
+      {
+        fromHandle: `orca_session_id:${parentGraceSid}`,
+        messageId: 'msg_fresh_grace',
+        fromBotId: 'botA',
+        toBotId: 'botB',
+        purpose: 'handoff',
+        msgType: 'handoff',
+        toHandle: `orca_session_id:${childGraceSid}`,
+        createdAt: now - 10_000,
+        outcome: null,
+        read: 0,
+        answersRequest: null,
+        hasReplyMessage: false,
+        hasAnsweringRequest: false
+      },
+      // Off-window remote target not present in local sessionById
+      {
+        fromHandle: `orca_session_id:${parentRemoteSid}`,
+        messageId: 'msg_remote_wait',
+        fromBotId: 'botA',
+        toBotId: 'botRemote',
+        purpose: 'question',
+        msgType: 'question',
+        toHandle: 'orca_session_id:99999999-9999-4999-8999-999999999999',
+        createdAt: now - 120_000,
+        outcome: null,
+        read: 0,
+        answersRequest: null,
+        hasReplyMessage: false,
+        hasAnsweringRequest: false
+      }
+    ]
+
+    const facts = buildCollectedWorldFacts({
+      capturedAt: now,
+      partialSnapshot: false,
+      sessions,
+      dockDelegations,
+      pendingBotAsks,
+      activeDockWorkers: [
+        {
+          dispatchId: 'ctx_grand_live',
+          sourceSessionId: childMidIdleSid,
+          childSessionId: grandWorkerSid,
+          state: 'ready',
+          changedAt: now - 10_000
+        }
+      ],
+      botItemChatStates: [],
+      needsYouItems: []
+    })
+
+    assert.equal(
+      facts.waitingExternalSessionIds.includes(parentDoneSid),
+      false,
+      'finished parent with only stale open_bot_requests to an idle child must NOT be marked waitingExternal'
+    )
+    assert.equal(
+      facts.waitingExternalSessionIds.includes(parentActiveSid),
+      true,
+      'parent whose handoff target still supervises an active grandchild worker MUST remain protected'
+    )
+    assert.equal(
+      facts.waitingExternalSessionIds.includes(parentGraceSid),
+      true,
+      'brand-new ask within grace window before target wakes MUST remain waitingExternal'
+    )
+    assert.equal(
+      facts.waitingExternalSessionIds.includes(parentRemoteSid),
+      true,
+      'ask to an off-window/remote target MUST remain waitingExternal'
+    )
+  })
 })

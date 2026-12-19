@@ -96,18 +96,35 @@ function closedTimestamp(edge: RawCrossBotEdge): number {
 }
 
 /**
- * Determines whether a closed cross-Bot edge has been superseded by a newer turn on `target`.
+ * Determines whether a closed cross-Bot edge has been superseded by a newer independent turn on `target`.
  * Once superseded, the edge is severed completely so a 12h magic window can never hijack new topics.
+ *
+ * Important: for a dedicated non-home `handoff` Bot topic (`!isHomeChat && !hadHumanInteraction && origin === 'bot_topic'`),
+ * entering `rawState === 'done'` right after replying stamps `stateStartedAt` (ms) slightly after SQLite's
+ * second-truncated `endedAt`/`repliedAt`. That `done` transition is the SAME delegated task finishing, NOT
+ * a new independent topic — preserve the closed (`active: false`) parent edge unless target starts working
+ * again or is taken over by a human.
  */
-function hasTargetStartedNewerTurnAfterClose(target: RawSessionFact, closedAt: number): boolean {
+function hasTargetStartedNewerTurnAfterClose(
+  edge: RawCrossBotEdge,
+  target: RawSessionFact,
+  closedAt: number
+): boolean {
   if (closedAt <= 0) {
     return target.origin === 'human' || target.rawState === 'working'
   }
   const turnStart = target.stateStartedAt ?? 0
-  if (turnStart > closedAt) return true
-  if (target.origin === 'human' && target.updatedAt > closedAt) return true
+  if (target.origin === 'human' && Math.max(turnStart, target.updatedAt) > closedAt) return true
   if (target.hadHumanInteraction && Math.max(turnStart, target.updatedAt) > closedAt) return true
-  if (target.rawState === 'working' && target.updatedAt > closedAt) return true
+  if (target.rawState === 'working' && Math.max(turnStart, target.updatedAt) > closedAt) return true
+  const isDedicatedHandoffDone =
+    edge.purpose === 'handoff' &&
+    !target.isHomeChat &&
+    !target.hadHumanInteraction &&
+    target.origin === 'bot_topic' &&
+    target.rawState === 'done'
+  if (isDedicatedHandoffDone) return false
+  if (turnStart > closedAt) return true
   return false
 }
 
@@ -395,7 +412,7 @@ export function buildExecutionDAG(input: BuildExecutionDAGInput): ExecutionDAG {
     }
     if (edge.isClosed) {
       const targetSession = sessionById.get(edge.targetId)!
-      if (hasTargetStartedNewerTurnAfterClose(targetSession, edge.closedAt)) {
+      if (hasTargetStartedNewerTurnAfterClose(edge.raw, targetSession, edge.closedAt)) {
         // Sever completely: closed delegation is superseded by target's newer turn.
         continue
       }
@@ -448,6 +465,7 @@ export function buildExecutionDAG(input: BuildExecutionDAGInput): ExecutionDAG {
       active: !edge.isClosed,
       createdAt: edge.raw.createdAt,
       lastAt: edge.raw.lastAt,
+      purpose: edge.raw.purpose,
       rootKey: edge.raw.rootKey,
       depth: edge.raw.depth,
       requestId: edge.raw.id,
@@ -486,6 +504,7 @@ export function buildExecutionDAG(input: BuildExecutionDAGInput): ExecutionDAG {
       strength: c.strength,
       active: c.active,
       createdAt: c.createdAt,
+      ...(c.purpose !== undefined ? { purpose: c.purpose } : {}),
       ...(c.rootKey !== undefined ? { rootKey: c.rootKey } : {}),
       ...(c.depth !== undefined ? { depth: c.depth } : {}),
       ...(c.requestId !== undefined ? { requestId: c.requestId } : {})

@@ -1319,4 +1319,204 @@ describe('Domain Engine — 12 Mandatory Invariants & 04:54:38 Incident Regressi
     assert.equal(p4.workingCards.some((c) => c.id === PARENT_BOT), false)
     assert.equal(p4.reviewCards.some((c) => c.id === PARENT_BOT), true, 'parentBot must return to Pending once all delegated work completes and final reply arrives')
   })
+
+  test('Regression (Case B1 & B2 / 7a72604f <-> 6bf953fe): completed dedicated handoff child stays linked under parent across ms/sec done-timestamp drift and never pops into Pending unless Needs-you / blocked / hard-interrupted / human-taken-over', () => {
+    const tHandoff = BASE_TS
+    const tReplySec = BASE_TS + 562_000 // SQLite second-truncated replied_at
+    const tEndedSec = BASE_TS + 568_000 // SQLite second-truncated ended_at
+    const tDoneMs = tEndedSec + 446 // Orca ms done stateStartedAt 446ms after ended_at!
+    const tNow = tDoneMs + 30_000
+
+    const PARENT_ID = '7a72604f-1676-40c8-b71f-4a0c2512031e'
+    const CHILD_ID = '6bf953fe-291d-4df6-9531-4de9904d1b8e'
+    const GRANDCHILD_BOT_ID = '6bf953fe-291d-4df6-9531-4de9904d2222'
+    const TOP_LEVEL_BOT_ID = '11111111-1111-4111-8111-111111111111'
+    const HUMAN_TAKEOVER_CHILD_ID = '22222222-2222-4222-8222-222222222222'
+
+    const parentBot = makeSession({
+      id: PARENT_ID,
+      title: '中国游网站配置CF邮箱转发与飞书通知',
+      isBotChat: true,
+      botName: 'GrowthBot',
+      origin: 'bot_topic',
+      hadHumanInteraction: true,
+      rawState: 'working',
+      stateStartedAt: tReplySec + 988,
+      updatedAt: tNow - 5_000,
+      reply: '继续配置 Cloudflare Email Sending...'
+    })
+    const handoffChild = makeSession({
+      id: CHILD_ID,
+      title: '启动 Worker 接单施工并回复增长老师',
+      isBotChat: true,
+      botName: 'SoyBot',
+      origin: 'bot_topic',
+      hadHumanInteraction: false,
+      rawState: 'done',
+      stateStartedAt: tDoneMs,
+      updatedAt: tDoneMs + 1,
+      prompt: '──── From: STRUCTWORKER_28D72D7C (worker_done) ──── done',
+      reply: '已核验一致并向增长老师回报结果。'
+    })
+    const multiHopChild = makeSession({
+      id: GRANDCHILD_BOT_ID,
+      title: '二级 handoff 子任务',
+      isBotChat: true,
+      botName: 'AuditBot',
+      origin: 'bot_topic',
+      hadHumanInteraction: false,
+      rawState: 'done',
+      stateStartedAt: tDoneMs + 6_096,
+      updatedAt: tDoneMs + 6_096,
+      prompt: '──── From: ORCA_SESSION_ID:6BF953FE (handoff) ──── 复检线上',
+      reply: '线上复检全部通过，已回报上级。'
+    })
+    const topLevelBot = makeSession({
+      id: TOP_LEVEL_BOT_ID,
+      title: '主人直聊顶层主任务',
+      isBotChat: true,
+      botName: 'GrowthBot',
+      origin: 'bot_topic',
+      hadHumanInteraction: true,
+      rawState: 'done',
+      updatedAt: tNow - 10_000,
+      reply: '顶层主任务已完成，请审阅。'
+    })
+    const humanTakeoverChild = makeSession({
+      id: HUMAN_TAKEOVER_CHILD_ID,
+      title: '主人亲自追问接管的子任务',
+      isBotChat: true,
+      botName: 'SoyBot',
+      origin: 'bot_topic',
+      hadHumanInteraction: true,
+      rawState: 'done',
+      stateStartedAt: tDoneMs + 5_000,
+      updatedAt: tDoneMs + 5_000,
+      prompt: '顺便再帮我改一下按钮样式',
+      reply: '按钮样式也改好了。'
+    })
+
+    const edge1 = makeCrossBotEdge({
+      id: 'msg_f6435c10b1ec',
+      sourceSessionId: PARENT_ID,
+      targetSessionId: CHILD_ID,
+      purpose: 'handoff',
+      rootKey: `${PARENT_ID}:orca:rk1`,
+      depth: 1,
+      hasReply: true,
+      repliedAt: tReplySec,
+      endedAt: tEndedSec,
+      createdAt: tHandoff,
+      lastAt: tHandoff
+    })
+    const edge2 = makeCrossBotEdge({
+      id: 'msg_hop2',
+      sourceSessionId: CHILD_ID,
+      targetSessionId: GRANDCHILD_BOT_ID,
+      purpose: 'handoff',
+      rootKey: `${PARENT_ID}:orca:rk1`,
+      depth: 2,
+      hasReply: true,
+      repliedAt: tReplySec,
+      endedAt: tEndedSec,
+      createdAt: tHandoff + 10_000,
+      lastAt: tHandoff + 10_000
+    })
+    const edgeHumanTakeover = makeCrossBotEdge({
+      id: 'msg_takeover',
+      sourceSessionId: PARENT_ID,
+      targetSessionId: HUMAN_TAKEOVER_CHILD_ID,
+      purpose: 'handoff',
+      rootKey: `${PARENT_ID}:orca:rk2`,
+      depth: 1,
+      hasReply: true,
+      repliedAt: tReplySec,
+      endedAt: tEndedSec,
+      createdAt: tHandoff,
+      lastAt: tHandoff
+    })
+
+    // Even if user previously opened `handoffChild` (leaving a readCursor without ackCursor),
+    // it MUST still stay attached to parent AND MUST NOT appear in Pending (`reviewCards`)!
+    let ledger = createEmptyLedger(true)
+    ledger = markSessionReadInLedger(ledger, handoffChild, tDoneMs + 3_000)
+
+    const world1 = makeWorld({
+      capturedAt: tNow,
+      rawSessions: [parentBot, handoffChild, multiHopChild, topLevelBot, humanTakeoverChild],
+      crossBotEdges: [edge1, edge2, edgeHumanTakeover]
+    })
+    const r1 = deriveBoardModel(world1, ledger, createEmptyCarryState(), tNow)
+    const p1 = projectBoardModel(r1.model)
+    assertAllTwelveInvariants({ world: world1, prevLedger: ledger, result: r1, projection: p1, now: tNow, label: 'caseB-normal-done' })
+
+    // B1: Dedicated handoff children (1-hop & 2-hop) stay linked under parent despite done-state ms timestamp > endedAt.
+    assert.equal(r1.model.sessionsById[CHILD_ID].parentEdge?.parentId, PARENT_ID)
+    assert.equal(r1.model.sessionsById[CHILD_ID].parentEdge?.active, false)
+    assert.equal(r1.model.sessionsById[PARENT_ID].childNodeIds.includes(CHILD_ID), true)
+    assert.equal(r1.model.sessionsById[GRANDCHILD_BOT_ID].parentEdge?.parentId, CHILD_ID)
+
+    // B2: Dedicated handoff children do NOT pop into Pending (`reviewCards`) after normal completion.
+    assert.equal(p1.reviewCards.some((c) => c.cardType === 'session' && c.id === CHILD_ID), false, '1-hop handoff child must not pop into Pending')
+    assert.equal(p1.reviewCards.some((c) => c.cardType === 'session' && c.id === GRANDCHILD_BOT_ID), false, '2-hop handoff child must not pop into Pending')
+    assert.equal(r1.model.sessionsById[CHILD_ID].attention, 'acked')
+    assert.equal(r1.model.sessionsById[GRANDCHILD_BOT_ID].attention, 'acked')
+
+    // Positive controls: top-level owner Bot chat AND human-taken-over child MUST still land in Pending (`reviewCards`)!
+    assert.equal(p1.reviewCards.some((c) => c.cardType === 'session' && c.id === TOP_LEVEL_BOT_ID), true, 'top-level Bot task must stay in Pending')
+    assert.equal(r1.model.sessionsById[HUMAN_TAKEOVER_CHILD_ID].parentEdge, null, 'human takeover after endedAt must sever old edge')
+    assert.equal(p1.reviewCards.some((c) => c.cardType === 'session' && c.id === HUMAN_TAKEOVER_CHILD_ID), true, 'human-taken-over chat must appear in Pending')
+
+    // Exception 1: When the handoff child raises a `Needs you` decision item, the DecisionCard MUST appear in Pending!
+    const decisionOnChild = makeDecision({
+      id: 'item:999',
+      botName: 'SoyBot',
+      chatId: CHILD_ID,
+      title: '需要拍板：确认生产配置变更',
+      version: 1,
+      updatedAt: tNow + 1_000
+    })
+    const worldWithDecision = makeWorld({
+      ...world1,
+      capturedAt: tNow + 1_000,
+      needsYouItems: [decisionOnChild]
+    })
+    const r2 = deriveBoardModel(worldWithDecision, r1.ledger, r1.carryState, tNow + 1_000)
+    const p2 = projectBoardModel(r2.model)
+    assertAllTwelveInvariants({ world: worldWithDecision, prevLedger: r1.ledger, prevCarry: r1.carryState, result: r2, projection: p2, now: tNow + 1_000, label: 'caseB-needs-you' })
+    assert.equal(p2.reviewCards.some((c) => c.cardType === 'decision' && c.id === 'item:999'), true, 'Needs-you DecisionCard from handoff child MUST appear in Pending')
+
+    // Exception 2: When the handoff child suffers an unacked hard interruption (e.g., failed/quota),
+    // it preserves hard health visibility & surfaces in parent's `interruptedChildRefs`.
+    const failedChild = {
+      ...handoffChild,
+      interruption: { kind: 'failed' as const, sig: `failed|${tDoneMs + 1}|err`, hard: true, label: '执行失败' }
+    }
+    const worldWithFailure = makeWorld({
+      capturedAt: tNow + 2_000,
+      rawSessions: [parentBot, failedChild],
+      crossBotEdges: [edge1]
+    })
+    const r3 = deriveBoardModel(worldWithFailure, createEmptyLedger(true), createEmptyCarryState(), tNow + 2_000)
+    const p3 = projectBoardModel(r3.model)
+    assertAllTwelveInvariants({ world: worldWithFailure, prevLedger: createEmptyLedger(true), result: r3, projection: p3, now: tNow + 2_000, label: 'caseB-hard-fail' })
+    assert.equal(r3.model.sessionsById[CHILD_ID].hasUnackedHardHealth, true)
+    assert.equal(p3.workingTree.nodesById[PARENT_ID].interruptedChildRefs.some((ref) => ref.sessionId === CHILD_ID), true)
+    assert.equal(p3.reviewCards.some((c) => c.cardType === 'session' && c.id === CHILD_ID), true)
+
+    // Safety guard: Closed handoff edge (`active: false`) MUST NEVER revive a finished parent if child later restarts `working`,
+    // and restarting `working` after `endedAt` severs the old closed edge cleanly!
+    const parentDone = { ...parentBot, rawState: 'done' as const, updatedAt: tNow + 3_000 }
+    const childRestarted = { ...handoffChild, rawState: 'working' as const, stateStartedAt: tNow + 3_000, updatedAt: tNow + 3_000 }
+    const worldRestart = makeWorld({
+      capturedAt: tNow + 3_000,
+      rawSessions: [parentDone, childRestarted],
+      crossBotEdges: [edge1]
+    })
+    const r4 = deriveBoardModel(worldRestart, createEmptyLedger(true), createEmptyCarryState(), tNow + 3_000)
+    const p4 = projectBoardModel(r4.model)
+    assertAllTwelveInvariants({ world: worldRestart, prevLedger: createEmptyLedger(true), result: r4, projection: p4, now: tNow + 3_000, label: 'caseB-child-restarted' })
+    assert.equal(r4.model.sessionsById[CHILD_ID].parentEdge, null, 'restarting working after endedAt must sever old closed edge')
+    assert.equal(r4.model.sessionsById[PARENT_ID].liveness, 'idle', 'finished parent must never be revived by closed edge')
+  })
 })

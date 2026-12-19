@@ -155,6 +155,7 @@ export interface ExecutionEdge {
   strength: 'strong' | 'soft'
   active: boolean
   createdAt: number
+  purpose?: 'question' | 'handoff'
   rootKey?: string | null
   depth?: number | null
   requestId?: string

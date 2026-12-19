@@ -1793,6 +1793,56 @@ export interface RawBotItemChatState {
 }
 
 const PENDING_BOT_ASK_MAX_AGE_MS = 24 * 60 * 60 * 1000
+const PENDING_BOT_ASK_SETTLE_GRACE_MS = 60 * 1000
+
+/**
+ * Determines whether an `open_bot_requests` row pointing to a locally visible target session is
+ * stale/orphaned (e.g. parent sent stacked follow-up handoffs to the same child, child replied only
+ * to the latest message ID and finished completely idle). Never marks requests stale while the
+ * target subtree is still active, still inside the launch grace window, or off-window/remote.
+ */
+function isStalePendingBotAskToIdleTarget(opts: {
+  raw: RawPendingBotAsk
+  fromSid: string
+  createdAtMs: number
+  nowMs: number
+  dockDelegations: readonly RawDockDelegation[]
+  resolveTargetSid: (raw: RawPendingBotAsk) => string
+  getTargetUpdatedAt: (targetSid: string) => number | null
+  isTargetSubtreeActive: (targetSid: string) => boolean
+}): boolean {
+  const targetSid = opts.resolveTargetSid(opts.raw)
+  if (!targetSid || targetSid === opts.fromSid) return false
+  const targetUpdatedAt = opts.getTargetUpdatedAt(targetSid)
+  if (targetUpdatedAt === null) return false
+  if (opts.isTargetSubtreeActive(targetSid)) return false
+
+  const createdAtMs = opts.createdAtMs
+  // 1. A same-(source -> target) delegation already answered/ended at or after this request supersedes
+  //    earlier stacked open requests on that exact pair once the target subtree is completely idle.
+  for (const d of opts.dockDelegations) {
+    if (bareSessionId(d.source) !== opts.fromSid || bareSessionId(d.target) !== targetSid) continue
+    if (d.messageId && d.messageId === opts.raw.messageId) continue
+    const settled =
+      Boolean(d.hasReply) ||
+      (typeof d.endedAt === 'number' && d.endedAt > 0) ||
+      (d.outcome || '').trim().toLowerCase() === 'answered'
+    if (!settled) continue
+    const settledAt = Math.max(d.repliedAt ?? 0, d.endedAt ?? 0, d.lastAt ?? 0, d.createdAt ?? 0)
+    if (createdAtMs <= 0 || settledAt >= createdAtMs) return true
+  }
+
+  // 2. Target processed & updated at or after this ask, is now completely idle, and past launch grace.
+  if (
+    createdAtMs > 0 &&
+    opts.nowMs - createdAtMs >= PENDING_BOT_ASK_SETTLE_GRACE_MS &&
+    targetUpdatedAt >= createdAtMs
+  ) {
+    return true
+  }
+
+  return false
+}
 
 function parseSqliteTimestampMs(value: string | number | null | undefined): number {
   if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
@@ -2892,6 +2942,54 @@ export function applyWorktreeHierarchy(
     }
   }
 
+  const dockTargetByMsgId = new Map<string, string>()
+  for (const d of dockDelegations) {
+    const mid = (d.messageId || '').trim()
+    const tgt = bareSessionId(d.target)
+    if (mid && tgt) dockTargetByMsgId.set(mid, tgt)
+  }
+  const activeOutgoingChildrenForWait = new Map<string, Set<string>>()
+  const linkActiveOutgoingWait = (p: string, c: string): void => {
+    if (!p || !c || p === c) return
+    let set = activeOutgoingChildrenForWait.get(p)
+    if (!set) {
+      set = new Set<string>()
+      activeOutgoingChildrenForWait.set(p, set)
+    }
+    set.add(c)
+  }
+  for (const [childSid, parents] of parentIdsByChild.entries()) {
+    for (const parentSid of parents) linkActiveOutgoingWait(parentSid, childSid)
+  }
+  for (const [childSid, dockParent] of dockParentById.entries()) {
+    if (dockParent.isOpenHandoff) {
+      linkActiveOutgoingWait(bareSessionId(dockParent.source.id), childSid)
+    }
+  }
+  const isTargetSubtreeActiveForAsk = (rootSid: string): boolean => {
+    const visited = new Set<string>()
+    const queue: string[] = [rootSid]
+    while (queue.length > 0) {
+      const cur = queue.shift()!
+      if (visited.has(cur)) continue
+      visited.add(cur)
+      const st = effectiveRawStateById.get(cur)
+      if (st === 'working' || st === 'blocked' || st === 'waiting') return true
+      if (waitingItemChatIds.has(cur) || needsYouItemChatIds.has(cur)) return true
+      const sess = sessionById.get(cur)
+      const ps = sess ? (sess.paneKey ? psByPane.get(sess.paneKey) : undefined) ?? psBySessionId.get(cur) : undefined
+      if ((ps?.children ?? []).some(isChildActive)) return true
+      if ((sess?.activeChildCount ?? 0) > 0) return true
+      const children = activeOutgoingChildrenForWait.get(cur)
+      if (children) {
+        for (const ch of children) {
+          if (!visited.has(ch)) queue.push(ch)
+        }
+      }
+    }
+    return false
+  }
+
   const pendingAskSessionIds = new Set<string>()
   for (const raw of pendingBotAsks) {
     const rawFrom = (raw.fromHandle || '').trim()
@@ -2920,6 +3018,30 @@ export function applyWorktreeHierarchy(
     }
     const createdAtMs = parseSqliteTimestampMs(raw.createdAt)
     if (createdAtMs > 0 && nowMs - createdAtMs > PENDING_BOT_ASK_MAX_AGE_MS) continue
+    if (
+      isStalePendingBotAskToIdleTarget({
+        raw,
+        fromSid,
+        createdAtMs,
+        nowMs,
+        dockDelegations,
+        resolveTargetSid: (ask) => {
+          const direct =
+            bareSessionId(resolveHandle(ask.toHandle)?.id) ||
+            extractSessionIdFromPrefixedHandle(ask.toHandle, 'orca_session_id:')
+          if (direct) return direct
+          const mid = (ask.messageId || '').trim()
+          return mid ? dockTargetByMsgId.get(mid) ?? '' : ''
+        },
+        getTargetUpdatedAt: (tid) => {
+          const ts = sessionById.get(tid)
+          return ts ? (typeof ts.updatedAt === 'number' && Number.isFinite(ts.updatedAt) ? ts.updatedAt : 0) : null
+        },
+        isTargetSubtreeActive: isTargetSubtreeActiveForAsk
+      })
+    ) {
+      continue
+    }
     if (effKind === 'handoff' && isHomeChatById.get(fromSid) && createdAtMs > 0) {
       const fromSess = sessionById.get(fromSid)
       const fromPs = fromSess
@@ -6386,12 +6508,74 @@ export function buildCollectedWorldFacts(input: BuildCollectedWorldFactsInput): 
 
   // 4. External wait session IDs from `bot-items.sqlite` (`status='waiting'`) and unanswered `open_bot_requests`.
   const waitingExternalSet = new Set<string>()
+  const activeBotItemWaitOrBlockSet = new Set<string>()
   for (const row of botItemChatStates) {
     const cid = bareSessionId(row.chatId)
     if (!cid) continue
-    if ((row.status || '').trim().toLowerCase() === 'waiting') {
+    const st = (row.status || '').trim().toLowerCase()
+    if (st === 'waiting') {
       waitingExternalSet.add(cid)
+      activeBotItemWaitOrBlockSet.add(cid)
+    } else if (st === 'needs_you' || st === 'needs-you' || st === 'working') {
+      activeBotItemWaitOrBlockSet.add(cid)
     }
+  }
+  const factsDockTargetByMsgId = new Map<string, string>()
+  for (const d of dockDelegations) {
+    const mid = (d.messageId || '').trim()
+    const tgt = bareSessionId(d.target)
+    if (mid && tgt) factsDockTargetByMsgId.set(mid, tgt)
+  }
+  const factsActiveChildrenByParent = new Map<string, Set<string>>()
+  const linkFactsActiveChild = (p: string, c: string): void => {
+    if (!p || !c || p === c) return
+    let set = factsActiveChildrenByParent.get(p)
+    if (!set) {
+      set = new Set<string>()
+      factsActiveChildrenByParent.set(p, set)
+    }
+    set.add(c)
+  }
+  for (const e of processEdgeMap.values()) {
+    if (e.active) linkFactsActiveChild(e.parentSessionId, e.childSessionId)
+  }
+  for (const e of orchestrationEdgeMap.values()) {
+    if (e.active) linkFactsActiveChild(e.parentSessionId, e.childSessionId)
+  }
+  for (const e of crossBotEdges) {
+    if (e.endedAt == null) linkFactsActiveChild(e.sourceSessionId, e.targetSessionId)
+  }
+  const isFactsTargetSubtreeActive = (rootSid: string): boolean => {
+    const visited = new Set<string>()
+    const queue: string[] = [rootSid]
+    while (queue.length > 0) {
+      const cur = queue.shift()!
+      if (visited.has(cur)) continue
+      visited.add(cur)
+      const sess = sessionById.get(cur)
+      if (sess && (sess.rawState === 'working' || sess.rawState === 'blocked' || sess.rawState === 'waiting')) {
+        return true
+      }
+      if (activeBotItemWaitOrBlockSet.has(cur)) return true
+      if ((directActiveDockDispatchesBySource.get(cur)?.size ?? 0) > 0) return true
+      if ((offWindowDelegatedDispatchesBySource.get(cur)?.size ?? 0) > 0) return true
+      const ps = sess ? (sess.paneKey ? psByPane.get(sess.paneKey) : undefined) ?? psBySessionId.get(cur) : undefined
+      if ((ps?.children ?? []).some(isChildActive)) return true
+      const bgCount =
+        bgTasksBySessionId.get(cur)?.activeBgTaskCount ??
+        taskStepsBySessionId.get(cur)?.activeBgTaskCount ??
+        (typeof sess?.activeBgTaskCount === 'number' && Number.isFinite(sess.activeBgTaskCount)
+          ? sess.activeBgTaskCount
+          : 0)
+      if (bgCount > 0 || (sess?.activeChildCount ?? 0) > 0) return true
+      const children = factsActiveChildrenByParent.get(cur)
+      if (children) {
+        for (const ch of children) {
+          if (!visited.has(ch)) queue.push(ch)
+        }
+      }
+    }
+    return false
   }
   for (const raw of pendingBotAsks) {
     const rawFrom = (raw.fromHandle || '').trim()
@@ -6408,6 +6592,28 @@ export function buildCollectedWorldFacts(input: BuildCollectedWorldFactsInput): 
     if (effKind === 'handoff' && (raw.answersRequest || '').trim()) continue
     const createdAtMs = parseSqliteTimestampMs(raw.createdAt)
     if (createdAtMs > 0 && capturedAt - createdAtMs > PENDING_BOT_ASK_MAX_AGE_MS) continue
+    if (
+      isStalePendingBotAskToIdleTarget({
+        raw,
+        fromSid,
+        createdAtMs,
+        nowMs: capturedAt,
+        dockDelegations,
+        resolveTargetSid: (ask) => {
+          const direct = resolveHandleSid(ask.toHandle) || extractSessionIdFromPrefixedHandle(ask.toHandle, 'orca_session_id:')
+          if (direct) return direct
+          const mid = (ask.messageId || '').trim()
+          return mid ? factsDockTargetByMsgId.get(mid) ?? '' : ''
+        },
+        getTargetUpdatedAt: (tid) => {
+          const ts = sessionById.get(tid)
+          return ts ? (typeof ts.updatedAt === 'number' && Number.isFinite(ts.updatedAt) ? ts.updatedAt : 0) : null
+        },
+        isTargetSubtreeActive: isFactsTargetSubtreeActive
+      })
+    ) {
+      continue
+    }
     waitingExternalSet.add(fromSid)
   }
 

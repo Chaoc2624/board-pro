@@ -463,9 +463,16 @@ export function assertAllTwelveInvariants(ctx: InvariantCheckContext): void {
           tgtRaw.origin === 'automation' ||
           tgtRaw.hadHumanInteraction))
     if (!isClosed) continue
-    const startedNewTurn =
-      (tgtRaw.stateStartedAt ?? 0) > closedAt ||
-      (tgtRaw.origin === 'human' && tgtRaw.updatedAt > closedAt)
+    const isDedicatedHandoffDone =
+      edge.purpose === 'handoff' &&
+      !tgtRaw.isHomeChat &&
+      !tgtRaw.hadHumanInteraction &&
+      tgtRaw.origin === 'bot_topic' &&
+      tgtRaw.rawState === 'done'
+    const startedNewTurn = isDedicatedHandoffDone
+      ? false
+      : (tgtRaw.stateStartedAt ?? 0) > closedAt ||
+        (tgtRaw.origin === 'human' && tgtRaw.updatedAt > closedAt)
     if (startedNewTurn) {
       const pe = dag.parentEdgeById[tgtId]
       if (pe && pe.kind === 'cross_bot_delegation' && pe.requestId === edge.id) {
