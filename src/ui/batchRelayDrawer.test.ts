@@ -43,6 +43,8 @@ import {
   toggleBatchRelayPicker,
   toggleBatchRelayTreeExpand
 } from './batchRelayDrawer'
+import { renderSubtaskTreeDrawer } from './runningGrouping'
+import type { ReviewCard } from '../protocol'
 
 const NOW = 1_800_000_000_000
 const RAW_KEY_RE = /\b(?:card|resume|panel|common|interruption|worker)\.[a-z][a-zA-Z0-9._-]+\b/
@@ -587,5 +589,189 @@ describe('batch relay drawer bilingual rendering', () => {
     )
     assert.equal(failedCold.optionsLoading, false)
     assert.equal(failedCold.optionsError, 'catalog down')
+  })
+})
+
+describe('smart default batch mode inference, adaptive entry labels, and manual override preservation', () => {
+  function makeSubtaskCard(id: string, kind: 'quota' | 'network' | 'stalled' | 'failed'): ReviewCard {
+    return {
+      id,
+      kind: 'chat',
+      agent: 'qoder-cn',
+      rawState: 'done',
+      bucket: 'review',
+      needsDecision: false,
+      activeChildCount: 0,
+      waitingForChildren: false,
+      worktreeId: 'repo::/tmp/wt',
+      workspace: 'board-pro',
+      repo: 'repo',
+      paneKey: 'pane-1',
+      title: `Subtask ${id}`,
+      replyPreview: kind,
+      interruption: { kind, label: kind },
+      resumeSwitch: 'worker',
+      parentSessionId: 'chat:parent-1',
+      parentIsWorking: true,
+      updatedAt: NOW,
+      reviewSinceAt: NOW,
+      completedAt: null
+    }
+  }
+
+  function makeDrawerOpts(locale: Locale) {
+    return {
+      currentId: null,
+      compact: false,
+      locale,
+      now: NOW,
+      isBusy: () => false,
+      resolveQuoteState: () => 'idle' as const,
+      isCurrentConversation: () => false
+    }
+  }
+
+  test('subbar button and subtask tree shortcut adapt labels between Batch continue (N) and Batch handoff (N)', () => {
+    const netPlan: BatchRelayPlan = {
+      candidates: [
+        makeCandidate('chat:n1', { interruptionKind: 'network' }),
+        makeCandidate('chat:n2', { interruptionKind: 'network' })
+      ],
+      defaultSelectedIds: ['chat:n1', 'chat:n2'],
+      skippedSystemNoticeCount: 0,
+      dedupedCoordinatorCount: 0
+    }
+    const zhNetBtn = renderBatchRelaySubbarButton(netPlan, 2, 'zh')
+    const enNetBtn = renderBatchRelaySubbarButton(netPlan, 2, 'en')
+    assert.ok(zhNetBtn.includes('批量继续 (2)'))
+    assert.ok(zhNetBtn.includes('data-default-mode="resume"'))
+    assert.ok(enNetBtn.includes('Batch continue (2)'))
+    assert.ok(enNetBtn.includes('data-default-mode="resume"'))
+
+    const mixedQuotaPlan: BatchRelayPlan = {
+      candidates: [
+        makeCandidate('chat:n1', { interruptionKind: 'network' }),
+        makeCandidate('chat:q1', { interruptionKind: 'quota' })
+      ],
+      defaultSelectedIds: ['chat:n1', 'chat:q1'],
+      skippedSystemNoticeCount: 0,
+      dedupedCoordinatorCount: 0
+    }
+    const zhQuotaBtn = renderBatchRelaySubbarButton(mixedQuotaPlan, 2, 'zh')
+    const enQuotaBtn = renderBatchRelaySubbarButton(mixedQuotaPlan, 2, 'en')
+    assert.ok(zhQuotaBtn.includes('批量交接 (2)'))
+    assert.ok(zhQuotaBtn.includes('data-default-mode="relay"'))
+    assert.ok(enQuotaBtn.includes('Batch handoff (2)'))
+    assert.ok(enQuotaBtn.includes('data-default-mode="relay"'))
+
+    // Running parent subtask tree shortcut adapts to the failed subtasks' reasons
+    const netDrawerZh = renderSubtaskTreeDrawer(
+      'chat:parent-1',
+      [makeSubtaskCard('chat:w1', 'network'), makeSubtaskCard('chat:w2', 'network')],
+      makeDrawerOpts('zh')
+    )
+    assert.ok(netDrawerZh.includes('data-action="batch-relay-open-tree"'))
+    assert.ok(netDrawerZh.includes('data-default-mode="resume"'))
+    assert.ok(netDrawerZh.includes('批量继续 (2)'))
+
+    const netDrawerEn = renderSubtaskTreeDrawer(
+      'chat:parent-1',
+      [makeSubtaskCard('chat:w1', 'network'), makeSubtaskCard('chat:w2', 'stalled')],
+      makeDrawerOpts('en')
+    )
+    assert.ok(netDrawerEn.includes('data-default-mode="resume"'))
+    assert.ok(netDrawerEn.includes('Batch continue (2)'))
+
+    const quotaDrawerZh = renderSubtaskTreeDrawer(
+      'chat:parent-1',
+      [makeSubtaskCard('chat:w1', 'network'), makeSubtaskCard('chat:w2', 'quota')],
+      makeDrawerOpts('zh')
+    )
+    assert.ok(quotaDrawerZh.includes('data-default-mode="relay"'))
+    assert.ok(quotaDrawerZh.includes('批量交接 (2)'))
+  })
+
+  test('drawer auto-selects resume vs relay with localized reason hint and preserves manual mode across SWR & plan refreshes', () => {
+    const netPlan: BatchRelayPlan = {
+      candidates: [
+        makeCandidate('chat:n1', { interruptionKind: 'network' }),
+        makeCandidate('chat:n2', { interruptionKind: 'network' })
+      ],
+      defaultSelectedIds: ['chat:n1', 'chat:n2'],
+      skippedSystemNoticeCount: 0,
+      dedupedCoordinatorCount: 0
+    }
+    const tempPlan: BatchRelayPlan = {
+      candidates: [
+        makeCandidate('chat:s1', { interruptionKind: 'stalled' }),
+        makeCandidate('chat:f1', { interruptionKind: 'failed' })
+      ],
+      defaultSelectedIds: ['chat:s1', 'chat:f1'],
+      skippedSystemNoticeCount: 0,
+      dedupedCoordinatorCount: 0
+    }
+    const quotaPlan = makePlan()
+
+    // 1. All-network plan defaults to resume with all_network hint in zh & en
+    let netSt = openBatchRelayDrawer(netPlan, { agents: makeOptions().agents, prefs: { byAgent: {} } })
+    assert.equal(netSt.mode, 'resume')
+    assert.equal(netSt.inferredModeReason, 'all_network')
+    assert.equal(netSt.userTouchedMode, false)
+    assert.equal(canSubmitBatchRelay(netSt, netPlan), true)
+
+    for (const locale of ['zh', 'en'] as const satisfies readonly Locale[]) {
+      const html = renderBatchRelayDrawer(netSt, netPlan, locale, { now: NOW })
+      assert.equal(RAW_KEY_RE.test(html), false)
+      assert.ok(html.includes('data-br-auto-reason="all_network"'))
+      if (locale === 'zh') {
+        assert.ok(html.includes('检测到均为网络异常，已自动选「原模型继续」'))
+        assert.ok(html.includes('批量继续 (2)'))
+      } else {
+        assert.ok(html.includes('All interruptions are network errors'))
+        assert.ok(html.includes('Continue selected (2)'))
+      }
+    }
+
+    // 2. Non-quota temporary plan defaults to resume with no_quota_temp hint
+    const tempSt = openBatchRelayDrawer(tempPlan, makeOptions())
+    assert.equal(tempSt.mode, 'resume')
+    assert.equal(tempSt.inferredModeReason, 'no_quota_temp')
+    const tempZhHtml = renderBatchRelayDrawer(tempSt, tempPlan, 'zh', { now: NOW })
+    assert.ok(tempZhHtml.includes('data-br-auto-reason="no_quota_temp"'))
+    assert.ok(tempZhHtml.includes('检测到无配额不足，已默认「原模型继续」'))
+    const tempEnHtml = renderBatchRelayDrawer(tempSt, tempPlan, 'en', { now: NOW })
+    assert.ok(tempEnHtml.includes('No quota exhaustion detected'))
+
+    // 3. Quota plan defaults to relay with has_quota hint
+    let quotaSt = openBatchRelayDrawer(quotaPlan, makeOptions())
+    assert.equal(quotaSt.mode, 'relay')
+    assert.equal(quotaSt.inferredModeReason, 'has_quota')
+    const quotaZhHtml = renderBatchRelayDrawer(quotaSt, quotaPlan, 'zh', { now: NOW })
+    assert.ok(quotaZhHtml.includes('data-br-auto-reason="has_quota"'))
+    assert.ok(quotaZhHtml.includes('检测到配额不足，已默认「换模型交接」'))
+    const quotaEnHtml = renderBatchRelayDrawer(quotaSt, quotaPlan, 'en', { now: NOW })
+    assert.ok(quotaEnHtml.includes('Quota exhaustion detected'))
+
+    // 4. Manual switch from resume -> relay is preserved across SWR merge and plan sync, and clears auto-default banner
+    netSt = setBatchRelayMode(netSt, 'relay')
+    assert.equal(netSt.mode, 'relay')
+    assert.equal(netSt.userTouchedMode, true)
+    netSt = mergeBatchRelayOptions(netSt, makeOptions(), 'zh')
+    netSt = syncBatchRelayDrawerPlan(netSt, netPlan)
+    assert.equal(netSt.mode, 'relay', 'SWR & plan refresh must never override manual mode choice')
+    const manualRelayHtml = renderBatchRelayDrawer(netSt, netPlan, 'zh', { now: NOW })
+    assert.equal(manualRelayHtml.includes('data-br-auto-reason='), false)
+
+    // 5. Manual switch from relay -> resume is preserved across applyBatchRelayOptions, mergeBatchRelayOptions, and plan sync
+    quotaSt = setBatchRelayMode(quotaSt, 'resume')
+    assert.equal(quotaSt.mode, 'resume')
+    assert.equal(quotaSt.userTouchedMode, true)
+    quotaSt = applyBatchRelayOptions(quotaSt, makeOptions(), 'zh')
+    quotaSt = mergeBatchRelayOptions(quotaSt, makeOptions(), 'zh')
+    quotaSt = syncBatchRelayDrawerPlan(quotaSt, quotaPlan)
+    assert.equal(quotaSt.mode, 'resume', 'manual switch to resume must survive options/SWR/plan refreshes')
+    const manualResumeHtml = renderBatchRelayDrawer(quotaSt, quotaPlan, 'zh', { now: NOW })
+    assert.equal(manualResumeHtml.includes('data-br-auto-reason='), false)
+    assert.ok(manualResumeHtml.includes('在原会话上使用原模型直接继续'))
   })
 })

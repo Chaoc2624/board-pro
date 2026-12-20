@@ -9,6 +9,10 @@
 //   descendants; manually selecting a covered descendant unselects the ancestor with an inline warning.
 // - Live per-item progress bar (`batchRelay.progress`) + one-click failed-item retry + optional
 //   system failure notice dismissal.
+import {
+  inferDefaultBatchMode,
+  type BatchRelayDefaultModeReason
+} from '../batchRelay'
 import type { MessageKey } from '../i18n/index'
 import type {
   BatchRelayCandidate,
@@ -63,6 +67,10 @@ export interface BatchRelayScope {
 export interface BatchRelayDrawerState {
   open: boolean
   mode: BatchRelayMode
+  /** Auto-inferred default mode reason captured when the drawer opens. */
+  inferredModeReason?: BatchRelayDefaultModeReason | null
+  /** True once the user manually clicked a mode switch tab in this drawer session. */
+  userTouchedMode?: boolean
   filter: BatchRelayFilter
   selectedIds: Set<string>
   expandedTreeIds: Set<string>
@@ -142,10 +150,12 @@ export function renderBatchRelaySubbarButton(
   if (!shouldShowBatchRelaySubbarButton(plan, eligibleCount)) return ''
   const tr = resolveTranslator(tOrLocale)
   const count = plan.defaultSelectedIds.length > 0 ? plan.defaultSelectedIds.length : plan.candidates.length
-  const label = tr('panel.review.subbar.batchRelay', { count })
-  const title = tr('panel.review.subbar.batchRelayTitle')
+  const inferred = inferDefaultBatchMode(plan)
+  const isResume = inferred.mode === 'resume'
+  const label = tr(isResume ? 'panel.review.subbar.batchContinue' : 'panel.review.subbar.batchRelay', { count })
+  const title = tr(isResume ? 'panel.review.subbar.batchContinueTitle' : 'panel.review.subbar.batchRelayTitle')
   const disabled = opts.disabled ? ' disabled' : ''
-  return `<button class="btn btn-xs subbar-batch-relay-btn" type="button" data-action="batch-relay-open" title="${esc(title)}" aria-label="${esc(title)}"${disabled}>${esc(label)}</button>`
+  return `<button class="btn btn-xs subbar-batch-relay-btn" type="button" data-action="batch-relay-open" data-default-mode="${inferred.mode}" title="${esc(title)}" aria-label="${esc(title)}"${disabled}>${esc(label)}</button>`
 }
 
 // ───────────────────────────── state transitions ─────────────────────────────
@@ -154,6 +164,8 @@ export function createBatchRelayDrawerState(): BatchRelayDrawerState {
   return {
     open: false,
     mode: 'relay',
+    inferredModeReason: null,
+    userTouchedMode: false,
     filter: 'all',
     selectedIds: new Set<string>(),
     expandedTreeIds: new Set<string>(),
@@ -183,9 +195,12 @@ export function openBatchRelayDrawer(
   cachedOptions?: CachedBatchRelayOptions | null,
   scope?: BatchRelayScope | null
 ): BatchRelayDrawerState {
+  const inferred = inferDefaultBatchMode(plan)
   const base: BatchRelayDrawerState = {
     open: true,
-    mode: 'relay',
+    mode: inferred.mode,
+    inferredModeReason: inferred.reason,
+    userTouchedMode: false,
     filter: 'all',
     selectedIds: new Set<string>(plan.defaultSelectedIds),
     expandedTreeIds: new Set<string>(),
@@ -228,10 +243,14 @@ export function syncBatchRelayDrawerPlan(state: BatchRelayDrawerState, plan: Bat
 }
 
 export function setBatchRelayMode(state: BatchRelayDrawerState, mode: BatchRelayMode): BatchRelayDrawerState {
-  if (state.submitting || state.mode === mode) return state
+  if (state.submitting) return state
+  if (state.mode === mode) {
+    return state.userTouchedMode ? state : { ...state, userTouchedMode: true }
+  }
   return {
     ...state,
     mode,
+    userTouchedMode: true,
     pickerExpanded: mode === 'relay' ? state.pickerExpanded : false,
     validationError: null
   }
@@ -1053,6 +1072,22 @@ function renderResultSection(result: BatchRelayResult, submitting: boolean, tr: 
   </div>`
 }
 
+function autoModeHintText(state: BatchRelayDrawerState, tr: TranslatorFn): string {
+  if (state.userTouchedMode || !state.inferredModeReason || state.inferredModeReason === 'empty') {
+    return ''
+  }
+  if (state.mode === 'resume' && state.inferredModeReason === 'all_network') {
+    return tr('resume.batch.autoHintAllNetwork')
+  }
+  if (state.mode === 'resume' && state.inferredModeReason === 'no_quota_temp') {
+    return tr('resume.batch.autoHintNoQuota')
+  }
+  if (state.mode === 'relay' && state.inferredModeReason === 'has_quota') {
+    return tr('resume.batch.autoHintHasQuota')
+  }
+  return ''
+}
+
 export function renderBatchRelayDrawer(
   state: BatchRelayDrawerState,
   plan: BatchRelayPlan,
@@ -1075,7 +1110,11 @@ export function renderBatchRelayDrawer(
     }
   }
 
-  const titleText = state.scope?.parentId ? tr('resume.batch.titleTree') : tr('resume.batch.title')
+  const titleText = state.scope?.parentId
+    ? tr('resume.batch.titleTree')
+    : state.mode === 'resume'
+      ? tr('resume.batch.titleResume')
+      : tr('resume.batch.title')
   const subtitleText =
     coveredCount > 0
       ? tr('resume.batch.subtitleWithCovered', { selected: selectedCount, covered: coveredCount })
@@ -1086,10 +1125,17 @@ export function renderBatchRelayDrawer(
     <button class="br-mode-btn${state.mode === 'resume' ? ' is-active' : ''}" type="button" role="tab" aria-selected="${state.mode === 'resume'}" data-action="batch-relay-mode" data-mode="resume"${disabledAttr}>${esc(tr('resume.batch.modeResume'))}</button>
   </div>`
 
+  const autoHint = autoModeHintText(state, tr)
+  const autoReasonAttr = autoHint && state.inferredModeReason ? ` data-br-auto-reason="${esc(state.inferredModeReason)}"` : ''
+  const relayAutoHintHtml =
+    state.mode === 'relay' && autoHint
+      ? `<div class="br-auto-mode-hint"${autoReasonAttr}>${esc(autoHint)}</div>`
+      : ''
+
   const targetSectionHtml =
     state.mode === 'relay'
-      ? renderTargetModelSection(state, now, tr)
-      : `<div class="br-resume-hint">${esc(tr('resume.batch.modeResumeHint'))}</div>`
+      ? `${relayAutoHintHtml}${renderTargetModelSection(state, now, tr)}`
+      : `<div class="br-resume-hint"${autoReasonAttr}>${esc(autoHint || tr('resume.batch.modeResumeHint'))}</div>`
 
   const quotaCount = nonNoticeCandidates.filter((c) => c.interruptionKind === 'quota').length
   const showQuotaFilter = quotaCount > 0 && quotaCount < nonNoticeCandidates.length

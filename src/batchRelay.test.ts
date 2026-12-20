@@ -2,6 +2,7 @@ import { assert, describe, test } from 'orca/testing'
 import type { LiveSession, ReviewCard } from './protocol'
 import {
   buildBatchRelayPlan,
+  inferDefaultBatchMode,
   isBatchRelayEligibleInterruption,
   isSystemNoticeSession
 } from './batchRelay'
@@ -323,5 +324,87 @@ describe('buildBatchRelayPlan', () => {
     assert.equal(noticeOnly.skippedSystemNoticeCount, 2)
     assert.deepEqual(noticeOnly.systemNoticeIds, ['chat:notice-1', 'chat:notice-2'])
     assert.equal(noticeOnly.candidates.every((c) => c.exclusionReason === 'system_notice'), true)
+  })
+})
+
+describe('inferDefaultBatchMode', () => {
+  test('returns resume with all_network when every active candidate is a network interruption', () => {
+    const plan = buildBatchRelayPlan([
+      makeCard({ id: 'chat:net-1', interruption: { kind: 'network', label: '网络中断', detail: 'ECONNRESET' } }),
+      makeCard({ id: 'chat:net-2', interruption: { kind: 'network', label: '网络中断', detail: 'socket hang up' } })
+    ])
+    assert.deepEqual(inferDefaultBatchMode(plan), { mode: 'resume', reason: 'all_network' })
+    assert.deepEqual(inferDefaultBatchMode(plan.candidates), { mode: 'resume', reason: 'all_network' })
+  })
+
+  test('returns resume with no_quota_temp when zero quota and candidates are stalled/cancelled/failed or mixed non-quota', () => {
+    const stalledPlan = buildBatchRelayPlan([
+      makeCard({ id: 'chat:s-1', interruption: { kind: 'stalled', label: '疑似卡住', detail: 'step pending' } }),
+      makeCard({ id: 'chat:c-1', interruption: { kind: 'cancelled', label: '意外中止' } })
+    ])
+    assert.deepEqual(inferDefaultBatchMode(stalledPlan), { mode: 'resume', reason: 'no_quota_temp' })
+
+    const mixedNonQuota = buildBatchRelayPlan([
+      makeCard({ id: 'chat:n-1', interruption: { kind: 'network', label: '网络中断' } }),
+      makeCard({ id: 'chat:f-1', interruption: { kind: 'failed', label: '执行失败', detail: 'exit 1' } })
+    ])
+    assert.deepEqual(inferDefaultBatchMode(mixedNonQuota), { mode: 'resume', reason: 'no_quota_temp' })
+  })
+
+  test('returns relay with has_quota whenever any active candidate has quota exhaustion (including mixed or legacy 403 pricingUrl)', () => {
+    const allQuota = buildBatchRelayPlan([
+      makeCard({ id: 'chat:q-1' }),
+      makeCard({ id: 'chat:q-2' })
+    ])
+    assert.deepEqual(inferDefaultBatchMode(allQuota), { mode: 'relay', reason: 'has_quota' })
+
+    const mixedQuotaAndNetwork = buildBatchRelayPlan([
+      makeCard({ id: 'chat:n-1', interruption: { kind: 'network', label: '网络中断' } }),
+      makeCard({ id: 'chat:q-1' })
+    ])
+    assert.deepEqual(inferDefaultBatchMode(mixedQuotaAndNetwork), { mode: 'relay', reason: 'has_quota' })
+
+    // Candidate array with legacy 403 pricingUrl detail inside non-quota kind
+    assert.deepEqual(
+      inferDefaultBatchMode([
+        {
+          interruptionKind: 'failed',
+          interruptionDetail: 'inference.remoteChat.stream failed (403): {"pricingUrl":"https://qoder.com/pricing"}'
+        }
+      ]),
+      { mode: 'relay', reason: 'has_quota' }
+    )
+  })
+
+  test('prioritizes defaultSelectedIds over skipped system notices, falls back to non-notice / all candidates, and handles empty list', () => {
+    const netWithQuotaNotice = buildBatchRelayPlan([
+      makeCard({ id: 'chat:net-1', interruption: { kind: 'network', label: '网络中断' } }),
+      makeCard({ id: 'chat:net-2', interruption: { kind: 'network', label: '网络中断' } }),
+      makeCard({
+        id: 'chat:notice-q',
+        isBotChat: true,
+        isHomeChat: true,
+        isSystemNotice: true,
+        interruption: { kind: 'quota', label: '配额不足' }
+      })
+    ])
+    assert.deepEqual(inferDefaultBatchMode(netWithQuotaNotice), { mode: 'resume', reason: 'all_network' })
+
+    // When defaultSelectedIds is empty (e.g. all system notices), falls back to candidates
+    const noticeOnlyPlan = buildBatchRelayPlan([
+      makeCard({
+        id: 'chat:notice-1',
+        isBotChat: true,
+        isHomeChat: true,
+        isSystemNotice: true,
+        interruption: { kind: 'quota', label: '配额不足' }
+      })
+    ])
+    assert.deepEqual(inferDefaultBatchMode(noticeOnlyPlan), { mode: 'relay', reason: 'has_quota' })
+
+    // Empty plan & empty candidate array
+    const emptyPlan = buildBatchRelayPlan([])
+    assert.deepEqual(inferDefaultBatchMode(emptyPlan), { mode: 'relay', reason: 'empty' })
+    assert.deepEqual(inferDefaultBatchMode([]), { mode: 'relay', reason: 'empty' })
   })
 })

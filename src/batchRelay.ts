@@ -12,6 +12,7 @@
 import type {
   BatchRelayCandidate,
   BatchRelayExclusionReason,
+  BatchRelayMode,
   BatchRelayPlan,
   BatchRelayTopologyRole,
   BatchRelayTreeGroup,
@@ -20,6 +21,77 @@ import type {
   ReviewCard
 } from './protocol'
 import { isQuotaFailure } from './quotaErrors'
+
+export type BatchRelayDefaultModeReason = 'has_quota' | 'all_network' | 'no_quota_temp' | 'empty'
+
+export interface BatchRelayDefaultModeDecision {
+  mode: BatchRelayMode
+  reason: BatchRelayDefaultModeReason
+}
+
+export type BatchRelayModeCandidateLike = Pick<BatchRelayCandidate, 'interruptionKind'> & {
+  interruptionDetail?: string
+  defaultSelected?: boolean
+  exclusionReason?: BatchRelayExclusionReason
+}
+
+function candidateIsQuota(candidate: BatchRelayModeCandidateLike): boolean {
+  if (candidate.interruptionKind === 'quota') return true
+  if (candidate.interruptionDetail) {
+    return isQuotaFailure({ kind: candidate.interruptionKind, detail: candidate.interruptionDetail })
+  }
+  return false
+}
+
+/**
+ * Infers the most sensible default batch mode from the active interrupted candidates:
+ * - Inspects default-selected candidates first; falls back to all non-notice candidates, then all candidates.
+ * - Any `quota` failure -> `{ mode: 'relay', reason: 'has_quota' }` (original model has no quota left).
+ * - Zero `quota` and all `network` -> `{ mode: 'resume', reason: 'all_network' }`.
+ * - Zero `quota` with temporary/other interruptions (`stalled`/`cancelled`/`failed`/mixed) ->
+ *   `{ mode: 'resume', reason: 'no_quota_temp' }` (continuing in place preserves context & saves cost).
+ * - Empty candidate set -> `{ mode: 'relay', reason: 'empty' }`.
+ */
+export function inferDefaultBatchMode(
+  planOrCandidates: BatchRelayPlan | readonly BatchRelayModeCandidateLike[]
+): BatchRelayDefaultModeDecision {
+  let target: readonly BatchRelayModeCandidateLike[]
+  if (Array.isArray(planOrCandidates)) {
+    const selected = planOrCandidates.filter(
+      (c) => c.defaultSelected !== false && c.exclusionReason !== 'system_notice'
+    )
+    if (selected.length > 0) {
+      target = selected
+    } else {
+      const nonNotice = planOrCandidates.filter((c) => c.exclusionReason !== 'system_notice')
+      target = nonNotice.length > 0 ? nonNotice : planOrCandidates
+    }
+  } else {
+    const plan = planOrCandidates as BatchRelayPlan
+    const selectedIds = new Set(plan.defaultSelectedIds)
+    const selected =
+      selectedIds.size > 0
+        ? plan.candidates.filter((c) => selectedIds.has(c.cardId))
+        : []
+    if (selected.length > 0) {
+      target = selected
+    } else {
+      const nonNotice = plan.candidates.filter((c) => c.exclusionReason !== 'system_notice')
+      target = nonNotice.length > 0 ? nonNotice : plan.candidates
+    }
+  }
+
+  if (target.length === 0) {
+    return { mode: 'relay', reason: 'empty' }
+  }
+  if (target.some(candidateIsQuota)) {
+    return { mode: 'relay', reason: 'has_quota' }
+  }
+  if (target.every((c) => c.interruptionKind === 'network')) {
+    return { mode: 'resume', reason: 'all_network' }
+  }
+  return { mode: 'resume', reason: 'no_quota_temp' }
+}
 
 const SIDE_CHAT_FAILED_SUBJECT_RE = /^Subject:\s*Side chat failed:/im
 const SIDE_CHAT_FAILED_ANY_RE = /\bSide chat failed:/i

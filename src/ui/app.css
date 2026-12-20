@@ -7814,6 +7814,12 @@ body.mode-hub .hub-header {
   color: var(--accent);
   cursor: default;
 }
+.br-auto-mode-hint {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--text-3);
+  padding: 0 2px;
+}
 .br-resume-hint {
   font-size: 11px;
   line-height: 1.4;

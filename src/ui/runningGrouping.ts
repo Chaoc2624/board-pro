@@ -11,6 +11,7 @@ import type {
   SessionInterruption
 } from '../protocol'
 import { getLocale, interruptionLabel, localizeSentinelText, t, type Locale } from '../i18n/index'
+import { inferDefaultBatchMode } from '../batchRelay'
 import { isQuotaFailure } from '../quotaErrors'
 import type { CardQuoteButtonState } from './cardOpenInteraction'
 import {
@@ -1865,16 +1866,29 @@ export function renderSubtaskTreeDrawer(
     })
     .join('')
 
-  const failedCount = nodes.filter(
+  const failedNodes = nodes.filter(
     (node) => (node.health ?? resolveRunningNodeHealth(node.card)) === 'interrupted' || Boolean(node.isFailed ?? isFailedSubtaskCard(node.card))
-  ).length
-  const batchRetryBarHtml =
-    failedCount >= 2
-      ? `<div class="subtask-drawer-batch-bar" data-subtask-batch-bar="${esc(parentId)}">
+  )
+  const failedCount = failedNodes.length
+  let batchRetryBarHtml = ''
+  if (failedCount >= 2) {
+    const inferred = inferDefaultBatchMode(
+      failedNodes.map((node) => ({
+        interruptionKind: isQuotaFailure(node.card.interruption)
+          ? 'quota'
+          : (node.card.interruption?.kind ?? 'failed'),
+        interruptionDetail: node.card.interruption?.detail,
+        defaultSelected: true
+      }))
+    )
+    const isResume = inferred.mode === 'resume'
+    const btnLabel = t(isResume ? 'panel.review.subbar.batchContinue' : 'panel.review.subbar.batchRelay', { count: failedCount }, locale)
+    const btnTitle = t(isResume ? 'card.subtasksBatchContinueTitle' : 'card.subtasksBatchRetryTitle', undefined, locale)
+    batchRetryBarHtml = `<div class="subtask-drawer-batch-bar" data-subtask-batch-bar="${esc(parentId)}">
           <span class="subtask-drawer-batch-note">⚠ ${esc(t('card.treeHealth.failed', { count: failedCount }, locale))}</span>
-          <button class="btn btn-xs subtask-batch-retry-btn" type="button" data-action="batch-relay-open-tree" data-parent-id="${esc(parentId)}" title="${esc(t('card.subtasksBatchRetryTitle', undefined, locale))}" aria-label="${esc(t('card.subtasksBatchRetryTitle', undefined, locale))}">${esc(t('card.subtasksBatchRetry', { count: failedCount }, locale))}</button>
+          <button class="btn btn-xs subtask-batch-retry-btn" type="button" data-action="batch-relay-open-tree" data-parent-id="${esc(parentId)}" data-default-mode="${inferred.mode}" title="${esc(btnTitle)}" aria-label="${esc(btnTitle)}">${esc(btnLabel)}</button>
         </div>`
-      : ''
+  }
 
   return `
       <div class="subtask-drawer${opts.animating ? ' is-animating' : ''}" data-subtask-drawer="${esc(parentId)}" role="list" aria-label="${drawerAria}">
