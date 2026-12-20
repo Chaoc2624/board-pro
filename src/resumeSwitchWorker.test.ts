@@ -1062,3 +1062,90 @@ test('board.batchRelay mode=resume continues selected interrupted cards in place
   assert.equal(res.results.every((r) => r.route === 'resume'), true)
   await worker.deactivate()
 })
+
+test('reused Home Chat clears stale handoff badge after a new healthy turn and stays eligible for subsequent batch relay', async () => {
+  const initialHome = quotaSession({
+    id: 'chat:home-reuse-1',
+    title: 'Home',
+    workspace: 'ChaoBao',
+    isBotChat: true,
+    isHomeChat: true,
+    botName: 'ChaoBao',
+    prompt: '第一轮帮我排查构建报错',
+    lastAssistantMessage: '配额不足前输出了一半结果',
+    updatedAt: 100_000
+  })
+  const liveList: LiveSession[] = [initialHome]
+  const cli = makeCli(liveList)
+  const worker = await mount(cli)
+  await worker.request('board.get', { refresh: true })
+
+  // 1. Hand off the interrupted Home Chat -> persists origin baseline fields and shows badge on same turn.
+  const firstRelay = await worker.request('card.resumeWith', {
+    id: 'chat:home-reuse-1',
+    agent: 'claude',
+    model: 'claude-model',
+    effort: 'high'
+  })
+  assert.equal(firstRelay.ok, true)
+  const stored = worker.host.data().storage['resume-switch-v1'] as {
+    handoffs: Record<
+      string,
+      {
+        originUpdatedAt?: number
+        originReplyHash?: string
+        originRawReplyHash?: string
+        originInterruptionSig?: string
+        originTurnFingerprint?: string
+      }
+    >
+  }
+  const savedHandoff = stored.handoffs['home-reuse-1']
+  assert.equal(savedHandoff?.originUpdatedAt, 100_000)
+  assert.ok(savedHandoff?.originReplyHash)
+  assert.ok(savedHandoff?.originRawReplyHash)
+  assert.ok(savedHandoff?.originInterruptionSig?.startsWith('quota|100000|'))
+  assert.ok(savedHandoff?.originTurnFingerprint)
+  assert.equal(
+    firstRelay.snapshot?.cards.find((c) => c.id === 'chat:home-reuse-1')?.handoff?.toAgent,
+    'claude'
+  )
+
+  // 2. Home Chat later completes a normal healthy new turn -> stale handoff badge is gone!
+  liveList[0] = {
+    ...initialHome,
+    interruption: undefined,
+    prompt: '第二轮帮我发布新版本',
+    lastAssistantMessage: '新版本已发布并验证通过。',
+    updatedAt: 200_000
+  }
+  const snapAfterHealthy = await worker.request('board.get', { refresh: true })
+  const healthyCard = snapAfterHealthy.cards.find((c) => c.id === 'chat:home-reuse-1')!
+  assert.equal(healthyCard.bucket, 'review')
+  assert.equal(healthyCard.handoff, undefined, 'reused Home Chat must not carry stale handoff badge after new healthy turn')
+
+  // 3. Home Chat later hits a brand-new interruption -> still no stale badge, and batchRelay accepts it instead of skipping!
+  liveList[0] = {
+    ...liveList[0],
+    prompt: '第三轮继续巡检',
+    lastAssistantMessage: '第三轮执行中再次触发配额中断',
+    updatedAt: 300_000,
+    interruption: { kind: 'quota', label: '配额不足', detail: 'Individual quota reached again' }
+  }
+  const snapAfterSecondQuota = await worker.request('board.get', { refresh: true })
+  const secondQuotaCard = snapAfterSecondQuota.cards.find((c) => c.id === 'chat:home-reuse-1')!
+  assert.equal(secondQuotaCard.handoff, undefined)
+
+  const batchRes = await worker.request('board.batchRelay', {
+    cardIds: ['chat:home-reuse-1'],
+    mode: 'relay',
+    agent: 'claude',
+    model: 'claude-model',
+    effort: 'high',
+    runId: 'run-reuse-second-quota'
+  })
+  assert.equal(batchRes.ok, true)
+  assert.equal(batchRes.succeededCount, 1)
+  assert.equal(batchRes.skippedCount, 0)
+  await worker.deactivate()
+})

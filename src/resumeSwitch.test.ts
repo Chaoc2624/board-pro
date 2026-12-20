@@ -417,6 +417,41 @@ test('resume store: remembers last choice per agent, drops unusable effort, norm
   assert.equal(Object.keys(big.handoffs).length, RESUME_HANDOFF_MAX_ENTRIES)
   assert.ok(big.handoffs['s-' + (RESUME_HANDOFF_MAX_ENTRIES + 14)])
   assert.equal(big.handoffs['s-0'], undefined)
+
+  // Origin turn baseline fields round-trip cleanly while legacy records remain backward-compatible.
+  const withBaseline = recordHandoff(emptyResumeSwitchStore(), 'chat:HOME-1', {
+    toAgent: 'claude',
+    toAgentLabel: 'Claude',
+    route: 'relay',
+    newSessionId: 'chat:new-1',
+    at: 50_000,
+    originUpdatedAt: 49_000,
+    originReplyHash: 'norm-h1',
+    originRawReplyHash: 'raw-h1',
+    originInterruptionSig: 'quota|49000|norm-h1',
+    originTurnFingerprint: 'p:fp-1'
+  })
+  const withLegacy = recordHandoff(withBaseline, 'chat:LEGACY-1', {
+    toAgent: 'codex',
+    toAgentLabel: 'Codex',
+    route: 'relay',
+    at: 40_000
+  })
+  const reloaded = normalizeResumeSwitchStore(JSON.parse(JSON.stringify(withLegacy)))
+  assert.deepEqual(reloaded.handoffs['home-1'], {
+    toAgent: 'claude',
+    toAgentLabel: 'Claude',
+    route: 'relay',
+    newSessionId: 'chat:new-1',
+    at: 50_000,
+    originUpdatedAt: 49_000,
+    originReplyHash: 'norm-h1',
+    originRawReplyHash: 'raw-h1',
+    originInterruptionSig: 'quota|49000|norm-h1',
+    originTurnFingerprint: 'p:fp-1'
+  })
+  assert.equal(reloaded.handoffs['legacy-1']?.originUpdatedAt, undefined)
+  assert.equal(reloaded.handoffs['legacy-1']?.originReplyHash, undefined)
 })
 
 // ── coordinator availability & Bot relay prompt ──────────────────────

@@ -11,7 +11,8 @@ import {
   type UserIntentLedger
 } from './domain/index'
 import type { CollectedWorldFacts } from './orcaCli'
-import type { LiveSession, NeedsYouItem, NeedsYouReplyRoute } from './protocol'
+import { buildBatchRelayPlan } from './batchRelay'
+import type { LiveSession, NeedsYouItem, NeedsYouReplyRoute, ResumeHandoffInfo } from './protocol'
 import {
   archiveDecisionIntent,
   archiveHistoricalTurn,
@@ -20,11 +21,14 @@ import {
   completeDecisionIntent,
   completeSessionIntent,
   deriveBoardState,
+  hashText,
+  isHandoffActiveForSession,
   isSameAckedInterruption,
   markNonBlockingReadIntents,
   markSessionReadIntent,
   markSessionUnreadIntent,
   normalizeLedgerV3,
+  normalizeReplyHash,
   parseHiddenWorkspaces,
   projectBoardSnapshotData,
   renameHistoricalTurn,
@@ -84,6 +88,7 @@ function deriveAndProject(
     seedExistingOnBootstrap?: boolean
     turnHistory?: ReturnType<typeof emptyTurnHistoryV3>['turns']
     itemReplyRoutes?: ReadonlyMap<string, NeedsYouReplyRoute>
+    handoffs?: Readonly<Record<string, ResumeHandoffInfo>>
   }
 ) {
   const world = liveSessionsToRawWorldSnapshot(sessions, opts.needsYouItems ?? [], {
@@ -98,7 +103,8 @@ function deriveAndProject(
   })
   const projected = projectBoardSnapshotData(derived.model, {
     hiddenWorkspaces: opts.hiddenWorkspaces ?? [],
-    itemReplyRoutes: opts.itemReplyRoutes
+    itemReplyRoutes: opts.itemReplyRoutes,
+    handoffs: opts.handoffs
   })
   return { derived, projected }
 }
@@ -617,5 +623,170 @@ describe('Path B SSOT state bridge, polymorphic cards & Storage v3 projection', 
     assert.ok(unreadAgain.sessionIntents[s1.id].readCursor)
     const step4 = deriveAndProject([s1NewReply, s2, sBlocked], unreadAgain, step3.derived.carryState, { now: 4700 })
     assert.equal(step4.projected.cards.find((c) => c.id === 'sess-1')?.reviewReadState, 'unread')
+  })
+
+  test('isHandoffActiveForSession expires stale handoff badges across new turns and unblocks batch relay', () => {
+    const baseReply = '第一轮配额中断前的旧回复内容'
+    const baseNormHash = normalizeReplyHash(baseReply)
+    const baseRawHash = hashText(baseReply)
+    const baseHandoff: ResumeHandoffInfo = {
+      toAgent: 'claude',
+      toAgentLabel: 'Claude',
+      modelLabel: 'Opus',
+      route: 'relay',
+      newSessionId: 'chat:new-relay-1',
+      at: 10_500,
+      originUpdatedAt: 10_000,
+      originReplyHash: baseNormHash,
+      originRawReplyHash: baseRawHash,
+      originInterruptionSig: `failed|10000|${baseNormHash}`,
+      originTurnFingerprint: 'p:turn-1'
+    }
+
+    const baseEntity = {
+      liveness: 'idle' as const,
+      health: { kind: 'failed' as const, sig: `failed|10000|${baseNormHash}`, hard: true },
+      updatedAt: 10_000,
+      normalizedReplyHash: baseNormHash,
+      replyHash: baseRawHash,
+      turnFingerprint: 'p:turn-1'
+    }
+
+    // 1. Same handed-off turn -> remains active.
+    assert.equal(isHandoffActiveForSession(baseEntity, baseHandoff), true)
+
+    // 2. Legacy failed| -> quota| upgrade on the exact same interruption -> remains active.
+    assert.equal(
+      isHandoffActiveForSession(
+        { ...baseEntity, health: { kind: 'quota', sig: `quota|10000|${baseNormHash}`, hard: true } },
+        baseHandoff
+      ),
+      true
+    )
+
+    // 3. Source session re-enters running_self -> expired.
+    assert.equal(
+      isHandoffActiveForSession({ ...baseEntity, liveness: 'running_self' }, baseHandoff),
+      false
+    )
+
+    // 4. New reply produced after handoff -> expired.
+    const nextReply = '复用的 Home Chat 产生了全新正常回复'
+    assert.equal(
+      isHandoffActiveForSession(
+        {
+          ...baseEntity,
+          health: { kind: 'ok' },
+          updatedAt: 12_000,
+          normalizedReplyHash: normalizeReplyHash(nextReply),
+          replyHash: hashText(nextReply)
+        },
+        baseHandoff
+      ),
+      false
+    )
+
+    // 5. Distinct new interruption sig -> expired.
+    assert.equal(
+      isHandoffActiveForSession(
+        {
+          ...baseEntity,
+          health: { kind: 'quota', sig: `quota|20000|${baseNormHash}`, hard: true },
+          updatedAt: 20_000
+        },
+        baseHandoff
+      ),
+      false
+    )
+
+    // 6. turnFingerprint changed -> expired.
+    assert.equal(
+      isHandoffActiveForSession(
+        { ...baseEntity, turnFingerprint: 'p:turn-2' },
+        baseHandoff
+      ),
+      false
+    )
+
+    // 7. Legacy persisted record without origin baseline fields:
+    const legacyHandoff: ResumeHandoffInfo = {
+      toAgent: 'codex',
+      toAgentLabel: 'Codex',
+      route: 'relay',
+      newSessionId: 'chat:legacy-relay',
+      at: 10_000
+    }
+    // Same interruption still present -> kept.
+    assert.equal(isHandoffActiveForSession(baseEntity, legacyHandoff), true)
+    // Healthy within jitter window (<= at + 5000ms) -> kept.
+    assert.equal(
+      isHandoffActiveForSession(
+        { ...baseEntity, health: { kind: 'ok' }, updatedAt: 15_000 },
+        legacyHandoff
+      ),
+      true
+    )
+    // Healthy strictly after at + jitter -> gracefully expired.
+    assert.equal(
+      isHandoffActiveForSession(
+        { ...baseEntity, health: { kind: 'ok' }, updatedAt: 15_001 },
+        legacyHandoff
+      ),
+      false
+    )
+    // Running again -> expired.
+    assert.equal(
+      isHandoffActiveForSession({ ...baseEntity, liveness: 'running_self' }, legacyHandoff),
+      false
+    )
+
+    // 8. End-to-end projection + buildBatchRelayPlan: reused session with new interruption is NOT excluded as already_handed_off.
+    const firstTurnPrompt = '第一轮需要接力的任务'
+    const homeOrigin = session({
+      id: 'chat:home-bot-1',
+      isBotChat: true,
+      isHomeChat: true,
+      botName: 'ChaoBao',
+      prompt: firstTurnPrompt,
+      lastAssistantMessage: baseReply,
+      updatedAt: 10_000,
+      interruption: { kind: 'quota', label: '配额不足', detail: '403 quota' }
+    })
+    const homeHandoff: ResumeHandoffInfo = {
+      ...baseHandoff,
+      originTurnFingerprint: `p:${hashText(firstTurnPrompt)}`
+    }
+    const step0 = deriveAndProject([homeOrigin], emptyLedgerV3(true), createEmptyCarryState(), {
+      now: 10_500,
+      handoffs: { 'home-bot-1': homeHandoff }
+    })
+    assert.equal(
+      step0.projected.cards.find((c) => c.id === 'chat:home-bot-1')?.handoff?.toAgent,
+      'claude',
+      'same handed-off turn keeps handoff badge'
+    )
+    assert.equal(
+      buildBatchRelayPlan(step0.projected.cards).candidates.find((c) => c.cardId === 'chat:home-bot-1')?.exclusionReason,
+      'already_handed_off'
+    )
+
+    // Session later hits a brand-new interruption in a subsequent turn -> badge cleared and eligible for batch relay again.
+    const homeNewInterruption = {
+      ...homeOrigin,
+      prompt: '第二轮全新的排障任务',
+      lastAssistantMessage: '第二轮执行到一半又遇到新配额中断',
+      updatedAt: 30_000,
+      interruption: { kind: 'quota' as const, label: '配额不足', detail: '403 quota second time' }
+    }
+    const step1 = deriveAndProject([homeNewInterruption], step0.derived.ledger, step0.derived.carryState, {
+      now: 30_500,
+      handoffs: { 'home-bot-1': homeHandoff }
+    })
+    const cardAfterNewTurn = step1.projected.cards.find((c) => c.id === 'chat:home-bot-1')!
+    assert.equal(cardAfterNewTurn.handoff, undefined, 'stale handoff must be cleared on new turn')
+    const planAfterNewTurn = buildBatchRelayPlan(step1.projected.cards)
+    const candAfterNewTurn = planAfterNewTurn.candidates.find((c) => c.cardId === 'chat:home-bot-1')!
+    assert.equal(candAfterNewTurn.exclusionReason, undefined)
+    assert.equal(candAfterNewTurn.defaultSelected, true)
   })
 })

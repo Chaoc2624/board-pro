@@ -45,7 +45,7 @@ import {
 
 export const DEFAULT_MAX_TURN_HISTORY = 200
 export const QUICK_REPLY_GRACE_MS = 20_000
-const TIMESTAMP_JITTER_MS = 5_000
+export const TIMESTAMP_JITTER_MS = 5_000
 
 const NON_OWNER_PROMPT_RE =
   /^\s*(?:────\s*From:|Your task ID is:\s*task_|You are working inside Orca,\s*a multi-agent IDE\.\s*You are a dispatched worker\.|\[Orca Automation\]|\[System Notice\])/i
@@ -127,7 +127,7 @@ function resolveReplyHashes(raw: RawSessionFact): {
   return { normalizedReplyHash, replyHash }
 }
 
-function hasNewReplySince(
+export function hasNewReplySince(
   normalizedReplyHash: string,
   replyHash: string,
   updatedAt: number,

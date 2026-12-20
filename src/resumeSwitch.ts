@@ -1481,6 +1481,10 @@ export function normalizeResumeSwitchStore(raw: unknown): ResumeSwitchStore {
       const toAgent = cleanStr(h?.toAgent, 64)
       const toAgentLabel = cleanStr(h?.toAgentLabel, 80)
       if (!toAgent || !toAgentLabel || typeof h?.at !== 'number') continue
+      const originUpdatedAt =
+        typeof h.originUpdatedAt === 'number' && Number.isFinite(h.originUpdatedAt) && h.originUpdatedAt > 0
+          ? h.originUpdatedAt
+          : undefined
       out.handoffs[k] = {
         toAgent,
         toAgentLabel,
@@ -1490,7 +1494,16 @@ export function normalizeResumeSwitchStore(raw: unknown): ResumeSwitchStore {
         ...(cleanStr(h.newSessionId, 80) ? { newSessionId: cleanStr(h.newSessionId, 80) } : {}),
         ...(h.route === 'handoff' || h.route === 'relay' || h.route === 'reroute' ? { route: h.route } : {}),
         ...(cleanStr(h.coordinator, 80) ? { coordinator: cleanStr(h.coordinator, 80) } : {}),
-        ...(cleanStr(h.targetTitle, 120) ? { targetTitle: cleanStr(h.targetTitle, 120) } : {})
+        ...(cleanStr(h.targetTitle, 120) ? { targetTitle: cleanStr(h.targetTitle, 120) } : {}),
+        ...(originUpdatedAt !== undefined ? { originUpdatedAt } : {}),
+        ...(cleanStr(h.originReplyHash, 120) ? { originReplyHash: cleanStr(h.originReplyHash, 120) } : {}),
+        ...(cleanStr(h.originRawReplyHash, 120) ? { originRawReplyHash: cleanStr(h.originRawReplyHash, 120) } : {}),
+        ...(cleanStr(h.originInterruptionSig, 200)
+          ? { originInterruptionSig: cleanStr(h.originInterruptionSig, 200) }
+          : {}),
+        ...(cleanStr(h.originTurnFingerprint, 120)
+          ? { originTurnFingerprint: cleanStr(h.originTurnFingerprint, 120) }
+          : {})
       }
     }
   }

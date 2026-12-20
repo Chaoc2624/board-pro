@@ -165,6 +165,9 @@ import {
   completeDecisionIntent,
   completeSessionIntent,
   deriveBoardState,
+  hashText,
+  isHandoffActiveForSession,
+  isSilentReply,
   isTurnSnapshotId,
   isWorkspaceHidden,
   markNonBlockingReadIntents,
@@ -3215,6 +3218,33 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  type HandoffOriginBaseline = Pick<
+    ResumeHandoffInfo,
+    | 'originUpdatedAt'
+    | 'originReplyHash'
+    | 'originRawReplyHash'
+    | 'originInterruptionSig'
+    | 'originTurnFingerprint'
+  >
+
+  function buildHandoffOriginBaseline(session: LiveSession): HandoffOriginBaseline {
+    const fact = sessionFactForIntent(session)
+    const modelEntity = latestBoardModel?.sessionsById[session.id]
+    const reply = (fact.reply || '').trim()
+    const originReplyHash = modelEntity?.normalizedReplyHash || fact.normalizedReplyHash || ''
+    const originRawReplyHash =
+      modelEntity?.replyHash || (isSilentReply(reply) ? '' : hashText(reply))
+    const originInterruptionSig = fact.interruption?.sig || ''
+    const originTurnFingerprint = (modelEntity?.turnFingerprint || '').trim()
+    return {
+      ...(fact.updatedAt > 0 ? { originUpdatedAt: fact.updatedAt } : {}),
+      ...(originReplyHash ? { originReplyHash } : {}),
+      ...(originRawReplyHash ? { originRawReplyHash } : {}),
+      ...(originInterruptionSig ? { originInterruptionSig } : {}),
+      ...(originTurnFingerprint ? { originTurnFingerprint } : {})
+    }
+  }
+
   /**
    * In-process read-only SQLite probe for active unsettled `background-task` records (~2-5ms, zero subprocess).
    * Patches `liveSessions` and `lastCollectedFacts` in place when fresh background tasks are detected
@@ -5192,7 +5222,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       ...(newSessionId ? { newSessionId } : {}),
       route,
       ...(route === 'handoff' && routeInfo.coordinator ? { coordinator: routeInfo.coordinator } : {}),
-      at: now
+      at: now,
+      ...buildHandoffOriginBaseline(original)
     }
     const noteSuffix = handoffNote ? (getLocale() === 'zh' ? `（${handoffNote}）` : ` (${handoffNote})`) : ''
     const message =
@@ -5638,7 +5669,13 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
         const cardTitle = session.activityTitle || session.title || session.workspace || cardId
         const existingHandoff = handoffForSession(cachedResume, session.id)
-        if (mode === 'relay' && existingHandoff && existingHandoff.at >= (session.updatedAt || 0)) {
+        const modelEntityForGuard = latestBoardModel?.sessionsById[session.id]
+        const handoffStillActive = existingHandoff
+          ? modelEntityForGuard
+            ? isHandoffActiveForSession(modelEntityForGuard, existingHandoff)
+            : existingHandoff.at >= (session.updatedAt || 0)
+          : false
+        if (mode === 'relay' && handoffStillActive) {
           const r: BatchRelayItemResult = {
             cardId,
             title: cardTitle,
@@ -5822,12 +5859,21 @@ export default function activate(orca: OrcaWorkerApi): void {
         ledgerDirty = true
 
         // Auto-converge covered interrupted descendants under the newly launched parent takeover session.
+        const {
+          originUpdatedAt: _originUpdatedAt,
+          originReplyHash: _originReplyHash,
+          originRawReplyHash: _originRawReplyHash,
+          originInterruptionSig: _originInterruptionSig,
+          originTurnFingerprint: _originTurnFingerprint,
+          ...sharedHandoffFields
+        } = entry.handoffInfo
         for (const desc of entry.convergeDescendants) {
           if (convergedSet.has(desc.id)) continue
           convergedSet.add(desc.id)
           nextResume = recordHandoff(nextResume, desc.id, {
-            ...entry.handoffInfo,
-            route: 'relay'
+            ...sharedHandoffFields,
+            route: 'relay',
+            ...buildHandoffOriginBaseline(desc)
           })
           nextLedger = completeSessionIntent(nextLedger, sessionFactForIntent(desc), entry.handoffInfo.at)
           convergedDescendantCount += 1
@@ -6019,7 +6065,8 @@ export default function activate(orca: OrcaWorkerApi): void {
             targetTitle,
             newSessionId: targetSessionId,
             route: 'reroute',
-            at: now
+            at: now,
+            ...buildHandoffOriginBaseline(originSessionForHandoff)
           })
         )
       }
@@ -6099,7 +6146,8 @@ export default function activate(orca: OrcaWorkerApi): void {
           ...(checked.effort ? { effort: checked.effort } : {}),
           ...(newSessionId ? { newSessionId } : {}),
           route: 'relay',
-          at: now
+          at: now,
+          ...buildHandoffOriginBaseline(originSessionForHandoff)
         })
       }
       await persistResumeStore(nextResume)

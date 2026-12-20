@@ -19,6 +19,7 @@ import {
   deriveBoardModel,
   emptyLedgerV3,
   emptyTurnHistoryV3,
+  hasNewReplySince,
   hashDomainText,
   isRunningLiveness,
   isSameAckedInterruptionSig,
@@ -31,6 +32,7 @@ import {
   reopenSessionInLedger,
   snoozeDecisionInLedger,
   snoozeSessionInLedger,
+  TIMESTAMP_JITTER_MS,
   type ActiveTurnTracker,
   type BoardModel,
   type BoardProjection,
@@ -116,6 +118,77 @@ export function mergeAckCursor(
   next: IntentAckCursor | null | undefined
 ): IntentAckCursor | null {
   return mergeIntentAckCursor(prev, next)
+}
+
+/**
+ * Pure SSOT predicate: returns true only while a persisted `ResumeHandoffInfo` still describes
+ * the source session's handed-off turn (prevents stale "handed off" badges and false
+ * `already_handed_off` batch-relay exclusions once the session moves on to a new turn).
+ */
+export function isHandoffActiveForSession(
+  session: Pick<
+    SessionEntity,
+    | 'liveness'
+    | 'health'
+    | 'updatedAt'
+    | 'normalizedReplyHash'
+    | 'replyHash'
+    | 'turnFingerprint'
+  >,
+  handoff: ResumeHandoffInfo | null | undefined
+): boolean {
+  if (!handoff) return false
+
+  if (session.liveness === 'running_self') return false
+
+  const hasOriginBaseline =
+    handoff.originUpdatedAt !== undefined ||
+    handoff.originReplyHash !== undefined ||
+    handoff.originRawReplyHash !== undefined ||
+    handoff.originInterruptionSig !== undefined ||
+    handoff.originTurnFingerprint !== undefined
+
+  if (!hasOriginBaseline) {
+    if (session.health.kind === 'ok' && session.updatedAt > handoff.at + TIMESTAMP_JITTER_MS) {
+      return false
+    }
+    return true
+  }
+
+  const originFp = (handoff.originTurnFingerprint ?? '').trim()
+  const currentFp = (session.turnFingerprint ?? '').trim()
+  if (originFp && currentFp && currentFp !== originFp) {
+    return false
+  }
+
+  const baselineTurnAt = handoff.originUpdatedAt ?? handoff.at
+
+  if (session.health.kind !== 'ok') {
+    if (handoff.originInterruptionSig) {
+      if (!isSameAckedInterruptionSig(handoff.originInterruptionSig, session.health.sig)) {
+        return false
+      }
+    } else if (session.updatedAt > baselineTurnAt + TIMESTAMP_JITTER_MS) {
+      return false
+    }
+  } else if (handoff.originInterruptionSig && session.updatedAt > baselineTurnAt + TIMESTAMP_JITTER_MS) {
+    return false
+  }
+
+  if (
+    hasNewReplySince(
+      session.normalizedReplyHash,
+      session.replyHash,
+      session.updatedAt,
+      handoff.originReplyHash ?? null,
+      handoff.originRawReplyHash ?? null,
+      baselineTurnAt
+    )
+  ) {
+    return false
+  }
+
+  return true
 }
 
 export function isTurnSnapshotId(id: string | null | undefined): boolean {
@@ -1348,7 +1421,8 @@ function toReviewCardFromSession(
   const bare = normalizeBareSessionId(s.bareId || s.id).toLowerCase()
   const titleLedgerRec = bare ? options.titleLedger?.[bare] : undefined
   const activeTurn = options.activeTurns?.[s.id]
-  const handoff = bare ? options.handoffs?.[bare] : undefined
+  const rawHandoff = bare ? options.handoffs?.[bare] : undefined
+  const handoff = rawHandoff && isHandoffActiveForSession(s, rawHandoff) ? rawHandoff : undefined
 
   return {
     id: s.id,

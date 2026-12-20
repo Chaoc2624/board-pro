@@ -99,6 +99,12 @@ export interface ResumeHandoffInfo {
   /** Target live chat title when `route === 'reroute'`. */
   targetTitle?: string
   at: number
+  /** Source session turn baseline captured at handoff time so stale badges expire on subsequent turns. */
+  originUpdatedAt?: number
+  originReplyHash?: string
+  originRawReplyHash?: string
+  originInterruptionSig?: string
+  originTurnFingerprint?: string
 }
 
 export interface SnoozeInfo {
