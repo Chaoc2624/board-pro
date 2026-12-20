@@ -396,7 +396,7 @@ export interface SearchRow {
 }
 
 /** Native-picker style search across every agent and model ("claude opus", "gemini 4"…). */
-export function searchModels(options: ResumeOptionsResult | null, query: string): SearchRow[] {
+export function searchModels(options: Pick<ModelCatalogSource, 'agents'> | null | undefined, query: string): SearchRow[] {
   const tokens = query.toLowerCase().split(/\s+/).filter(Boolean)
   if (!options || tokens.length === 0) return []
   const rows: SearchRow[] = []

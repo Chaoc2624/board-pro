@@ -90,18 +90,20 @@ function expectedCell(params: {
   }
 
   // 4. Expected Visible Tabs for this session (note: when an unread DecisionCard exists for
-  // this session, review-eligible sessions are visually collapsed onto that DecisionCard in `review`,
-  // which still makes the session visible inside the `review` tab via `linkedSessionSummary`).
+  // this session, both review-eligible sessions and pure follow-up replies (`running_self` with
+  // zero bg/child tasks) collapse losslessly onto that DecisionCard in `review`).
   const tabs: VisibleTab[] = []
   const isRunning =
     liveness === 'running_self' || liveness === 'running_bg_tasks' || liveness === 'waiting_external'
+  const isDecisionCollapsedPureReply =
+    hasUnreadDecision && liveness === 'running_self' && !hasActiveBgChildren
   const isReviewEligible =
     liveness === 'blocked_on_human' ||
     selfHardHealth ||
     (liveness === 'idle' && (attention === 'unread' || attention === 'read'))
 
-  if (isRunning) tabs.push('working')
-  if (isReviewEligible) {
+  if (isRunning && !isDecisionCollapsedPureReply) tabs.push('working')
+  if (isReviewEligible || isDecisionCollapsedPureReply) {
     tabs.push('review')
   } else if (!isRunning) {
     if (attention === 'snoozed') tabs.push('snoozed')

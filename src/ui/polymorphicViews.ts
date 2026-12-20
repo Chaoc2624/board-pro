@@ -26,6 +26,7 @@ import {
   compactSnippet,
   esc,
   formatDynamicTimePrefix,
+  formatDuration,
   stripLegacyTitlePrefix
 } from './shared'
 
@@ -285,20 +286,60 @@ export function formatDoneTabTooltip(
 
 /**
  * Renders the compact read-only attached summary block inside a `DecisionCard` when its
- * linked session also has an unread reply or hard interruption (lossless Path B collapse).
+ * linked session either has an unread reply/hard interruption OR is in a pure follow-up
+ * reply turn (`liveness === 'running_self'`, collapsed from Working to avoid duplicate cards).
  */
 export function renderDecisionLinkedSessionBlock(
   summary: LinkedSessionSummary | null | undefined,
-  opts?: { locale?: Locale; busy?: boolean }
+  opts?: { locale?: Locale; busy?: boolean; now?: number }
 ): string {
   if (!summary || !summary.sessionId) return ''
   const locale = opts?.locale ?? getLocale()
-  const label = t('card.linkedSession.label', undefined, locale)
+  const now = opts?.now ?? Date.now()
+  const isReplying = summary.liveness === 'running_self' && !summary.hasUnackedHardHealth
   const cleanTitle = localizeSentinelText(stripLegacyTitlePrefix(summary.title) || summary.title, locale) || summary.title
   const openBtnLabel = t('card.linkedSession.open', undefined, locale)
   const openBtnTitle = t('card.linkedSession.openTitle', { title: cleanTitle }, locale)
   const disabledAttr = opts?.busy ? ' disabled' : ''
 
+  if (isReplying) {
+    const sinceMs =
+      typeof summary.workingSinceAt === 'number' && summary.workingSinceAt > 0
+        ? summary.workingSinceAt
+        : summary.updatedAt > 0
+          ? summary.updatedAt
+          : 0
+    const durText = sinceMs > 0 ? formatDuration(sinceMs, now, locale) : ''
+    const durHtml =
+      sinceMs > 0
+        ? `<span class="decision-linked-dur live-duration" data-live-since="${sinceMs}">${esc(durText)}</span>`
+        : ''
+    const promptText = cleanCardPrompt(summary.promptPreview)
+    const bodyText = promptText
+      ? `${t('card.linkedSession.replyingPrompt', undefined, locale)}${compactSnippet(promptText, 110)}`
+      : compactSnippet(cleanTitle, 80)
+    return `
+    <div class="decision-linked-session is-replying" data-linked-session="${esc(summary.sessionId)}" data-linked-replying="1">
+      <div class="decision-linked-head">
+        <span class="decision-linked-label is-replying">
+          <i class="decision-linked-dot is-replying" aria-hidden="true"></i>
+          <span>${esc(t('card.linkedSession.replying', undefined, locale))}</span>
+          ${durHtml}
+        </span>
+        <button
+          class="decision-linked-open-btn"
+          type="button"
+          data-action="open"
+          data-id="${esc(summary.sessionId)}"
+          title="${esc(openBtnTitle)}"
+          aria-label="${esc(openBtnTitle)}"${disabledAttr}
+        >${esc(openBtnLabel)} →</button>
+      </div>
+      <div class="decision-linked-preview" title="${esc(promptText || cleanTitle)}">${esc(bodyText)}</div>
+    </div>`
+  }
+
+  const label = t('card.linkedSession.label', undefined, locale)
   const healthBadgeHtml =
     summary.hasUnackedHardHealth && summary.health && summary.health.kind !== 'ok'
       ? `<span class="badge badge-danger decision-linked-alert">⚠ ${esc(
@@ -364,6 +405,8 @@ export function renderPendingSubbar(opts: {
   snoozedCount?: number
   snoozedPulse?: boolean
   markableUnreadCount?: number
+  /** Optional sticky batch-handoff pill rendered below the 3-way switch only when >= 2 interrupted cards exist. */
+  batchActionHtml?: string
   locale?: Locale
 }): string {
   const locale = opts.locale ?? getLocale()
@@ -398,26 +441,34 @@ export function renderPendingSubbar(opts: {
       ? `<button class="pending-mark-all-read-btn" type="button" data-action="mark-all-read" title="${markAllReadTitle}" aria-label="${markAllReadTitle}">${esc(t('panel.review.section.markAllRead', undefined, locale))}</button>`
       : ''
 
+  const batchRowHtml =
+    !snoozedActive && opts.batchActionHtml
+      ? `<div class="pending-batch-bar is-sticky" data-pending-batch-bar="1">${opts.batchActionHtml}</div>`
+      : ''
+
   return `
-      <div class="subbar done-subbar pending-subbar" data-pending-subbar="1">
-        <div class="done-view-switch pending-view-switch" role="tablist" aria-label="${switchAria}">
-          <button class="done-view-btn${allActive ? ' is-active' : ''}" type="button" role="tab" data-action="set-pending-view" data-view="all" aria-selected="${allActive}" title="${allTitle}">
-            <span>${allLabel}</span><span class="subbar-toggle-num">${opts.totalCount}</span>
-          </button>
-          <button class="done-view-btn${unreadActive ? ' is-active' : ''}${unreadMuted}" type="button" role="tab" data-action="set-pending-view" data-view="unread" aria-selected="${unreadActive}" title="${unreadTitle}">
-            <span>${unreadLabel}</span><span class="subbar-toggle-num">${opts.unreadCount}</span>
-          </button>
-          <button class="done-view-btn${readActive ? ' is-active' : ''}${readMuted}" type="button" role="tab" data-action="set-pending-view" data-view="read" aria-selected="${readActive}" title="${readTitle}">
-            <span>${readLabel}</span><span class="subbar-toggle-num">${opts.readCount}</span>
-          </button>
+      <div class="pending-subbar-stack">
+        <div class="subbar done-subbar pending-subbar" data-pending-subbar="1">
+          <div class="done-view-switch pending-view-switch" role="tablist" aria-label="${switchAria}">
+            <button class="done-view-btn${allActive ? ' is-active' : ''}" type="button" role="tab" data-action="set-pending-view" data-view="all" aria-selected="${allActive}" title="${allTitle}">
+              <span>${allLabel}</span><span class="subbar-toggle-num">${opts.totalCount}</span>
+            </button>
+            <button class="done-view-btn${unreadActive ? ' is-active' : ''}${unreadMuted}" type="button" role="tab" data-action="set-pending-view" data-view="unread" aria-selected="${unreadActive}" title="${unreadTitle}">
+              <span>${unreadLabel}</span><span class="subbar-toggle-num">${opts.unreadCount}</span>
+            </button>
+            <button class="done-view-btn${readActive ? ' is-active' : ''}${readMuted}" type="button" role="tab" data-action="set-pending-view" data-view="read" aria-selected="${readActive}" title="${readTitle}">
+              <span>${readLabel}</span><span class="subbar-toggle-num">${opts.readCount}</span>
+            </button>
+          </div>
+          <div class="pending-subbar-right">
+            ${markAllReadBtn}
+            <button class="pending-snoozed-btn${snoozedActive ? ' is-active' : ''}${snoozedMuted}${snoozedPulseCls}" type="button" data-action="toggle-pending-snoozed" data-view="snoozed" aria-pressed="${snoozedActive}" title="${snoozedTitle}" aria-label="${snoozedTitle}">
+              <svg class="pending-snoozed-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.75 3.75v8.5M10.25 3.75v8.5" /></svg>
+              <span>${snoozedLabel}</span><span class="subbar-toggle-num">${snoozedCount}</span>
+            </button>
+          </div>
         </div>
-        <div class="pending-subbar-right">
-          ${markAllReadBtn}
-          <button class="pending-snoozed-btn${snoozedActive ? ' is-active' : ''}${snoozedMuted}${snoozedPulseCls}" type="button" data-action="toggle-pending-snoozed" data-view="snoozed" aria-pressed="${snoozedActive}" title="${snoozedTitle}" aria-label="${snoozedTitle}">
-            <svg class="pending-snoozed-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.75 3.75v8.5M10.25 3.75v8.5" /></svg>
-            <span>${snoozedLabel}</span><span class="subbar-toggle-num">${snoozedCount}</span>
-          </button>
-        </div>
+        ${batchRowHtml}
       </div>`
 }
 

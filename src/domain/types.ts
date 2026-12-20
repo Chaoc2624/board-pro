@@ -402,6 +402,10 @@ export interface LinkedSessionSummary {
   liveness: SessionLiveness
   health: SessionHealth
   replyPreview?: string
+  /** Latest prompt excerpt shown when a linked pure-reply session is actively responding inside a DecisionCard. */
+  promptPreview?: string
+  /** Epoch ms when the linked session entered its live reply turn (powers the subtle breathing timer). */
+  workingSinceAt?: number | null
   updatedAt: number
   hasUnackedHardHealth: boolean
 }
@@ -426,6 +430,8 @@ export interface SessionCard {
   hasUnackedHardHealth: boolean
   /** True when the session is in the read-pending section of `review` (`attention === 'read'`; always populated by `projectBoardModel`). */
   isReadPending?: boolean
+  /** True when this running session also owns at least one active unread `DecisionEntity` (Scenario 2 concurrency badge). */
+  hasPendingDecision?: boolean
 }
 
 export interface DecisionCard {

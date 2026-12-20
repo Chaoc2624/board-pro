@@ -52,6 +52,7 @@ interface ResolvedCrossBotEdge {
 const PRIORITY_PROCESS_ACTIVE = 100
 const PRIORITY_PROCESS_INACTIVE = 90
 const PRIORITY_ORCHESTRATION_ACTIVE = 80
+const PRIORITY_ORCHESTRATION_INACTIVE = 75
 const PRIORITY_CROSS_BOT_OPEN = 50
 const PRIORITY_CROSS_BOT_CLOSED = 10
 
@@ -339,21 +340,23 @@ export function buildExecutionDAG(input: BuildExecutionDAGInput): ExecutionDAG {
     })
   }
 
-  // Tier 2: Active orchestration worker edges (`worker-list` dispatch -> run coordinator).
+  // Tier 2: Strong orchestration worker edges (`worker-list` dispatch -> run coordinator).
+  // Inactive edges (`active: false`) preserve static parent-child lineage for interrupted batch handoff trees
+  // without ever propagating liveness upward (`computeSubtreeStats` & `buildWorkingExecutionTree` strictly gate on `edge.active`).
   for (const e of input.orchestrationEdges) {
-    if (!e.active) continue
     const parentId = resolveId(e.parentId)
     const childId = resolveId(e.childId)
     if (!parentId || !childId || parentId === childId) continue
+    const active = Boolean(e.active)
     candidates.push({
       parentId,
       childId,
       kind: 'orchestration_worker',
       strength: 'strong',
-      active: true,
+      active,
       createdAt: e.createdAt ?? 0,
       lastAt: e.createdAt ?? 0,
-      priority: PRIORITY_ORCHESTRATION_ACTIVE
+      priority: active ? PRIORITY_ORCHESTRATION_ACTIVE : PRIORITY_ORCHESTRATION_INACTIVE
     })
   }
 

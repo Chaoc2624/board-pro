@@ -194,7 +194,7 @@ describe('i18n dictionary integrity & strict key parity gate', () => {
       t('worker.resume.coordinatorSameExhaustedAgent', { coordinator: 'Atlas' }, 'zh'),
       '原协调者「Atlas」与当前任务同在欠费 Agent，将改由新模型在原 worktree 直接接力'
     )
-    assert.equal(t('panel.review.subbar.batchRelay', { count: 3 }, 'zh'), '批量换模型继续 (3)')
+    assert.equal(t('panel.review.subbar.batchRelay', { count: 3 }, 'zh'), '批量交接 (3)')
     assert.equal(t('resume.batch.excludeSystemNotice', undefined, 'zh'), '系统通知（默认跳过）')
     assert.equal(t('resume.batch.excludeCoveredByWorkers', { count: 2 }, 'zh'), '已由 2 个子任务覆盖')
     assert.equal(t('resume.batch.excludeAlreadyHandedOff', undefined, 'zh'), '已交接')

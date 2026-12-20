@@ -59,6 +59,7 @@ import { buildCommandRoomSnapshot, type BotCatalogRow } from './commandRoom'
 import {
   RESUME_SWITCH_STORE_KEY,
   buildAgentLaunchArgs,
+  buildBatchTreeTakeoverAddendum,
   buildBotRelayPrompt,
   buildCoordinatorHandoff,
   buildRelayPrompt,
@@ -77,13 +78,14 @@ import {
   resolveWorkerIdentity,
   validateSwitchChoice,
   worktreeSelector,
+  type BatchTreeTakeoverDescendant,
   type ResumeSwitchStore,
   type ValidatedChoice,
   type WorkerIdentity
 } from './resumeSwitch'
 import { buildQuotaSwitchTargets, isCrossAgentQuotaTarget } from './quotaSwitch'
 import { isQuotaFailure } from './quotaErrors'
-import { isBatchRelayEligibleInterruption } from './batchRelay'
+import { isBatchRelayEligibleInterruption, isSystemNoticeSession } from './batchRelay'
 import {
   buildNeedsYouRelayPrompt,
   buildNeedsYouRerouteBody,
@@ -4814,8 +4816,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { ok: true, message: sent.message, snapshot }
   })
 
-  /** Sends 「继续」 to the card's own chat and moves it back to 进行中 (shared by 「继续」 and in-place quota switches). */
-  async function performResume(original: LiveSession): Promise<ActionResult> {
+  /** Sends 「继续」 to the card's own chat without committing storage yet (reused by single & batch resume). */
+  async function executeResumeInPlace(
+    original: LiveSession
+  ): Promise<{ ok: true; now: number } | { ok: false; message: string }> {
     const id = original.id
     const resumePrompt = t('worker.resume.prompt')
     const sent = cli.resumeSession
@@ -4830,7 +4834,6 @@ export default function activate(orca: OrcaWorkerApi): void {
       baseReplyHash: normalizeReplyHash(original.lastAssistantMessage),
       baseUpdatedAt: original.updatedAt || 0
     })
-    const nextLedger = completeSessionIntent(cachedLedger, sessionFactForIntent(original), now)
     liveSessions = liveSessions.map((s) =>
       s.id === id
         ? {
@@ -4849,6 +4852,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     )
     lastCollectedFacts = null
     consecutiveIdlePolls = 0
+    return { ok: true, now }
+  }
+
+  /** Sends 「继续」 to the card's own chat and moves it back to 进行中 (shared by 「继续」 and in-place quota switches). */
+  async function performResume(original: LiveSession): Promise<ActionResult> {
+    const sent = await executeResumeInPlace(original)
+    if (!sent.ok) {
+      return { ok: false, message: sent.message }
+    }
+    const nextLedger = completeSessionIntent(cachedLedger, sessionFactForIntent(original), sent.now)
     const snapshot = await commitUserMutation(nextLedger)
     return { ok: true, message: t('worker.resume.sent'), snapshot }
   }
@@ -5068,7 +5081,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     original: LiveSession,
     agents: readonly ResumeAgentOption[],
     checked: Extract<ValidatedChoice, { ok: true }>,
-    routeInfo: ResumeRouteInfo
+    routeInfo: ResumeRouteInfo,
+    opts?: { extraPromptAddendum?: string }
   ): Promise<ResumeSwitchLaunchOutcome> {
     const summary = choiceSummary(checked.agentName, checked.modelLabel, checked.effort)
     const fromAgentLabel = agents.find((a) => a.id === original.agent)?.name || original.agent
@@ -5128,7 +5142,8 @@ export default function activate(orca: OrcaWorkerApi): void {
           transcript: transcript.length > 0 ? transcript : undefined,
           transcriptUserMessages: transcript.filter((m) => m.role === 'user').map((m) => m.text),
           lastReply: original.lastAssistantMessage || '',
-          toLabel: summary
+          toLabel: summary,
+          ...(opts?.extraPromptAddendum ? { extraAddendum: opts.extraPromptAddendum } : {})
         })
       } else {
         let task = extractTaskText(original.prompt)
@@ -5146,7 +5161,8 @@ export default function activate(orca: OrcaWorkerApi): void {
           task,
           lastReply: original.lastAssistantMessage || '',
           transcript: transcript.length > 0 ? transcript : undefined,
-          toLabel: summary
+          toLabel: summary,
+          ...(opts?.extraPromptAddendum ? { extraAddendum: opts.extraPromptAddendum } : {})
         })
       }
 
@@ -5494,6 +5510,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (refreshedAt === 0 && liveSessions.length === 0) {
       await refreshInternal({ track: 'slow', push: false })
     }
+    const mode = input?.mode === 'resume' ? 'resume' : 'relay'
     const uniqueIds: string[] = []
     const seen = new Set<string>()
     for (const rawId of Array.isArray(input?.cardIds) ? input.cardIds : []) {
@@ -5502,25 +5519,41 @@ export default function activate(orca: OrcaWorkerApi): void {
       seen.add(id)
       uniqueIds.push(id)
     }
-    if (uniqueIds.length === 0) return emptyFail(t('worker.batchRelay.emptySelection'))
-    if (!cli.listResumeAgents || !cli.launchAgentChat) {
-      return emptyFail(t('worker.resume.switchUnsupported'))
+    const dismissNoticeIds: string[] = []
+    const seenNotice = new Set<string>()
+    for (const rawId of Array.isArray(input?.dismissSystemNoticeIds) ? input.dismissSystemNoticeIds : []) {
+      const id = (rawId || '').trim()
+      if (!id || seen.has(id) || seenNotice.has(id)) continue
+      seenNotice.add(id)
+      dismissNoticeIds.push(id)
+    }
+    if (uniqueIds.length === 0 && dismissNoticeIds.length === 0) {
+      return emptyFail(t('worker.batchRelay.emptySelection'))
     }
 
-    const probeSession =
-      uniqueIds.map((cid) => liveSessions.find((s) => s.id === cid)).find((s) => Boolean(s?.worktreeId?.trim())) ??
-      liveSessions.find((s) => Boolean(s.worktreeId?.trim()))
-    const probeWorktreeId = probeSession?.worktreeId || focusedWorkspaceId || ''
-    const listed = await cli.listResumeAgents(probeWorktreeId, { allowStale: true })
-    if (!listed.ok) return emptyFail(listed.message || t('resume.loadFailed'))
-    recordAgentQuotas(listed.agents)
+    let listedAgents: ResumeAgentOption[] = []
+    let checkedChoice: Extract<ValidatedChoice, { ok: true }> | null = null
+    if (mode === 'relay' && uniqueIds.length > 0) {
+      if (!cli.listResumeAgents || !cli.launchAgentChat) {
+        return emptyFail(t('worker.resume.switchUnsupported'))
+      }
+      const probeSession =
+        uniqueIds.map((cid) => liveSessions.find((s) => s.id === cid)).find((s) => Boolean(s?.worktreeId?.trim())) ??
+        liveSessions.find((s) => Boolean(s.worktreeId?.trim()))
+      const probeWorktreeId = probeSession?.worktreeId || focusedWorkspaceId || ''
+      const listed = await cli.listResumeAgents(probeWorktreeId, { allowStale: true })
+      if (!listed.ok) return emptyFail(listed.message || t('resume.loadFailed'))
+      recordAgentQuotas(listed.agents)
+      listedAgents = listed.agents
 
-    const checked = validateSwitchChoice(
-      { agent: input.agent, model: input.model, effort: input.effort },
-      listed.agents,
-      getLocale()
-    )
-    if (!checked.ok) return emptyFail(checked.message)
+      const checked = validateSwitchChoice(
+        { agent: (input.agent || '').trim(), model: input.model, effort: input.effort },
+        listed.agents,
+        getLocale()
+      )
+      if (!checked.ok) return emptyFail(checked.message)
+      checkedChoice = checked
+    }
 
     const fullSettings = await readSettings()
     const currentModel = ensureCurrentBoardModel(Date.now())
@@ -5534,104 +5567,272 @@ export default function activate(orca: OrcaWorkerApi): void {
     const reviewCardIds = new Set(currentProjected.cards.filter((c) => c.bucket === 'review').map((c) => c.id))
     const sessionById = new Map(liveSessions.map((s) => [s.id, s]))
 
-    const results: BatchRelayItemResult[] = new Array(uniqueIds.length)
-    const succeededEntries: Array<{ session: LiveSession; handoffInfo: ResumeHandoffInfo }> = []
-    const BATCH_CONCURRENCY = 2
-    let cursor = 0
+    // Pre-fetch worker rows once when any root_takeover needs child task/dispatch identity metadata.
+    const takeoverMap = input?.takeoverDescendantsByRoot ?? {}
+    const hasAnyTakeover =
+      mode === 'relay' &&
+      uniqueIds.some((id) => Array.isArray(takeoverMap[id]) && takeoverMap[id].length > 0)
+    const workerRowsForTakeover = hasAnyTakeover && cli.listWorkerRows ? await cli.listWorkerRows() : []
 
-    const runSlot = async (): Promise<void> => {
+    const results: BatchRelayItemResult[] = new Array(uniqueIds.length)
+    const succeededRelayEntries: Array<{
+      session: LiveSession
+      handoffInfo: ResumeHandoffInfo
+      convergeDescendants: LiveSession[]
+    }> = []
+    const succeededResumeEntries: Array<{ session: LiveSession; at: number }> = []
+
+    const BATCH_CONCURRENCY = 2
+    const BATCH_SLOT_THROTTLE_MS = 180
+    const runId = (input?.runId || '').trim()
+    let cursor = 0
+    let completedCount = 0
+    let liveSucceeded = 0
+    let liveSkipped = 0
+    let liveFailed = 0
+
+    const emitProgress = (latest: BatchRelayItemResult): void => {
+      completedCount += 1
+      if (latest.status === 'succeeded') liveSucceeded += 1
+      else if (latest.status === 'skipped') liveSkipped += 1
+      else liveFailed += 1
+      if (!runId) return
+      try {
+        orca.panels.post('batchRelay.progress', {
+          runId,
+          completed: completedCount,
+          total: uniqueIds.length,
+          succeededCount: liveSucceeded,
+          skippedCount: liveSkipped,
+          failedCount: liveFailed,
+          latest
+        })
+      } catch {
+        // Ignore panel progress emit failures if panel closed mid-run.
+      }
+    }
+
+    const runSlot = async (slotIndex: number): Promise<void> => {
+      let ranInSlot = 0
       while (cursor < uniqueIds.length) {
         const idx = cursor
         cursor += 1
+        // Gentle per-slot throttle to avoid bursting concurrent `orca agent launch` / rate limits.
+        if (ranInSlot > 0 || (slotIndex > 0 && uniqueIds.length > BATCH_CONCURRENCY)) {
+          await new Promise((resolve) => setTimeout(resolve, BATCH_SLOT_THROTTLE_MS))
+        }
+        ranInSlot += 1
+
         const cardId = uniqueIds[idx]
         const session = sessionById.get(cardId)
         if (!session) {
-          results[idx] = {
+          const r: BatchRelayItemResult = {
             cardId,
             title: cardId,
             status: 'skipped',
             message: t('worker.batchRelay.skippedMissing')
           }
+          results[idx] = r
+          emitProgress(r)
           continue
         }
         const cardTitle = session.activityTitle || session.title || session.workspace || cardId
         const existingHandoff = handoffForSession(cachedResume, session.id)
-        if (existingHandoff && existingHandoff.at >= (session.updatedAt || 0)) {
-          results[idx] = {
+        if (mode === 'relay' && existingHandoff && existingHandoff.at >= (session.updatedAt || 0)) {
+          const r: BatchRelayItemResult = {
             cardId,
             title: cardTitle,
             status: 'skipped',
             message: t('worker.batchRelay.skippedHandedOff')
           }
+          results[idx] = r
+          emitProgress(r)
           continue
         }
         if (!reviewCardIds.has(session.id)) {
-          results[idx] = {
+          const r: BatchRelayItemResult = {
             cardId,
             title: cardTitle,
             status: 'skipped',
             message: t('worker.batchRelay.skippedNotUnread')
           }
+          results[idx] = r
+          emitProgress(r)
           continue
         }
         if (!isBatchRelayEligibleInterruption(session.interruption)) {
-          results[idx] = {
+          const r: BatchRelayItemResult = {
             cardId,
             title: cardTitle,
             status: 'skipped',
             message: t('worker.batchRelay.skippedNotEligible')
           }
+          results[idx] = r
+          emitProgress(r)
+          continue
+        }
+
+        if (mode === 'resume') {
+          const resumed = await executeResumeInPlace(session)
+          if (!resumed.ok) {
+            const r: BatchRelayItemResult = {
+              cardId,
+              title: cardTitle,
+              status: 'failed',
+              message: resumed.message
+            }
+            results[idx] = r
+            emitProgress(r)
+            continue
+          }
+          succeededResumeEntries.push({ session, at: resumed.now })
+          const r: BatchRelayItemResult = {
+            cardId,
+            title: cardTitle,
+            status: 'succeeded',
+            route: 'resume',
+            message: t('worker.batchRelay.itemResumed')
+          }
+          results[idx] = r
+          emitProgress(r)
           continue
         }
 
         const routeInfo = await resolveResumeRoute(session)
         if (routeInfo.support === 'native' && !session.worktreeId?.trim()) {
-          results[idx] = {
+          const r: BatchRelayItemResult = {
             cardId,
             title: cardTitle,
             status: 'failed',
             message: t('worker.resume.botWorkspaceMissing')
           }
+          results[idx] = r
+          emitProgress(r)
           continue
         }
 
-        const launched = await executeResumeSwitchLaunch(session, listed.agents, checked, routeInfo)
+        // Build anti-stampede root_takeover addendum when this root covers interrupted descendants.
+        const rawDescIds = Array.isArray(takeoverMap[cardId]) ? takeoverMap[cardId] : []
+        const descSessions: LiveSession[] = []
+        const descSeen = new Set<string>([cardId])
+        for (const did of rawDescIds) {
+          if (!did || descSeen.has(did)) continue
+          descSeen.add(did)
+          const ds = sessionById.get(did)
+          if (ds && reviewCardIds.has(ds.id) && isBatchRelayEligibleInterruption(ds.interruption)) {
+            descSessions.push(ds)
+          }
+        }
+        let extraPromptAddendum: string | undefined
+        if (descSessions.length > 0 && checkedChoice) {
+          const descPayload: BatchTreeTakeoverDescendant[] = descSessions.map((ds) => {
+            const identity = resolveWorkerIdentity({
+              sessionId: ds.id,
+              openDispatchId: ds.openDispatchId,
+              rows: workerRowsForTakeover,
+              preambleText: ds.prompt
+            })
+            return {
+              sessionId: ds.id,
+              title: ds.activityTitle || ds.title || ds.workspace || ds.id,
+              workspace: ds.workspace,
+              ...(ds.worktreeId ? { worktreeId: ds.worktreeId } : {}),
+              ...(identity?.taskId ? { taskId: identity.taskId } : {}),
+              ...(identity?.dispatchId ? { dispatchId: identity.dispatchId } : {}),
+              ...(ds.interruption?.label ? { interruptionLabel: ds.interruption.label } : {}),
+              ...(ds.interruption?.detail ? { interruptionDetail: ds.interruption.detail } : {})
+            }
+          })
+          extraPromptAddendum = buildBatchTreeTakeoverAddendum({
+            descendants: descPayload,
+            targetSummary: choiceSummary(checkedChoice.agentName, checkedChoice.modelLabel, checkedChoice.effort),
+            targetAgent: checkedChoice.agent,
+            targetModel: checkedChoice.model,
+            targetEffort: checkedChoice.effort
+          })
+        }
+
+        const launched = await executeResumeSwitchLaunch(
+          session,
+          listedAgents,
+          checkedChoice!,
+          routeInfo,
+          extraPromptAddendum ? { extraPromptAddendum } : undefined
+        )
         if (!launched.ok) {
-          results[idx] = {
+          const r: BatchRelayItemResult = {
             cardId,
             title: cardTitle,
             status: 'failed',
             message: launched.message
           }
+          results[idx] = r
+          emitProgress(r)
           continue
         }
 
-        succeededEntries.push({ session, handoffInfo: launched.handoffInfo })
-        results[idx] = {
+        succeededRelayEntries.push({
+          session,
+          handoffInfo: launched.handoffInfo,
+          convergeDescendants: descSessions
+        })
+        const r: BatchRelayItemResult = {
           cardId,
           title: cardTitle,
           status: 'succeeded',
           route: launched.route,
           ...(launched.newSessionId ? { newSessionId: launched.newSessionId } : {}),
-          message: t('worker.batchRelay.itemSucceeded', { summary: launched.summary })
+          message:
+            descSessions.length > 0
+              ? t('worker.batchRelay.itemSucceededTakeover', {
+                  summary: launched.summary,
+                  count: descSessions.length
+                })
+              : t('worker.batchRelay.itemSucceeded', { summary: launched.summary })
         }
+        results[idx] = r
+        emitProgress(r)
       }
     }
 
-    const workerCount = Math.min(BATCH_CONCURRENCY, uniqueIds.length)
-    await Promise.all(Array.from({ length: workerCount }, () => runSlot()))
+    if (uniqueIds.length > 0) {
+      const workerCount = Math.min(BATCH_CONCURRENCY, uniqueIds.length)
+      await Promise.all(Array.from({ length: workerCount }, (_, slotIdx) => runSlot(slotIdx)))
+    }
 
-    let snapshot: BoardSnapshot | undefined
-    if (succeededEntries.length > 0) {
-      let nextResume = rememberChoice(cachedResume, {
-        agent: checked.agent,
-        model: checked.model,
-        effort: checked.effort
+    let dismissedNoticeCount = 0
+    let convergedDescendantCount = 0
+    const nowCommit = Date.now()
+    let nextResume = cachedResume
+    let resumeDirty = false
+    let nextLedger = cachedLedger
+    let ledgerDirty = false
+
+    if (succeededRelayEntries.length > 0 && checkedChoice) {
+      nextResume = rememberChoice(nextResume, {
+        agent: checkedChoice.agent,
+        model: checkedChoice.model,
+        effort: checkedChoice.effort
       })
-      let nextLedger = cachedLedger
-      for (const entry of succeededEntries) {
+      resumeDirty = true
+      const convergedSet = new Set<string>()
+      for (const entry of succeededRelayEntries) {
         nextResume = recordHandoff(nextResume, entry.session.id, entry.handoffInfo)
         nextLedger = completeSessionIntent(nextLedger, sessionFactForIntent(entry.session), entry.handoffInfo.at)
+        ledgerDirty = true
+
+        // Auto-converge covered interrupted descendants under the newly launched parent takeover session.
+        for (const desc of entry.convergeDescendants) {
+          if (convergedSet.has(desc.id)) continue
+          convergedSet.add(desc.id)
+          nextResume = recordHandoff(nextResume, desc.id, {
+            ...entry.handoffInfo,
+            route: 'relay'
+          })
+          nextLedger = completeSessionIntent(nextLedger, sessionFactForIntent(desc), entry.handoffInfo.at)
+          convergedDescendantCount += 1
+        }
+
         if (entry.handoffInfo.route === 'relay' && entry.handoffInfo.newSessionId) {
           markOptimisticWorkingSession({
             sessionId: entry.handoffInfo.newSessionId,
@@ -5664,7 +5865,30 @@ export default function activate(orca: OrcaWorkerApi): void {
           }
         }
       }
+    }
+
+    if (succeededResumeEntries.length > 0) {
+      for (const entry of succeededResumeEntries) {
+        nextLedger = completeSessionIntent(nextLedger, sessionFactForIntent(entry.session), entry.at)
+        ledgerDirty = true
+      }
+    }
+
+    // Optional one-click dismissal of `Side chat failed:` system notices (never launches any session).
+    for (const noticeId of dismissNoticeIds) {
+      const ns = sessionById.get(noticeId)
+      if (!ns || !reviewCardIds.has(ns.id)) continue
+      if (!isSystemNoticeSession(ns)) continue
+      nextLedger = completeSessionIntent(nextLedger, sessionFactForIntent(ns), nowCommit)
+      ledgerDirty = true
+      dismissedNoticeCount += 1
+    }
+
+    let snapshot: BoardSnapshot | undefined
+    if (resumeDirty) {
       await persistResumeStore(nextResume)
+    }
+    if (ledgerDirty) {
       snapshot = await commitUserMutation(nextLedger)
     } else if (latestSnapshot) {
       snapshot = latestSnapshot
@@ -5689,6 +5913,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       succeededCount,
       skippedCount,
       failedCount,
+      ...(dismissedNoticeCount > 0 ? { dismissedNoticeCount } : {}),
+      ...(convergedDescendantCount > 0 ? { convergedDescendantCount } : {}),
       results,
       ...(snapshot ? { snapshot } : {})
     }

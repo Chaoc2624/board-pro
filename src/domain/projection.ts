@@ -24,28 +24,62 @@ import {
   type TurnHistoryCard
 } from './types'
 
-function makeSessionCard(session: SessionEntity): SessionCard {
+function makeSessionCard(
+  session: SessionEntity,
+  unreadDecisionSessionIds?: ReadonlySet<SessionId>
+): SessionCard {
+  const hasPendingDecision = Boolean(unreadDecisionSessionIds?.has(session.id))
   return {
     cardType: 'session',
     id: session.id,
     session,
     needsDecision: session.liveness === 'blocked_on_human',
     hasUnackedHardHealth: session.hasUnackedHardHealth,
-    isReadPending: session.attention === 'read'
+    isReadPending: session.attention === 'read',
+    ...(hasPendingDecision ? { hasPendingDecision: true } : {})
   }
 }
 
 function makeLinkedSessionSummary(session: SessionEntity): LinkedSessionSummary {
   const replyPreview = session.reply ? session.reply.trim().slice(0, 160) : undefined
+  const promptPreview = session.prompt ? session.prompt.replace(/\s+/g, ' ').trim().slice(0, 120) : undefined
   return {
     sessionId: session.id,
     title: session.title,
     liveness: session.liveness,
     health: session.health,
     ...(replyPreview ? { replyPreview } : {}),
+    ...(promptPreview ? { promptPreview } : {}),
+    ...(session.workingSinceAt != null ? { workingSinceAt: session.workingSinceAt } : {}),
     updatedAt: session.updatedAt,
     hasUnackedHardHealth: session.hasUnackedHardHealth
   }
+}
+
+/**
+ * First-principles single-card collapse predicate for active (non-snoozed) DecisionCards:
+ * Returns true ONLY when a session is owned by an unread DecisionCard in `review` AND is in a pure
+ * self-reply turn (`running_self`) with zero active descendants, zero background commands/children,
+ * and no active running parent. Such pure follow-up replies fold smoothly into the DecisionCard's
+ * live breathing state instead of cloning a duplicate card in the Working tab.
+ */
+export function isDecisionCollapsedPureReplySession(
+  session: SessionEntity,
+  model: BoardModel,
+  unreadDecisionSessionIds: ReadonlySet<SessionId>
+): boolean {
+  if (!unreadDecisionSessionIds.has(session.id)) return false
+  if (session.liveness !== 'running_self') return false
+  if (model.dag.hasActiveDescendantById[session.id]) return false
+  if (session.activeBgTaskCount > 0 || session.ownActiveChildCount > 0 || session.subtreeStats.running > 0) {
+    return false
+  }
+  const parentEdge = session.parentEdge
+  if (parentEdge?.active) {
+    const parent = model.sessionsById[parentEdge.parentId]
+    if (parent && isRunningLiveness(parent.liveness)) return false
+  }
+  return true
 }
 
 function sortWorkingIds(
@@ -150,13 +184,19 @@ function collectInterruptedChildRefs(
   return refs
 }
 
-function buildWorkingExecutionTree(model: BoardModel): {
+function buildWorkingExecutionTree(
+  model: BoardModel,
+  unreadDecisionSessionIds: ReadonlySet<SessionId>,
+  collapsedPureReplyIds: ReadonlySet<SessionId>
+): {
   workingTree: ExecutionTree
   workingCards: SessionCard[]
 } {
-  const workingSessions = model.sessions.filter((s) => isRunningLiveness(s.liveness))
+  const workingSessions = model.sessions.filter(
+    (s) => isRunningLiveness(s.liveness) && !collapsedPureReplyIds.has(s.id)
+  )
   const workingSet = new Set<SessionId>(workingSessions.map((s) => s.id))
-  const workingCards = workingSessions.map(makeSessionCard)
+  const workingCards = workingSessions.map((s) => makeSessionCard(s, unreadDecisionSessionIds))
 
   const nodesById: Record<SessionId, ExecutionTreeNode> = {}
   const childIdsByParent: Record<SessionId, SessionId[]> = {}
@@ -214,7 +254,7 @@ function buildWorkingExecutionTree(model: BoardModel): {
       edgeKind: hasActiveWorkingParent ? parentEdge.kind : null,
       childIds: childIdsByParent[s.id] ?? [],
       subtreeStats: s.subtreeStats,
-      card: makeSessionCard(s),
+      card: makeSessionCard(s, unreadDecisionSessionIds),
       interruptedChildRefs: collectInterruptedChildRefs(s.id, model, workingSet)
     }
   }
@@ -246,13 +286,16 @@ function buildWorkingExecutionTree(model: BoardModel): {
 }
 
 export function projectBoardModel(model: BoardModel): BoardProjection {
-  const { workingTree, workingCards } = buildWorkingExecutionTree(model)
-
-  // Identify unread decisions grouped by linked session so unread linked sessions can be
-  // visually collapsed onto the primary unread DecisionCard without deleting the SessionEntity.
+  // Identify unread decisions grouped by linked session first so:
+  // 1) pure follow-up replies (`running_self` with zero subtasks/bg tasks) fold into their unread DecisionCard
+  //    instead of spawning a duplicate clone in the Working tab;
+  // 2) review-eligible unread sessions linked to an unread DecisionCard also collapse losslessly onto it;
+  // 3) running sessions with real concurrent subtasks/bg tasks stay in Working with `hasPendingDecision: true`.
   const unreadDecisionsBySession = new Map<SessionId, DecisionEntity[]>()
+  const unreadDecisionSessionIds = new Set<SessionId>()
   for (const d of model.decisions) {
     if (d.attention !== 'unread' || !d.linkedSessionId) continue
+    unreadDecisionSessionIds.add(d.linkedSessionId)
     let list = unreadDecisionsBySession.get(d.linkedSessionId)
     if (!list) {
       list = []
@@ -260,6 +303,19 @@ export function projectBoardModel(model: BoardModel): BoardProjection {
     }
     list.push(d)
   }
+
+  const collapsedPureReplyIds = new Set<SessionId>()
+  for (const s of model.sessions) {
+    if (isDecisionCollapsedPureReplySession(s, model, unreadDecisionSessionIds)) {
+      collapsedPureReplyIds.add(s.id)
+    }
+  }
+
+  const { workingTree, workingCards } = buildWorkingExecutionTree(
+    model,
+    unreadDecisionSessionIds,
+    collapsedPureReplyIds
+  )
 
   const reviewEligibleSessionIds = new Set<SessionId>()
   for (const s of model.sessions) {
@@ -285,8 +341,12 @@ export function projectBoardModel(model: BoardModel): BoardProjection {
       const linked = model.sessionsById[d.linkedSessionId]
       const list = unreadDecisionsBySession.get(d.linkedSessionId) ?? []
       // Attach the collapsed summary to the first unread decision linked to this session
-      // when that session is also unread in review.
-      if (linked && reviewEligibleSessionIds.has(linked.id) && list[0]?.id === d.id) {
+      // when that session is either review-eligible or a pure follow-up reply collapsed from Working.
+      if (
+        linked &&
+        list[0]?.id === d.id &&
+        (reviewEligibleSessionIds.has(linked.id) || collapsedPureReplyIds.has(linked.id))
+      ) {
         linkedSessionSummary = makeLinkedSessionSummary(linked)
         collapsedIntoDecisionSessionIds.add(linked.id)
       }
@@ -312,7 +372,7 @@ export function projectBoardModel(model: BoardModel): BoardProjection {
 
   // Project SessionEntities into non-working tabs (working is already in workingTree/workingCards).
   for (const s of model.sessions) {
-    const card = makeSessionCard(s)
+    const card = makeSessionCard(s, unreadDecisionSessionIds)
 
     if (reviewEligibleSessionIds.has(s.id)) {
       if (!collapsedIntoDecisionSessionIds.has(s.id)) {

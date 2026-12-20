@@ -92,7 +92,14 @@ describe('Panel quota-relay wiring & bilingual rendering regression', () => {
       'ny-relay-model',
       'ny-relay-effort',
       'batch-relay-open',
+      'batch-relay-open-tree',
       'batch-relay-close',
+      'batch-relay-mode',
+      'batch-relay-filter',
+      'batch-relay-picker-toggle',
+      'batch-relay-tree-expand',
+      'batch-relay-group-toggle',
+      'batch-relay-dismiss-notices',
       'batch-relay-toggle',
       'batch-relay-select-all',
       'batch-relay-select-recommended',
@@ -114,6 +121,7 @@ describe('Panel quota-relay wiring & bilingual rendering regression', () => {
     assert.ok(PANEL_TS.includes('renderBatchRelayDrawer('), 'panel.ts renders batch relay drawer')
     assert.ok(PANEL_TS.includes("'board.batchRelayOptions'"), 'panel.ts loads batch relay model options')
     assert.ok(PANEL_TS.includes("'board.batchRelay'"), 'panel.ts submits batch relay requests')
+    assert.ok(PANEL_TS.includes("'batchRelay.progress'"), 'panel.ts listens to streaming batchRelay.progress events')
   })
 
   test('bilingual rendering for Needs-you reroute, Bot switcher, coordinator fallback warning, and batch relay drawer has zero raw-key leaks and zero legacy 待审 wording', () => {

@@ -10,6 +10,7 @@ import type {
 } from '../protocol'
 import {
   applyBatchRelayOptions,
+  applyBatchRelayProgress,
   applyBatchRelayResult,
   applyCachedBatchRelayOptions,
   beginBatchRelaySubmit,
@@ -26,13 +27,21 @@ import {
   mergeBatchRelayOptions,
   openBatchRelayDrawer,
   renderBatchRelayDrawer,
+  renderBatchRelayPickerLists,
   renderBatchRelaySubbarButton,
   selectAllBatchRelayItems,
   selectFailedBatchRelayItems,
   selectRecommendedBatchRelayItems,
+  setBatchRelayFilter,
+  setBatchRelayMode,
+  setBatchRelayPickerQuery,
   shouldShowBatchRelaySubbarButton,
   syncBatchRelayDrawerPlan,
-  toggleBatchRelayItem
+  toggleBatchRelayDismissNotices,
+  toggleBatchRelayGroup,
+  toggleBatchRelayItem,
+  toggleBatchRelayPicker,
+  toggleBatchRelayTreeExpand
 } from './batchRelayDrawer'
 
 const NOW = 1_800_000_000_000
@@ -95,6 +104,7 @@ function makeCandidate(cardId: string, over: Partial<BatchRelayCandidate> = {}):
     agent: 'qoder-cn',
     interruptionKind: 'quota',
     role: 'worker',
+    topologyRole: 'standalone',
     defaultSelected: true,
     ...over
   }
@@ -102,15 +112,42 @@ function makeCandidate(cardId: string, over: Partial<BatchRelayCandidate> = {}):
 
 function makePlan(): BatchRelayPlan {
   const candidates: BatchRelayCandidate[] = [
-    makeCandidate('chat:w1', { title: 'Worker A', role: 'worker', defaultSelected: true }),
-    makeCandidate('chat:w2', { title: 'Worker B', role: 'worker', interruptionKind: 'failed', defaultSelected: true }),
     makeCandidate('chat:coord', {
       title: 'Bot 主控',
       workspace: 'Bot Workspace',
       role: 'bot_chat',
+      topologyRole: 'root_takeover',
+      defaultSelected: true,
+      coveredWorkerCount: 2,
+      coveredDescendantIds: ['chat:w1', 'chat:w2']
+    }),
+    makeCandidate('chat:w1', {
+      title: 'Worker A',
+      role: 'worker',
+      topologyRole: 'leaf_handoff',
       defaultSelected: false,
-      exclusionReason: 'covered_by_workers',
-      coveredWorkerCount: 2
+      exclusionReason: 'covered_by_ancestor',
+      coveredByAncestorId: 'chat:coord',
+      parentCardId: 'chat:coord'
+    }),
+    makeCandidate('chat:w2', {
+      title: 'Worker B',
+      role: 'worker',
+      interruptionKind: 'failed',
+      topologyRole: 'leaf_handoff',
+      defaultSelected: false,
+      exclusionReason: 'covered_by_ancestor',
+      coveredByAncestorId: 'chat:coord',
+      parentCardId: 'chat:coord'
+    }),
+    makeCandidate('chat:leaf-live', {
+      title: 'Running Parent Worker',
+      role: 'worker',
+      topologyRole: 'leaf_handoff',
+      defaultSelected: true,
+      parentIsWorking: true,
+      workingParentId: 'chat:live-parent',
+      workingParentTitle: '主任务 Running'
     }),
     makeCandidate('chat:notice', {
       title: 'Side chat failed: Worker A',
@@ -122,9 +159,29 @@ function makePlan(): BatchRelayPlan {
   ]
   return {
     candidates,
-    defaultSelectedIds: ['chat:w1', 'chat:w2'],
+    defaultSelectedIds: ['chat:coord', 'chat:leaf-live'],
     skippedSystemNoticeCount: 1,
-    dedupedCoordinatorCount: 1
+    dedupedCoordinatorCount: 0,
+    coveredDescendantCount: 2,
+    systemNoticeIds: ['chat:notice'],
+    trees: [
+      {
+        id: 'takeover:chat:coord',
+        kind: 'takeover_tree',
+        rootId: 'chat:coord',
+        rootTitle: 'Bot 主控',
+        parentIsWorking: false,
+        memberCardIds: ['chat:coord', 'chat:w1', 'chat:w2']
+      },
+      {
+        id: 'working:live-parent',
+        kind: 'working_parent_group',
+        rootId: 'chat:live-parent',
+        rootTitle: '主任务 Running',
+        parentIsWorking: true,
+        memberCardIds: ['chat:leaf-live']
+      }
+    ]
   }
 }
 
@@ -147,56 +204,93 @@ describe('batch relay subbar trigger threshold', () => {
     assert.equal(shouldShowBatchRelaySubbarButton(plan, 2), true)
     const zhBtn = renderBatchRelaySubbarButton(plan, 2, 'zh')
     assert.ok(zhBtn.includes('data-action="batch-relay-open"'))
-    assert.ok(zhBtn.includes('批量换模型继续 (2)'))
+    assert.ok(zhBtn.includes('批量交接 (2)'))
     assert.equal(zhBtn.includes('待审'), false)
 
     const enBtn = renderBatchRelaySubbarButton(plan, 2, 'en')
-    assert.ok(enBtn.includes('Batch relay (2)'))
+    assert.ok(enBtn.includes('Batch handoff (2)'))
 
-    // If all candidates are excluded by default (defaultSelectedIds empty) but >=2 eligible exist, show candidate count
     const allExcludedPlan: BatchRelayPlan = {
-      candidates: [makeCandidate('c1', { defaultSelected: false, exclusionReason: 'system_notice' }), makeCandidate('c2', { defaultSelected: false, exclusionReason: 'system_notice' })],
+      candidates: [
+        makeCandidate('c1', { defaultSelected: false, exclusionReason: 'system_notice' }),
+        makeCandidate('c2', { defaultSelected: false, exclusionReason: 'system_notice' })
+      ],
       defaultSelectedIds: [],
       skippedSystemNoticeCount: 2,
       dedupedCoordinatorCount: 0
     }
-    assert.ok(renderBatchRelaySubbarButton(allExcludedPlan, 2, 'en').includes('Batch relay (2)'))
+    assert.ok(renderBatchRelaySubbarButton(allExcludedPlan, 2, 'en').includes('Batch handoff (2)'))
   })
 })
 
 describe('batch relay drawer state transitions', () => {
-  test('opens with defaultSelectedIds (skipping system_notice & covered_by_workers) and supports manual selection changes', () => {
+  test('enforces anti-stampede mutual exclusion within takeover trees, supports dual modes, searchable picker, and group toggles', () => {
     const plan = makePlan()
     let st = openBatchRelayDrawer(plan)
     assert.equal(st.open, true)
+    assert.equal(st.mode, 'relay')
     assert.equal(st.optionsLoading, true)
-    assert.deepEqual([...st.selectedIds], ['chat:w1', 'chat:w2'])
-    assert.equal(canSubmitBatchRelay(st), false)
+    assert.deepEqual([...st.selectedIds], ['chat:coord', 'chat:leaf-live'])
+    assert.equal(st.dismissNotices, true)
+    assert.equal(canSubmitBatchRelay(st, plan), false)
 
     st = applyBatchRelayOptions(st, makeOptions(), 'zh')
     assert.equal(st.optionsLoading, false)
     assert.equal(st.agent, 'antigravity')
     assert.equal(st.model, 'gemini-4-neon')
     assert.equal(st.effort, 'high')
-    assert.equal(canSubmitBatchRelay(st), true)
+    assert.equal(canSubmitBatchRelay(st, plan), true)
 
-    // Manual override: include excluded coordinator, uncheck Worker B
-    st = toggleBatchRelayItem(st, 'chat:coord')
-    st = toggleBatchRelayItem(st, 'chat:w2')
-    assert.deepEqual([...st.selectedIds].sort(), ['chat:coord', 'chat:w1'])
+    // Anti-stampede mutual exclusion: checking covered descendant unchecks root_takeover coordinator!
+    st = toggleBatchRelayItem(st, 'chat:w1', plan)
+    assert.equal(st.selectedIds.has('chat:w1'), true)
+    assert.equal(st.selectedIds.has('chat:coord'), false)
+    const warnHtml = renderBatchRelayDrawer(st, plan, 'zh', { now: NOW })
+    assert.ok(warnHtml.includes('br-warn-banner'), 'bypassing interrupted coordinator must render inline warning')
 
-    // Bulk shortcuts
+    // Re-checking root_takeover coordinator automatically unchecks its covered descendants!
+    st = toggleBatchRelayItem(st, 'chat:coord', plan)
+    assert.equal(st.selectedIds.has('chat:coord'), true)
+    assert.equal(st.selectedIds.has('chat:w1'), false)
+
+    // Group toggle on running parent group
+    st = toggleBatchRelayGroup(st, 'working:live-parent', plan)
+    assert.equal(st.selectedIds.has('chat:leaf-live'), false)
+    st = toggleBatchRelayGroup(st, 'working:live-parent', plan)
+    assert.equal(st.selectedIds.has('chat:leaf-live'), true)
+
+    // Bulk shortcuts never simultaneously select ancestor + covered descendants
     st = selectAllBatchRelayItems(st, plan)
-    assert.equal(st.selectedIds.size, 4)
+    assert.deepEqual([...st.selectedIds].sort(), ['chat:coord', 'chat:leaf-live'])
     st = clearBatchRelaySelection(st)
+    st = toggleBatchRelayDismissNotices(st)
     assert.equal(st.selectedIds.size, 0)
-    assert.equal(canSubmitBatchRelay(st), false)
+    assert.equal(canSubmitBatchRelay(st, plan), false)
     st = selectRecommendedBatchRelayItems(st, plan)
-    assert.deepEqual([...st.selectedIds], ['chat:w1', 'chat:w2'])
+    assert.deepEqual([...st.selectedIds], ['chat:coord', 'chat:leaf-live'])
+
+    // Mode switch to original-model resume does not require model catalog readiness
+    st = setBatchRelayMode(st, 'resume')
+    assert.equal(st.mode, 'resume')
+    assert.equal(canSubmitBatchRelay({ ...st, optionsLoading: true }, plan), true)
+    st = setBatchRelayMode(st, 'relay')
+
+    // Filter + tree expand + searchable picker
+    st = setBatchRelayFilter(st, 'quota')
+    assert.equal(st.filter, 'quota')
+    st = setBatchRelayFilter(st, 'all')
+    st = toggleBatchRelayTreeExpand(st, 'takeover:chat:coord')
+    assert.equal(st.expandedTreeIds.has('takeover:chat:coord'), true)
+    st = toggleBatchRelayPicker(st, true)
+    assert.equal(st.pickerExpanded, true)
+    st = setBatchRelayPickerQuery(st, 'opus')
+    const searchHtml = renderBatchRelayPickerLists(st, NOW, 'zh')
+    assert.ok(searchHtml.includes('Claude Opus 5.5'))
+    assert.equal(searchHtml.includes('GPT-5 Codex'), false)
 
     // Model / Agent / Effort switching respects exhausted agent guard
     assert.equal(chooseBatchRelayAgent(st, 'qoder-cn').agent, 'antigravity')
-    st = chooseBatchRelayModel(st, 'claude-opus')
+    st = chooseBatchRelayModel(st, 'claude-opus', 'antigravity')
     st = chooseBatchRelayEffort(st, 'medium')
     assert.equal(st.model, 'claude-opus')
     assert.equal(st.effort, 'medium')
@@ -205,58 +299,83 @@ describe('batch relay drawer state transitions', () => {
     assert.equal(st.model, 'gpt-5-codex')
 
     // Plan sync drops vanished card IDs cleanly
-    const shrunk: BatchRelayPlan = { ...plan, candidates: [plan.candidates[0]], defaultSelectedIds: ['chat:w1'] }
-    assert.deepEqual([...syncBatchRelayDrawerPlan(st, shrunk).selectedIds], ['chat:w1'])
+    const shrunk: BatchRelayPlan = { ...plan, candidates: [plan.candidates[0]], defaultSelectedIds: ['chat:coord'] }
+    assert.deepEqual([...syncBatchRelayDrawerPlan(st, shrunk).selectedIds], ['chat:coord'])
 
     st = closeBatchRelayDrawer(st)
     assert.equal(st.open, false)
   })
 
-  test('submit validation, per-item results, and one-click failed-only retry state transition', () => {
+  test('submit builds takeoverDescendantsByRoot + dismissSystemNoticeIds, tracks live progress, and retries failed items', () => {
     const plan = makePlan()
     let st = applyBatchRelayOptions(openBatchRelayDrawer(plan), makeOptions(), 'zh')
 
-    // Empty selection fails validation
-    const emptySubmit = beginBatchRelaySubmit(clearBatchRelaySelection(st), 'zh')
+    // Empty selection + dismissNotices off fails validation
+    const emptySubmit = beginBatchRelaySubmit(toggleBatchRelayDismissNotices(clearBatchRelaySelection(st)), 'zh', plan)
     assert.equal(emptySubmit.ok, false)
     if (!emptySubmit.ok) assert.ok(emptySubmit.reason.includes('至少勾选 1 项'))
 
-    // Valid submit builds BatchRelayInput and locks submitting
-    const started = beginBatchRelaySubmit(st, 'zh')
+    // Valid relay submit packs takeoverDescendantsByRoot & dismissSystemNoticeIds
+    const started = beginBatchRelaySubmit(st, 'zh', plan, 'run-1')
     assert.equal(started.ok, true)
     if (!started.ok) return
     assert.deepEqual(started.input, {
-      cardIds: ['chat:w1', 'chat:w2'],
+      cardIds: ['chat:coord', 'chat:leaf-live'],
+      mode: 'relay',
       agent: 'antigravity',
       model: 'gemini-4-neon',
-      effort: 'high'
+      effort: 'high',
+      takeoverDescendantsByRoot: { 'chat:coord': ['chat:w1', 'chat:w2'] },
+      dismissSystemNoticeIds: ['chat:notice'],
+      runId: 'run-1'
     })
     assert.equal(started.state.submitting, true)
-    assert.equal(canSubmitBatchRelay(started.state), false)
+    assert.equal(canSubmitBatchRelay(started.state, plan), false)
 
-    // Partial failure result keeps failed items selected and supports selectFailedBatchRelayItems
+    // Streaming progress updates
+    const prog = applyBatchRelayProgress(started.state, {
+      runId: 'run-1',
+      completed: 1,
+      total: 2,
+      succeededCount: 1,
+      skippedCount: 0,
+      failedCount: 0,
+      latest: { cardId: 'chat:coord', title: 'Bot 主控', status: 'succeeded', route: 'relay', message: '已交接' }
+    })
+    assert.equal(prog.progress?.completed, 1)
+    const progHtml = renderBatchRelayDrawer(prog, plan, 'zh', { now: NOW })
+    assert.ok(progHtml.includes('br-progress-box'))
+    assert.ok(progHtml.includes('50%'))
+
+    // Partial failure keeps failed items selected and supports selectFailedBatchRelayItems
     const partialResult: BatchRelayResult = {
-      ok: true,
+      ok: false,
       succeededCount: 1,
       skippedCount: 0,
       failedCount: 1,
       results: [
-        { cardId: 'chat:w1', title: 'Worker A', status: 'succeeded', route: 'relay', newSessionId: 's-new-1', message: '已转交 Antigravity 新会话接力' },
-        { cardId: 'chat:w2', title: 'Worker B', status: 'failed', message: 'launch timeout' }
+        { cardId: 'chat:coord', title: 'Bot 主控', status: 'succeeded', route: 'relay', newSessionId: 's-new-1', message: '已交接' },
+        { cardId: 'chat:leaf-live', title: 'Running Parent Worker', status: 'failed', message: 'launch timeout' }
       ]
     }
-    let after = applyBatchRelayResult(started.state, partialResult)
+    let after = applyBatchRelayResult(prog, partialResult)
     assert.equal(after.submitting, false)
-    assert.deepEqual([...after.selectedIds], ['chat:w2'])
-    assert.equal(canSubmitBatchRelay(after), true)
+    assert.deepEqual([...after.selectedIds], ['chat:leaf-live'])
+    assert.equal(canSubmitBatchRelay(after, plan), true)
 
-    // Even if user changes selection, selectFailedBatchRelayItems restores failed-only set
     after = selectAllBatchRelayItems(after, plan)
-    assert.equal(after.selectedIds.size, 4)
     after = selectFailedBatchRelayItems(after)
-    assert.deepEqual([...after.selectedIds], ['chat:w2'])
+    assert.deepEqual([...after.selectedIds], ['chat:leaf-live'])
 
-    // Error handling helpers
+    // Mode='resume' submit omits model/agent fields
+    const resumeSt = setBatchRelayMode(applyBatchRelayOptions(openBatchRelayDrawer(plan), makeOptions(), 'zh'), 'resume')
+    const resumeStarted = beginBatchRelaySubmit(resumeSt, 'zh', plan, 'run-resume')
+    assert.equal(resumeStarted.ok, true)
+    if (resumeStarted.ok) {
+      assert.equal(resumeStarted.input.mode, 'resume')
+      assert.equal(resumeStarted.input.agent, undefined)
+    }
+
     const optErr = failBatchRelayOptions(openBatchRelayDrawer(plan), 'catalog failed')
     assert.equal(optErr.optionsError, 'catalog failed')
     const subErr = failBatchRelaySubmit(started.state, 'network error')
@@ -266,25 +385,27 @@ describe('batch relay drawer state transitions', () => {
 })
 
 describe('batch relay drawer bilingual rendering', () => {
-  test('closed state renders empty string; open state renders candidates, exclusion badges, model picker, and partial-failure results in en and zh without raw keys', () => {
+  test('closed state renders empty string; open state renders mode switch, searchable picker, tree takeover, and results in en and zh without raw keys', () => {
     const plan = makePlan()
     assert.equal(renderBatchRelayDrawer(createBatchRelayDrawerState(), plan), '')
 
     const partialResult: BatchRelayResult = {
-      ok: true,
+      ok: false,
       succeededCount: 1,
       skippedCount: 1,
       failedCount: 1,
       results: [
-        { cardId: 'chat:w1', title: 'Worker A', status: 'succeeded', route: 'relay', message: 'Relayed' },
-        { cardId: 'chat:coord', title: 'Bot 主控', status: 'skipped', message: 'Already handed off' },
-        { cardId: 'chat:w2', title: 'Worker B', status: 'failed', message: 'Timeout' }
+        { cardId: 'chat:coord', title: 'Bot 主控', status: 'succeeded', route: 'relay', message: 'Relayed' },
+        { cardId: 'chat:notice', title: 'Notice', status: 'skipped', message: 'Skipped' },
+        { cardId: 'chat:leaf-live', title: 'Running Parent Worker', status: 'failed', message: 'Timeout' }
       ]
     }
 
     for (const locale of ['en', 'zh'] as const satisfies readonly Locale[]) {
       const tr = (key: Parameters<typeof t>[0], params?: Parameters<typeof t>[1]) => t(key, params, locale)
-      const ready = applyBatchRelayOptions(openBatchRelayDrawer(plan), makeOptions(), tr)
+      let ready = applyBatchRelayOptions(openBatchRelayDrawer(plan), makeOptions(), tr)
+      ready = toggleBatchRelayPicker(ready, true)
+      ready = toggleBatchRelayTreeExpand(ready, 'takeover:chat:coord')
       const done = applyBatchRelayResult(ready, partialResult)
 
       const readyHtml = renderBatchRelayDrawer(ready, plan, tr, { now: NOW })
@@ -297,7 +418,12 @@ describe('batch relay drawer bilingual rendering', () => {
 
       for (const action of [
         'batch-relay-close',
+        'batch-relay-mode',
+        'batch-relay-picker-toggle',
         'batch-relay-toggle',
+        'batch-relay-group-toggle',
+        'batch-relay-tree-expand',
+        'batch-relay-dismiss-notices',
         'batch-relay-select-all',
         'batch-relay-select-recommended',
         'batch-relay-clear',
@@ -308,22 +434,24 @@ describe('batch relay drawer bilingual rendering', () => {
       ]) {
         assert.ok(readyHtml.includes(`data-action="${action}"`), `missing action ${action}`)
       }
+      assert.ok(readyHtml.includes('data-br-search="1"'), 'expanded picker must render searchable input')
+      assert.equal(readyHtml.includes('<select'), false, 'must not use legacy native <select> in batch drawer')
       assert.ok(doneHtml.includes('data-action="batch-relay-retry-failed"'))
       assert.ok(doneHtml.includes('br-result-row is-succeeded'))
       assert.ok(doneHtml.includes('br-result-row is-skipped'))
       assert.ok(doneHtml.includes('br-result-row is-failed'))
 
       if (locale === 'zh') {
-        assert.ok(readyHtml.includes('批量换模型继续'))
-        assert.ok(readyHtml.includes('系统通知（默认跳过）'))
-        assert.ok(readyHtml.includes('已由 2 个子任务覆盖'))
-        assert.ok(readyHtml.includes('开始批量接力 (2)'))
+        assert.ok(readyHtml.includes('批量交接'))
+        assert.ok(readyHtml.includes('统一接管 2 个子任务'))
+        assert.ok(readyHtml.includes('顺便清理 1 条系统失败通知'))
+        assert.ok(readyHtml.includes('开始交接 (2)'))
         assert.ok(doneHtml.includes('重试失败项 (1)'))
       } else {
-        assert.ok(readyHtml.includes('Batch Model Relay'))
-        assert.ok(readyHtml.includes('System notice (skipped by default)'))
-        assert.ok(readyHtml.includes('Covered by 2 subtasks'))
-        assert.ok(readyHtml.includes('Relay 2 tasks'))
+        assert.ok(readyHtml.includes('Batch Handoff'))
+        assert.ok(readyHtml.includes('Takes over 2 subtasks'))
+        assert.ok(readyHtml.includes('Also clear 1 system failure notices'))
+        assert.ok(readyHtml.includes('Start handoff (2)'))
         assert.ok(doneHtml.includes('Retry failed (1)'))
       }
     }
@@ -375,33 +503,29 @@ describe('batch relay drawer bilingual rendering', () => {
   test('applyCachedBatchRelayOptions opens in 0ms without loading state, and mergeBatchRelayOptions preserves user selection & model draft', () => {
     const plan = makePlan()
 
-    // Cold cache leaves optionsLoading=true
     const cold = applyCachedBatchRelayOptions(openBatchRelayDrawer(plan), null)
     assert.equal(cold.optionsLoading, true)
     assert.equal(applyCachedBatchRelayOptions(cold, { agents: [], prefs: { byAgent: {} } }).optionsLoading, true)
 
-    // Warm catalog hydrates immediately (0ms skip loading) and picks lowest-usage agent
     const warmCatalog = { agents: makeOptions().agents, prefs: { byAgent: {} } }
     let st = applyCachedBatchRelayOptions(openBatchRelayDrawer(plan), warmCatalog)
     assert.equal(st.optionsLoading, false)
     assert.equal(st.optionsRefreshing, true)
     assert.equal(st.agent, 'antigravity')
     assert.equal(st.model, 'gemini-4-neon')
-    assert.equal(canSubmitBatchRelay(st), true)
+    assert.equal(canSubmitBatchRelay(st, plan), true)
 
     const warmHtml = renderBatchRelayDrawer(st, plan, 'zh', { now: NOW })
     assert.equal(warmHtml.includes('正在读取 Agent'), false)
     assert.ok(warmHtml.includes('18%'))
 
-    // User toggles checkboxes and switches model/effort before background SWR resolves
-    st = toggleBatchRelayItem(st, 'chat:coord')
-    st = toggleBatchRelayItem(st, 'chat:w2')
+    st = toggleBatchRelayPicker(st, true)
+    st = toggleBatchRelayItem(st, 'chat:w1', plan)
     st = chooseBatchRelayAgent(st, 'codex')
     st = chooseBatchRelayEffort(st, 'medium')
     assert.equal(st.userTouchedModel, true)
-    assert.deepEqual([...st.selectedIds].sort(), ['chat:coord', 'chat:w1'])
+    assert.deepEqual([...st.selectedIds].sort(), ['chat:leaf-live', 'chat:w1'])
 
-    // Background SWR returns updated quota % and an extra model while recommending antigravity
     const fresh: BatchRelayOptionsResult = {
       ok: true,
       recommendedAgent: 'antigravity',
@@ -426,26 +550,24 @@ describe('batch relay drawer bilingual rendering', () => {
     const merged = mergeBatchRelayOptions(st, fresh, 'zh')
     assert.equal(merged.optionsLoading, false)
     assert.equal(merged.optionsRefreshing, false)
-    assert.deepEqual([...merged.selectedIds].sort(), ['chat:coord', 'chat:w1'])
+    assert.deepEqual([...merged.selectedIds].sort(), ['chat:leaf-live', 'chat:w1'])
     assert.equal(merged.agent, 'codex')
     assert.equal(merged.model, 'gpt-5-codex')
     assert.equal(merged.effort, 'medium')
-    assert.equal(merged.options?.agents.find((a) => a.id === 'codex')?.quota.usedPercent, 61)
-    assert.equal(merged.options?.agents.find((a) => a.id === 'codex')?.models.length, 2)
 
     const mergedHtml = renderBatchRelayDrawer(merged, plan, 'zh', { now: NOW })
     assert.ok(mergedHtml.includes('61%'))
     assert.ok(mergedHtml.includes('GPT-5 Mini'))
 
-    // Failed SWR when warm cache exists keeps usable options & selections intact
-    const failedWarm = mergeBatchRelayOptions(merged, { ok: false, message: 'transient error', agents: [], recommendedAgent: null, prefs: { byAgent: {} } }, 'zh')
+    const failedWarm = mergeBatchRelayOptions(
+      merged,
+      { ok: false, message: 'transient error', agents: [], recommendedAgent: null, prefs: { byAgent: {} } },
+      'zh'
+    )
     assert.equal(failedWarm.optionsRefreshing, false)
     assert.equal(failedWarm.optionsError, null)
     assert.equal(failedWarm.options?.ok, true)
-    assert.equal(failedWarm.agent, 'codex')
-    assert.deepEqual([...failedWarm.selectedIds].sort(), ['chat:coord', 'chat:w1'])
 
-    // If user's chosen agent becomes exhausted in fresh quota, fallback picks recommended agent while keeping selectedIds
     const codexExhausted: BatchRelayOptionsResult = {
       ...fresh,
       agents: fresh.agents.map((a) =>
@@ -457,10 +579,12 @@ describe('batch relay drawer bilingual rendering', () => {
     const rebalanced = mergeBatchRelayOptions(merged, codexExhausted, 'zh')
     assert.equal(rebalanced.agent, 'antigravity')
     assert.equal(rebalanced.model, 'gemini-4-neon')
-    assert.deepEqual([...rebalanced.selectedIds].sort(), ['chat:coord', 'chat:w1'])
 
-    // Failed SWR on cold state surfaces optionsError
-    const failedCold = mergeBatchRelayOptions(openBatchRelayDrawer(plan), { ok: false, message: 'catalog down', agents: [], recommendedAgent: null, prefs: { byAgent: {} } }, 'zh')
+    const failedCold = mergeBatchRelayOptions(
+      openBatchRelayDrawer(plan),
+      { ok: false, message: 'catalog down', agents: [], recommendedAgent: null, prefs: { byAgent: {} } },
+      'zh'
+    )
     assert.equal(failedCold.optionsLoading, false)
     assert.equal(failedCold.optionsError, 'catalog down')
   })

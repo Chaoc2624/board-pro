@@ -142,10 +142,10 @@ describe('buildBatchRelayPlan', () => {
       'chat:legacy-quota'
     ])
     assert.equal(plan.skippedSystemNoticeCount, 0)
-    assert.equal(plan.dedupedCoordinatorCount, 0)
+    assert.equal(plan.coveredDescendantCount, 0)
   })
 
-  test('deduplicates coordinator card when its child workers are also interrupted in the same batch', () => {
+  test('anti-stampede root_takeover: selects top-level interrupted coordinator and covers interrupted child workers in one tree group', () => {
     const botHome = makeCard({
       id: 'chat:bot-home',
       isBotChat: true,
@@ -171,22 +171,30 @@ describe('buildBatchRelayPlan', () => {
     })
 
     const plan = buildBatchRelayPlan([botHome, worker1, worker2])
-    assert.deepEqual(plan.defaultSelectedIds, ['chat:w-1', 'chat:w-2'])
-    assert.equal(plan.dedupedCoordinatorCount, 1)
+    assert.deepEqual(plan.defaultSelectedIds, ['chat:bot-home'])
+    assert.equal(plan.coveredDescendantCount, 2)
     assert.equal(plan.skippedSystemNoticeCount, 0)
 
     const coord = plan.candidates.find((c) => c.cardId === 'chat:bot-home')!
     assert.equal(coord.role, 'bot_chat')
-    assert.equal(coord.defaultSelected, false)
-    assert.equal(coord.exclusionReason, 'covered_by_workers')
+    assert.equal(coord.topologyRole, 'root_takeover')
+    assert.equal(coord.defaultSelected, true)
     assert.equal(coord.coveredWorkerCount, 2)
+    assert.deepEqual(coord.coveredDescendantIds, ['chat:w-1', 'chat:w-2'])
 
+    const w1 = plan.candidates.find((c) => c.cardId === 'chat:w-1')!
     const w2 = plan.candidates.find((c) => c.cardId === 'chat:w-2')!
+    assert.equal(w1.defaultSelected, false)
+    assert.equal(w1.exclusionReason, 'covered_by_ancestor')
+    assert.equal(w1.coveredByAncestorId, 'chat:bot-home')
     assert.equal(w2.parentCardId, 'chat:bot-home')
-    assert.equal(w2.defaultSelected, true)
+    assert.equal(w2.exclusionReason, 'covered_by_ancestor')
+    assert.equal(plan.trees?.length, 1)
+    assert.equal(plan.trees?.[0].kind, 'takeover_tree')
+    assert.deepEqual(plan.trees?.[0].memberCardIds, ['chat:bot-home', 'chat:w-1', 'chat:w-2'])
   })
 
-  test('associates worker via resumeCoordinator fallback when parentSessionId is absent', () => {
+  test('associates worker via resumeCoordinator fallback when parentSessionId is absent (selects root coordinator)', () => {
     const botSide = makeCard({
       id: 'chat:bot-side',
       isBotChat: true,
@@ -202,11 +210,50 @@ describe('buildBatchRelayPlan', () => {
     })
 
     const plan = buildBatchRelayPlan([botSide, worker])
-    assert.deepEqual(plan.defaultSelectedIds, ['chat:w-fallback'])
-    assert.equal(plan.dedupedCoordinatorCount, 1)
+    assert.deepEqual(plan.defaultSelectedIds, ['chat:bot-side'])
+    assert.equal(plan.coveredDescendantCount, 1)
     const parent = plan.candidates.find((c) => c.cardId === 'chat:bot-side')!
-    assert.equal(parent.exclusionReason, 'covered_by_workers')
-    assert.equal(parent.coveredWorkerCount, 1)
+    assert.equal(parent.topologyRole, 'root_takeover')
+    assert.deepEqual(parent.coveredDescendantIds, ['chat:w-fallback'])
+    const child = plan.candidates.find((c) => c.cardId === 'chat:w-fallback')!
+    assert.equal(child.exclusionReason, 'covered_by_ancestor')
+    assert.equal(child.coveredByAncestorId, 'chat:bot-side')
+  })
+
+  test('running parent with failed child workers selects leaf_handoff workers grouped under the live parent and supports scope filtering', () => {
+    const w1 = makeCard({
+      id: 'chat:leaf-1',
+      resumeSwitch: 'worker',
+      parentSessionId: 'chat:live-parent',
+      parentSessionTitle: '主任务 A',
+      parentIsWorking: true,
+      title: '子任务 1'
+    })
+    const w2 = makeCard({
+      id: 'chat:leaf-2',
+      resumeSwitch: 'worker',
+      parentSessionId: 'chat:live-parent',
+      parentSessionTitle: '主任务 A',
+      parentIsWorking: true,
+      title: '子任务 2'
+    })
+    const other = makeCard({
+      id: 'chat:other-standalone',
+      title: '其他独立会话'
+    })
+
+    const plan = buildBatchRelayPlan([w1, w2, other])
+    assert.deepEqual(plan.defaultSelectedIds, ['chat:leaf-1', 'chat:leaf-2', 'chat:other-standalone'])
+    assert.equal(plan.candidates.find((c) => c.cardId === 'chat:leaf-1')?.topologyRole, 'leaf_handoff')
+    assert.equal(plan.candidates.find((c) => c.cardId === 'chat:other-standalone')?.topologyRole, 'standalone')
+    const workingGroup = plan.trees?.find((g) => g.kind === 'working_parent_group')
+    assert.ok(workingGroup)
+    assert.equal(workingGroup!.rootId, 'chat:live-parent')
+    assert.deepEqual(workingGroup!.memberCardIds, ['chat:leaf-1', 'chat:leaf-2'])
+
+    const scoped = buildBatchRelayPlan([w1, w2, other], { scopeParentId: 'chat:live-parent' })
+    assert.deepEqual(scoped.defaultSelectedIds, ['chat:leaf-1', 'chat:leaf-2'])
+    assert.equal(scoped.candidates.length, 2)
   })
 
   test('handles multi-level chains and mutual parent cycles safely without emptying selection', () => {
@@ -229,10 +276,11 @@ describe('buildBatchRelayPlan', () => {
     })
 
     const chainPlan = buildBatchRelayPlan([rootBot, midWorker, leafWorker])
-    assert.deepEqual(chainPlan.defaultSelectedIds, ['chat:leaf'])
-    assert.equal(chainPlan.dedupedCoordinatorCount, 2)
-    assert.equal(chainPlan.candidates.find((c) => c.cardId === 'chat:root')?.coveredWorkerCount, 1)
-    assert.equal(chainPlan.candidates.find((c) => c.cardId === 'chat:mid')?.coveredWorkerCount, 1)
+    assert.deepEqual(chainPlan.defaultSelectedIds, ['chat:root'])
+    assert.equal(chainPlan.coveredDescendantCount, 2)
+    assert.deepEqual(chainPlan.candidates.find((c) => c.cardId === 'chat:root')?.coveredDescendantIds, ['chat:mid', 'chat:leaf'])
+    assert.equal(chainPlan.candidates.find((c) => c.cardId === 'chat:mid')?.coveredByAncestorId, 'chat:root')
+    assert.equal(chainPlan.candidates.find((c) => c.cardId === 'chat:leaf')?.coveredByAncestorId, 'chat:root')
 
     const cycA = makeCard({
       id: 'chat:cyc-a',
@@ -245,8 +293,8 @@ describe('buildBatchRelayPlan', () => {
       parentSessionId: 'chat:cyc-a'
     })
     const cyclePlan = buildBatchRelayPlan([cycA, cycB])
-    assert.equal(cyclePlan.defaultSelectedIds.length, 1, 'cycle guard must keep a leaf selected instead of excluding both')
-    assert.equal(cyclePlan.dedupedCoordinatorCount, 1)
+    assert.equal(cyclePlan.defaultSelectedIds.length, 1, 'cycle guard must keep a root selected instead of excluding both')
+    assert.equal(cyclePlan.coveredDescendantCount, 1)
   })
 
   test('does not let already-handed-off workers suppress their coordinator and reports all-system-notice plans cleanly', () => {
@@ -265,7 +313,7 @@ describe('buildBatchRelayPlan', () => {
 
     const plan = buildBatchRelayPlan([coord, handedOffWorker])
     assert.deepEqual(plan.defaultSelectedIds, ['chat:coord'])
-    assert.equal(plan.dedupedCoordinatorCount, 0)
+    assert.equal(plan.coveredDescendantCount, 0)
     assert.equal(plan.candidates.find((c) => c.cardId === 'chat:w-done')?.exclusionReason, 'already_handed_off')
 
     const notice1 = makeCard({ id: 'chat:notice-1', isBotChat: true, isHomeChat: true, isSystemNotice: true, resumeSwitch: 'native' })
@@ -273,7 +321,7 @@ describe('buildBatchRelayPlan', () => {
     const noticeOnly = buildBatchRelayPlan([notice1, notice2])
     assert.deepEqual(noticeOnly.defaultSelectedIds, [])
     assert.equal(noticeOnly.skippedSystemNoticeCount, 2)
-    assert.equal(noticeOnly.dedupedCoordinatorCount, 0)
+    assert.deepEqual(noticeOnly.systemNoticeIds, ['chat:notice-1', 'chat:notice-2'])
     assert.equal(noticeOnly.candidates.every((c) => c.exclusionReason === 'system_notice'), true)
   })
 })

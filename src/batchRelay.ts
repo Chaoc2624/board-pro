@@ -1,8 +1,20 @@
-// Pure domain planner for「批量换模型继续」and system-notice classification.
+// Pure domain planner for「批量交接 / 换模型接力」and system-notice classification.
+//
+// Anti-stampede tree semantics (v0.10.14):
+// - When an interrupted coordinator and its interrupted descendants sit in the same pending batch,
+//   select the top-level interrupted ancestor (`root_takeover`) by default and cover its descendants
+//   (`covered_by_ancestor`) so we launch 1 clean coordinator takeover (with descendant state injected)
+//   instead of spawning competing orphan relay sessions that trigger duplicate worker dispatches.
+// - When a worker's parent is actively running (`parentIsWorking === true`), keep the interrupted
+//   leaf worker selected (`leaf_handoff`) grouped under its running parent so it flows natively
+//   through coordinator `handoff` (`worker-start --retry-of`).
+// - Standalone interrupted chats / Bot chats default to selected (`standalone`).
 import type {
   BatchRelayCandidate,
   BatchRelayExclusionReason,
   BatchRelayPlan,
+  BatchRelayTopologyRole,
+  BatchRelayTreeGroup,
   InterruptionKind,
   LiveSession,
   ReviewCard
@@ -105,37 +117,53 @@ function addAcyclicEdge(
   return true
 }
 
-function collectDescendantMatches(
+function collectOrderedDescendants(
   startId: string,
   childrenByParent: ReadonlyMap<string, Set<string>>,
   targetIds: ReadonlySet<string>
-): Set<string> {
-  const hits = new Set<string>()
+): string[] {
+  const ordered: string[] = []
   const visited = new Set<string>([startId])
-  const stack = [...(childrenByParent.get(startId) ?? [])]
-  while (stack.length > 0) {
-    const cur = stack.pop()!
-    if (visited.has(cur)) continue
-    visited.add(cur)
-    if (targetIds.has(cur)) hits.add(cur)
-    const next = childrenByParent.get(cur)
-    if (next) {
-      for (const childId of next) {
-        if (!visited.has(childId)) stack.push(childId)
-      }
+  const visit = (nodeId: string): void => {
+    const children = childrenByParent.get(nodeId)
+    if (!children) return
+    for (const childId of children) {
+      if (visited.has(childId)) continue
+      visited.add(childId)
+      if (targetIds.has(childId)) ordered.push(childId)
+      visit(childId)
     }
   }
-  return hits
+  visit(startId)
+  return ordered
+}
+
+export interface BuildBatchRelayPlanOptions {
+  /** Optional running parent session ID to scope candidates strictly to that parent's failed subtree. */
+  scopeParentId?: string | null
+  /** Optional explicit candidate card IDs (e.g. from Working tree's `interruptedChildRefs`) to scope to. */
+  scopeCardIds?: ReadonlySet<string> | null
 }
 
 /**
- * Builds the batch-relay selection plan from current review cards:
- * - Filters to unread (`bucket === 'review'`) non-item, non-decision cards with any abnormal interruption.
- * - Excludes already handed-off cards and `isSystemNotice` status cards by default.
- * - Deduplicates interrupted coordinator cards whenever one or more active leaf worker cards under them are present.
+ * Builds the batch-handoff selection plan from current pending review cards:
+ * - Filters to `bucket === 'review'` non-item, non-decision cards with any abnormal interruption.
+ * - Excludes already handed-off cards and `isSystemNotice` status cards by default (`systemNoticeIds`
+ *   are surfaced separately for optional one-click dismissal without launching sessions).
+ * - Builds an acyclic execution lineage graph from `parentSessionId`, `childSessionIds`, and Bot
+ *   `resumeCoordinator` fallback.
+ * - Applies anti-stampede tree takeover:
+ *   - Interrupted ancestor + interrupted descendants → select top-level ancestor (`root_takeover`),
+ *     cover descendants (`covered_by_ancestor`).
+ *   - Running parent (`parentIsWorking === true`) + interrupted workers → select leaf workers
+ *     (`leaf_handoff`) grouped under their running parent for native `--retry-of` handoff.
+ *   - Standalone interrupted cards → select directly (`standalone`).
  */
-export function buildBatchRelayPlan(cards: readonly ReviewCard[]): BatchRelayPlan {
-  const eligible = cards.filter(
+export function buildBatchRelayPlan(
+  cards: readonly ReviewCard[],
+  opts: BuildBatchRelayPlanOptions = {}
+): BatchRelayPlan {
+  const allEligible = cards.filter(
     (card) =>
       card.bucket === 'review' &&
       card.kind !== 'item' &&
@@ -143,11 +171,25 @@ export function buildBatchRelayPlan(cards: readonly ReviewCard[]): BatchRelayPla
       isBatchRelayEligibleInterruption(card.interruption)
   )
 
+  const scopeBare = bareSessionId(opts.scopeParentId)
+  const scopeIds = opts.scopeCardIds && opts.scopeCardIds.size > 0 ? opts.scopeCardIds : null
+  const eligible =
+    scopeBare || scopeIds
+      ? allEligible.filter((card) => {
+          if (scopeIds && scopeIds.has(card.id)) return true
+          if (scopeBare && bareSessionId(card.parentSessionId) === scopeBare) return true
+          return false
+        })
+      : allEligible
+
   const byBareId = new Map<string, ReviewCard>()
+  const cardById = new Map<string, ReviewCard>()
   const roleById = new Map<string, 'worker' | 'bot_chat' | 'chat'>()
   const preExclusionById = new Map<string, BatchRelayExclusionReason>()
+  const systemNoticeIds: string[] = []
 
   for (const card of eligible) {
+    cardById.set(card.id, card)
     const bare = bareSessionId(card.id)
     if (bare && !byBareId.has(bare)) byBareId.set(bare, card)
     roleById.set(card.id, cardRole(card))
@@ -155,6 +197,7 @@ export function buildBatchRelayPlan(cards: readonly ReviewCard[]): BatchRelayPla
       preExclusionById.set(card.id, 'already_handed_off')
     } else if (card.isSystemNotice === true) {
       preExclusionById.set(card.id, 'system_notice')
+      systemNoticeIds.push(card.id)
     }
   }
 
@@ -203,45 +246,75 @@ export function buildBatchRelayPlan(cards: readonly ReviewCard[]): BatchRelayPla
     addAcyclicEdge(matchingBots[0].id, card.id, childrenByParent, primaryParentByChild)
   }
 
-  const activeWorkerIds = new Set<string>(
-    eligible.filter((c) => roleById.get(c.id) === 'worker' && !preExclusionById.has(c.id)).map((c) => c.id)
-  )
+  const activeIds = new Set<string>(eligible.filter((c) => !preExclusionById.has(c.id)).map((c) => c.id))
 
-  // Only leaf active workers (those with no active worker descendants) count as execution leaves so multi-level
-  // chains keep the actual execution layer selected and deduplicate every interrupted ancestor above it.
-  const leafWorkerIds = new Set<string>()
-  for (const workerId of activeWorkerIds) {
-    const subWorkers = collectDescendantMatches(workerId, childrenByParent, activeWorkerIds)
-    if (subWorkers.size === 0) {
-      leafWorkerIds.add(workerId)
+  // Find each active node's highest active interrupted ancestor within the candidate graph.
+  const topActiveAncestorById = new Map<string, string>()
+  for (const id of activeIds) {
+    let cur = primaryParentByChild.get(id)
+    let highest: string | undefined
+    const seen = new Set<string>([id])
+    while (cur && !seen.has(cur)) {
+      seen.add(cur)
+      if (activeIds.has(cur)) highest = cur
+      cur = primaryParentByChild.get(cur)
+    }
+    if (highest) topActiveAncestorById.set(id, highest)
+  }
+
+  // Top-level active roots that cover >= 1 active interrupted descendant become `root_takeover`.
+  const coveredDescendantsByRoot = new Map<string, string[]>()
+  const coveredByAncestor = new Map<string, string>()
+  for (const card of eligible) {
+    if (!activeIds.has(card.id)) continue
+    if (topActiveAncestorById.has(card.id)) continue
+    const descendants = collectOrderedDescendants(card.id, childrenByParent, activeIds)
+    if (descendants.length > 0) {
+      coveredDescendantsByRoot.set(card.id, descendants)
+      for (const descId of descendants) {
+        coveredByAncestor.set(descId, card.id)
+      }
     }
   }
 
   const candidates: BatchRelayCandidate[] = []
   const defaultSelectedIds: string[] = []
-  let skippedSystemNoticeCount = 0
-  let dedupedCoordinatorCount = 0
+  let coveredDescendantCount = 0
 
   for (const card of eligible) {
     const role = roleById.get(card.id) ?? 'chat'
     const parentCardId = primaryParentByChild.get(card.id)
     const preExclusion = preExclusionById.get(card.id)
+    const rootDescendants = coveredDescendantsByRoot.get(card.id)
+    const coveringAncestorId = coveredByAncestor.get(card.id)
 
     let defaultSelected = true
     let exclusionReason: BatchRelayExclusionReason | undefined = preExclusion
     let coveredWorkerCount: number | undefined
+    let coveredDescendantIds: string[] | undefined
+    let coveredByAncestorId: string | undefined
+    let topologyRole: BatchRelayTopologyRole = 'standalone'
+    const isWorkingParentLeaf = Boolean(!parentCardId && card.parentIsWorking && card.parentSessionId)
 
     if (preExclusion) {
       defaultSelected = false
-      if (preExclusion === 'system_notice') skippedSystemNoticeCount += 1
+    } else if (rootDescendants && rootDescendants.length > 0) {
+      defaultSelected = true
+      topologyRole = 'root_takeover'
+      coveredWorkerCount = rootDescendants.length
+      coveredDescendantIds = rootDescendants
+    } else if (coveringAncestorId) {
+      defaultSelected = false
+      exclusionReason = 'covered_by_ancestor'
+      coveredByAncestorId = coveringAncestorId
+      topologyRole = role === 'worker' ? 'leaf_handoff' : 'standalone'
+      coveredDescendantCount += 1
+    } else if (isWorkingParentLeaf) {
+      defaultSelected = true
+      topologyRole = 'leaf_handoff'
     } else {
-      const coveredLeaves = collectDescendantMatches(card.id, childrenByParent, leafWorkerIds)
-      if (coveredLeaves.size > 0) {
-        defaultSelected = false
-        exclusionReason = 'covered_by_workers'
-        coveredWorkerCount = coveredLeaves.size
-        dedupedCoordinatorCount += 1
-      }
+      defaultSelected = true
+      topologyRole = 'standalone'
     }
 
     if (defaultSelected) {
@@ -254,18 +327,108 @@ export function buildBatchRelayPlan(cards: readonly ReviewCard[]): BatchRelayPla
       workspace: card.workspace,
       agent: card.agent,
       interruptionKind: effectiveInterruptionKind(card),
+      ...(card.interruption?.detail ? { interruptionDetail: card.interruption.detail } : {}),
+      ...(card.worktreeId ? { worktreeId: card.worktreeId } : {}),
       role,
+      topologyRole,
       defaultSelected,
       ...(exclusionReason ? { exclusionReason } : {}),
       ...(coveredWorkerCount !== undefined ? { coveredWorkerCount } : {}),
-      ...(parentCardId ? { parentCardId } : {})
+      ...(coveredDescendantIds ? { coveredDescendantIds } : {}),
+      ...(coveredByAncestorId ? { coveredByAncestorId } : {}),
+      ...(parentCardId ? { parentCardId } : {}),
+      ...(isWorkingParentLeaf
+        ? {
+            parentIsWorking: true,
+            workingParentId: card.parentSessionId,
+            workingParentTitle: card.parentSessionTitle || card.resumeCoordinator || card.workspace
+          }
+        : {})
+    })
+  }
+
+  // Build structured visual tree groups for narrow-sidebar rendering:
+  // 1) `takeover_tree` (interrupted root + its covered descendants in DFS order)
+  // 2) `working_parent_group` (interrupted leaves aggregated by their live running parent)
+  // 3) `standalone` (individual non-notice cards)
+  const trees: BatchRelayTreeGroup[] = []
+  const groupedIds = new Set<string>()
+  const workingGroupByKey = new Map<string, BatchRelayTreeGroup>()
+
+  for (const c of candidates) {
+    if (c.exclusionReason === 'system_notice') continue
+    if (groupedIds.has(c.cardId)) continue
+
+    if (c.topologyRole === 'root_takeover' && c.coveredDescendantIds && c.coveredDescendantIds.length > 0) {
+      const members = [c.cardId, ...c.coveredDescendantIds]
+      for (const m of members) groupedIds.add(m)
+      trees.push({
+        id: `takeover:${c.cardId}`,
+        kind: 'takeover_tree',
+        rootId: c.cardId,
+        rootTitle: c.title || c.workspace,
+        parentIsWorking: false,
+        memberCardIds: members
+      })
+      continue
+    }
+
+    if (c.coveredByAncestorId) {
+      // Wait for its root_takeover group; if root appears later, claim now so order stays deterministic.
+      const rootCand = candidates.find((x) => x.cardId === c.coveredByAncestorId)
+      if (rootCand && rootCand.coveredDescendantIds && !groupedIds.has(rootCand.cardId)) {
+        const members = [rootCand.cardId, ...rootCand.coveredDescendantIds]
+        for (const m of members) groupedIds.add(m)
+        trees.push({
+          id: `takeover:${rootCand.cardId}`,
+          kind: 'takeover_tree',
+          rootId: rootCand.cardId,
+          rootTitle: rootCand.title || rootCand.workspace,
+          parentIsWorking: false,
+          memberCardIds: members
+        })
+      }
+      continue
+    }
+
+    if (c.parentIsWorking && c.workingParentId) {
+      const key = bareSessionId(c.workingParentId) || c.workingParentId
+      let group = workingGroupByKey.get(key)
+      if (!group) {
+        group = {
+          id: `working:${key}`,
+          kind: 'working_parent_group',
+          rootId: c.workingParentId,
+          rootTitle: c.workingParentTitle || c.workspace,
+          parentIsWorking: true,
+          memberCardIds: []
+        }
+        workingGroupByKey.set(key, group)
+        trees.push(group)
+      }
+      group.memberCardIds.push(c.cardId)
+      groupedIds.add(c.cardId)
+      continue
+    }
+
+    groupedIds.add(c.cardId)
+    trees.push({
+      id: `standalone:${c.cardId}`,
+      kind: 'standalone',
+      rootId: c.cardId,
+      rootTitle: c.title || c.workspace,
+      parentIsWorking: false,
+      memberCardIds: [c.cardId]
     })
   }
 
   return {
     candidates,
     defaultSelectedIds,
-    skippedSystemNoticeCount,
-    dedupedCoordinatorCount
+    skippedSystemNoticeCount: systemNoticeIds.length,
+    dedupedCoordinatorCount: 0,
+    coveredDescendantCount,
+    systemNoticeIds,
+    trees
   }
 }

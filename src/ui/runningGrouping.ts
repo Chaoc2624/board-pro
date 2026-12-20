@@ -1865,8 +1865,20 @@ export function renderSubtaskTreeDrawer(
     })
     .join('')
 
+  const failedCount = nodes.filter(
+    (node) => (node.health ?? resolveRunningNodeHealth(node.card)) === 'interrupted' || Boolean(node.isFailed ?? isFailedSubtaskCard(node.card))
+  ).length
+  const batchRetryBarHtml =
+    failedCount >= 2
+      ? `<div class="subtask-drawer-batch-bar" data-subtask-batch-bar="${esc(parentId)}">
+          <span class="subtask-drawer-batch-note">⚠ ${esc(t('card.treeHealth.failed', { count: failedCount }, locale))}</span>
+          <button class="btn btn-xs subtask-batch-retry-btn" type="button" data-action="batch-relay-open-tree" data-parent-id="${esc(parentId)}" title="${esc(t('card.subtasksBatchRetryTitle', undefined, locale))}" aria-label="${esc(t('card.subtasksBatchRetryTitle', undefined, locale))}">${esc(t('card.subtasksBatchRetry', { count: failedCount }, locale))}</button>
+        </div>`
+      : ''
+
   return `
       <div class="subtask-drawer${opts.animating ? ' is-animating' : ''}" data-subtask-drawer="${esc(parentId)}" role="list" aria-label="${drawerAria}">
+        ${batchRetryBarHtml}
         ${rowsHtml}
       </div>`
 }

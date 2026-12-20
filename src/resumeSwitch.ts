@@ -1070,6 +1070,8 @@ export interface BuildRelayPromptInput {
   lastReply: string
   transcript?: readonly RelayTranscriptMessage[]
   toLabel: string
+  /** Optional extra directive block (e.g. `buildBatchTreeTakeoverAddendum` for root_takeover handoffs). */
+  extraAddendum?: string
 }
 
 export function buildRelayPrompt(input: BuildRelayPromptInput): string {
@@ -1132,7 +1134,13 @@ export function buildRelayPrompt(input: BuildRelayPromptInput): string {
     }
   }
 
-  return joinRelaySectionsWithFixedBookends(header, middleParts, guard, RELAY_PROMPT_TARGET_CHARS)
+  const addendum = (input.extraAddendum || '').trim()
+  const maxTotal = addendum ? RELAY_PROMPT_MAX_CHARS : RELAY_PROMPT_TARGET_CHARS
+  if (addendum) {
+    middleParts.push(addendum)
+  }
+
+  return joinRelaySectionsWithFixedBookends(header, middleParts, guard, maxTotal)
 }
 
 export interface BuildBotRelayPromptInput {
@@ -1147,6 +1155,8 @@ export interface BuildBotRelayPromptInput {
   transcript?: readonly RelayTranscriptMessage[]
   lastReply?: string | null
   toLabel: string
+  /** Optional extra directive block (e.g. `buildBatchTreeTakeoverAddendum` for root_takeover handoffs). */
+  extraAddendum?: string
 }
 
 const SYSTEM_NOTICE_PROMPT_RE = /\bSide chat failed:/i
@@ -1241,7 +1251,76 @@ export function buildBotRelayPrompt(input: BuildBotRelayPromptInput): string {
     }
   }
 
-  return joinRelaySectionsWithFixedBookends(header, middleParts, guard, RELAY_PROMPT_TARGET_CHARS)
+  const addendum = (input.extraAddendum || '').trim()
+  const maxTotal = addendum ? RELAY_PROMPT_MAX_CHARS : RELAY_PROMPT_TARGET_CHARS
+  if (addendum) {
+    middleParts.push(addendum)
+  }
+
+  return joinRelaySectionsWithFixedBookends(header, middleParts, guard, maxTotal)
+}
+
+export interface BatchTreeTakeoverDescendant {
+  sessionId: string
+  title: string
+  workspace: string
+  worktreeId?: string
+  taskId?: string
+  dispatchId?: string
+  interruptionLabel?: string
+  interruptionDetail?: string
+}
+
+const MAX_TAKEOVER_DESCENDANTS_IN_PROMPT = 12
+
+/**
+ * Builds the anti-stampede takeover section injected into a `root_takeover` relay prompt
+ * when a coordinator and its child workers were interrupted together. Instructs the new
+ * coordinator session to inspect existing worktree artifacts first and re-dispatch only
+ * unfinished parts using the batch's chosen Agent/model/effort.
+ */
+export function buildBatchTreeTakeoverAddendum(input: {
+  descendants: readonly BatchTreeTakeoverDescendant[]
+  targetSummary: string
+  targetAgent: string
+  targetModel?: string
+  targetEffort?: string
+}): string {
+  if (!input.descendants || input.descendants.length === 0) return ''
+  const shown = input.descendants.slice(0, MAX_TAKEOVER_DESCENDANTS_IN_PROMPT)
+  const overflow = input.descendants.length - shown.length
+  const cliFlags = [
+    `--agent ${input.targetAgent}`,
+    ...(input.targetModel ? [`--model ${input.targetModel}`] : []),
+    ...(input.targetModel && input.targetEffort ? [`--effort ${input.targetEffort}`] : [])
+  ].join(' ')
+
+  const lines: string[] = [
+    `【同树中断子任务接管清单（共 ${input.descendants.length} 项，已防并发踩踏统一收归你接管）】`,
+    '以下子任务随原协调器一并中断，Board Pro 未对它们单独并发启动孤立接力会话，而是由你作为新协调器统一接管：'
+  ]
+  for (const d of shown) {
+    const ref = formatRelaySessionRef(d.sessionId) || d.sessionId
+    const parts = [
+      `「${truncateKeepHead(d.title || d.workspace || ref, 48)}」`,
+      `session=${ref}`,
+      d.workspace ? `工作区=${truncateKeepHead(d.workspace, 32)}` : '',
+      d.worktreeId ? `worktree=${truncateKeepHead(d.worktreeId, 48)}` : '',
+      d.taskId ? `task=${d.taskId}` : '',
+      d.dispatchId ? `dispatch=${d.dispatchId}` : '',
+      d.interruptionLabel || d.interruptionDetail
+        ? `中断=${truncateKeepHead(d.interruptionLabel || d.interruptionDetail || '', 48)}`
+        : ''
+    ].filter(Boolean)
+    lines.push(`- ${parts.join(' | ')}`)
+  }
+  if (overflow > 0) {
+    lines.push(`- …及另外 ${overflow} 个同树中断子任务（可通过 \`orca orchestration worker-list\` 查看完整列表）`)
+  }
+  lines.push(
+    `接管要求：1) 先核查各子工作区/分支的已有产出与 git 状态，已完成部分切勿重做；2) 对尚未完成的子任务，请统一改用「${input.targetSummary}」（\`${cliFlags}\`）重新派发并由你负责最终汇总收口。`
+  )
+  return truncateKeepHead(lines.join('\n'), 1600)
 }
 
 /** Appends origin session id, recent transcript excerpt, read-back command, and anti-guess guard to a Needs-you relay prompt. */

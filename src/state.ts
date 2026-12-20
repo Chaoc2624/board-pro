@@ -20,6 +20,7 @@ import {
   emptyLedgerV3,
   emptyTurnHistoryV3,
   hashDomainText,
+  isRunningLiveness,
   isSameAckedInterruptionSig,
   isSilentDomainReply,
   markSessionReadInLedger,
@@ -1263,6 +1264,7 @@ function toReviewCardFromSession(
   const rawParentSessionId = typeof meta.rawParentSessionId === 'string' ? meta.rawParentSessionId : undefined
   const parentId = treeNode?.parentId ?? s.parentEdge?.parentId ?? undefined
   const parentEntity = parentId ? model.sessionsById[parentId] : undefined
+  const parentIsWorking = Boolean(parentEntity && isRunningLiveness(parentEntity.liveness))
   const parentTitle = parentEntity
     ? parentEntity.botName || parentEntity.title || parentEntity.workspace
     : s.orphanParentLabel || (typeof meta.parentSessionTitle === 'string' ? meta.parentSessionTitle : undefined)
@@ -1384,6 +1386,8 @@ function toReviewCardFromSession(
     ...(delegatedReviewerName ? { delegatedReviewerName } : {}),
     ...(parentId ? { parentSessionId: parentId } : {}),
     ...(parentTitle && parentId ? { parentSessionTitle: parentTitle } : {}),
+    ...(bucket !== 'working' && parentId && parentIsWorking ? { parentIsWorking: true } : {}),
+    ...(bucket === 'working' && card.hasPendingDecision ? { hasPendingDecision: true } : {}),
     ...(childSessionIds ? { childSessionIds } : {}),
     worktreeId: s.worktreeId ?? '',
     workspace: s.workspace,

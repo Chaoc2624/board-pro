@@ -1519,4 +1519,122 @@ describe('Domain Engine — 12 Mandatory Invariants & 04:54:38 Incident Regressi
     assert.equal(r4.model.sessionsById[CHILD_ID].parentEdge, null, 'restarting working after endedAt must sever old closed edge')
     assert.equal(r4.model.sessionsById[PARENT_ID].liveness, 'idle', 'finished parent must never be revived by closed edge')
   })
+
+  test('v0.10.14 Inactive orchestration edges preserve static parent-child lineage for interrupted batch handoff trees without reviving Working', () => {
+    const coord = makeSession({
+      id: 'coord-quota',
+      isBotChat: true,
+      isHomeChat: true,
+      botName: 'OpsBot',
+      rawState: 'done',
+      interruption: { kind: 'quota', sig: 'quota|1|c', hard: true, label: '配额不足' }
+    })
+    const w1 = makeSession({
+      id: 'worker-quota-1',
+      origin: 'worker',
+      isSupervisedWorker: true,
+      hadHumanInteraction: false,
+      rawState: 'done',
+      interruption: { kind: 'quota', sig: 'quota|1|w1', hard: true, label: '配额不足' }
+    })
+    const w2 = makeSession({
+      id: 'worker-quota-2',
+      origin: 'worker',
+      isSupervisedWorker: true,
+      hadHumanInteraction: false,
+      rawState: 'done',
+      interruption: { kind: 'quota', sig: 'quota|1|w2', hard: true, label: '配额不足' }
+    })
+
+    const world = makeWorld({
+      rawSessions: [coord, w1, w2],
+      orchestrationEdges: [
+        { parentId: 'coord-quota', childId: 'worker-quota-1', active: false },
+        { parentId: 'coord-quota', childId: 'worker-quota-2', active: false }
+      ]
+    })
+    const ledger = createEmptyLedger(true)
+    const res = deriveBoardModel(world, ledger, createEmptyCarryState(), BASE_TS)
+    const proj = projectBoardModel(res.model)
+    assertAllTwelveInvariants({ world, prevLedger: ledger, result: res, projection: proj, now: BASE_TS, label: 'inactive-orch-lineage' })
+
+    // Static parentEdge is preserved with `active: false` so batch handoff can group the full interrupted tree:
+    assert.equal(res.model.sessionsById['worker-quota-1'].parentEdge?.parentId, 'coord-quota')
+    assert.equal(res.model.sessionsById['worker-quota-1'].parentEdge?.active, false)
+    assert.equal(res.model.sessionsById['worker-quota-2'].parentEdge?.parentId, 'coord-quota')
+    // Zero false Working revival:
+    assert.equal(res.model.sessionsById['coord-quota'].liveness, 'idle')
+    assert.equal(proj.counts.workingTotal, 0)
+    assert.equal(proj.counts.pending, 3)
+  })
+
+  test('v0.10.14 DecisionCard pure follow-up reply single-card collapse + snooze & subtask escape hatches', () => {
+    const sessReplying = makeSession({
+      id: 'chat:dec-bot',
+      isBotChat: true,
+      botName: 'OpsBot',
+      rawState: 'working',
+      prompt: '/in-your-own-words 解释一下方案 B',
+      stateStartedAt: BASE_TS - 25_000,
+      updatedAt: BASE_TS
+    })
+    const decision = makeDecision({
+      id: 'item:441',
+      botName: 'OpsBot',
+      chatId: 'chat:dec-bot',
+      title: '确认上线方案',
+      version: 1,
+      updatedAt: BASE_TS - 60_000
+    })
+
+    // Scenario 1: Active unread decision + pure self-reply -> folds onto DecisionCard, zero duplicate in Working!
+    const worldPure = makeWorld({
+      rawSessions: [sessReplying],
+      needsYouItems: [decision]
+    })
+    const ledger = createEmptyLedger(true)
+    const resPure = deriveBoardModel(worldPure, ledger, createEmptyCarryState(), BASE_TS)
+    const projPure = projectBoardModel(resPure.model)
+    assertAllTwelveInvariants({ world: worldPure, prevLedger: ledger, result: resPure, projection: projPure, now: BASE_TS, label: 'dec-pure-reply' })
+
+    assert.equal(projPure.counts.workingTotal, 0, 'pure follow-up reply must not clone in Working')
+    assert.equal(projPure.workingCards.length, 0)
+    assert.equal(projPure.reviewCards.length, 1)
+    const decCard = projPure.reviewCards[0]
+    assert.equal(decCard.cardType, 'decision')
+    if (decCard.cardType === 'decision') {
+      assert.equal(decCard.linkedSessionSummary?.sessionId, 'chat:dec-bot')
+      assert.equal(decCard.linkedSessionSummary?.liveness, 'running_self')
+      assert.equal(decCard.linkedSessionSummary?.workingSinceAt, BASE_TS - 25_000)
+      assert.ok(decCard.linkedSessionSummary?.promptPreview?.includes('/in-your-own-words'))
+    }
+
+    // Escape hatch A: Snoozing the decision immediately restores the running session to Working!
+    const snoozedLedger = snoozeDecisionInLedger(resPure.ledger, decision, 'until_new_reply', null, BASE_TS + 1_000)
+    const resSnoozed = deriveBoardModel(worldPure, snoozedLedger, resPure.carryState, BASE_TS + 1_000)
+    const projSnoozed = projectBoardModel(resSnoozed.model)
+    assertAllTwelveInvariants({ world: worldPure, prevLedger: snoozedLedger, prevCarry: resPure.carryState, result: resSnoozed, projection: projSnoozed, now: BASE_TS + 1_000, label: 'dec-snoozed-escape' })
+    assert.equal(projSnoozed.counts.workingTotal, 1)
+    assert.equal(projSnoozed.workingCards[0].id, 'chat:dec-bot')
+
+    // Escape hatch B (Scenario 2): Real active child worker keeps parent in Working with `hasPendingDecision: true`!
+    const subWorker = makeSession({
+      id: 'chat:sub-w',
+      origin: 'worker',
+      isSupervisedWorker: true,
+      hadHumanInteraction: false,
+      rawState: 'working'
+    })
+    const worldSubtasks = makeWorld({
+      rawSessions: [sessReplying, subWorker],
+      orchestrationEdges: [{ parentId: 'chat:dec-bot', childId: 'chat:sub-w', active: true }],
+      needsYouItems: [decision]
+    })
+    const resSub = deriveBoardModel(worldSubtasks, ledger, createEmptyCarryState(), BASE_TS + 2_000)
+    const projSub = projectBoardModel(resSub.model)
+    assertAllTwelveInvariants({ world: worldSubtasks, prevLedger: ledger, result: resSub, projection: projSub, now: BASE_TS + 2_000, label: 'dec-with-subtasks' })
+    assert.equal(projSub.counts.workingTotal, 2)
+    assert.equal(projSub.workingCards.find((c) => c.id === 'chat:dec-bot')?.hasPendingDecision, true)
+    assert.equal(projSub.reviewCards.some((c) => c.cardType === 'decision' && c.id === 'item:441'), true)
+  })
 })

@@ -958,3 +958,107 @@ test('plain chat multi-turn relay via confirmed quotaSwitch includes session id,
   assert.ok(promptArg.includes('严禁猜测或擅自扩大范围'))
   await worker.deactivate()
 })
+
+test('board.batchRelay root_takeover injects descendant checklist into prompt, converges covered child cards, dismisses system notices without launching, and streams progress', async () => {
+  const coord: LiveSession = {
+    ...BOT_CHAT,
+    id: 'coord-1',
+    botName: 'AtlasBot',
+    workspace: 'AtlasBot',
+    title: '主控编排任务',
+    agent: 'antigravity',
+    rawState: 'done',
+    interruption: { kind: 'quota', label: '配额不足', detail: '403 quota' }
+  }
+  const child1: LiveSession = quotaSession({
+    id: 'child-w-1',
+    isSupervisedWorker: true,
+    parentSessionId: 'coord-1',
+    workspace: 'wt-child-1',
+    worktreeId: 'repo::/tmp/wt-child-1',
+    title: '子任务 A',
+    agent: 'antigravity',
+    rawState: 'done',
+    interruption: { kind: 'quota', label: '配额不足', detail: '403 quota' }
+  })
+  const notice: LiveSession = {
+    ...BOT_CHAT,
+    id: 'notice-home-1',
+    isHomeChat: true,
+    botName: 'AtlasBot',
+    workspace: 'AtlasBot',
+    title: 'Side chat failed: 子任务 A',
+    promptMailType: 'status',
+    prompt: 'Subject: Side chat failed: 子任务 A\nFailed with 403.',
+    agent: 'antigravity',
+    rawState: 'done',
+    interruption: { kind: 'failed', label: '执行失败', detail: 'Side chat failed' }
+  }
+
+  const cli = makeCli([coord, child1, notice])
+  const worker = await mount(cli)
+  await worker.request('board.get', { refresh: true })
+
+  const res = await worker.request('board.batchRelay', {
+    cardIds: ['coord-1'],
+    mode: 'relay',
+    agent: 'claude',
+    model: 'claude-model',
+    effort: 'high',
+    takeoverDescendantsByRoot: { 'coord-1': ['child-w-1'] },
+    dismissSystemNoticeIds: ['notice-home-1'],
+    runId: 'run-takeover-1'
+  })
+
+  assert.equal(res.ok, true)
+  assert.equal(res.succeededCount, 1)
+  assert.equal(res.convergedDescendantCount, 1)
+  assert.equal(res.dismissedNoticeCount, 1)
+  assert.equal(cli.calls.launches.length, 1, 'must launch only the top-level coordinator, never orphan workers or notices')
+  const promptArg = cli.calls.launches[0].find((a) => a.startsWith('--prompt=')) || ''
+  assert.ok(promptArg.includes('同树中断子任务接管清单'), 'coordinator prompt must include descendant takeover checklist')
+  assert.ok(promptArg.includes('orca_session_id:child-w-1'))
+  assert.ok(promptArg.includes('--agent claude --model claude-model --effort high'))
+
+  // All three cards (coord, covered child, system notice) are cleanly converged out of Pending into Done!
+  const snap = res.snapshot!
+  assert.equal(snap.cards.find((c) => c.id === 'coord-1')?.bucket, 'done')
+  assert.equal(snap.cards.find((c) => c.id === 'child-w-1')?.bucket, 'done')
+  assert.equal(snap.cards.find((c) => c.id === 'notice-home-1')?.bucket, 'done')
+
+  await worker.deactivate()
+})
+
+test('board.batchRelay mode=resume continues selected interrupted cards in place on their original model', async () => {
+  const s1 = quotaSession({
+    id: 'net-1',
+    title: '网络中断 1',
+    interruption: { kind: 'network', label: '网络中断', detail: 'ECONNRESET' }
+  })
+  const s2 = quotaSession({
+    id: 'net-2',
+    title: '网络中断 2',
+    interruption: { kind: 'stalled', label: '疑似卡住', detail: 'pending step' }
+  })
+  const resumedIds: string[] = []
+  const cli = makeCli([s1, s2])
+  cli.resumeSession = async (s) => {
+    resumedIds.push(s.id)
+    return { ok: true, via: 'agent_send', message: 'sent' }
+  }
+  const worker = await mount(cli)
+  await worker.request('board.get', { refresh: true })
+
+  const res = await worker.request('board.batchRelay', {
+    cardIds: ['net-1', 'net-2'],
+    mode: 'resume',
+    runId: 'run-resume-1'
+  })
+  assert.equal(res.ok, true)
+  assert.equal(res.succeededCount, 2)
+  assert.equal(res.failedCount, 0)
+  assert.equal(cli.calls.launches.length, 0, 'mode=resume must continue in place without launching new chats')
+  assert.deepEqual(resumedIds.sort(), ['net-1', 'net-2'])
+  assert.equal(res.results.every((r) => r.route === 'resume'), true)
+  await worker.deactivate()
+})

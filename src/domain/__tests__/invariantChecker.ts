@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict'
 import {
   deriveBoardModel,
+  isDecisionCollapsedPureReplySession,
   isRunningLiveness,
   normalizeBareSessionId,
   type BoardProjection,
@@ -157,6 +158,12 @@ export function assertAllTwelveInvariants(ctx: InvariantCheckContext): void {
     projection.archivedCards.filter((c) => c.cardType === 'session').map((c) => c.id)
   )
 
+  const unreadDecisionSessionIds = new Set(
+    model.decisions
+      .filter((d) => d.attention === 'unread' && d.linkedSessionId)
+      .map((d) => d.linkedSessionId as string)
+  )
+
   for (const s of model.sessions) {
     const accounted =
       projectedWorkingIds.has(s.id) ||
@@ -167,8 +174,10 @@ export function assertAllTwelveInvariants(ctx: InvariantCheckContext): void {
       projectedArchivedSessionIds.has(s.id) ||
       (s.hiddenInDone && s.attention === 'acked')
     assert.ok(accounted, `${tag}I1: session ${s.id} was silently swallowed from projection`)
-    // Running-priority invariant (Item #398): any running session MUST NEVER appear in doneCards or archivedCards,
-    // regardless of whether the user acknowledged (`acked`) or marked it read (`read`).
+    // Running-priority invariant (Item #398) & Decision pure-reply collapse invariant (v0.10.14):
+    // Any running session MUST NEVER appear in doneCards or archivedCards. When it is a pure
+    // self-reply under an active unread DecisionCard, it collapses into `DecisionCard.linkedSessionSummary`
+    // and MUST NOT duplicate into workingCards; otherwise it MUST appear in workingCards.
     if (isRunningLiveness(s.liveness)) {
       assert.equal(
         projectedDoneSessionIds.has(s.id),
@@ -180,6 +189,25 @@ export function assertAllTwelveInvariants(ctx: InvariantCheckContext): void {
         false,
         `${tag}I1/RunningPriority: running session ${s.id} (${s.liveness}) leaked into archivedCards`
       )
+      const pureDecisionReply = isDecisionCollapsedPureReplySession(s, model, unreadDecisionSessionIds)
+      if (pureDecisionReply) {
+        assert.equal(
+          projectedWorkingIds.has(s.id),
+          false,
+          `${tag}I1/DecisionSingleCard: pure follow-up reply ${s.id} must not clone into workingCards`
+        )
+        assert.equal(
+          collapsedReviewSessionIds.has(s.id),
+          true,
+          `${tag}I1/DecisionSingleCard: pure follow-up reply ${s.id} must surface on its unread DecisionCard`
+        )
+      } else {
+        assert.equal(
+          projectedWorkingIds.has(s.id),
+          true,
+          `${tag}I1/RunningPriority: non-collapsed running session ${s.id} (${s.liveness}) must stay in workingCards`
+        )
+      }
     }
   }
 
@@ -271,7 +299,6 @@ export function assertAllTwelveInvariants(ctx: InvariantCheckContext): void {
     if (p && c && p !== c) strongChildren.add(c)
   }
   for (const e of world.orchestrationEdges) {
-    if (!e.active) continue
     const p = resolveId(e.parentId)
     const c = resolveId(e.childId)
     if (p && c && p !== c) strongChildren.add(c)

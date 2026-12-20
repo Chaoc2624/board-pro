@@ -297,6 +297,10 @@ export interface ReviewCard {
   delegatedReviewerName?: string
   parentSessionId?: string
   parentSessionTitle?: string
+  /** True when this non-working card's resolved parent session is actively running in `working`. */
+  parentIsWorking?: boolean
+  /** True when this running card also has an active unread `DecisionCard` waiting in `review` (Scenario 2). */
+  hasPendingDecision?: boolean
   childSessionIds?: string[]
   worktreeId: string
   workspace: string
@@ -600,10 +604,15 @@ export interface QuotaSwitchTarget {
   relayFork?: boolean
 }
 
+export type BatchRelayMode = 'relay' | 'resume'
+
 export type BatchRelayExclusionReason =
   | 'system_notice'
   | 'covered_by_workers'
+  | 'covered_by_ancestor'
   | 'already_handed_off'
+
+export type BatchRelayTopologyRole = 'root_takeover' | 'leaf_handoff' | 'standalone'
 
 export interface BatchRelayCandidate {
   cardId: string
@@ -611,11 +620,28 @@ export interface BatchRelayCandidate {
   workspace: string
   agent: string
   interruptionKind: InterruptionKind
+  interruptionDetail?: string
+  worktreeId?: string
   role: 'worker' | 'bot_chat' | 'chat'
+  topologyRole?: BatchRelayTopologyRole
   defaultSelected: boolean
   exclusionReason?: BatchRelayExclusionReason
   coveredWorkerCount?: number
+  coveredDescendantIds?: string[]
+  coveredByAncestorId?: string
   parentCardId?: string
+  parentIsWorking?: boolean
+  workingParentId?: string
+  workingParentTitle?: string
+}
+
+export interface BatchRelayTreeGroup {
+  id: string
+  kind: 'takeover_tree' | 'working_parent_group' | 'standalone'
+  rootId: string
+  rootTitle: string
+  parentIsWorking: boolean
+  memberCardIds: string[]
 }
 
 export interface BatchRelayPlan {
@@ -623,6 +649,12 @@ export interface BatchRelayPlan {
   defaultSelectedIds: string[]
   skippedSystemNoticeCount: number
   dedupedCoordinatorCount: number
+  /** Grouped tree view for structured batch handoff UI (root_takeover trees, working-parent leaf groups, standalone items). */
+  trees?: BatchRelayTreeGroup[]
+  /** Candidate IDs classified as Orca system status notices (`Side chat failed:`) eligible for one-click dismissal. */
+  systemNoticeIds?: string[]
+  /** Count of interrupted descendant cards covered by an interrupted top-level ancestor (`root_takeover`). */
+  coveredDescendantCount?: number
 }
 
 export interface BatchRelayOptionsInput {
@@ -642,18 +674,36 @@ export interface BatchRelayOptionsResult {
 
 export interface BatchRelayInput {
   cardIds: string[]
-  agent: string
+  /** `'relay'` (default): switch to target Agent/model; `'resume'`: continue in place on each card's original model. */
+  mode?: BatchRelayMode
+  agent?: string
   model?: string
   effort?: string
+  /** Selected `root_takeover` cardId -> covered interrupted descendant cardIds to inject into prompt and converge on success. */
+  takeoverDescendantsByRoot?: Record<string, string[]>
+  /** Optional `Side chat failed:` notice card IDs to ack cleanly without launching new sessions. */
+  dismissSystemNoticeIds?: string[]
+  /** Client run token used to match streaming `'batchRelay.progress'` push events. */
+  runId?: string
 }
 
 export interface BatchRelayItemResult {
   cardId: string
   title: string
   status: 'succeeded' | 'skipped' | 'failed'
-  route?: ResumeSwitchRoute
+  route?: ResumeSwitchRoute | 'resume'
   newSessionId?: string
   message: string
+}
+
+export interface BatchRelayProgressEvent {
+  runId: string
+  completed: number
+  total: number
+  succeededCount: number
+  skippedCount: number
+  failedCount: number
+  latest: BatchRelayItemResult
 }
 
 export interface BatchRelayResult {
@@ -663,6 +713,8 @@ export interface BatchRelayResult {
   succeededCount: number
   skippedCount: number
   failedCount: number
+  dismissedNoticeCount?: number
+  convergedDescendantCount?: number
   results: BatchRelayItemResult[]
   snapshot?: BoardSnapshot
 }
@@ -1228,5 +1280,6 @@ declare module 'orca' {
     'room.changed': CommandRoomSnapshot
     'language.changed': { language: LanguageSetting }
     'resume.catalogUpdated': { agents: ResumeAgentOption[]; updatedAt: number }
+    'batchRelay.progress': BatchRelayProgressEvent
   }
 }

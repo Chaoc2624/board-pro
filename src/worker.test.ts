@@ -4081,10 +4081,30 @@ test('Needs-you item stays pinned in review across linked chat activity while li
   const workingChatCard = snapWorking.cards.find((c) => c.id === 'chat:bot-404')
   assert.equal(activeItemCard?.bucket, 'review', 'Needs-you item stays in review while linked chat runs')
   assert.equal(activeItemCard?.itemNumber, 404)
-  assert.equal(workingChatCard?.bucket, 'working', 'linked chat stays visible in working tab')
+  assert.equal(
+    workingChatCard,
+    undefined,
+    'pure follow-up reply under an unread Needs-you decision collapses onto the DecisionCard instead of cloning in Working'
+  )
+  assert.equal(activeItemCard?.linkedSessionSummary?.sessionId, 'chat:bot-404')
+  assert.equal(activeItemCard?.linkedSessionSummary?.liveness, 'running_self')
   assert.equal(snapWorking.counts.review, 1)
   assert.equal(snapWorking.counts.needsDecision, 1)
-  assert.equal(snapWorking.counts.working, 1)
+  assert.equal(snapWorking.counts.working, 0)
+
+  // Escape hatch (Scenario 2): once the linked chat has real active child tasks / subtasks, it surfaces in Working with `hasPendingDecision: true`.
+  sessionsRef.list = [
+    {
+      ...sessionsRef.list[0],
+      activeChildCount: 1,
+      updatedAt: t0 + 15_000
+    }
+  ]
+  const snapWithBg = await worker.request('board.get', { refresh: true })
+  const bgChatCard = snapWithBg.cards.find((c) => c.id === 'chat:bot-404')
+  assert.equal(bgChatCard?.bucket, 'working', 'linked chat with active child tasks must appear in Working')
+  assert.equal(bgChatCard?.hasPendingDecision, true, 'Working card with unread decision carries hasPendingDecision badge')
+  assert.equal(snapWithBg.counts.working, 1)
 
   const openRes = await worker.request('card.open', { id: 'item:404' })
   assert.equal(openRes.ok, true)
@@ -4094,6 +4114,7 @@ test('Needs-you item stays pinned in review across linked chat activity while li
     {
       ...sessionsRef.list[0],
       rawState: 'done',
+      activeChildCount: 0,
       lastAssistantMessage: '流水线全部通过，现在可以拍板了。',
       updatedAt: t0 + 30_000
     }

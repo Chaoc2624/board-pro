@@ -173,6 +173,7 @@ import {
 } from './needsYouRouteUi'
 import {
   applyBatchRelayOptions,
+  applyBatchRelayProgress,
   applyBatchRelayResult,
   applyCachedBatchRelayOptions,
   beginBatchRelaySubmit,
@@ -187,13 +188,22 @@ import {
   mergeBatchRelayOptions,
   openBatchRelayDrawer,
   renderBatchRelayDrawer,
+  renderBatchRelayPickerLists,
   renderBatchRelaySubbarButton,
   selectAllBatchRelayItems,
   selectFailedBatchRelayItems,
   selectRecommendedBatchRelayItems,
+  setBatchRelayFilter,
+  setBatchRelayMode,
+  setBatchRelayPickerQuery,
   syncBatchRelayDrawerPlan,
+  toggleBatchRelayDismissNotices,
+  toggleBatchRelayGroup,
   toggleBatchRelayItem,
-  type BatchRelayDrawerState
+  toggleBatchRelayPicker,
+  toggleBatchRelayTreeExpand,
+  type BatchRelayDrawerState,
+  type BatchRelayScope
 } from './batchRelayDrawer'
 import {
   bindSearchClearControl,
@@ -1775,10 +1785,10 @@ function buildCardListFingerprint(
     const isNewRev = reviewArrivalTracker.isNewReview(c.id) ? '1' : '0'
     const hitSig = searchSig ? buildSearchHitFingerprint(searchSig, getActiveSearchHit(c.id)) : ''
     const linkedSig = c.linkedSessionSummary
-      ? `${c.linkedSessionSummary.sessionId}:${c.linkedSessionSummary.updatedAt}:${c.linkedSessionSummary.hasUnackedHardHealth ? 1 : 0}`
+      ? `${c.linkedSessionSummary.sessionId}:${c.linkedSessionSummary.liveness}:${c.linkedSessionSummary.workingSinceAt || 0}:${c.linkedSessionSummary.updatedAt}:${c.linkedSessionSummary.hasUnackedHardHealth ? 1 : 0}:${c.linkedSessionSummary.promptPreview?.length || 0}`
       : ''
     const healthSig = c.health && c.health.kind !== 'ok' ? `${c.health.kind}:${c.health.hard ? 1 : 0}` : ''
-    const rowSig = `${c.id}\x1f${c.updatedAt}\x1f${c.completedAt || 0}\x1f${c.archivedAt || 0}\x1f${c.title}\x1f${c.replyHash || ''}\x1f${c.promptPreview?.length || 0}\x1f${c.replyPreview?.length || 0}\x1f${c.promptTruncated ? 1 : 0}\x1f${c.replyTruncated ? 1 : 0}\x1f${c.interruption?.kind || ''}\x1f${healthSig}\x1f${linkedSig}\x1f${c.handoff?.toAgent || ''}\x1f${c.snooze?.untilAt || 0}\x1f${stepsLen}:${stepsOpen}\x1f${isExp}${isBusy}${isResuming}${isCurConv}${isNewRev}${quoteState}\x1f${hitSig}\x1e`
+    const rowSig = `${c.id}\x1f${c.updatedAt}\x1f${c.completedAt || 0}\x1f${c.archivedAt || 0}\x1f${c.title}\x1f${c.replyHash || ''}\x1f${c.promptPreview?.length || 0}\x1f${c.replyPreview?.length || 0}\x1f${c.promptTruncated ? 1 : 0}\x1f${c.replyTruncated ? 1 : 0}\x1f${c.interruption?.kind || ''}\x1f${healthSig}\x1f${linkedSig}\x1f${c.hasPendingDecision ? 1 : 0}\x1f${c.handoff?.toAgent || ''}\x1f${c.snooze?.untilAt || 0}\x1f${stepsLen}:${stepsOpen}\x1f${isExp}${isBusy}${isResuming}${isCurConv}${isNewRev}${quoteState}\x1f${hitSig}\x1e`
     h = hashFingerprintStep(h, rowSig)
   }
   return `${listKey}:${cards.length}:${(h >>> 0).toString(36)}`
@@ -3518,6 +3528,11 @@ function renderWorkingCard(
           <span class="card-meta-left">${esc(cardSourceLabel(card))} · ${esc(agentLabel(card.agent))}</span>
         </div>
         <div class="card-tags">
+          ${
+            card.hasPendingDecision
+              ? `<span class="badge badge-pending-decision" title="${esc(t('card.badge.hasPendingDecisionTitle'))}">${esc(t('card.badge.hasPendingDecision'))}</span>`
+              : ''
+          }
           ${card.itemNumber ? `<span class="badge badge-neutral">#${card.itemNumber}</span>` : ''}
           ${statusTag}
           ${
@@ -3894,6 +3909,19 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
       lastExitContext = captureExitContext()
     }
 
+    const batchPlanAllPending = buildBatchRelayPlan(bucketCards)
+    const batchEligibleCount = bucketCards.filter(
+      (c) =>
+        c.bucket === 'review' &&
+        c.kind !== 'item' &&
+        !c.needsDecision &&
+        !c.handoff &&
+        isBatchRelayEligibleInterruption(c.interruption)
+    ).length
+    const batchBtnHtml = renderBatchRelaySubbarButton(batchPlanAllPending, batchEligibleCount, t, {
+      disabled: batchRelayState.submitting
+    })
+
     const subbar = renderPendingSubbar({
       subView: pendingSubView,
       totalCount: bucketCards.length,
@@ -3901,7 +3929,8 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
       readCount: readCountInBucket,
       snoozedCount,
       snoozedPulse: snoozedPillPulseUntil > Date.now(),
-      markableUnreadCount
+      markableUnreadCount,
+      batchActionHtml: batchBtnHtml
     })
 
     if (pendingSubView === 'snoozed') {
@@ -3964,22 +3993,6 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
       return
     }
 
-    const batchPlan = buildBatchRelayPlan(visibleReviewCards)
-    const batchEligibleCount = visibleReviewCards.filter(
-      (c) =>
-        c.bucket === 'review' &&
-        c.kind !== 'item' &&
-        !c.needsDecision &&
-        !c.handoff &&
-        isBatchRelayEligibleInterruption(c.interruption)
-    ).length
-    const batchBtnHtml = renderBatchRelaySubbarButton(batchPlan, batchEligibleCount, t, {
-      disabled: batchRelayState.submitting
-    })
-    const batchBarHtml = batchBtnHtml
-      ? `<div class="pending-batch-bar" data-pending-batch-bar="1">${batchBtnHtml}</div>`
-      : ''
-
     if (visibleReviewCards.length === 0 && pendingSubView !== 'all') {
       newPendingAboveCount = 0
       syncNewAboveBannerDom()
@@ -3999,7 +4012,7 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
       currentId,
       opts?.forceCardId ?? null,
       effectiveExitAnimation,
-      batchBarHtml
+      ''
     )
     if (pendingRestoreScrollTop !== null) {
       reviewListEl.scrollTop = pendingRestoreScrollTop
@@ -5184,13 +5197,18 @@ async function confirmSwitcher(cardId: string): Promise<void> {
   })
 }
 
-async function openBatchRelayModal(): Promise<void> {
-  const unreadCards = getOrderedReviewCards(getFilteredCards())
-  const plan = buildBatchRelayPlan(unreadCards)
+async function openBatchRelayModal(scope?: BatchRelayScope | null): Promise<void> {
+  const sourceCards = scope
+    ? getOrderedReviewCards(board?.cards ?? [])
+    : getOrderedReviewCards(getFilteredCards())
+  const plan = buildBatchRelayPlan(
+    sourceCards,
+    scope ? { scopeParentId: scope.parentId, scopeCardIds: scope.cardIds } : undefined
+  )
   if (plan.candidates.length === 0) return
   if (switcher && switcher.phase !== 'submitting') closeSwitcher()
   const openedFromWarmCache = Boolean(cachedResumeCatalog && cachedResumeCatalog.agents.length > 0)
-  batchRelayState = openBatchRelayDrawer(plan)
+  batchRelayState = openBatchRelayDrawer(plan, undefined, scope ?? null)
   if (openedFromWarmCache && cachedResumeCatalog) {
     batchRelayState = applyCachedBatchRelayOptions(batchRelayState, cachedResumeCatalog)
   }
@@ -5217,25 +5235,52 @@ async function openBatchRelayModal(): Promise<void> {
 }
 
 function getCurrentBatchRelayPlan() {
-  return buildBatchRelayPlan(getOrderedReviewCards(getFilteredCards()))
+  const scope = batchRelayState.scope
+  const cards = scope
+    ? getOrderedReviewCards(board?.cards ?? [])
+    : getOrderedReviewCards(getFilteredCards())
+  return buildBatchRelayPlan(
+    cards,
+    scope ? { scopeParentId: scope.parentId, scopeCardIds: scope.cardIds } : undefined
+  )
 }
 
-function renderBatchRelayDrawerRoot(): void {
+function renderBatchRelayDrawerRoot(focusSearch = false): void {
   if (!batchRelayRootEl) return
   if (!batchRelayState.open) {
     if (batchRelayRootEl.innerHTML !== '') batchRelayRootEl.innerHTML = ''
     return
   }
+  const activeEl = document.activeElement
+  const keepSearchFocus =
+    focusSearch ||
+    Boolean(
+      activeEl instanceof HTMLInputElement &&
+        activeEl.hasAttribute('data-br-search') &&
+        batchRelayRootEl.contains(activeEl)
+    )
+  const prevSelStart = keepSearchFocus && activeEl instanceof HTMLInputElement ? activeEl.selectionStart : null
+  const prevSelEnd = keepSearchFocus && activeEl instanceof HTMLInputElement ? activeEl.selectionEnd : null
+
   const plan = getCurrentBatchRelayPlan()
   if (!batchRelayState.submitting && !batchRelayState.result) {
     batchRelayState = syncBatchRelayDrawerPlan(batchRelayState, plan)
   }
   batchRelayRootEl.innerHTML = renderBatchRelayDrawer(batchRelayState, plan, t, { now: Date.now() })
+  if (keepSearchFocus) {
+    const searchInput = batchRelayRootEl.querySelector<HTMLInputElement>('[data-br-search]')
+    if (searchInput && !searchInput.disabled) {
+      searchInput.focus({ preventScroll: true })
+      const pos = prevSelStart ?? searchInput.value.length
+      searchInput.setSelectionRange(pos, prevSelEnd ?? pos)
+    }
+  }
 }
 
 async function submitBatchRelay(): Promise<void> {
   await submitGuard.run('batch-relay-submit', async () => {
-    const begun = beginBatchRelaySubmit(batchRelayState, t)
+    const plan = getCurrentBatchRelayPlan()
+    const begun = beginBatchRelaySubmit(batchRelayState, t, plan)
     batchRelayState = begun.state
     renderBatchRelayDrawerRoot()
     if (!begun.ok) return
@@ -5895,6 +5940,25 @@ function handleReviewSubbarAction(action: string | undefined, btn: HTMLElement, 
     void openBatchRelayModal()
     return true
   }
+  if (action === 'batch-relay-open-tree') {
+    ev.stopPropagation()
+    const parentId = btn.dataset.parentId || ''
+    if (!parentId) return true
+    const summary = getRunningHierarchy()
+    const group = summary.groups.find((g) => g.card.id === parentId)
+    const failedIds = new Set<string>()
+    if (group) {
+      for (const ch of group.children) {
+        if (isCardHardInterrupted(ch)) failedIds.add(ch.id)
+      }
+    }
+    void openBatchRelayModal({
+      parentId,
+      parentTitle: group?.card.title || group?.card.workspace,
+      cardIds: failedIds.size > 0 ? failedIds : undefined
+    })
+    return true
+  }
   if (action === 'set-pending-view') {
     ev.stopPropagation()
     const nextView = normalizePendingSubView(btn.dataset.view)
@@ -6319,6 +6383,33 @@ batchRelayRootEl?.addEventListener('click', (ev) => {
     renderBatchRelayDrawerRoot()
     return
   }
+  if (action === 'batch-relay-mode') {
+    const mode = target.dataset.mode === 'resume' ? 'resume' : 'relay'
+    batchRelayState = setBatchRelayMode(batchRelayState, mode)
+    renderBatchRelayDrawerRoot()
+    return
+  }
+  if (action === 'batch-relay-filter') {
+    const filter = target.dataset.filter === 'quota' ? 'quota' : 'all'
+    batchRelayState = setBatchRelayFilter(batchRelayState, filter)
+    renderBatchRelayDrawerRoot()
+    return
+  }
+  if (action === 'batch-relay-picker-toggle') {
+    const willOpen = !batchRelayState.pickerExpanded
+    batchRelayState = toggleBatchRelayPicker(batchRelayState)
+    renderBatchRelayDrawerRoot(willOpen)
+    return
+  }
+  if (action === 'batch-relay-tree-expand') {
+    ev.preventDefault()
+    ev.stopPropagation()
+    const treeId = target.dataset.treeId || ''
+    if (!treeId) return
+    batchRelayState = toggleBatchRelayTreeExpand(batchRelayState, treeId)
+    renderBatchRelayDrawerRoot()
+    return
+  }
   if (action === 'batch-relay-select-all') {
     batchRelayState = selectAllBatchRelayItems(batchRelayState, getCurrentBatchRelayPlan())
     renderBatchRelayDrawerRoot()
@@ -6331,6 +6422,21 @@ batchRelayRootEl?.addEventListener('click', (ev) => {
   }
   if (action === 'batch-relay-clear') {
     batchRelayState = clearBatchRelaySelection(batchRelayState)
+    renderBatchRelayDrawerRoot()
+    return
+  }
+  if (action === 'batch-relay-agent') {
+    const agentId = target.dataset.agent || ''
+    if (!agentId) return
+    batchRelayState = chooseBatchRelayAgent(batchRelayState, agentId)
+    renderBatchRelayDrawerRoot()
+    return
+  }
+  if (action === 'batch-relay-model') {
+    const modelId = target.dataset.model || ''
+    const agentId = target.dataset.agent || undefined
+    if (!modelId) return
+    batchRelayState = chooseBatchRelayModel(batchRelayState, modelId, agentId)
     renderBatchRelayDrawerRoot()
     return
   }
@@ -6359,7 +6465,19 @@ batchRelayRootEl?.addEventListener('change', (ev) => {
   if (action === 'batch-relay-toggle') {
     const cardId = target.dataset.id || target.dataset.cardId || ''
     if (!cardId) return
-    batchRelayState = toggleBatchRelayItem(batchRelayState, cardId)
+    batchRelayState = toggleBatchRelayItem(batchRelayState, cardId, getCurrentBatchRelayPlan())
+    renderBatchRelayDrawerRoot()
+    return
+  }
+  if (action === 'batch-relay-group-toggle') {
+    const groupId = target.dataset.groupId || ''
+    if (!groupId) return
+    batchRelayState = toggleBatchRelayGroup(batchRelayState, groupId, getCurrentBatchRelayPlan())
+    renderBatchRelayDrawerRoot()
+    return
+  }
+  if (action === 'batch-relay-dismiss-notices') {
+    batchRelayState = toggleBatchRelayDismissNotices(batchRelayState)
     renderBatchRelayDrawerRoot()
     return
   }
@@ -6371,6 +6489,16 @@ batchRelayRootEl?.addEventListener('change', (ev) => {
   if (action === 'batch-relay-model') {
     batchRelayState = chooseBatchRelayModel(batchRelayState, target.value)
     renderBatchRelayDrawerRoot()
+  }
+})
+
+batchRelayRootEl?.addEventListener('input', (ev) => {
+  const target = ev.target as HTMLInputElement | null
+  if (!target || !target.hasAttribute('data-br-search')) return
+  batchRelayState = setBatchRelayPickerQuery(batchRelayState, target.value)
+  const listsEl = batchRelayRootEl.querySelector<HTMLElement>('[data-br-picker-lists="1"]')
+  if (listsEl) {
+    listsEl.innerHTML = renderBatchRelayPickerLists(batchRelayState, Date.now(), t)
   }
 })
 
@@ -6833,6 +6961,12 @@ async function boot(): Promise<void> {
 
   orca.plugin.on('resume.catalogUpdated', ({ agents }) => {
     applyPushedResumeCatalog(agents)
+  })
+
+  orca.plugin.on('batchRelay.progress', (ev) => {
+    if (!batchRelayState.open || !batchRelayState.submitting) return
+    batchRelayState = applyBatchRelayProgress(batchRelayState, ev)
+    renderBatchRelayDrawerRoot()
   })
 
   // Keep inline `... 展开全部` truncation pixel-accurate when sidebar width or viewport height changes

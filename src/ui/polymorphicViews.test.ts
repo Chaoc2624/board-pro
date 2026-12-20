@@ -797,6 +797,53 @@ describe('Path B Wave 2B UI — 统一计数口径、多态决策卡、硬异常
         assert.ok(emptyHtml.includes('data-action="set-pending-view" data-view="all"'))
         assert.equal(RAW_KEY_PATTERN.test(emptyHtml), false)
       }
+
+      // Sticky batch-handoff pill shows in active pending views and hides in snoozed view.
+      const htmlWithBatch = renderPendingSubbar({
+        subView: 'all',
+        totalCount: 4,
+        unreadCount: 3,
+        readCount: 1,
+        batchActionHtml: '<button data-action="batch-relay-open">Batch (2)</button>',
+        locale
+      })
+      assert.ok(htmlWithBatch.includes('pending-batch-bar is-sticky'))
+      assert.ok(htmlWithBatch.includes('data-action="batch-relay-open"'))
+      const htmlSnoozedBatch = renderPendingSubbar({
+        subView: 'snoozed',
+        totalCount: 4,
+        unreadCount: 3,
+        readCount: 1,
+        batchActionHtml: '<button data-action="batch-relay-open">Batch (2)</button>',
+        locale
+      })
+      assert.equal(htmlSnoozedBatch.includes('data-action="batch-relay-open"'), false)
+    }
+  })
+
+  test('10. v0.10.14 DecisionCard linked pure follow-up reply renders live breathing indicator and prompt preview in en & zh', () => {
+    const now = 1_797_540_030_000
+    for (const locale of ['en', 'zh'] as const) {
+      const html = renderDecisionLinkedSessionBlock(
+        {
+          sessionId: 'chat:dec-live',
+          title: '发版确认',
+          liveness: 'running_self',
+          health: { kind: 'ok' },
+          promptPreview: '/in-your-own-words 解释一下差异',
+          workingSinceAt: now - 27_000,
+          updatedAt: now,
+          hasUnackedHardHealth: false
+        },
+        { locale, now }
+      )
+      assert.ok(html.includes('decision-linked-session is-replying'))
+      assert.ok(html.includes('data-linked-replying="1"'))
+      assert.ok(html.includes('decision-linked-dot is-replying'))
+      assert.ok(html.includes(`data-live-since="${now - 27_000}"`))
+      assert.ok(html.includes('/in-your-own-words'))
+      assert.ok(html.includes(locale === 'zh' ? '回复中' : 'Replying'))
+      assert.equal(RAW_KEY_PATTERN.test(html), false)
     }
   })
 })
