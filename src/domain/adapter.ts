@@ -116,6 +116,7 @@ function mapOrchestrationEdge(e: CollectedOrchestrationEdge): RawOrchestrationEd
     childId: e.childSessionId,
     ...(e.runId ? { runId: e.runId } : {}),
     ...(e.dispatchId ? { dispatchId: e.dispatchId } : {}),
+    ...(e.forMessageId ? { forMessageId: e.forMessageId } : {}),
     active: e.active,
     ...(e.createdAt != null ? { createdAt: e.createdAt } : {})
   }
@@ -221,6 +222,12 @@ export function collectedFactsToRawWorldSnapshot(
       turnCompleted: fact.turnCompleted,
       activeBgTaskCount: fact.activeBgTaskCount,
       ownActiveChildCount: fact.ownActiveChildCount,
+      ...(fact.activeWorkingItemCount && fact.activeWorkingItemCount > 0
+        ? { activeWorkingItemCount: fact.activeWorkingItemCount }
+        : {}),
+      ...(fact.latestClosedItemAt != null && fact.latestClosedItemAt > 0
+        ? { latestClosedItemAt: fact.latestClosedItemAt }
+        : {}),
       interruption: buildRawInterruption(fact.interruption, fact.updatedAt, fact.normalizedReplyHash),
       ...(fact.userCancelled ? { userCancelled: true } : {}),
       pendingReplyAt,

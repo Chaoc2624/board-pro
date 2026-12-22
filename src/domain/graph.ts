@@ -11,6 +11,7 @@
 
 import {
   normalizeBareSessionId,
+  type CrossBotDelegationPurpose,
   type ExecutionDAG,
   type ExecutionEdge,
   type RawCrossBotEdge,
@@ -55,14 +56,83 @@ const PRIORITY_ORCHESTRATION_ACTIVE = 80
 const PRIORITY_ORCHESTRATION_INACTIVE = 75
 const PRIORITY_CROSS_BOT_OPEN = 50
 const PRIORITY_CROSS_BOT_CLOSED = 10
+/** Tolerance for SQLite second-truncated timestamps vs millisecond session timestamps when checking Home Chat causality. */
+const CROSS_BOT_HOME_TIME_SKEW_MS = 2_000
 
-function isClosedCrossBotForTarget(
+interface StrongChildFact {
+  childId: SessionId
+  active: boolean
+  createdAt: number
+  forMessageId: string | null
+}
+
+/** Single source of truth for cross-Bot delegation purposes (`handoff` | `question`). */
+export function isCrossBotDelegationPurpose(
+  purpose: string | null | undefined
+): purpose is CrossBotDelegationPurpose {
+  const normalized = (purpose || '').trim().toLowerCase()
+  return normalized === 'handoff' || normalized === 'question'
+}
+
+/**
+ * Single source of truth identifying a dedicated non-home Bot topic with no direct human turn.
+ * Shared across DAG retention, orphan settlement, Pending suppression, and subtree completion rollup.
+ */
+export function isDedicatedCrossBotTopic(
+  session: Pick<RawSessionFact, 'isBotChat' | 'isHomeChat' | 'hadHumanInteraction' | 'origin'> | undefined
+): boolean {
+  return Boolean(
+    session &&
+      session.isBotChat &&
+      !session.isHomeChat &&
+      !session.hadHumanInteraction &&
+      session.origin === 'bot_topic'
+  )
+}
+
+/**
+ * Single source of truth: a dedicated non-home cross-Bot (`question` or `handoff`) child topic
+ * that finished normally (`rawState === 'done'`) without human takeover.
+ */
+export function isDedicatedCrossBotSubtaskDone(
+  edge: Pick<RawCrossBotEdge, 'purpose'>,
+  target:
+    | Pick<RawSessionFact, 'isBotChat' | 'isHomeChat' | 'hadHumanInteraction' | 'origin' | 'rawState'>
+    | undefined
+): boolean {
+  return Boolean(
+    isCrossBotDelegationPurpose(edge.purpose) &&
+      isDedicatedCrossBotTopic(target) &&
+      target!.rawState === 'done'
+  )
+}
+
+/**
+ * Single source of truth for whether a cross-Bot edge is still open for propagating off-window
+ * worker/item liveness upward (`handoff` until `endedAt`; `question` until answered or `endedAt`).
+ */
+export function isCrossBotEdgeOpenForPropagation(edge: {
+  purpose?: string | null
+  endedAt?: number | null
+  hasReply?: boolean
+  repliedAt?: number | null
+}): boolean {
+  const p = (edge.purpose || '').trim().toLowerCase()
+  if (p !== 'handoff' && p !== 'question') return false
+  if (edge.endedAt != null && edge.endedAt > 0) return false
+  if (p === 'question' && (edge.hasReply || (edge.repliedAt != null && edge.repliedAt > 0))) {
+    return false
+  }
+  return true
+}
+
+export function isCrossBotEdgeClosedForTarget(
   edge: RawCrossBotEdge,
   target: RawSessionFact | undefined
 ): boolean {
   // 1. Explicit lifecycle end (`bot_request_outcomes.ended_at`) always closes the delegation.
   if (edge.endedAt != null) return true
-  // 2. Questions close as soon as any answer/reply arrives.
+  // 2. Questions close as soon as any answer/reply arrives (`bot_request_outcomes.ended_at` stays NULL for questions).
   if (edge.purpose === 'question') {
     return Boolean(edge.hasReply || edge.repliedAt != null)
   }
@@ -100,13 +170,13 @@ function closedTimestamp(edge: RawCrossBotEdge): number {
  * Determines whether a closed cross-Bot edge has been superseded by a newer independent turn on `target`.
  * Once superseded, the edge is severed completely so a 12h magic window can never hijack new topics.
  *
- * Important: for a dedicated non-home `handoff` Bot topic (`!isHomeChat && !hadHumanInteraction && origin === 'bot_topic'`),
- * entering `rawState === 'done'` right after replying stamps `stateStartedAt` (ms) slightly after SQLite's
- * second-truncated `endedAt`/`repliedAt`. That `done` transition is the SAME delegated task finishing, NOT
- * a new independent topic — preserve the closed (`active: false`) parent edge unless target starts working
- * again or is taken over by a human.
+ * Important: for a dedicated non-home cross-Bot (`question` or `handoff`) topic (`isDedicatedCrossBotTopic`),
+ * entering `rawState === 'done'` right after replying stamps `stateStartedAt` (ms) after SQLite's
+ * second-truncated `repliedAt`/`endedAt` (e.g. closing summary 0.4s-15s after `reply_to`). That `done`
+ * transition is the SAME delegated task finishing, NOT a new independent topic — preserve the closed
+ * (`active: false`) parent edge unless target starts working again or is taken over by a human.
  */
-function hasTargetStartedNewerTurnAfterClose(
+export function hasTargetStartedNewerTurnAfterClose(
   edge: RawCrossBotEdge,
   target: RawSessionFact,
   closedAt: number
@@ -118,13 +188,7 @@ function hasTargetStartedNewerTurnAfterClose(
   if (target.origin === 'human' && Math.max(turnStart, target.updatedAt) > closedAt) return true
   if (target.hadHumanInteraction && Math.max(turnStart, target.updatedAt) > closedAt) return true
   if (target.rawState === 'working' && Math.max(turnStart, target.updatedAt) > closedAt) return true
-  const isDedicatedHandoffDone =
-    edge.purpose === 'handoff' &&
-    !target.isHomeChat &&
-    !target.hadHumanInteraction &&
-    target.origin === 'bot_topic' &&
-    target.rawState === 'done'
-  if (isDedicatedHandoffDone) return false
+  if (isDedicatedCrossBotSubtaskDone(edge, target)) return false
   if (turnStart > closedAt) return true
   return false
 }
@@ -223,7 +287,8 @@ function defaultNodeActivity(session: RawSessionFact): GraphNodeActivity {
   const isSelfRunning =
     session.rawState === 'working' ||
     session.ownActiveChildCount > 0 ||
-    session.activeBgTaskCount > 0
+    session.activeBgTaskCount > 0 ||
+    (session.activeWorkingItemCount ?? 0) > 0
   const isSelfBlocked = session.rawState === 'blocked' || session.rawState === 'waiting'
   const isSelfHardInterrupted = Boolean(session.interruption && session.interruption.hard)
   return { isSelfRunning, isSelfBlocked, isSelfHardInterrupted }
@@ -321,43 +386,59 @@ export function buildExecutionDAG(input: BuildExecutionDAGInput): ExecutionDAG {
     return bare ? canonicalByKey.get(bare) ?? null : null
   }
 
-  const candidates: CandidateEdge[] = []
+  const activityById: Record<SessionId, GraphNodeActivity> = {}
+  for (const s of input.sessions) {
+    if (!sessionById.has(s.id)) continue
+    activityById[s.id] = input.nodeActivityById?.[s.id] ?? defaultNodeActivity(s)
+  }
 
-  // Tier 1: Strong process edges (`worktree ps` parentPaneKey / childOf / ps.children).
+  // Pre-resolve Tier 1 (process) & Tier 2 (orchestration) strong edges so Home Chat cross-Bot guards
+  // can inspect existing unrelated active children before accepting any cross-Bot soft edge.
+  interface ResolvedProcessEdge {
+    parentId: SessionId
+    childId: SessionId
+    active: boolean
+    createdAt: number
+  }
+  interface ResolvedOrchestrationEdge {
+    parentId: SessionId
+    childId: SessionId
+    active: boolean
+    createdAt: number
+    forMessageId: string | null
+  }
+
+  const resolvedProcessEdges: ResolvedProcessEdge[] = []
+  const resolvedOrchEdges: ResolvedOrchestrationEdge[] = []
+  const strongChildrenByParent = new Map<SessionId, StrongChildFact[]>()
+  const recordStrongChild = (parentId: SessionId, fact: StrongChildFact): void => {
+    let list = strongChildrenByParent.get(parentId)
+    if (!list) {
+      list = []
+      strongChildrenByParent.set(parentId, list)
+    }
+    list.push(fact)
+  }
+
   for (const e of input.processEdges) {
     const parentId = resolveId(e.parentId)
     const childId = resolveId(e.childId)
     if (!parentId || !childId || parentId === childId) continue
-    candidates.push({
-      parentId,
-      childId,
-      kind: 'process_child',
-      strength: 'strong',
-      active: Boolean(e.active),
-      createdAt: e.createdAt ?? 0,
-      lastAt: e.createdAt ?? 0,
-      priority: e.active ? PRIORITY_PROCESS_ACTIVE : PRIORITY_PROCESS_INACTIVE
-    })
+    const active = Boolean(e.active)
+    const createdAt = e.createdAt ?? 0
+    resolvedProcessEdges.push({ parentId, childId, active, createdAt })
+    recordStrongChild(parentId, { childId, active, createdAt, forMessageId: null })
   }
 
-  // Tier 2: Strong orchestration worker edges (`worker-list` dispatch -> run coordinator).
-  // Inactive edges (`active: false`) preserve static parent-child lineage for interrupted batch handoff trees
-  // without ever propagating liveness upward (`computeSubtreeStats` & `buildWorkingExecutionTree` strictly gate on `edge.active`).
   for (const e of input.orchestrationEdges) {
     const parentId = resolveId(e.parentId)
     const childId = resolveId(e.childId)
     if (!parentId || !childId || parentId === childId) continue
     const active = Boolean(e.active)
-    candidates.push({
-      parentId,
-      childId,
-      kind: 'orchestration_worker',
-      strength: 'strong',
-      active,
-      createdAt: e.createdAt ?? 0,
-      lastAt: e.createdAt ?? 0,
-      priority: active ? PRIORITY_ORCHESTRATION_ACTIVE : PRIORITY_ORCHESTRATION_INACTIVE
-    })
+    const createdAt = e.createdAt ?? 0
+    const forMessageId = typeof e.forMessageId === 'string' && e.forMessageId.trim() ? e.forMessageId.trim() : null
+    resolvedOrchEdges.push({ parentId, childId, active, createdAt, forMessageId })
+    recordStrongChild(parentId, { childId, active, createdAt, forMessageId })
   }
 
   // Tier 3: Cross-Bot delegation soft edges (strict N-hop reverse-callback filtering + lifecycle severing).
@@ -372,7 +453,7 @@ export function buildExecutionDAG(input: BuildExecutionDAGInput): ExecutionDAG {
     const sourceId = resolveId(raw.sourceSessionId) ?? normalizeBareSessionId(raw.sourceSessionId)
     const targetId = resolveId(raw.targetSessionId) ?? normalizeBareSessionId(raw.targetSessionId)
     if (!sourceId || !targetId || sourceId === targetId) continue
-    const isClosed = isClosedCrossBotForTarget(raw, sessionById.get(targetId))
+    const isClosed = isCrossBotEdgeClosedForTarget(raw, sessionById.get(targetId))
     const resolved: ResolvedCrossBotEdge = {
       raw,
       sourceId,
@@ -400,9 +481,15 @@ export function buildExecutionDAG(input: BuildExecutionDAGInput): ExecutionDAG {
   }
 
   // Filter live cross-Bot edges: drop reverse callbacks & severed closed edges.
+  // Also track dedicated non-home cross-Bot targets whose delegation already settled/replied
+  // while their caller left the live window so they stay converged instead of resurrecting into Pending.
   const validCrossBot: ResolvedCrossBotEdge[] = []
+  const openCrossBotSourcesByTarget = new Map<SessionId, Set<SessionId>>()
+  const causalDelegationByTargetAndMsgId = new Map<string, ResolvedCrossBotEdge>()
+  const settledOrphanCandidateIds = new Set<SessionId>()
+
   for (const edge of allResolvedCrossBot) {
-    if (!sessionById.has(edge.sourceId) || !sessionById.has(edge.targetId)) continue
+    if (!sessionById.has(edge.targetId)) continue
     if (
       isReverseCrossBotCallback(
         edge,
@@ -413,14 +500,204 @@ export function buildExecutionDAG(input: BuildExecutionDAGInput): ExecutionDAG {
     ) {
       continue
     }
+    if (!sessionById.has(edge.sourceId)) {
+      const targetSession = sessionById.get(edge.targetId)!
+      if (
+        edge.isClosed &&
+        isDedicatedCrossBotSubtaskDone(edge.raw, targetSession) &&
+        !hasTargetStartedNewerTurnAfterClose(edge.raw, targetSession, edge.closedAt)
+      ) {
+        settledOrphanCandidateIds.add(edge.targetId)
+      }
+      continue
+    }
+    // Track un-ended cross-Bot requests by `(targetId, messageId)` before closed-reuse severing so
+    // an orchestration worker explicitly stamped with `forMessageId === edge.raw.id` remains attributable
+    // even if a shared Home Chat moved on to another turn after sending an initial acceptance reply.
+    const canCarryExactForMessageId =
+      edge.raw.id &&
+      edge.raw.endedAt == null &&
+      (edge.raw.purpose === 'handoff' || (!edge.raw.hasReply && edge.raw.repliedAt == null))
+    if (canCarryExactForMessageId) {
+      const k = `${edge.targetId}\0${edge.raw.id}`
+      if (!causalDelegationByTargetAndMsgId.has(k)) {
+        causalDelegationByTargetAndMsgId.set(k, edge)
+      }
+    }
     if (edge.isClosed) {
       const targetSession = sessionById.get(edge.targetId)!
       if (hasTargetStartedNewerTurnAfterClose(edge.raw, targetSession, edge.closedAt)) {
         // Sever completely: closed delegation is superseded by target's newer turn.
         continue
       }
+    } else {
+      let sources = openCrossBotSourcesByTarget.get(edge.targetId)
+      if (!sources) {
+        sources = new Set<SessionId>()
+        openCrossBotSourcesByTarget.set(edge.targetId, sources)
+      }
+      sources.add(edge.sourceId)
     }
     validCrossBot.push(edge)
+  }
+
+  /**
+   * Guards against swallowing a long-lived multiplexed Bot Home Chat (`isHomeChat === true`) and its
+   * unrelated pre-existing workers into a caller's subtask tree. Dedicated `--chat new` non-home topics
+   * (`!target.isHomeChat`) are NEVER blocked here so full-lifecycle delegation & v0.10.10 convergence stay intact.
+   */
+  const canAttachHomeChatTarget = (
+    edge: ResolvedCrossBotEdge,
+    targetSession: RawSessionFact
+  ): boolean => {
+    if (!targetSession.isHomeChat) return true
+    const edgeCreatedAt = edge.raw.createdAt || edge.raw.lastAt || 0
+
+    // 1. Multiple concurrent open cross-Bot callers targeting the same shared Home Chat:
+    //    cannot exclusively swallow the Home Chat under one caller.
+    const openSources = openCrossBotSourcesByTarget.get(edge.targetId)
+    if (openSources && openSources.size > 1) return false
+
+    // 2. Target Home Chat has any active strong child that predates this cross-Bot edge (or is explicitly
+    //    stamped for a different message): swallowing the Home Chat would pull unrelated old workers into caller.
+    const strongChildren = strongChildrenByParent.get(edge.targetId) ?? []
+    let activeStrongChildCount = 0
+    for (const ch of strongChildren) {
+      const chAct = activityById[ch.childId]
+      const chActive = ch.active || Boolean(chAct?.isSelfRunning || chAct?.isSelfBlocked)
+      if (!chActive) continue
+      activeStrongChildCount += 1
+      if (ch.forMessageId) {
+        if (ch.forMessageId !== edge.raw.id) return false
+        continue
+      }
+      const chSess = sessionById.get(ch.childId)
+      const childCreatedAt = ch.createdAt > 0 ? ch.createdAt : (chSess?.stateStartedAt ?? 0)
+      if (
+        edgeCreatedAt > 0 &&
+        childCreatedAt > 0 &&
+        childCreatedAt < edgeCreatedAt - CROSS_BOT_HOME_TIME_SKEW_MS
+      ) {
+        return false
+      }
+    }
+
+    // 3. Target Home Chat itself was already running/blocked on an independent earlier mainline turn
+    //    before this cross-Bot message arrived.
+    const targetStart = targetSession.stateStartedAt ?? 0
+    const targetSelfActive =
+      targetSession.rawState === 'working' ||
+      targetSession.rawState === 'blocked' ||
+      targetSession.rawState === 'waiting'
+    if (
+      targetSelfActive &&
+      edgeCreatedAt > 0 &&
+      targetStart > 0 &&
+      targetStart < edgeCreatedAt - CROSS_BOT_HOME_TIME_SKEW_MS
+    ) {
+      return false
+    }
+
+    // 4. Target Home Chat is actively working on an explicit direct human owner turn.
+    if (
+      targetSession.rawState === 'working' &&
+      targetSession.hadHumanInteraction &&
+      targetSession.isNonOwnerTurn === false
+    ) {
+      return false
+    }
+
+    // 5. Target Home Chat carries off-window / unaccounted background tasks that predate this edge.
+    const unaccountedBg =
+      Math.max(0, targetSession.ownActiveChildCount - activeStrongChildCount) +
+      targetSession.activeBgTaskCount
+    if (unaccountedBg > 0 && edgeCreatedAt > 0) {
+      const targetLastTouch = Math.max(targetStart, targetSession.updatedAt || 0)
+      if (
+        (targetStart > 0 && targetStart < edgeCreatedAt - CROSS_BOT_HOME_TIME_SKEW_MS) ||
+        (targetLastTouch > 0 && targetLastTouch < edgeCreatedAt - CROSS_BOT_HOME_TIME_SKEW_MS)
+      ) {
+        return false
+      }
+    }
+
+    return true
+  }
+
+  const attachableCrossBot: ResolvedCrossBotEdge[] = []
+  const blockedHomeTargets = new Set<SessionId>()
+  for (const edge of validCrossBot) {
+    const targetSession = sessionById.get(edge.targetId)!
+    if (targetSession.isHomeChat && !canAttachHomeChatTarget(edge, targetSession)) {
+      blockedHomeTargets.add(edge.targetId)
+      continue
+    }
+    attachableCrossBot.push(edge)
+  }
+  // Also mark Home Chat targets that have an un-ended exact `forMessageId` edge already closed/severed on target reuse
+  // (e.g. Home Chat replied status and then moved on to a human turn while its `forMessageId` worker is still running).
+  for (const edge of causalDelegationByTargetAndMsgId.values()) {
+    const targetSession = sessionById.get(edge.targetId)
+    if (targetSession?.isHomeChat && !attachableCrossBot.some((a) => a.targetId === edge.targetId && a.sourceId === edge.sourceId)) {
+      blockedHomeTargets.add(edge.targetId)
+    }
+  }
+
+  const candidates: CandidateEdge[] = []
+
+  // Tier 1: Strong process edges (`worktree ps` parentPaneKey / childOf / ps.children).
+  for (const e of resolvedProcessEdges) {
+    candidates.push({
+      parentId: e.parentId,
+      childId: e.childId,
+      kind: 'process_child',
+      strength: 'strong',
+      active: e.active,
+      createdAt: e.createdAt,
+      lastAt: e.createdAt,
+      priority: e.active ? PRIORITY_PROCESS_ACTIVE : PRIORITY_PROCESS_INACTIVE
+    })
+  }
+
+  // Tier 2: Strong orchestration worker edges (`worker-list` dispatch -> run coordinator).
+  // Inactive edges (`active: false`) preserve static parent-child lineage for interrupted batch handoff trees
+  // without ever propagating liveness upward (`computeSubtreeStats` & `buildWorkingExecutionTree` strictly gate on `edge.active`).
+  // When a shared Home Chat cannot be swallowed as a whole (`blockedHomeTargets`), any worker it spawned
+  // explicitly stamped with `forMessageId` matching an un-ended cross-Bot request is causally attributed
+  // directly to the requester while preserving `delegatedViaSessionId` for coordinator handoff routing.
+  for (const e of resolvedOrchEdges) {
+    const basePriority = e.active ? PRIORITY_ORCHESTRATION_ACTIVE : PRIORITY_ORCHESTRATION_INACTIVE
+    let addedCausalOverride = false
+    if (e.forMessageId && blockedHomeTargets.has(e.parentId)) {
+      const matched = causalDelegationByTargetAndMsgId.get(`${e.parentId}\0${e.forMessageId}`)
+      if (matched && matched.sourceId !== e.childId && sessionById.has(matched.sourceId)) {
+        candidates.push({
+          parentId: matched.sourceId,
+          childId: e.childId,
+          kind: 'orchestration_worker',
+          strength: 'strong',
+          active: e.active,
+          createdAt: e.createdAt,
+          lastAt: e.createdAt,
+          forMessageId: e.forMessageId,
+          requestId: matched.raw.id,
+          delegatedViaSessionId: e.parentId,
+          priority: basePriority + 1
+        })
+        addedCausalOverride = true
+      }
+    }
+    candidates.push({
+      parentId: e.parentId,
+      childId: e.childId,
+      kind: 'orchestration_worker',
+      strength: 'strong',
+      active: e.active,
+      createdAt: e.createdAt,
+      lastAt: e.createdAt,
+      ...(e.forMessageId ? { forMessageId: e.forMessageId } : {}),
+      priority: addedCausalOverride ? basePriority : basePriority
+    })
   }
 
   // Deduplicate directed pairs (A -> B): keep open over closed, shallower depth, then latest `lastAt`.
@@ -434,7 +711,7 @@ export function buildExecutionDAG(input: BuildExecutionDAGInput): ExecutionDAG {
     if (a.raw.createdAt !== b.raw.createdAt) return a.raw.createdAt > b.raw.createdAt
     return a.raw.id < b.raw.id
   }
-  for (const edge of validCrossBot) {
+  for (const edge of attachableCrossBot) {
     const pairKey = `${edge.sourceId}\0${edge.targetId}`
     const prev = bestByPair.get(pairKey)
     if (!prev || isBetterCrossBot(edge, prev)) {
@@ -510,7 +787,9 @@ export function buildExecutionDAG(input: BuildExecutionDAGInput): ExecutionDAG {
       ...(c.purpose !== undefined ? { purpose: c.purpose } : {}),
       ...(c.rootKey !== undefined ? { rootKey: c.rootKey } : {}),
       ...(c.depth !== undefined ? { depth: c.depth } : {}),
-      ...(c.requestId !== undefined ? { requestId: c.requestId } : {})
+      ...(c.requestId !== undefined ? { requestId: c.requestId } : {}),
+      ...(c.forMessageId !== undefined ? { forMessageId: c.forMessageId } : {}),
+      ...(c.delegatedViaSessionId !== undefined ? { delegatedViaSessionId: c.delegatedViaSessionId } : {})
     }
     parentEdgeById[c.childId] = edge
     childIdsById[c.parentId].push(c.childId)
@@ -541,16 +820,13 @@ export function buildExecutionDAG(input: BuildExecutionDAGInput): ExecutionDAG {
     assignDepth(rootId, 0)
   }
 
-  const activityById: Record<SessionId, GraphNodeActivity> = {}
-  for (const s of input.sessions) {
-    if (!sessionById.has(s.id)) continue
-    activityById[s.id] = input.nodeActivityById?.[s.id] ?? defaultNodeActivity(s)
-  }
-
   const { hasActiveDescendantById, subtreeStatsById } = computeSubtreeStats(
     { nodeIds, roots, parentEdgeById, childIdsById },
     activityById
   )
+  const settledOrphanDelegationIds = [...settledOrphanCandidateIds]
+    .filter((id) => parentEdgeById[id] === null)
+    .sort()
 
   return {
     nodeIds,
@@ -560,6 +836,171 @@ export function buildExecutionDAG(input: BuildExecutionDAGInput): ExecutionDAG {
     childIdsById,
     depthById,
     hasActiveDescendantById,
-    subtreeStatsById
+    subtreeStatsById,
+    settledOrphanDelegationIds
   }
+}
+
+export interface SubtreeCompletionInput {
+  sessions: readonly RawSessionFact[]
+  crossBotEdges: readonly RawCrossBotEdge[]
+  dag: Pick<ExecutionDAG, 'nodeIds' | 'roots' | 'parentEdgeById' | 'childIdsById' | 'hasActiveDescendantById'>
+  isSessionRunningById: Record<SessionId, boolean>
+}
+
+/**
+ * Pure SSOT calculation of the latest settled cross-Bot subtree completion/callback watermark
+ * (epoch ms) for each parent session.
+ *
+ * Key guarantees:
+ * 1. Reverse callbacks (N-hop `answersRequest` / shallower `rootKey`/`depth`) NEVER produce watermarks.
+ * 2. Active/running child subtrees NEVER emit premature completion watermarks (Rule 1 locks parent in Working).
+ * 3. Shared Bot Home Chats (`isHomeChat === true`) and reused/human-taken-over targets NEVER leak their
+ *    own `updatedAt` or `latestClosedItemAt` onto old parents — only edge-specific `endedAt`/`repliedAt` count.
+ * 4. Dedicated non-home delegated Bot topics (`!isHomeChat && !hadHumanInteraction && origin === 'bot_topic'`)
+ *    contribute their exact ms completion timestamps (`endedAt`, `repliedAt`, `latestClosedItemAt`, `updatedAt`)
+ *    and propagate bottom-up across multi-hop dedicated subtrees.
+ */
+export function computeSubtreeCompletionWatermarkById(
+  input: SubtreeCompletionInput
+): Record<SessionId, number> {
+  const sessionById = new Map<SessionId, RawSessionFact>()
+  const canonicalByKey = new Map<string, SessionId>()
+  for (const s of input.sessions) {
+    if (sessionById.has(s.id)) continue
+    sessionById.set(s.id, s)
+    canonicalByKey.set(s.id, s.id)
+    const bare = normalizeBareSessionId(s.bareId || s.id)
+    if (bare) canonicalByKey.set(bare, s.id)
+    const bareFromId = normalizeBareSessionId(s.id)
+    if (bareFromId) canonicalByKey.set(bareFromId, s.id)
+  }
+  const resolveId = (rawId: string | null | undefined): SessionId | null => {
+    if (!rawId) return null
+    const direct = canonicalByKey.get(rawId)
+    if (direct) return direct
+    const bare = normalizeBareSessionId(rawId)
+    return bare ? canonicalByKey.get(bare) ?? null : null
+  }
+
+  const allResolved: ResolvedCrossBotEdge[] = []
+  const reqById = new Map<string, ResolvedCrossBotEdge>()
+  const minSourceDepthByRootAndSession = new Map<string, number>()
+  const rootEdgesByKey = new Map<string, ResolvedCrossBotEdge[]>()
+
+  for (const raw of input.crossBotEdges) {
+    const sourceId = resolveId(raw.sourceSessionId) ?? normalizeBareSessionId(raw.sourceSessionId)
+    const targetId = resolveId(raw.targetSessionId) ?? normalizeBareSessionId(raw.targetSessionId)
+    if (!sourceId || !targetId || sourceId === targetId) continue
+    const isClosed = isCrossBotEdgeClosedForTarget(raw, sessionById.get(targetId))
+    const resolved: ResolvedCrossBotEdge = {
+      raw,
+      sourceId,
+      targetId,
+      isClosed,
+      closedAt: isClosed ? closedTimestamp(raw) : 0
+    }
+    allResolved.push(resolved)
+    if (raw.id) reqById.set(raw.id, resolved)
+    if (raw.rootKey) {
+      let list = rootEdgesByKey.get(raw.rootKey)
+      if (!list) {
+        list = []
+        rootEdgesByKey.set(raw.rootKey, list)
+      }
+      list.push(resolved)
+      if (raw.depth != null) {
+        const key = `${raw.rootKey}\0${sourceId}`
+        const prev = minSourceDepthByRootAndSession.get(key)
+        if (prev === undefined || raw.depth < prev) {
+          minSourceDepthByRootAndSession.set(key, raw.depth)
+        }
+      }
+    }
+  }
+
+  const watermarkById: Record<SessionId, number> = {}
+  const bump = (sid: SessionId, ts: number): void => {
+    if (ts > 0 && ts > (watermarkById[sid] ?? 0)) {
+      watermarkById[sid] = ts
+    }
+  }
+
+  for (const edge of allResolved) {
+    if (!sessionById.has(edge.sourceId)) continue
+    if (
+      isReverseCrossBotCallback(
+        edge,
+        reqById,
+        minSourceDepthByRootAndSession,
+        rootEdgesByKey
+      )
+    ) {
+      continue
+    }
+    const target = sessionById.get(edge.targetId)
+    const targetActive = Boolean(
+      target &&
+        (input.isSessionRunningById[edge.targetId] || input.dag.hasActiveDescendantById[edge.targetId])
+    )
+    if (targetActive) continue
+
+    const endedAt = edge.raw.endedAt && edge.raw.endedAt > 0 ? edge.raw.endedAt : 0
+    const repliedAt =
+      edge.raw.hasReply && edge.raw.repliedAt && edge.raw.repliedAt > 0 ? edge.raw.repliedAt : 0
+
+    const parentEdge = target ? input.dag.parentEdgeById[edge.targetId] : null
+    const isDedicatedAttachedChild = Boolean(
+      target &&
+        isDedicatedCrossBotTopic(target) &&
+        !target.isBackfilledBotChat &&
+        parentEdge?.parentId === edge.sourceId &&
+        parentEdge.kind === 'cross_bot_delegation' &&
+        target.rawState === 'done'
+    )
+
+    if (isDedicatedAttachedChild && target) {
+      const edgeCreatedAt = edge.raw.createdAt || edge.raw.lastAt || 0
+      const floor = edgeCreatedAt > 0 ? edgeCreatedAt - CROSS_BOT_HOME_TIME_SKEW_MS : 0
+      const closedItemAt =
+        target.latestClosedItemAt && target.latestClosedItemAt > 0 && target.latestClosedItemAt >= floor
+          ? target.latestClosedItemAt
+          : 0
+      const hasSettlementSignal =
+        endedAt > 0 || repliedAt > 0 || closedItemAt > 0 || target.turnCompleted === true
+      const targetDoneAt =
+        hasSettlementSignal && target.updatedAt > 0 && target.updatedAt >= floor ? target.updatedAt : 0
+      bump(edge.sourceId, Math.max(endedAt, repliedAt, closedItemAt, targetDoneAt))
+    } else {
+      // Shared Home Chat, reused/severed target, or off-window child: ONLY edge-specific timestamps apply.
+      bump(edge.sourceId, Math.max(endedAt, repliedAt))
+    }
+  }
+
+  // Bottom-up propagation across multi-hop idle dedicated non-home subtrees (`A -> B -> C`).
+  const visited = new Set<SessionId>()
+  const propagate = (nodeId: SessionId): void => {
+    if (visited.has(nodeId)) return
+    visited.add(nodeId)
+    for (const childId of input.dag.childIdsById[nodeId] ?? []) {
+      propagate(childId)
+      const child = sessionById.get(childId)
+      const pe = input.dag.parentEdgeById[childId]
+      if (
+        child &&
+        pe?.kind === 'cross_bot_delegation' &&
+        !child.isHomeChat &&
+        !child.hadHumanInteraction &&
+        !child.isBackfilledBotChat &&
+        !input.isSessionRunningById[childId] &&
+        !input.dag.hasActiveDescendantById[childId]
+      ) {
+        bump(nodeId, watermarkById[childId] ?? 0)
+      }
+    }
+  }
+  for (const rootId of input.dag.roots) propagate(rootId)
+  for (const nodeId of input.dag.nodeIds) propagate(nodeId)
+
+  return watermarkById
 }

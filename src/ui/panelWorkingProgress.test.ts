@@ -12,7 +12,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { assert, describe, test } from 'orca/testing'
 import type { BoardSnapshot, ExecutionTree, ExecutionTreeNode, ReviewBucket, ReviewCard } from '../protocol'
 import { ACTIVE_TAB_PREF_KEY } from './reviewTabAutoSwitch'
-import { RUNNING_VIEW_MODE_PREF_KEY, WORKING_COLLAPSED_PROGRESS_PREF_KEY } from './runningGrouping'
+import {
+  RUNNING_VIEW_MODE_PREF_KEY,
+  WORKING_COLLAPSED_PARENTS_PREF_KEY,
+  WORKING_COLLAPSED_PROGRESS_PREF_KEY
+} from './runningGrouping'
 
 const BUCKETS: Array<'review' | 'working' | 'done'> = ['review', 'working', 'done']
 
@@ -575,8 +579,9 @@ describe('panel working tab — 主/子任务进度与详情默认展开、持�
       assert.ok(groupedParentHtml.includes('data-subtask-drawer="chat:main-1"'), '父卡片子任务列表默认展开')
       assert.ok(groupedParentHtml.includes('data-subtask-detail="chat:sub-steps"'), '带 checklist 子任务默认展开')
       assert.ok(groupedParentHtml.includes('执行示例步骤 1'))
-      assert.ok(groupedParentHtml.includes('data-subtask-detail="chat:sub-detail"'), '仅详情子任务默认展开')
+      assert.ok(groupedParentHtml.includes('data-subtask-detail="chat:sub-detail"'), '无步骤叶子节点直接展示任务摘要')
       assert.ok(groupedParentHtml.includes('检查示例服务运行状态与部署配置'))
+      assert.equal(groupedParentHtml.includes('data-action="toggle-subtask-detail" data-id="chat:sub-detail"'), false, '无步骤叶子节点绝不渲染伪详情折叠按钮')
 
       // 2. 切到平铺视图：主任务与子任务各自进度均默认展开
       await h1.clickAction('set-running-view', { mode: 'flat' })
@@ -584,21 +589,22 @@ describe('panel working tab — 主/子任务进度与详情默认展开、持�
       assert.ok(h1.cardHtml('chat:sub-steps').includes('<ul class="task-steps-list"'), '平铺下子任务进度默认展开')
       assert.ok(h1.cardHtml('chat:sub-detail').includes('检查示例服务运行状态与部署配置'), '平铺下仅详情子任务摘要直接可见')
 
-      // 3. 切回归组视图，手动折叠主任务进度与带 checklist 子任务、仅详情子任务
+      // 3. 切回归组视图，手动折叠主任务进度与带 checklist 子任务
       await h1.clickAction('set-running-view', { mode: 'grouped' })
       await h1.clickAction('toggle-steps', { id: 'chat:main-1', defaultOpen: 'true' })
       await h1.clickAction('toggle-subtask-detail', { id: 'chat:sub-steps' })
-      await h1.clickAction('toggle-subtask-detail', { id: 'chat:sub-detail' })
 
       const afterCollapseHtml = h1.cardHtml('chat:main-1')
       assert.equal(afterCollapseHtml.includes('<ul class="task-steps-list"'), false, '主任务手动折叠生效')
-      assert.equal(afterCollapseHtml.includes('data-subtask-detail="chat:sub-steps"'), false, '步骤子任务手动折叠生效')
-      assert.equal(afterCollapseHtml.includes('data-subtask-detail="chat:sub-detail"'), false, '详情子任务手动折叠生效')
+      assert.equal(afterCollapseHtml.includes('<ul class="task-steps-list subtask-detail-steps-list"'), false, '步骤子任务手动折叠生效（隐藏步骤列表）')
+      assert.ok(afterCollapseHtml.includes('class="task-steps-toggle subtask-steps-toggle"'), '收起后整条可点步骤折叠栏保持紧凑可见')
+      assert.ok(afterCollapseHtml.includes('data-action="toggle-subtask-detail"'), '收起后仍可直接点整条折叠栏重新展开')
+      assert.ok(afterCollapseHtml.includes('data-subtask-detail="chat:sub-detail"'), '无步骤叶子任务摘要保持可见')
 
       // 独立持久化小键生效，且对 triage-store-v2 零写入
       assert.deepEqual(
         [...(storage.get(WORKING_COLLAPSED_PROGRESS_PREF_KEY) as string[])].sort(),
-        ['chat:main-1', 'chat:sub-detail', 'chat:sub-steps']
+        ['chat:main-1', 'chat:sub-steps']
       )
       assert.equal(
         h1.storageWrites.some(([k]) => k === 'triage-store-v2'),
@@ -630,9 +636,8 @@ describe('panel working tab — 主/子任务进度与详情默认展开、持�
 
       const afterPollHtml = h1.cardHtml('chat:main-1')
       assert.equal(afterPollHtml.includes('<ul class="task-steps-list"'), false, '轮询后主任务不反弹')
-      assert.equal(afterPollHtml.includes('data-subtask-detail="chat:sub-steps"'), false, '轮询后步骤子任务不反弹')
-      assert.equal(afterPollHtml.includes('data-subtask-detail="chat:sub-detail"'), false, '轮询后详情子任务不反弹')
-      assert.ok(afterPollHtml.includes('data-subtask-detail="chat:sub-new"'), '新子任务自动默认展开')
+      assert.equal(afterPollHtml.includes('补齐回归单测'), false, '轮询后步骤子任务清单不反弹')
+      assert.ok(afterPollHtml.includes('新步骤 A'), '新子任务自动默认展开')
 
       // 平铺视图与归组视图手动折叠态保持一致，新子任务在平铺视图同样默认展开
       await h1.clickAction('set-running-view', { mode: 'flat' })
@@ -662,17 +667,14 @@ describe('panel working tab — 主/子任务进度与详情默认展开、持�
       // 重启后手动折叠态持久生效，不反弹
       const restartedHtml = h2.cardHtml('chat:main-1')
       assert.equal(restartedHtml.includes('<ul class="task-steps-list"'), false, '重启后主任务仍保持折叠')
-      assert.equal(restartedHtml.includes('data-subtask-detail="chat:sub-steps"'), false, '重启后步骤子任务仍保持折叠')
-      assert.equal(restartedHtml.includes('data-subtask-detail="chat:sub-detail"'), false, '重启后详情子任务仍保持折叠')
+      assert.equal(restartedHtml.includes('<ul class="task-steps-list subtask-detail-steps-list"'), false, '重启后步骤子任务仍保持折叠')
 
-      // 二次点击恢复展开
+      // 二次点击恢复展开主任务（步骤子任务仍保留折叠态）
       await h2.clickAction('toggle-steps', { id: 'chat:main-1', defaultOpen: 'true' })
-      await h2.clickAction('toggle-subtask-detail', { id: 'chat:sub-steps' })
       const reopenedHtml = h2.cardHtml('chat:main-1')
       assert.ok(reopenedHtml.includes('<ul class="task-steps-list"'), '主任务二次点击恢复展开')
-      assert.ok(reopenedHtml.includes('data-subtask-detail="chat:sub-steps"'), '子任务二次点击恢复展开')
-      assert.equal(reopenedHtml.includes('data-subtask-detail="chat:sub-detail"'), false, '未重新点击的子任务仍折叠')
-      assert.deepEqual(storage.get(WORKING_COLLAPSED_PROGRESS_PREF_KEY), ['chat:sub-detail'])
+      assert.equal(reopenedHtml.includes('<ul class="task-steps-list subtask-detail-steps-list"'), false, '未重新点击的步骤子任务仍折叠')
+      assert.deepEqual(storage.get(WORKING_COLLAPSED_PROGRESS_PREF_KEY), ['chat:sub-steps'])
 
       // 会话离开「进行中」（转入待审 / 已完成）：自动清理折叠记录，且待审/已完成中按默认折叠渲染
       const snapLeftWorking = makeSnapshot(
@@ -702,6 +704,139 @@ describe('panel working tab — 主/子任务进度与详情默认展开、持�
         false,
         '离开进行中转入已完成后恢复默认折叠'
       )
+    } finally {
+      h2.dispose()
+    }
+  })
+
+  test('多级子树逐层收起/展开 E2E：收起中间层 Bot 隐藏下级 Worker、跨 1 秒轮询与重启保态、顶层收起再展开恢复中间层态、离场自动清理', async () => {
+    const rootCard = makeCard('chat:tree-root', 'working', {
+      title: '为所有Bot添加派活规则',
+      waitingForChildren: true,
+      rawState: 'done',
+      childSessionIds: ['chat:bot-a', 'chat:bot-b']
+    })
+    const botA = makeCard('chat:bot-a', 'working', {
+      parentSessionId: 'chat:tree-root',
+      isBotChat: true,
+      botName: '美国大豆包',
+      workspace: 'Bots',
+      title: '派发区域 Worker',
+      waitingForChildren: true,
+      rawState: 'done',
+      childSessionIds: ['chat:w-a1', 'chat:w-a2']
+    })
+    const workerA1 = makeCard('chat:w-a1', 'working', {
+      parentSessionId: 'chat:bot-a',
+      workspace: 'cpj-w1-region4',
+      title: 'cpj-w1-region4'
+    })
+    const workerA2 = makeCard('chat:w-a2', 'working', {
+      parentSessionId: 'chat:bot-a',
+      workspace: 'cpj-w1-region1',
+      title: 'cpj-w1-region1',
+      promptPreview: '检查地区 1 输出结果'
+    })
+    const botB = makeCard('chat:bot-b', 'working', {
+      parentSessionId: 'chat:tree-root',
+      isBotChat: true,
+      botName: '巡检Bot',
+      workspace: 'Bots',
+      title: '兄弟巡检节点',
+      waitingForChildren: true,
+      rawState: 'done',
+      childSessionIds: ['chat:w-b1']
+    })
+    const workerB1 = makeCard('chat:w-b1', 'working', {
+      parentSessionId: 'chat:bot-b',
+      workspace: 'lookdown',
+      title: 'lookdown'
+    })
+
+    const storage = new Map<string, unknown>([
+      [ACTIVE_TAB_PREF_KEY, 'working'],
+      [RUNNING_VIEW_MODE_PREF_KEY, 'grouped']
+    ])
+    const snap1 = makeSnapshot([rootCard, botA, workerA1, workerA2, botB, workerB1], 1)
+
+    const h1 = new WorkingPanelHarness(storage, snap1)
+    try {
+      await h1.boot()
+      await h1.push(snap1)
+
+      const initialHtml = h1.cardHtml('chat:tree-root')
+      assert.ok(initialHtml.includes('data-subtask-open="chat:w-a1"'))
+      assert.ok(initialHtml.includes('data-subtask-open="chat:w-a2"'))
+      assert.ok(initialHtml.includes('data-subtask-open="chat:w-b1"'))
+      assert.ok(initialHtml.includes('data-action="toggle-working-children" data-id="chat:bot-a"'))
+      assert.equal(initialHtml.includes('toggle-subtask-detail'), false, '无步骤叶子与中间层绝不渲染伪详情按钮')
+
+      // 1. 点击中间层 bot-a 的收起按钮 -> w-a1 / w-a2 隐藏，兄弟 bot-b 与 w-b1 保持展开
+      await h1.clickAction('toggle-working-children', { id: 'chat:bot-a', autoExpand: '0' })
+      const collapsedBotAHtml = h1.cardHtml('chat:tree-root')
+      assert.equal(collapsedBotAHtml.includes('data-subtask-open="chat:w-a1"'), false, '收起 bot-a 必须隐藏 w-a1')
+      assert.equal(collapsedBotAHtml.includes('data-subtask-open="chat:w-a2"'), false, '收起 bot-a 必须隐藏 w-a2')
+      assert.ok(collapsedBotAHtml.includes('data-subtask-open="chat:bot-a"'))
+      assert.ok(collapsedBotAHtml.includes('2 运行中'), '收起后 bot-a 显示简洁运行汇总')
+      assert.ok(collapsedBotAHtml.includes('data-subtask-open="chat:w-b1"'), '兄弟分支 w-b1 不受影响')
+      assert.deepEqual(storage.get(WORKING_COLLAPSED_PARENTS_PREF_KEY), ['chat:bot-a'])
+
+      // 2. 1 秒高频轮询刷新 -> bot-a 保持收起态，绝不自动反弹
+      const snap2 = makeSnapshot(
+        [
+          { ...rootCard, updatedAt: 1_700_000_010_000 },
+          { ...botA, updatedAt: 1_700_000_010_000 },
+          { ...workerA1, updatedAt: 1_700_000_010_000 },
+          { ...workerA2, updatedAt: 1_700_000_010_000 },
+          botB,
+          workerB1
+        ],
+        2
+      )
+      await h1.push(snap2)
+      const afterPollHtml = h1.cardHtml('chat:tree-root')
+      assert.equal(afterPollHtml.includes('data-subtask-open="chat:w-a1"'), false, '轮询刷新后 bot-a 绝不反弹')
+      assert.equal(afterPollHtml.includes('data-subtask-open="chat:w-a2"'), false)
+      assert.ok(afterPollHtml.includes('data-subtask-open="chat:w-b1"'))
+
+      // 3. 收起顶层主卡 -> 整棵抽屉隐藏；再展开顶层主卡 -> 恢复 bot-a 收起态与 bot-b 展开态
+      await h1.clickAction('toggle-working-children', { id: 'chat:tree-root', autoExpand: '0' })
+      assert.equal(h1.cardHtml('chat:tree-root').includes('data-subtask-drawer="chat:tree-root"'), false, '收起顶层隐藏整棵抽屉')
+      await h1.clickAction('toggle-working-children', { id: 'chat:tree-root', autoExpand: '0' })
+      const afterRootReopenHtml = h1.cardHtml('chat:tree-root')
+      assert.ok(afterRootReopenHtml.includes('data-subtask-drawer="chat:tree-root"'))
+      assert.equal(afterRootReopenHtml.includes('data-subtask-open="chat:w-a1"'), false, '展开顶层时必须保留 bot-a 收起态')
+      assert.ok(afterRootReopenHtml.includes('data-subtask-open="chat:w-b1"'), '展开顶层时必须保留 bot-b 展开态')
+    } finally {
+      h1.dispose()
+    }
+
+    // 4. 面板重启后从 working-collapsed-parents-v1 恢复中间层收起态，点击二次展开，离场后自动清理
+    const h2 = new WorkingPanelHarness(storage, snap1)
+    try {
+      await h2.boot()
+      await h2.push(snap1)
+      assert.equal(h2.cardHtml('chat:tree-root').includes('data-subtask-open="chat:w-a1"'), false, '重启后中间层收起态持久保持')
+      await h2.clickAction('toggle-working-children', { id: 'chat:bot-a', autoExpand: '0' })
+      assert.ok(h2.cardHtml('chat:tree-root').includes('data-subtask-open="chat:w-a1"'), '再次点击中间层恢复展开下级 Worker')
+      assert.ok(h2.cardHtml('chat:tree-root').includes('data-subtask-open="chat:w-a2"'))
+      assert.deepEqual(storage.get(WORKING_COLLAPSED_PARENTS_PREF_KEY), [])
+
+      // 收起后离场 -> 自动清理持久化记录
+      await h2.clickAction('toggle-working-children', { id: 'chat:bot-a', autoExpand: '0' })
+      assert.deepEqual(storage.get(WORKING_COLLAPSED_PARENTS_PREF_KEY), ['chat:bot-a'])
+      const snapDone = makeSnapshot(
+        [rootCard, botA, workerA1, workerA2, botB, workerB1].map((c) => ({
+          ...c,
+          bucket: 'done' as const,
+          rawState: 'done' as const,
+          workingSinceAt: null,
+          completedAt: 1_700_000_099_000
+        })),
+        3
+      )
+      await h2.push(snapDone)
+      assert.deepEqual(storage.get(WORKING_COLLAPSED_PARENTS_PREF_KEY), [], '会话离开进行中后自动清理中间层折叠记录')
     } finally {
       h2.dispose()
     }

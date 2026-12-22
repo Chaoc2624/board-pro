@@ -1103,6 +1103,10 @@ declare module 'orca' {
       input: { id: string }
       output: ActionResult
     }
+    'card.completeWorking': {
+      input: { id: string }
+      output: ActionResult
+    }
     'card.markRead': {
       input: { id: string }
       output: ActionResult

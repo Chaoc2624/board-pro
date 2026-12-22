@@ -295,4 +295,54 @@ describe('ui/optimisticState — live working session guards', () => {
       'mark_read must skip parent whose child subtree is running'
     )
   })
+
+  test('complete_working optimistically moves working card (+ deduped review twin) to done without loosening regular complete guard', () => {
+    const base = makeSnapshot(
+      [
+        makeCard({
+          id: 'sess-stuck',
+          bucket: 'working',
+          liveness: 'waiting_external',
+          workingPhase: 'waiting_children',
+          waitingForChildren: true,
+          waitingForExternal: true,
+          workingSinceAt: 1_000,
+          updatedAt: 1_000
+        }),
+        makeCard({
+          id: 'sess-stuck',
+          bucket: 'review',
+          liveness: 'waiting_external',
+          attention: 'unread',
+          updatedAt: 1_000
+        }),
+        makeCard({
+          id: 'sess-other-run',
+          bucket: 'working',
+          liveness: 'running_self',
+          workingSinceAt: 2_000,
+          updatedAt: 2_000
+        })
+      ],
+      1,
+      2
+    )
+
+    // Regular `complete` keeps working card untouched.
+    const regular = applyOptimisticBoardMutation(base, { type: 'complete', cardId: 'sess-other-run', at: 5_000 })
+    assert.equal(regular.cards.find((c) => c.id === 'sess-other-run')?.bucket, 'working')
+
+    // Explicit `complete_working` immediately transitions the card to Done and deduplicates any review twin.
+    const forced = applyOptimisticBoardMutation(base, { type: 'complete_working', cardId: 'sess-stuck', at: 5_100 })
+    const matches = forced.cards.filter((c) => c.id === 'sess-stuck')
+    assert.equal(matches.length, 1)
+    assert.equal(matches[0].bucket, 'done')
+    assert.equal(matches[0].liveness, 'idle')
+    assert.equal(matches[0].attention, 'acked')
+    assert.equal(matches[0].workingSinceAt, null)
+    assert.equal(matches[0].waitingForExternal, false)
+    assert.equal(matches[0].completedAt, 5_100)
+    assert.equal(forced.counts.working, 1)
+    assert.equal(forced.counts.done, 1)
+  })
 })

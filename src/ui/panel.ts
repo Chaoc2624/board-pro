@@ -104,8 +104,11 @@ import {
   hasNonEmptyReplyDraft,
   renderReviewCardActionRow,
   renderSnoozedCardActionRow,
+  renderWorkingCardDoneButton,
   resolveCardOpenIdOnKeydown,
   resolveSubtaskOpenIdOnKeydown,
+  shouldConfirmWorkingDone,
+  WORKING_DONE_CONFIRM_MS,
   type CardQuoteButtonState
 } from './cardOpenInteraction'
 import {
@@ -236,6 +239,7 @@ import {
 import {
   buildActiveChildHighlightByParentId,
   buildRunningHierarchy,
+  collectActiveWorkingParentIds,
   collectActiveWorkingProgressIds,
   formatWaitingChildrenDurationTitle,
   formatWaitingExternalDurationTitle,
@@ -545,10 +549,7 @@ function persistCollapsedWorkingProgressIds(): void {
 
 function pruneStaleCollapsedWorkingParents(snapshot: BoardSnapshot): void {
   if (collapsedWorkingParentIds.size === 0 || snapshot.error) return
-  const liveWorkingIds = new Set<string>()
-  for (const c of snapshot.cards) {
-    if (c.bucket === 'working') liveWorkingIds.add(c.id)
-  }
+  const liveWorkingIds = collectActiveWorkingParentIds(snapshot.workingTree, snapshot.cards)
   if (pruneCollapsedWorkingParentIds(collapsedWorkingParentIds, liveWorkingIds)) {
     persistCollapsedWorkingParentIds()
   }
@@ -3350,6 +3351,7 @@ interface RenderWorkingCardOptions {
   isExpanded?: boolean
   autoExpandForFilter?: boolean
   animatingDrawer?: boolean
+  animatingSubtreeParentId?: string | null
   isOrphanSubtask?: boolean
   flatItem?: RunningFlatItem
   activeChildHighlight?: ActiveChildHighlightInfo | null
@@ -3504,6 +3506,10 @@ function renderWorkingCard(
           currentId,
           compact,
           animating: Boolean(opts.animatingDrawer),
+          collapsedParentIds: collapsedWorkingParentIds,
+          filterCollapsedParentIds: filterCollapsedWorkingParentIds,
+          autoExpandForFilter: Boolean(opts.autoExpandForFilter),
+          animatingParentId: opts.animatingSubtreeParentId ?? null,
           collapsedDetailIds: collapsedWorkingProgressIds,
           childNodes: opts.childNodes,
           parentBotName: card.botName,
@@ -3518,6 +3524,19 @@ function renderWorkingCard(
   }
 
   const flatEyebrowHtml = flatItem ? renderFlatSubtaskEyebrow(flatItem) : ''
+  const workingDoneNeedsConfirm = isFailedFlatSubtask
+    ? false
+    : shouldConfirmWorkingDone(card, {
+        runningChildCount,
+        isSelfInterrupted: isSelfInterruptedWorking
+      })
+  const workingDoneBtnHtml = isFailedFlatSubtask
+    ? ''
+    : renderWorkingCardDoneButton(card.id, {
+        confirming: workingDoneConfirmTimers.has(card.id),
+        needsConfirm: workingDoneNeedsConfirm,
+        busy
+      })
 
   return `
     <article class="${classes.join(' ')}"${durationTier ? ` data-duration-tier="${durationTier}"` : ''} data-card-id="${esc(card.id)}" data-session-key="${esc(resolveCardSessionKey(card))}"${renderWorkingCardOpenAttrs(card.id, isCurrent)}>
@@ -3535,6 +3554,7 @@ function renderWorkingCard(
           }
           ${card.itemNumber ? `<span class="badge badge-neutral">#${card.itemNumber}</span>` : ''}
           ${statusTag}
+          ${workingDoneBtnHtml}
           ${
             isCurrent || isCardCurrentConversation(card, board, optimisticFocus)
               ? ''
@@ -4063,6 +4083,7 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
             isExpanded,
             autoExpandForFilter: autoExpand,
             animatingDrawer: isExpanded && animateParentId === card.id,
+            animatingSubtreeParentId: isExpanded && animateParentId && animateParentId !== card.id ? animateParentId : null,
             isOrphanSubtask: Boolean(g?.isOrphanSubtask),
             activeChildHighlight
           })
@@ -4816,6 +4837,26 @@ async function runCardAction(
  * Immediately projects the local snapshot without blocking neighboring clicks,
  * stays quiet on normal success (no redundant bottom toast), and surgically rolls back + alerts on RPC failure.
  */
+const workingDoneConfirmTimers = new Map<string, ReturnType<typeof setTimeout>>()
+
+function clearWorkingDoneConfirm(cardId: string): void {
+  const timer = workingDoneConfirmTimers.get(cardId)
+  if (timer) {
+    clearTimeout(timer)
+    workingDoneConfirmTimers.delete(cardId)
+  }
+}
+
+function armWorkingDoneConfirm(cardId: string): void {
+  clearWorkingDoneConfirm(cardId)
+  const timer = setTimeout(() => {
+    workingDoneConfirmTimers.delete(cardId)
+    renderReviewView({ forceCardId: cardId })
+  }, WORKING_DONE_CONFIRM_MS)
+  workingDoneConfirmTimers.set(cardId, timer)
+  renderReviewView({ forceCardId: cardId })
+}
+
 async function runOptimisticBoardAction(
   cardId: string,
   mutation: OptimisticBoardMutation,
@@ -4837,9 +4878,13 @@ async function runOptimisticBoardAction(
         (mutation.type === 'reopen' ||
           mutation.type === 'archive' ||
           mutation.type === 'unarchive' ||
-          mutation.type === 'complete')
+          mutation.type === 'complete' ||
+          mutation.type === 'complete_working')
       ) {
-        donePagination.applyLocalMutationEffect(mutation.type, cardId)
+        donePagination.applyLocalMutationEffect(
+          mutation.type === 'complete_working' ? 'complete' : mutation.type,
+          cardId
+        )
       }
       if (res.snapshot) {
         setBaseBoard(res.snapshot)
@@ -4848,6 +4893,8 @@ async function runOptimisticBoardAction(
       }
       if (!res.ok) {
         pushToast(res.message || fallbackError, { tone: 'danger' })
+      } else if (mutation.type === 'complete_working') {
+        pushToast(res.message || t('worker.ok.completedWorking'))
       }
       renderReviewView()
     } catch (err) {
@@ -6156,6 +6203,7 @@ reviewListEl.addEventListener('click', (ev) => {
     return
   }
   if (action === 'toggle-working-children') {
+    ev.preventDefault()
     ev.stopPropagation()
     const autoExpand = btn.dataset.autoExpand === '1'
     const nowExpanded = toggleWorkingGroupExpanded(
@@ -6172,6 +6220,7 @@ reviewListEl.addEventListener('click', (ev) => {
     return
   }
   if (action === 'toggle-subtask-detail') {
+    ev.preventDefault()
     ev.stopPropagation()
     const nowExpanded = toggleWorkingSubtaskDetailExpanded(id, collapsedWorkingProgressIds)
     syncWorkingSubtaskDetailToTaskStepsOverride(id, nowExpanded, taskStepsOpenOverride)
@@ -6214,14 +6263,7 @@ reviewListEl.addEventListener('click', (ev) => {
     void handleQuoteCard(id)
     return
   }
-  if (action === 'mark-read') {
-    ev.stopPropagation()
-    void runOptimisticBoardAction(
-      id,
-      { type: 'mark_read', cardId: id, at: Date.now() },
-      () => orca.plugin.request('card.markRead', { id })
-    )
-  } else if (action === 'mark-unread') {
+  if (action === 'mark-unread') {
     ev.stopPropagation()
     void runOptimisticBoardAction(
       id,
@@ -6234,6 +6276,19 @@ reviewListEl.addEventListener('click', (ev) => {
       id,
       { type: 'complete', cardId: id, at: Date.now() },
       () => orca.plugin.request('card.complete', { id })
+    )
+  } else if (action === 'complete-working') {
+    ev.stopPropagation()
+    const needsConfirm = btn.dataset.needsConfirm === '1'
+    if (needsConfirm && !workingDoneConfirmTimers.has(id)) {
+      armWorkingDoneConfirm(id)
+      return
+    }
+    clearWorkingDoneConfirm(id)
+    void runOptimisticBoardAction(
+      id,
+      { type: 'complete_working', cardId: id, at: Date.now() },
+      () => orca.plugin.request('card.completeWorking', { id })
     )
   } else if (action === 'resume') {
     ev.stopPropagation()

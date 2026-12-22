@@ -364,6 +364,29 @@ export function serializeCollapsedWorkingParentIds(collapsedIds: ReadonlySet<str
 }
 
 /**
+ * Collects every active session ID (both top-level roots and nested intermediate parents)
+ * present in the Working tab so collapsed parent state stays intact across 1s polls and
+ * is pruned cleanly once a session leaves Working.
+ */
+export function collectActiveWorkingParentIds(
+  workingTree: ExecutionTree | null | undefined,
+  fallbackCards?: readonly ReviewCard[]
+): Set<string> {
+  const activeIds = new Set<string>()
+  if (workingTree && workingTree.nodesById) {
+    for (const id of Object.keys(workingTree.nodesById)) {
+      if (id) activeIds.add(id)
+    }
+  }
+  for (const card of fallbackCards ?? []) {
+    if (card?.id && card.bucket === 'working') {
+      activeIds.add(card.id)
+    }
+  }
+  return activeIds
+}
+
+/**
  * Drops collapsed-parent entries whose sessions are no longer active in the `working` bucket
  * so persisted UI preferences stay tiny and never accumulate finished sessions.
  */
@@ -1372,13 +1395,206 @@ function renderSubtaskDetailChevron(expanded: boolean): string {
   return `<svg class="chevron-icon subtask-detail-chevron${expanded ? ' is-expanded' : ''}" viewBox="0 0 14 14" aria-hidden="true"><path d="M3.25 5.25 7 9l3.75-3.75" /></svg>`
 }
 
+export interface SubtaskSubtreeSummary {
+  totalCount: number
+  runningCount: number
+  waitingCount: number
+  interruptedCount: number
+  hasCurrentDescendant: boolean
+}
+
+export interface SubtaskSubtreeIndex {
+  summaryByParentId: Map<string, SubtaskSubtreeSummary>
+  nodeById: Map<string, RunningSubtaskNode>
+}
+
+/**
+ * Computes full-descendant summaries for every intermediate node inside a drawer
+ * strictly from pre-adapted `RunningSubtaskNode[]` (zero secondary graph derivation).
+ */
+export function buildSubtaskSubtreeIndex(
+  rootId: string,
+  nodes: readonly RunningSubtaskNode[],
+  currentId: string | null
+): SubtaskSubtreeIndex {
+  const nodeById = new Map<string, RunningSubtaskNode>()
+  for (const node of nodes) {
+    if (node.card.id && !nodeById.has(node.card.id)) {
+      nodeById.set(node.card.id, node)
+    }
+  }
+  const summaryByParentId = new Map<string, SubtaskSubtreeSummary>()
+  for (const node of nodes) {
+    const health: RunningNodeHealth = node.health ?? resolveRunningNodeHealth(node.card)
+    const isCurrentNode = Boolean(currentId && node.card.id === currentId)
+    const visited = new Set<string>([node.card.id])
+    let ancId = node.parentId
+    while (ancId && ancId !== rootId && !visited.has(ancId)) {
+      visited.add(ancId)
+      const ancNode = nodeById.get(ancId)
+      if (!ancNode) break
+      let summary = summaryByParentId.get(ancId)
+      if (!summary) {
+        summary = {
+          totalCount: 0,
+          runningCount: 0,
+          waitingCount: 0,
+          interruptedCount: 0,
+          hasCurrentDescendant: false
+        }
+        summaryByParentId.set(ancId, summary)
+      }
+      summary.totalCount += 1
+      if (health === 'interrupted') summary.interruptedCount += 1
+      else if (health === 'waiting') summary.waitingCount += 1
+      else summary.runningCount += 1
+      if (isCurrentNode) summary.hasCurrentDescendant = true
+      ancId = ancNode.parentId
+    }
+  }
+  return { summaryByParentId, nodeById }
+}
+
+/**
+ * Filters DFS-ordered drawer nodes by hiding any node that has a collapsed intermediate ancestor,
+ * while preserving each descendant's own collapsed/expanded state for when its parent re-expands.
+ */
+export function filterVisibleSubtaskNodes(
+  rootId: string,
+  nodes: readonly RunningSubtaskNode[],
+  nodeById: ReadonlyMap<string, RunningSubtaskNode>,
+  opts?: {
+    collapsedParentIds?: ReadonlySet<string>
+    filterCollapsedParentIds?: ReadonlySet<string>
+    autoExpandForFilter?: boolean
+  }
+): RunningSubtaskNode[] {
+  const collapsedIds = opts?.collapsedParentIds
+  const filterCollapsedIds = opts?.filterCollapsedParentIds
+  const autoExpandForFilter = Boolean(opts?.autoExpandForFilter)
+  const hasCollapsed = Boolean(
+    (collapsedIds && collapsedIds.size > 0) || (filterCollapsedIds && filterCollapsedIds.size > 0)
+  )
+  if (!hasCollapsed) return [...nodes]
+  const emptySet: ReadonlySet<string> = new Set<string>()
+  const visible: RunningSubtaskNode[] = []
+  for (const node of nodes) {
+    let hidden = false
+    const visited = new Set<string>([node.card.id])
+    let ancId = node.parentId
+    while (ancId && ancId !== rootId && !visited.has(ancId)) {
+      visited.add(ancId)
+      if (!nodeById.has(ancId)) break
+      if (
+        !isWorkingGroupExpanded(
+          ancId,
+          autoExpandForFilter,
+          collapsedIds ?? emptySet,
+          filterCollapsedIds ?? emptySet
+        )
+      ) {
+        hidden = true
+        break
+      }
+      ancId = nodeById.get(ancId)!.parentId
+    }
+    if (!hidden) visible.push(node)
+  }
+  return visible
+}
+
+function hasAncestorInSubtaskNodes(
+  rootId: string,
+  node: RunningSubtaskNode,
+  targetAncestorId: string | null | undefined,
+  nodeById: ReadonlyMap<string, RunningSubtaskNode>
+): boolean {
+  if (!targetAncestorId || targetAncestorId === rootId) return false
+  const visited = new Set<string>([node.card.id])
+  let ancId = node.parentId
+  while (ancId && ancId !== rootId && !visited.has(ancId)) {
+    visited.add(ancId)
+    if (ancId === targetAncestorId) return true
+    const ancNode = nodeById.get(ancId)
+    if (!ancNode) break
+    ancId = ancNode.parentId
+  }
+  return false
+}
+
+export function formatSubtaskSubtreeAriaSummary(
+  summary: SubtaskSubtreeSummary,
+  locale: Locale = getLocale()
+): string {
+  const parts: string[] = []
+  if (summary.runningCount > 0) {
+    parts.push(t('card.treeHealth.running', { count: summary.runningCount }, locale))
+  }
+  if (summary.waitingCount > 0) {
+    parts.push(t('card.treeHealth.waiting', { count: summary.waitingCount }, locale))
+  }
+  if (summary.interruptedCount > 0) {
+    parts.push(`⚠ ${t('card.treeHealth.failed', { count: summary.interruptedCount }, locale)}`)
+  }
+  if (parts.length === 0) {
+    parts.push(t('card.subtaskChildrenCount', { count: summary.totalCount }, locale))
+  }
+  if (summary.hasCurrentDescendant) {
+    parts.push(t('card.subtaskChildrenActiveHint', undefined, locale))
+  }
+  return parts.join(' · ')
+}
+
+export function renderSubtaskChildrenToggleInner(
+  summary: SubtaskSubtreeSummary,
+  isExpanded: boolean,
+  locale: Locale = getLocale()
+): string {
+  if (isExpanded) {
+    const countText = esc(t('card.subtaskChildrenCount', { count: summary.totalCount }, locale))
+    const failedHtml =
+      summary.interruptedCount > 0
+        ? `<span class="subtask-children-failed">· ⚠${summary.interruptedCount}</span>`
+        : ''
+    return `<span class="subtask-children-label">${countText}</span>${failedHtml}`
+  }
+
+  const normalParts: string[] = []
+  if (summary.runningCount > 0) {
+    normalParts.push(t('card.treeHealth.running', { count: summary.runningCount }, locale))
+  }
+  if (summary.waitingCount > 0 && (summary.runningCount === 0 || summary.interruptedCount === 0)) {
+    normalParts.push(t('card.treeHealth.waiting', { count: summary.waitingCount }, locale))
+  }
+  const hasNormal = normalParts.length > 0
+  const normalText = hasNormal
+    ? normalParts.join(' · ')
+    : summary.interruptedCount === 0
+      ? t('card.subtaskChildrenCount', { count: summary.totalCount }, locale)
+      : ''
+  const normalHtml = normalText ? `<span class="subtask-children-label">${esc(normalText)}</span>` : ''
+  const failedHtml =
+    summary.interruptedCount > 0
+      ? `<span class="subtask-children-failed">${normalText ? '· ' : ''}⚠ ${esc(t('card.treeHealth.failed', { count: summary.interruptedCount }, locale))}</span>`
+      : ''
+  return `${normalHtml}${failedHtml}`
+}
+
 export interface SubtaskTreeDrawerOptions {
   currentId: string | null
   compact: boolean
   animating?: boolean
   now?: number
   locale?: Locale
-  /** Manually collapsed subtask progress/detail IDs (default-open: subtasks with steps/detail expand unless present here). */
+  /** Manually collapsed parent IDs (shared across root & nested intermediate parents; default-expanded). */
+  collapsedParentIds?: ReadonlySet<string>
+  /** Temporary collapsed parent IDs during active search/workspace filtering. */
+  filterCollapsedParentIds?: ReadonlySet<string>
+  /** True when active search/workspace filtering matched descendants so collapsed branches auto-open. */
+  autoExpandForFilter?: boolean
+  /** Optional intermediate parent ID that was just expanded (plays subtle enter animation on revealed descendants). */
+  animatingParentId?: string | null
+  /** Manually collapsed leaf subtask task-step checklist IDs (default-open: leaf subtasks with taskSteps expand unless present here). */
   collapsedDetailIds?: ReadonlySet<string>
   /** Pre-computed tree depth metadata adapted directly from `ExecutionTree`. */
   childNodes?: readonly RunningSubtaskNode[]
@@ -1620,11 +1836,21 @@ export function renderSubtaskTreeDrawer(
             ...(isFailed ? { isFailed: true } : {})
           }
         })
+  const autoExpandForFilter = Boolean(opts.autoExpandForFilter)
+  const emptyParentSet: ReadonlySet<string> = new Set<string>()
+  const collapsedParentIds = opts.collapsedParentIds ?? emptyParentSet
+  const filterCollapsedParentIds = opts.filterCollapsedParentIds ?? emptyParentSet
+  const subtreeIndex = buildSubtaskSubtreeIndex(parentId, nodes, opts.currentId)
+  const visibleNodes = filterVisibleSubtaskNodes(parentId, nodes, subtreeIndex.nodeById, {
+    collapsedParentIds,
+    filterCollapsedParentIds,
+    autoExpandForFilter
+  })
   // Cap visual indentation at 3 levels (L2/L3/L4) so 360px narrow sidebars never overflow horizontally.
-  const visualDepths = nodes.map((n) => Math.min(3, Math.max(1, n.depth)))
+  const visualDepths = visibleNodes.map((n) => Math.min(3, Math.max(1, n.depth)))
   let runningSheenIndex = 0
 
-  const rowsHtml = nodes
+  const rowsHtml = visibleNodes
     .map((node, idx) => {
       const child = node.card
       const visualDepth = visualDepths[idx]
@@ -1666,6 +1892,21 @@ export function renderSubtaskTreeDrawer(
       const role: RunningNodeRole = node.role ?? resolveRunningNodeRole(child)
       const isFailed = health === 'interrupted' || Boolean(node.isFailed ?? isFailedSubtaskCard(child))
       const isWaiting = !isFailed && health === 'waiting'
+      const subtreeSummary = subtreeIndex.summaryByParentId.get(child.id) ?? null
+      const hasSubtreeChildren = Boolean(subtreeSummary && subtreeSummary.totalCount > 0)
+      const isSubtreeExpanded =
+        !hasSubtreeChildren ||
+        isWorkingGroupExpanded(child.id, autoExpandForFilter, collapsedParentIds, filterCollapsedParentIds)
+      const isSubtreeCollapsed = hasSubtreeChildren && !isSubtreeExpanded
+      const isCollapsedWithRunning = isSubtreeCollapsed && Boolean(subtreeSummary && subtreeSummary.runningCount > 0)
+      const isCollapsedWithCurrent =
+        isSubtreeCollapsed && Boolean(subtreeSummary && subtreeSummary.hasCurrentDescendant)
+      const isSubtreeEntering = hasAncestorInSubtaskNodes(
+        parentId,
+        node,
+        opts.animatingParentId,
+        subtreeIndex.nodeById
+      )
       const resuming = isFailed && Boolean(opts.isResuming?.(child.id))
       const isSwitcherOpen =
         isFailed &&
@@ -1674,7 +1915,10 @@ export function renderSubtaskTreeDrawer(
           : Boolean(opts.renderSwitcherHtml?.(child)))
       const sinceMs = child.workingSinceAt || child.updatedAt || 0
       const elapsedMs = sinceMs > 0 ? Math.max(0, now - sinceMs) : 0
-      const durationTier = !isFailed && !isWaiting && sinceMs > 0 ? resolveWorkingDurationTier(elapsedMs) : 'normal'
+      const durationTier =
+        !isFailed && (!isWaiting || isCollapsedWithRunning) && sinceMs > 0
+          ? resolveWorkingDurationTier(elapsedMs)
+          : 'normal'
       const durText = isFailed
         ? child.updatedAt > 0
           ? formatRelativeTime(child.updatedAt, now, locale)
@@ -1709,23 +1953,32 @@ export function renderSubtaskTreeDrawer(
       const failedBadgeText = interruptionFullLabel || failedShortLabel
       const failedTooltip = interruptionDetail || failedBadgeText
       const hasSteps = Boolean(stepsSummary && child.taskSteps && child.taskSteps.length > 0)
-      const hasDetailContent =
-        hasSteps || Boolean(detailPrompt) || Boolean(isFailed && (interruptionDetail || failedBadgeText))
-      const isDetailExpanded = hasDetailContent && isWorkingSubtaskDetailExpanded(child.id, opts.collapsedDetailIds)
+      const hasErrorDetail = Boolean(isFailed && (interruptionDetail || failedBadgeText))
 
-      const detailToggleAria = t(
-        isDetailExpanded ? 'card.subtaskDetailCollapseAria' : 'card.subtaskDetailExpandAria',
-        undefined,
-        locale
-      )
-      let stepsHtml = ''
-      if (stepsSummary) {
-        const stepTooltip = stepsSummary.currentStep?.title
-          ? `${stepsSummary.done}/${stepsSummary.total} · ${stepsSummary.currentStep.title} (${detailToggleAria})`
-          : detailToggleAria
-        stepsHtml = `<button class="subtask-steps-hit${isDetailExpanded ? ' is-expanded' : ''}" type="button" data-action="toggle-subtask-detail" data-id="${esc(child.id)}" aria-expanded="${isDetailExpanded}" aria-label="${esc(detailToggleAria)}" title="${esc(stepTooltip)}"><span class="subtask-steps subtask-steps-btn${isDetailExpanded ? ' is-expanded' : ''}"><span>${stepsSummary.done}/${stepsSummary.total}</span>${renderSubtaskDetailChevron(isDetailExpanded)}</span></button>`
-      } else if (detailPrompt || (isFailed && interruptionDetail)) {
-        stepsHtml = `<button class="subtask-steps-hit is-info-only${isDetailExpanded ? ' is-expanded' : ''}" type="button" data-action="toggle-subtask-detail" data-id="${esc(child.id)}" aria-expanded="${isDetailExpanded}" aria-label="${esc(detailToggleAria)}" title="${esc(detailToggleAria)}"><span class="subtask-steps subtask-steps-btn is-info-only${isDetailExpanded ? ' is-expanded' : ''}"><span>${esc(t('card.subtaskDetailBtn', undefined, locale))}</span>${renderSubtaskDetailChevron(isDetailExpanded)}</span></button>`
+      // Collapse/expand control semantics (strictly zero misleading "Details ^/v" or cramped top-right "3/5 ^" buttons):
+      // 1. Intermediate parent with nested subtasks/Bots/Workers -> dedicated subtree toggle (`toggle-working-children`) in header line.
+      // 2. Any node with taskSteps -> full-width clickable checklist header (`task-steps-toggle subtask-steps-toggle`) aligned with Level-1 Bot cards.
+      // 3. Leaf node without steps -> NO collapse toggle button; task summary/error renders cleanly inline.
+      let rowToggleHtml = ''
+      const isStepsExpanded = hasSteps ? isWorkingSubtaskDetailExpanded(child.id, opts.collapsedDetailIds) : false
+      let showDetailPanel = false
+      if (hasSubtreeChildren && subtreeSummary) {
+        const ariaSummary = formatSubtaskSubtreeAriaSummary(subtreeSummary, locale)
+        const toggleAria = t(
+          isSubtreeExpanded ? 'card.subtaskChildrenCollapseAria' : 'card.subtaskChildrenExpandAria',
+          { summary: ariaSummary },
+          locale
+        )
+        const stateCls = isSubtreeExpanded ? ' is-expanded' : ' is-collapsed'
+        const failCls = subtreeSummary.interruptedCount > 0 ? ' has-failed' : ''
+        const curCls = isCollapsedWithCurrent ? ' has-current-child' : ''
+        const autoAttr = autoExpandForFilter ? '1' : '0'
+        const toggleInnerHtml = renderSubtaskChildrenToggleInner(subtreeSummary, isSubtreeExpanded, locale)
+        rowToggleHtml = `<button class="subtask-children-hit${stateCls}${failCls}${curCls}" type="button" data-action="toggle-working-children" data-id="${esc(child.id)}" data-auto-expand="${autoAttr}" aria-expanded="${isSubtreeExpanded}" aria-label="${esc(toggleAria)}" title="${esc(toggleAria)}"><span class="subtask-children-btn${stateCls}${failCls}${curCls}">${toggleInnerHtml}${renderSubtaskDetailChevron(isSubtreeExpanded)}</span></button>`
+        // Intermediate parents surface errors, full-width step bar, or concise subtitle cleanly without duplicate top-row controls.
+        showDetailPanel = hasErrorDetail || hasSteps || (!secondaryLabel && !opts.compact && Boolean(detailPrompt))
+      } else {
+        showDetailPanel = hasErrorDetail || hasSteps || Boolean(detailPrompt)
       }
 
       const roleBadgeHtml = renderSubtaskRoleBadge(role, locale)
@@ -1772,34 +2025,61 @@ export function renderSubtaskTreeDrawer(
             })
 
       let detailPanelHtml = ''
-      if (isDetailExpanded) {
+      if (showDetailPanel) {
         const errorBannerHtml = isFailed
           ? `<div class="subtask-detail-error" title="${esc(failedTooltip)}"><svg class="subtask-err-ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.2" /><path d="M8 4.8v3.8M8 11.2h.01" /></svg><span>${esc(interruptionDetail || failedBadgeText)}</span></div>`
           : ''
-        const stepsListHtml =
-          hasSteps && stepsSummary && child.taskSteps
-            ? `<div class="subtask-detail-steps">
-                <div class="subtask-detail-steps-head">
-                  <span class="task-steps-count">${esc(t('card.taskStepsLabel', undefined, locale))} <span class="task-steps-num">${stepsSummary.done}/${stepsSummary.total}</span></span>
-                  <span class="task-steps-track" aria-hidden="true"><span class="task-steps-fill" style="width:${stepsSummary.percent}%"></span></span>
-                </div>
-                <ul class="task-steps-list subtask-detail-steps-list" role="list">
+        const promptHtml = detailPrompt
+          ? `<div class="subtask-detail-prompt"><span class="subtask-detail-prompt-prefix">${esc(t('card.taskPrefix', undefined, locale))}</span>${esc(detailPrompt)}</div>`
+          : ''
+        let stepsListHtml = ''
+        if (hasSteps && stepsSummary && child.taskSteps) {
+          const stepsStateClass = stepsSummary.hasFailed
+            ? ' is-has-failed'
+            : stepsSummary.allDone
+              ? ' is-all-done'
+              : ''
+          const detailToggleAria = t(
+            isStepsExpanded ? 'card.subtaskDetailCollapseAria' : 'card.subtaskDetailExpandAria',
+            undefined,
+            locale
+          )
+          const stepTooltip = stepsSummary.currentStep?.title
+            ? `${stepsSummary.done}/${stepsSummary.total} · ${stepsSummary.currentStep.title} (${detailToggleAria})`
+            : detailToggleAria
+          const currentStepTitleHtml = stepsSummary.currentStep
+            ? `<span class="task-steps-current">${esc(stepsSummary.currentStep.title)}</span>`
+            : ''
+          const stepsTrackClass = stepsSummary.currentStep ? 'task-steps-track is-compact' : 'task-steps-track'
+          const stepsUlHtml = isStepsExpanded
+            ? `<ul class="task-steps-list subtask-detail-steps-list" role="list">
                   ${child.taskSteps
                     .map(
                       (st) =>
                         `<li class="task-step-row is-${esc(st.status)}">${renderSubtaskStepStatusIcon(st.status)}<span class="task-step-title">${esc(st.title)}</span></li>`
                     )
                     .join('')}
-                </ul>
-              </div>`
+                </ul>`
             : ''
-        const promptHtml = detailPrompt
-          ? `<div class="subtask-detail-prompt"><span class="subtask-detail-prompt-prefix">${esc(t('card.taskPrefix', undefined, locale))}</span>${esc(detailPrompt)}</div>`
-          : ''
+          stepsListHtml = `<div class="subtask-detail-steps task-steps-box${stepsStateClass}${isStepsExpanded ? ' is-expanded' : ''}">
+                <button class="task-steps-toggle subtask-steps-toggle" type="button" data-action="toggle-subtask-detail" data-id="${esc(child.id)}" aria-expanded="${isStepsExpanded}" aria-label="${esc(detailToggleAria)}" title="${esc(stepTooltip)}">
+                  <span class="task-steps-head">
+                    <svg class="task-steps-ico" viewBox="0 0 14 14" aria-hidden="true"><path d="M2.2 4.2h1.6M5.5 4.2h6.3M2.2 7h1.6M5.5 7h6.3M2.2 9.8h1.6M5.5 9.8h6.3" /></svg>
+                    <span class="task-steps-count">${esc(t('card.taskStepsLabel', undefined, locale))} <span class="task-steps-num">${stepsSummary.done}/${stepsSummary.total}</span></span>
+                  </span>
+                  ${currentStepTitleHtml}
+                  <span class="task-steps-right">
+                    <span class="${stepsTrackClass}" aria-hidden="true"><span class="task-steps-fill" style="width:${stepsSummary.percent}%"></span></span>
+                    ${renderSubtaskDetailChevron(isStepsExpanded)}
+                  </span>
+                </button>
+                ${stepsUlHtml}
+              </div>`
+        }
         const detailActionsHtml = isFailed
           ? `<div class="subtask-detail-actions">${resumeControlsHtml}</div>`
           : ''
-        detailPanelHtml = `<div class="subtask-detail-panel${isFailed ? ' is-failed' : ''}" data-subtask-detail="${esc(child.id)}">${errorBannerHtml}${stepsListHtml}${promptHtml}${detailActionsHtml}</div>`
+        detailPanelHtml = `<div class="subtask-detail-panel${isFailed ? ' is-failed' : ''}" data-subtask-detail="${esc(child.id)}">${errorBannerHtml}${promptHtml}${stepsListHtml}${detailActionsHtml}</div>`
       }
 
       const rowClasses = ['subtask-tree-row', `is-depth-${visualDepth}`]
@@ -1814,16 +2094,22 @@ export function renderSubtaskTreeDrawer(
       else if (isWaiting) rowClasses.push('is-waiting')
       else rowClasses.push('is-running')
       if (!isFailed && node.hasInterruptedDescendant) rowClasses.push('has-interrupted-descendant')
-      if (isDetailExpanded) rowClasses.push('is-detail-expanded')
+      if (showDetailPanel) rowClasses.push('is-detail-expanded')
+      if (isSubtreeCollapsed) rowClasses.push('is-subtree-collapsed')
+      if (isCollapsedWithCurrent) rowClasses.push('has-collapsed-current-child')
+      if (isSubtreeEntering) rowClasses.push('is-subtree-entering')
 
       const dotClass = isFailed
         ? 'subtask-dot is-failed'
-        : isWaiting
-          ? 'subtask-dot is-waiting'
-          : 'subtask-dot is-running'
+        : isCollapsedWithRunning
+          ? 'subtask-dot is-running'
+          : isWaiting
+            ? 'subtask-dot is-waiting'
+            : 'subtask-dot is-running'
       const cliBadgeHtml = renderCliSessionBadge(child, { locale, variant: 'subtask' })
-      // Only actively running leaf subtask blocks sweep shimmer; intermediate host containers stay calm.
-      const hasRunningSheen = !isFailed && !isWaiting && !node.hasRunningDescendant
+      // Only actively running leaf blocks — or collapsed intermediate branches hiding running descendants — sweep shimmer.
+      const hasRunningSheen =
+        !isFailed && ((!isWaiting && !node.hasRunningDescendant) || isCollapsedWithRunning)
       const sheenAttrs = hasRunningSheen
         ? ` data-subtask-sheen="1" style="--beam-delay: ${resolveGroupedSubtaskSheenDelayMs(runningSheenIndex++)}ms;"`
         : ''
@@ -1832,18 +2118,20 @@ export function renderSubtaskTreeDrawer(
         (hasOuterTrunk2 ? '<span class="subtask-outer-trunk is-depth-2" aria-hidden="true"></span>' : '')
 
       const isInterruptedRef = isFailed && child.bucket === 'review'
-      const hasStepsHit = Boolean(stepsHtml)
+      const subtreeAttrs = hasSubtreeChildren
+        ? ` data-subtask-has-children="1" data-subtask-expanded="${isSubtreeExpanded ? 'true' : 'false'}"`
+        : ''
       const openTargetId = resolveSubtaskOpenTargetId(child)
       const blockOpenAttrs = openTargetId
         ? ` role="button" tabindex="0" data-subtask-open="${esc(openTargetId)}" title="${esc(openTitle)}" aria-label="${esc(openTitle)}"`
         : ''
       const blockClass = openTargetId ? 'subtask-block is-clickable' : 'subtask-block'
       return `
-        <div class="${rowClasses.join(' ')}" data-subtask-row="1" data-subtask-depth="${visualDepth}" data-subtask-real-depth="${node.depth}" data-subtask-health="${health}" data-subtask-role="${role}"${isFailed ? ' data-subtask-failed="1"' : ''}${isInterruptedRef ? ' data-subtask-interrupted-ref="1"' : ''} data-duration-tier="${durationTier}"${sheenAttrs}>
+        <div class="${rowClasses.join(' ')}" data-subtask-row="1" data-subtask-depth="${visualDepth}" data-subtask-real-depth="${node.depth}" data-subtask-health="${health}" data-subtask-role="${role}"${subtreeAttrs}${isFailed ? ' data-subtask-failed="1"' : ''}${isInterruptedRef ? ' data-subtask-interrupted-ref="1"' : ''} data-duration-tier="${durationTier}"${sheenAttrs}>
           ${outerTrunkHtml}
           <div class="${blockClass}"${blockOpenAttrs}>
             <div class="subtask-tree-top">
-              <div class="subtask-tree-main${hasStepsHit ? ' has-steps-hit' : ''}">
+              <div class="subtask-tree-main${hasSubtreeChildren ? ' has-children-toggle' : ''}">
                 <div class="subtask-tree-line">
                   <span class="subtask-open-head">
                     <i class="${dotClass}" aria-hidden="true"></i>
@@ -1853,10 +2141,10 @@ export function renderSubtaskTreeDrawer(
                     <span class="subtask-name">${esc(displayName)}</span>
                   </span>
                   ${stateTagHtml}
-                  ${stepsHtml}
+                  ${rowToggleHtml}
                   ${durHtml}
                 </div>
-                ${secondaryLabel && !isDetailExpanded ? `<div class="subtask-sub">${esc(secondaryLabel)}</div>` : ''}
+                ${secondaryLabel && !showDetailPanel ? `<div class="subtask-sub">${esc(secondaryLabel)}</div>` : ''}
               </div>
               ${isFailed ? `<div class="subtask-actions">${resumeControlsHtml}</div>` : quoteBtnHtml}
             </div>

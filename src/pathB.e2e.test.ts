@@ -435,4 +435,58 @@ describe('Path B end-to-end integration (W1 + W2 + W3)', () => {
     assert.equal(secondCache.cards.find((c) => c.id === 'chat:working-1')?.title, 'Refined running title')
     await worker.deactivate()
   })
+
+  test('card.completeWorking E2E: dismisses stuck working card into Done without bouncing across refresh and auto-wakes on newer reply', async () => {
+    const t0 = Date.now() - 10 * 60_000
+    let sessionState: 'working' | 'done' = 'done'
+    let waitingForExternal = true
+    let reply = '巡检任务已不在自动化列表里，接下来怎么处理？'
+    let updatedAt = t0
+
+    workerModule.__setCliAdapterForTests(
+      makeBaseAdapter({
+        listSessions: async () => [
+          {
+            id: 'chat:stuck-442',
+            kind: 'chat',
+            agent: 'antigravity',
+            rawState: sessionState,
+            waitingForExternal,
+            worktreeId: 'wt-bot',
+            workspace: '潮宝',
+            repo: 'Bots',
+            paneKey: 'pane-bot',
+            title: '每小时监听客服回复并通知进展',
+            prompt: '还是没通吗',
+            lastAssistantMessage: reply,
+            updatedAt
+          }
+        ]
+      })
+    )
+    const host = mockHost({})
+    const worker = await mountWorker(workerModule, { host })
+
+    const before = await worker.request('board.get', { refresh: true })
+    assert.equal(before.cards.find((c) => c.id === 'chat:stuck-442')?.bucket, 'working')
+
+    const res = await worker.request('card.completeWorking', { id: 'chat:stuck-442' })
+    assert.equal(res.ok, true)
+    assert.equal(res.snapshot?.cards.find((c) => c.id === 'chat:stuck-442')?.bucket, 'done')
+
+    // Subsequent refresh with unchanged stuck waitingForExternal MUST NOT bounce back to working!
+    const afterRefresh = await worker.request('board.get', { refresh: true })
+    assert.equal(afterRefresh.cards.find((c) => c.id === 'chat:stuck-442')?.bucket, 'done')
+    assert.equal(afterRefresh.counts.working, 0)
+
+    // Once a genuinely new reply arrives strictly after dismissal, it auto-wakes to Pending (review)!
+    waitingForExternal = false
+    sessionState = 'done'
+    updatedAt = Date.now() + 60_000
+    reply = '收到新回复：工单已恢复！'
+    const afterWake = await worker.request('board.get', { refresh: true })
+    assert.equal(afterWake.cards.find((c) => c.id === 'chat:stuck-442')?.bucket, 'review')
+
+    await worker.deactivate()
+  })
 })

@@ -19,6 +19,7 @@ import {
   deriveBoardModel,
   emptyLedgerV3,
   emptyTurnHistoryV3,
+  forceCompleteWorkingSessionInLedger,
   hasNewReplySince,
   hashDomainText,
   isRunningLiveness,
@@ -45,6 +46,7 @@ import {
   type HistoricalTurn,
   type IntentAckCursor,
   type IntentSnooze,
+  type IntentWorkingDismissal,
   type RawNeedsYouItemFact,
   type RawSessionFact,
   type RawWorldSnapshot,
@@ -567,15 +569,37 @@ function normalizeSnoozeV3(raw: unknown): IntentSnooze | null {
   }
 }
 
+function normalizeWorkingDismissalV3(raw: unknown): IntentWorkingDismissal | null {
+  if (!raw || typeof raw !== 'object') return null
+  const d = raw as Partial<IntentWorkingDismissal>
+  const dismissedAt = asFiniteNumber(d.dismissedAt)
+  if (dismissedAt === null || dismissedAt <= 0) return null
+  const baselineUpdatedAt = asFiniteNumber(d.baselineUpdatedAt) ?? 0
+  const baselineStateStartedAt = asFiniteNumber(d.baselineStateStartedAt) ?? 0
+  const baselineReplyHash = asNonEmptyString(d.baselineReplyHash)
+  const baselineRawReplyHash = asNonEmptyString(d.baselineRawReplyHash)
+  const baselinePromptHash = asNonEmptyString(d.baselinePromptHash)
+  return {
+    dismissedAt,
+    baselineUpdatedAt,
+    baselineStateStartedAt,
+    ...(baselineReplyHash ? { baselineReplyHash } : {}),
+    ...(baselineRawReplyHash ? { baselineRawReplyHash } : {}),
+    ...(baselinePromptHash ? { baselinePromptHash } : {})
+  }
+}
+
 export function normalizeLedgerV3(raw: unknown): UserIntentLedger {
   if (!raw || typeof raw !== 'object') return emptyLedgerV3(false)
   const obj = raw as {
     version?: unknown
     bootstrapped?: unknown
+    subtreeWatermarkBaselineAt?: unknown
     sessionIntents?: Record<string, unknown>
     decisionIntents?: Record<string, unknown>
   }
   if (obj.version !== 3) return emptyLedgerV3(false)
+  const subtreeWatermarkBaselineAt = asFiniteNumber(obj.subtreeWatermarkBaselineAt)
 
   const sessionIntents: Record<string, SessionIntentRecord> = {}
   if (obj.sessionIntents && typeof obj.sessionIntents === 'object') {
@@ -587,22 +611,26 @@ export function normalizeLedgerV3(raw: unknown): UserIntentLedger {
       const customTitle = asNonEmptyString(r.customTitle)
       if (customTitle && isTidyUpBotChat(customTitle)) continue
       const ackCursor = normalizeAckCursorV3(r.ackCursor)
+      const ackedAt = asFiniteNumber(r.ackedAt)
       const readCursor = normalizeAckCursorV3(r.readCursor)
       const readAt = asFiniteNumber(r.readAt)
       const ackedInterruptionSig = asNonEmptyString(r.ackedInterruptionSig)
       const readInterruptionSig = asNonEmptyString(r.readInterruptionSig)
       const snooze = normalizeSnoozeV3(r.snooze)
+      const workingDismissal = normalizeWorkingDismissalV3(r.workingDismissal)
       const manualReopenAt = asFiniteNumber(r.manualReopenAt)
       const archivedAt = asFiniteNumber(r.archivedAt)
       const lastSeenAt = asFiniteNumber(r.lastSeenAt)
       sessionIntents[id] = {
         id,
         ackCursor,
+        ...(ackedAt !== null && ackedAt > 0 ? { ackedAt } : {}),
         ...(readCursor ? { readCursor } : {}),
         ...(readAt !== null && readAt > 0 ? { readAt } : {}),
         ...(ackedInterruptionSig ? { ackedInterruptionSig } : {}),
         ...(readInterruptionSig ? { readInterruptionSig } : {}),
         ...(snooze ? { snooze } : {}),
+        ...(workingDismissal ? { workingDismissal } : {}),
         ...(manualReopenAt !== null ? { manualReopenAt } : {}),
         ...(archivedAt !== null ? { archivedAt } : {}),
         ...(customTitle ? { customTitle } : {}),
@@ -640,6 +668,9 @@ export function normalizeLedgerV3(raw: unknown): UserIntentLedger {
   return {
     version: 3,
     bootstrapped: Boolean(obj.bootstrapped),
+    ...(subtreeWatermarkBaselineAt !== null && subtreeWatermarkBaselineAt > 0
+      ? { subtreeWatermarkBaselineAt }
+      : {}),
     sessionIntents,
     decisionIntents
   }
@@ -693,15 +724,32 @@ export interface ClearNonBlockingIntentsOutcome {
 
 export function completeSessionIntent(
   ledger: UserIntentLedger,
-  session: Pick<RawSessionFact, 'id' | 'reply' | 'replyHash' | 'normalizedReplyHash' | 'prompt' | 'updatedAt' | 'interruption'>,
+  session: Pick<RawSessionFact, 'id' | 'reply' | 'replyHash' | 'normalizedReplyHash' | 'prompt' | 'updatedAt' | 'interruption'> & {
+    subtreeCompletedAt?: number | null
+  },
   now: number
 ): UserIntentLedger {
   return ackSessionInLedger(ledger, session, now)
 }
 
+export function forceCompleteWorkingSessionIntent(
+  ledger: UserIntentLedger,
+  session: Pick<
+    RawSessionFact,
+    'id' | 'reply' | 'replyHash' | 'normalizedReplyHash' | 'prompt' | 'updatedAt' | 'stateStartedAt' | 'interruption'
+  > & {
+    subtreeCompletedAt?: number | null
+  },
+  now: number
+): UserIntentLedger {
+  return forceCompleteWorkingSessionInLedger(ledger, session, now)
+}
+
 export function markSessionReadIntent(
   ledger: UserIntentLedger,
-  session: Pick<RawSessionFact, 'id' | 'reply' | 'replyHash' | 'normalizedReplyHash' | 'prompt' | 'updatedAt' | 'interruption'>,
+  session: Pick<RawSessionFact, 'id' | 'reply' | 'replyHash' | 'normalizedReplyHash' | 'prompt' | 'updatedAt' | 'interruption'> & {
+    subtreeCompletedAt?: number | null
+  },
   now: number
 ): UserIntentLedger {
   return markSessionReadInLedger(ledger, session, now)
@@ -717,7 +765,9 @@ export function markSessionUnreadIntent(
 
 export function snoozeSessionIntent(
   ledger: UserIntentLedger,
-  session: Pick<RawSessionFact, 'id' | 'reply' | 'replyHash' | 'normalizedReplyHash' | 'updatedAt' | 'interruption'>,
+  session: Pick<RawSessionFact, 'id' | 'reply' | 'replyHash' | 'normalizedReplyHash' | 'updatedAt' | 'interruption'> & {
+    subtreeCompletedAt?: number | null
+  },
   mode: SnoozeModeSetting,
   now: number
 ): UserIntentLedger {
@@ -743,7 +793,9 @@ export function reopenSessionIntent(
 
 export function archiveSessionIntent(
   ledger: UserIntentLedger,
-  session: Pick<RawSessionFact, 'id' | 'reply' | 'replyHash' | 'normalizedReplyHash' | 'prompt' | 'updatedAt' | 'interruption'>,
+  session: Pick<RawSessionFact, 'id' | 'reply' | 'replyHash' | 'normalizedReplyHash' | 'prompt' | 'updatedAt' | 'interruption'> & {
+    subtreeCompletedAt?: number | null
+  },
   now: number
 ): UserIntentLedger {
   return archiveSessionInLedger(ledger, session, now)
@@ -901,6 +953,7 @@ export function clearNonBlockingIntents(
         normalizedReplyHash: session.normalizedReplyHash,
         prompt: session.prompt,
         updatedAt: session.updatedAt,
+        subtreeCompletedAt: session.subtreeCompletedAt ?? null,
         interruption:
           session.health.kind !== 'ok'
             ? {
@@ -967,6 +1020,7 @@ export function markNonBlockingReadIntents(
         normalizedReplyHash: session.normalizedReplyHash,
         prompt: session.prompt,
         updatedAt: session.updatedAt,
+        subtreeCompletedAt: session.subtreeCompletedAt ?? null,
         interruption:
           session.health.kind !== 'ok'
             ? {
@@ -1409,7 +1463,7 @@ function toReviewCardFromSession(
             ownerBotName,
             isSupervisedWorker: s.isSupervisedWorker,
             isDispatchedWorkerPrompt: s.isDispatchedWorkerPrompt,
-            parentSessionId: parentId ?? rawParentSessionId,
+            parentSessionId: s.parentEdge?.delegatedViaSessionId ?? parentId ?? rawParentSessionId,
             promptMailFromSessionId
           },
           sessionByBare

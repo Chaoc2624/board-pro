@@ -490,6 +490,7 @@ describe('uxBaseline #2 & CSS/Wiring Invariants — Hit Slop cardOpenInteraction
       ['icon-btn (button)', makeBtn('button')],
       ['card-head-icon-btn ([data-action])', makeBtn('[data-action]')],
       ['card-quote-btn (.card-quote-btn)', makeBtn('.card-quote-btn')],
+      ['card-working-done-btn (.card-working-done-btn)', makeBtn('.card-working-done-btn')],
       ['nav-chip-hit (.btn-nav-chip-hit)', makeBtn('.btn-nav-chip-hit')],
       ['subtask-steps-hit (.subtask-steps-hit)', makeBtn('.subtask-steps-hit')],
       ['subtask-quote-btn (.subtask-quote-btn)', makeBtn('.subtask-quote-btn')],
@@ -520,6 +521,7 @@ describe('uxBaseline #2 & CSS/Wiring Invariants — Hit Slop cardOpenInteraction
     assert.ok(css.includes('.card-head-icon-btn::after'))
     assert.ok(css.includes('.toast .toast-close::after'))
     assert.ok(css.includes('.card-quote-btn::after'))
+    assert.ok(css.includes('.card-working-done-btn::after'))
     assert.ok(css.includes('.inline-expand-btn::after'))
     assert.ok(css.includes('overscroll-behavior: contain;'))
     assert.ok(css.includes('.inline-field-error'))

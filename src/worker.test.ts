@@ -7,10 +7,13 @@ import { normalizeReplyHash } from './state'
 import type { LiveSession, NeedsYouItem, PersistedResumeCatalogCache, ResumeAgentOption } from './protocol'
 import {
   RESUME_CATALOG_STORE_KEY,
+  buildCollectedWorldFacts,
   type FocusNativeChatOptions,
   type ListResumeAgentsOptions,
   type ListSessionsOptions,
-  type OrcaCliAdapter
+  type OrcaCliAdapter,
+  type RawBotItemChatState,
+  type RawDockDelegation
 } from './orcaCli'
 import * as workerModule from './worker'
 
@@ -6512,6 +6515,183 @@ test('nested cross-Bot handoff subtask never flickers active focus when parent B
     }
     const afterRealSwitch = await worker.request('board.get', { refresh: true })
     assert.equal(afterRealSwitch.focusedSessionId, null, 'genuinely changed host workspace must clear previous Bot focus')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('v0.10.18 E2E: cross-Bot child working Bot item locks parent in Working on card.complete probe, then child completion pops NO_REPLY parent to Pending (unread -> read -> permanent done)', async () => {
+  const tDispatch = Date.now() - 15 * 60_000
+  const tChildDone = Date.now() + 30_000
+  const PARENT = '4fc68db8-a672-4c86-9ae8-a60c7572f41c'
+  const CHILD = '1b2a03f3-9711-41c5-9e38-064d3c47c3f1'
+  const dispatchReply = '已通过独立新会话移交 🇺🇸美国大豆包。'
+
+  const parentSess: LiveSession = {
+    id: PARENT,
+    kind: 'chat',
+    agent: 'antigravity',
+    rawState: 'done',
+    worktreeId: 'folder:chaobao',
+    workspace: '潮宝',
+    repo: 'Bots',
+    paneKey: `structured-agent-session-${PARENT}:p`,
+    isBotChat: true,
+    isHomeChat: false,
+    botName: '潮宝',
+    title: '双仓 Agent 接手效率优化',
+    prompt: '全量一次到位',
+    lastAssistantMessage: dispatchReply,
+    updatedAt: tDispatch + 5_000,
+    stateStartedAt: tDispatch
+  }
+  const childSess: LiveSession = {
+    id: CHILD,
+    kind: 'chat',
+    agent: 'antigravity',
+    rawState: 'done',
+    worktreeId: 'folder:soy',
+    workspace: '🇺🇸美国大豆包',
+    repo: 'Bots',
+    paneKey: `structured-agent-session-${CHILD}:p`,
+    isBotChat: true,
+    isHomeChat: false,
+    botName: '🇺🇸美国大豆包',
+    title: '潮宝: 双仓 Agent 接手效率优化',
+    prompt: `──── From: ORCA_SESSION_ID:${PARENT.toUpperCase()} (handoff) ──── 双仓优化`,
+    lastAssistantMessage: '',
+    updatedAt: tDispatch + 120_000,
+    stateStartedAt: tDispatch + 60_000
+  }
+
+  let phase: 'running_item' | 'completed' = 'running_item'
+  const sessionsRef: { list: LiveSession[] } = { list: [parentSess, childSess] }
+  const cli = makeMockCli(sessionsRef)
+
+  const makeFacts = (nowMs: number) => {
+    const delegations: RawDockDelegation[] = [
+      {
+        source: PARENT,
+        target: CHILD,
+        lastAt: tDispatch,
+        messageId: 'msg_69f6e8734aea',
+        purpose: 'handoff',
+        hasReply: true,
+        repliedAt: phase === 'running_item' ? tDispatch + 120_000 : tChildDone - 2_000,
+        endedAt: phase === 'running_item' ? null : tChildDone,
+        createdAt: tDispatch
+      }
+    ]
+    const botItems: RawBotItemChatState[] =
+      phase === 'running_item'
+        ? [
+            {
+              uid: 'item-464',
+              number: 464,
+              chatId: CHILD,
+              status: 'working',
+              title: '双仓效率优化',
+              updatedAt: tDispatch + 120_000
+            }
+          ]
+        : []
+    const closedMap: Record<string, number> = phase === 'completed' ? { [CHILD]: tChildDone - 1_000 } : {}
+    return buildCollectedWorldFacts({
+      capturedAt: nowMs,
+      partialSnapshot: false,
+      sessions: sessionsRef.list,
+      dockDelegations: delegations,
+      botItemChatStates: botItems,
+      botItemClosedAtByChatId: closedMap
+    })
+  }
+
+  cli.listSessionsWithMeta = async () => {
+    const nowMs = Date.now()
+    return {
+      sessions: sessionsRef.list,
+      partialSnapshot: false,
+      capturedAt: nowMs,
+      facts: makeFacts(nowMs)
+    }
+  }
+  cli.readActiveDockSubtasksForSessions = async () => {
+    const botItemClosedAtByChatId: Record<string, number> =
+      phase === 'completed' ? { [CHILD]: tChildDone - 1_000 } : {}
+    return {
+      ok: true,
+      dockDelegations: [
+        {
+          source: PARENT,
+          target: CHILD,
+          lastAt: tDispatch,
+          messageId: 'msg_69f6e8734aea',
+          purpose: 'handoff',
+          hasReply: true,
+          repliedAt: phase === 'running_item' ? tDispatch + 120_000 : tChildDone - 2_000,
+          endedAt: phase === 'running_item' ? null : tChildDone,
+          createdAt: tDispatch
+        }
+      ],
+      pendingBotAsks: [],
+      activeDockWorkers: [],
+      botItemChatStates:
+        phase === 'running_item'
+          ? [{ uid: 'item-464', number: 464, chatId: CHILD, status: 'working', title: '双仓效率优化', updatedAt: tDispatch + 120_000 }]
+          : [],
+      botItemClosedAtByChatId
+    }
+  }
+
+  workerModule.__setCliAdapterForTests(cli)
+  const host = mockHost({
+    settings: { language: 'zh', seedExistingDoneOnFirstRun: false },
+    results: {
+      'workspace.readContext': { workspaceId: 'folder:chaobao', branch: '', displayName: '潮宝', terminals: [] },
+      'workspace.list': { workspaces: [], truncated: false },
+      'workspace.open': { opened: true }
+    }
+  })
+
+  const worker = await mountWorker(workerModule, { host })
+  try {
+    // Phase 1: Child holds active In-progress Bot item -> parent MUST be locked in Working even if user clicks Complete.
+    const snap1 = await worker.request('board.get', { refresh: true, track: 'slow' })
+    const pCard1 = snap1.cards.find((c) => c.id === PARENT)
+    assert.equal(pCard1?.bucket, 'working', 'parent must be locked in Working while child holds active In-progress Bot item')
+    assert.deepEqual(pCard1?.childSessionIds, [CHILD])
+
+    const preComplete = await worker.request('card.complete', { id: PARENT })
+    assert.equal(preComplete.ok, true)
+    assert.equal(preComplete.snapshot?.cards.find((c) => c.id === PARENT)?.bucket, 'working', 'card.complete must NOT drop parent to Done while child Bot item is working')
+
+    // Phase 2: Child completes & sends callback; parent replies NO_REPLY (same old `dispatchReply`, bumped updatedAt).
+    phase = 'completed'
+    sessionsRef.list = [
+      { ...parentSess, updatedAt: tChildDone + 12_000, lastAssistantMessage: dispatchReply },
+      { ...childSess, updatedAt: tChildDone + 407, stateStartedAt: tChildDone + 407 }
+    ]
+    const snap2 = await worker.request('board.get', { refresh: true, track: 'slow' })
+    const pCard2 = snap2.cards.find((c) => c.id === PARENT)
+    const cCard2 = snap2.cards.find((c) => c.id === CHILD)
+    assert.equal(pCard2?.bucket, 'review', 'parent MUST pop back into Pending when cross-Bot subtree finishes even on NO_REPLY')
+    assert.equal(pCard2?.reviewReadState, 'unread', 'parent MUST show unread red dot')
+    assert.equal(cCard2?.bucket, 'done', 'dedicated non-home child must stay auto-converged in Done (v0.10.10)')
+
+    // Phase 3: Mark Read clears red dot while keeping parent in Pending.
+    const readRes = await worker.request('card.markRead', { id: PARENT })
+    assert.equal(readRes.ok, true)
+    const pCard3 = readRes.snapshot?.cards.find((c) => c.id === PARENT)
+    assert.equal(pCard3?.bucket, 'review')
+    assert.equal(pCard3?.reviewReadState, 'read')
+
+    // Phase 4: Complete settles parent permanently into Done across refreshes.
+    const doneRes = await worker.request('card.complete', { id: PARENT })
+    assert.equal(doneRes.ok, true)
+    assert.equal(doneRes.snapshot?.cards.find((c) => c.id === PARENT)?.bucket, 'done')
+
+    const snapAfterRefresh = await worker.request('board.get', { refresh: true, track: 'slow' })
+    assert.equal(snapAfterRefresh.cards.find((c) => c.id === PARENT)?.bucket, 'done', 'completed parent must NOT resurrect on refresh')
   } finally {
     await worker.deactivate()
   }

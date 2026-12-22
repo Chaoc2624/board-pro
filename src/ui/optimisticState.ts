@@ -6,6 +6,7 @@ import type { BoardSnapshot, ReviewCard, TodoItem, TodoPriority, TodoSnapshot, T
 
 export type OptimisticBoardMutation =
   | { type: 'complete'; cardId: string; at: number }
+  | { type: 'complete_working'; cardId: string; at: number }
   | { type: 'mark_read'; cardId: string; at: number }
   | { type: 'mark_unread'; cardId: string; at: number }
   | { type: 'mark_all_read'; cardIds: readonly string[]; at: number }
@@ -236,6 +237,38 @@ export function applyOptimisticBoardMutation(
         attention: 'acked',
         reviewReadState: undefined,
         readAt: null,
+        linkedSessionSummary: null,
+        completedAt: mutation.at,
+        snooze: undefined
+      })
+    }
+    cards = nextCards
+  } else if (mutation.type === 'complete_working') {
+    let emittedDone = false
+    const nextCards: ReviewCard[] = []
+    for (const c of cards) {
+      if (c.id !== mutation.cardId) {
+        nextCards.push(c)
+        continue
+      }
+      changed = true
+      if (emittedDone) {
+        // Deduplicate if a parallel review twin existed alongside the working card.
+        continue
+      }
+      emittedDone = true
+      nextCards.push({
+        ...c,
+        bucket: 'done',
+        liveness: 'idle',
+        attention: 'acked',
+        workingPhase: undefined,
+        waitingForChildren: false,
+        waitingForExternal: false,
+        workingSinceAt: null,
+        reviewReadState: undefined,
+        readAt: null,
+        needsDecision: false,
         linkedSessionSummary: null,
         completedAt: mutation.at,
         snooze: undefined

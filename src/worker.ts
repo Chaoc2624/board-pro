@@ -124,7 +124,8 @@ import {
   type EnrichedLiveSession,
   type FocusNativeChatOptions,
   type ListSessionsOptions,
-  type OrcaCliAdapter
+  type OrcaCliAdapter,
+  type RawActiveDockWorkerFact
 } from './orcaCli'
 import {
   STORAGE_V3_LEDGER_KEY,
@@ -137,6 +138,7 @@ import {
   emptyTurnHistoryV3,
   fitLedgerV3ToBudget,
   fitTurnHistoryV3ToBudget,
+  isCrossBotEdgeOpenForPropagation,
   isRunningLiveness,
   liveSessionsToRawWorldSnapshot,
   migrateV2ToV3,
@@ -165,6 +167,7 @@ import {
   completeDecisionIntent,
   completeSessionIntent,
   deriveBoardState,
+  forceCompleteWorkingSessionIntent,
   hashText,
   isHandoffActiveForSession,
   isSilentReply,
@@ -3193,7 +3196,12 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   function sessionFactForIntent(
     session: LiveSession
-  ): Pick<RawSessionFact, 'id' | 'reply' | 'replyHash' | 'normalizedReplyHash' | 'prompt' | 'updatedAt' | 'interruption'> {
+  ): Pick<
+    RawSessionFact,
+    'id' | 'reply' | 'replyHash' | 'normalizedReplyHash' | 'prompt' | 'updatedAt' | 'stateStartedAt' | 'interruption'
+  > & {
+    subtreeCompletedAt?: number | null
+  } {
     const reply = (session.lastAssistantMessage || '').trim()
     const normalizedReplyHash = normalizeReplyHash(reply)
     const modelEntity = latestBoardModel?.sessionsById[session.id]
@@ -3207,12 +3215,18 @@ export default function activate(orca: OrcaWorkerApi): void {
             ...(modelEntity.health.label !== undefined ? { label: modelEntity.health.label } : {})
           }
         : null
+    const stateStartedAt =
+      typeof session.stateStartedAt === 'number' && Number.isFinite(session.stateStartedAt)
+        ? session.stateStartedAt
+        : modelEntity?.stateStartedAt
     return {
       id: session.id,
       reply,
       normalizedReplyHash,
       prompt: session.prompt,
       updatedAt: session.updatedAt,
+      ...(stateStartedAt !== undefined ? { stateStartedAt } : {}),
+      ...(modelEntity?.subtreeCompletedAt ? { subtreeCompletedAt: modelEntity.subtreeCompletedAt } : {}),
       interruption:
         entityHardHealth ?? buildRawInterruption(session.interruption, session.updatedAt, normalizedReplyHash)
     }
@@ -3319,7 +3333,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!res.ok) return false
       const activeWorkers = Array.isArray(res.activeDockWorkers) ? res.activeDockWorkers : []
       const delegations = Array.isArray(res.dockDelegations) ? res.dockDelegations : []
-      if (activeWorkers.length === 0 && delegations.length === 0) return false
+      const botItems = Array.isArray(res.botItemChatStates) ? res.botItemChatStates : []
+      const botItemsClosedMap = res.botItemClosedAtByChatId ?? {}
+      if (activeWorkers.length === 0 && delegations.length === 0 && botItems.length === 0) return false
 
       const terminalStates = new Set([
         'succeeded',
@@ -3333,6 +3349,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         'gone'
       ])
       const directDispatchesBySource = new Map<string, Set<string>>()
+      const directDockWorkersBySource = new Map<string, RawActiveDockWorkerFact[]>()
       for (const w of activeWorkers) {
         const src = bareSessionId(w.sourceSessionId)
         const did = (w.dispatchId || '').trim()
@@ -3343,7 +3360,15 @@ export default function activate(orca: OrcaWorkerApi): void {
           set = new Set<string>()
           directDispatchesBySource.set(src, set)
         }
-        set.add(did)
+        if (!set.has(did)) {
+          set.add(did)
+          let list = directDockWorkersBySource.get(src)
+          if (!list) {
+            list = []
+            directDockWorkersBySource.set(src, list)
+          }
+          list.push(w)
+        }
       }
 
       const liveByBare = new Map<string, number>()
@@ -3369,23 +3394,43 @@ export default function activate(orca: OrcaWorkerApi): void {
           if (!src || !did || !st || terminalStates.has(st)) continue
           const child = bareSessionId(w.childSessionId || '')
           if (child && child !== src) {
-            const exists = lastCollectedFacts.orchestrationEdges.some(
+            const wCreatedAt =
+              w.dispatchedAt && w.dispatchedAt > 0
+                ? w.dispatchedAt
+                : w.changedAt > 0
+                  ? w.changedAt
+                  : null
+            const existing = lastCollectedFacts.orchestrationEdges.find(
               (e) =>
                 bareSessionId(e.parentSessionId) === src &&
                 bareSessionId(e.childSessionId) === child &&
                 e.active
             )
-            if (!exists) {
+            if (!existing) {
               lastCollectedFacts.orchestrationEdges.push({
                 id: `orch:dock:${did}`,
                 parentSessionId: src,
                 childSessionId: child,
                 runId: null,
                 dispatchId: did,
+                ...(w.forMessageId ? { forMessageId: w.forMessageId } : {}),
                 active: true,
-                createdAt: w.changedAt > 0 ? w.changedAt : null
+                createdAt: wCreatedAt
               })
               mutated = true
+            } else {
+              if (!existing.forMessageId && w.forMessageId) {
+                existing.forMessageId = w.forMessageId
+                mutated = true
+              }
+              if (
+                w.dispatchedAt &&
+                w.dispatchedAt > 0 &&
+                (!existing.createdAt || w.dispatchedAt < existing.createdAt)
+              ) {
+                existing.createdAt = w.dispatchedAt
+                mutated = true
+              }
             }
           }
         }
@@ -3441,35 +3486,72 @@ export default function activate(orca: OrcaWorkerApi): void {
             mutated = true
           }
         }
-        // Propagate active dock workers from off-window delegated targets back to in-window parents.
-        const offWindowParentsByTarget = new Map<string, Set<string>>()
-        for (const edge of lastCollectedFacts.crossBotEdges) {
-          if (edge.purpose !== 'handoff' || edge.endedAt != null) continue
-          if (factByBare.has(edge.targetSessionId)) continue
-          let set = offWindowParentsByTarget.get(edge.targetSessionId)
-          if (!set) {
-            set = new Set<string>()
-            offWindowParentsByTarget.set(edge.targetSessionId, set)
+        if (botItems.length > 0 || Object.keys(botItemsClosedMap).length > 0) {
+          const workingCountByBare = new Map<string, number>()
+          for (const item of botItems) {
+            const cid = bareSessionId(item.chatId)
+            if (!cid) continue
+            if ((item.status || '').trim().toLowerCase() === 'working') {
+              workingCountByBare.set(cid, (workingCountByBare.get(cid) ?? 0) + 1)
+            }
           }
-          set.add(edge.sourceSessionId)
+          for (const [bare, raw] of factByBare.entries()) {
+            const nextWorking = workingCountByBare.get(bare) ?? 0
+            if ((raw.activeWorkingItemCount ?? 0) !== nextWorking) {
+              raw.activeWorkingItemCount = nextWorking > 0 ? nextWorking : undefined
+              mutated = true
+            }
+            const closedAt = botItemsClosedMap[bare]
+            if (closedAt && closedAt > 0 && (raw.latestClosedItemAt ?? 0) < closedAt) {
+              raw.latestClosedItemAt = closedAt
+              mutated = true
+            }
+          }
         }
-        for (const [ownerSid, dispatches] of directDispatchesBySource.entries()) {
+        // Propagate ONLY matching (forMessageId-matched or post-handoff) active dock workers from off-window
+        // delegated targets back to in-window parents so pre-existing workers on a multiplexed Home Chat never leak.
+        const FAST_OFF_WINDOW_SKEW_MS = 2_000
+        const offWindowEdgesByTarget = new Map<string, (typeof lastCollectedFacts.crossBotEdges)[number][]>()
+        for (const edge of lastCollectedFacts.crossBotEdges) {
+          if (!isCrossBotEdgeOpenForPropagation(edge)) continue
+          if (factByBare.has(edge.targetSessionId)) continue
+          let list = offWindowEdgesByTarget.get(edge.targetSessionId)
+          if (!list) {
+            list = []
+            offWindowEdgesByTarget.set(edge.targetSessionId, list)
+          }
+          list.push(edge)
+        }
+        for (const [ownerSid, workerList] of directDockWorkersBySource.entries()) {
           if (factByBare.has(ownerSid)) continue
-          const visited = new Set<string>([ownerSid])
-          const queue: string[] = [ownerSid]
+          const queue: Array<{ sid: string; workers: RawActiveDockWorkerFact[] }> = [
+            { sid: ownerSid, workers: workerList }
+          ]
+          const visitedEdges = new Set<string>()
           while (queue.length > 0) {
-            const cur = queue.shift()!
-            for (const parentSid of offWindowParentsByTarget.get(cur) ?? []) {
-              if (visited.has(parentSid)) continue
-              visited.add(parentSid)
-              const parentRaw = factByBare.get(parentSid)
+            const { sid: cur, workers: curWorkers } = queue.shift()!
+            for (const edge of offWindowEdgesByTarget.get(cur) ?? []) {
+              const edgeKey = `${edge.sourceSessionId}->${edge.targetSessionId}:${edge.id}`
+              if (visitedEdges.has(edgeKey)) continue
+              visitedEdges.add(edgeKey)
+              const edgeCreatedAt = edge.createdAt ?? edge.lastAt ?? 0
+              const eligible = curWorkers.filter((w) => {
+                if (w.forMessageId) return w.forMessageId === edge.id
+                const wCreatedAt = w.dispatchedAt && w.dispatchedAt > 0 ? w.dispatchedAt : w.changedAt
+                if (edgeCreatedAt > 0 && wCreatedAt > 0 && wCreatedAt < edgeCreatedAt - FAST_OFF_WINDOW_SKEW_MS) {
+                  return false
+                }
+                return true
+              })
+              if (eligible.length === 0) continue
+              const parentRaw = factByBare.get(edge.sourceSessionId)
               if (parentRaw) {
-                if (parentRaw.ownActiveChildCount < dispatches.size) {
-                  parentRaw.ownActiveChildCount = dispatches.size
+                if (parentRaw.ownActiveChildCount < eligible.length) {
+                  parentRaw.ownActiveChildCount = eligible.length
                   mutated = true
                 }
               } else {
-                queue.push(parentSid)
+                queue.push({ sid: edge.sourceSessionId, workers: eligible })
               }
             }
           }
@@ -3479,16 +3561,29 @@ export default function activate(orca: OrcaWorkerApi): void {
       // 2. Patch `liveSessions` direct active child counts (and transitive handoff counts when `lastCollectedFacts`
       //    is absent or target is off-window) so fallback `liveSessionsToRawWorldSnapshot` stays authoritative too.
       const delegatedActiveCountBySource = new Map<string, Set<string>>()
-      if (directDispatchesBySource.size > 0 && delegations.length > 0) {
-        const handoffParentsByTarget = new Map<string, Set<string>>()
+      if (directDockWorkersBySource.size > 0 && delegations.length > 0) {
+        const FALLBACK_TIME_SKEW_MS = 2_000
+        const handoffEdgesByTarget = new Map<string, Array<{ source: string; id: string; createdAt: number }>>()
         for (const d of delegations) {
           const src = bareSessionId(d.source)
           const tgt = bareSessionId(d.target)
           if (!src || !tgt || src === tgt) continue
           const purpose = (d.purpose || d.msgType || '').trim().toLowerCase()
-          if (purpose && purpose !== 'handoff') continue
-          const endedAt = typeof d.endedAt === 'number' && Number.isFinite(d.endedAt) && d.endedAt > 0 ? d.endedAt : 0
-          if (endedAt > 0) continue
+          const endedAt = typeof d.endedAt === 'number' && Number.isFinite(d.endedAt) && d.endedAt > 0 ? d.endedAt : null
+          const repliedAt =
+            typeof d.repliedAt === 'number' && Number.isFinite(d.repliedAt) && d.repliedAt > 0 ? d.repliedAt : null
+          if (
+            purpose &&
+            !isCrossBotEdgeOpenForPropagation({
+              purpose,
+              endedAt,
+              hasReply: Boolean(d.hasReply),
+              repliedAt
+            })
+          ) {
+            continue
+          }
+          if (!purpose && endedAt != null) continue
           const tgtIdx = liveByBare.get(tgt)
           if (lastCollectedFacts && tgtIdx !== undefined) {
             // In-window targets are adjudicated by the domain DAG with full reuse guards.
@@ -3502,28 +3597,47 @@ export default function activate(orca: OrcaWorkerApi): void {
               continue
             }
           }
-          let set = handoffParentsByTarget.get(tgt)
-          if (!set) {
-            set = new Set<string>()
-            handoffParentsByTarget.set(tgt, set)
+          const createdAt =
+            typeof d.createdAt === 'number' && Number.isFinite(d.createdAt) && d.createdAt > 0
+              ? d.createdAt
+              : typeof d.lastAt === 'number' && Number.isFinite(d.lastAt)
+                ? d.lastAt
+                : 0
+          const mid = (d.messageId || '').trim() || `${src}->${tgt}:${createdAt}`
+          let list = handoffEdgesByTarget.get(tgt)
+          if (!list) {
+            list = []
+            handoffEdgesByTarget.set(tgt, list)
           }
-          set.add(src)
+          list.push({ source: src, id: mid, createdAt })
         }
-        for (const [ownerSid, dispatches] of directDispatchesBySource.entries()) {
-          const visited = new Set<string>([ownerSid])
-          const queue: string[] = [ownerSid]
+        for (const [ownerSid, workerList] of directDockWorkersBySource.entries()) {
+          const queue: Array<{ sid: string; workers: RawActiveDockWorkerFact[] }> = [
+            { sid: ownerSid, workers: workerList }
+          ]
+          const visitedEdges = new Set<string>()
           while (queue.length > 0) {
-            const cur = queue.shift()!
-            for (const parentSid of handoffParentsByTarget.get(cur) ?? []) {
-              if (visited.has(parentSid)) continue
-              visited.add(parentSid)
-              let set = delegatedActiveCountBySource.get(parentSid)
+            const { sid: cur, workers: curWorkers } = queue.shift()!
+            for (const edge of handoffEdgesByTarget.get(cur) ?? []) {
+              const edgeKey = `${edge.source}->${cur}:${edge.id}`
+              if (visitedEdges.has(edgeKey)) continue
+              visitedEdges.add(edgeKey)
+              const eligible = curWorkers.filter((w) => {
+                if (w.forMessageId) return w.forMessageId === edge.id
+                const wCreatedAt = w.dispatchedAt && w.dispatchedAt > 0 ? w.dispatchedAt : w.changedAt
+                if (edge.createdAt > 0 && wCreatedAt > 0 && wCreatedAt < edge.createdAt - FALLBACK_TIME_SKEW_MS) {
+                  return false
+                }
+                return true
+              })
+              if (eligible.length === 0) continue
+              let set = delegatedActiveCountBySource.get(edge.source)
               if (!set) {
                 set = new Set<string>()
-                delegatedActiveCountBySource.set(parentSid, set)
+                delegatedActiveCountBySource.set(edge.source, set)
               }
-              for (const did of dispatches) set.add(did)
-              queue.push(parentSid)
+              for (const w of eligible) set.add(w.dispatchId)
+              queue.push({ sid: edge.source, workers: eligible })
             }
           }
         }
@@ -3849,6 +3963,30 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { ok: true, focusedSessionId: resolved }
   })
 
+  async function recordCompletedSessionSideEffects(session: LiveSession, now: number): Promise<void> {
+    await ensureWorklogLoaded()
+    const workspaces = await listHostWorkspaces()
+    const matchedWs = workspaces.find((w) => w.id === session.worktreeId || w.name === session.workspace)
+    const commits = await readRecentGitCommits(matchedWs?.path, now - 6 * 60 * 60 * 1000)
+    const wlRes = recordSessionToWorklog(cachedWorklog, session, 'completed', now, commits, matchedWs?.branch ?? null)
+    if (wlRes.changed) {
+      await persistWorklog(wlRes.store)
+      orca.panels.post('worklog.changed', buildWorklogSnapshot(wlRes.store, now, 14))
+    }
+
+    await ensureTodosLoaded()
+    const linkedTodo = Object.values(cachedTodos.items).find(
+      (t) => t.status === 'doing' && t.linkedSessionId && bareSessionId(t.linkedSessionId) === bareSessionId(session.id)
+    )
+    if (linkedTodo) {
+      const tRes = updateTodo(cachedTodos, { id: linkedTodo.id, status: 'done' }, now)
+      if (tRes.item) {
+        await persistTodos(tRes.store)
+        orca.panels.post('todo.changed', await buildTodoSnapshotView())
+      }
+    }
+  }
+
   orca.panels.handle('card.complete', async ({ id }): Promise<ActionResult> => {
     await ensureStoreLoaded()
     if (refreshedAt === 0 && liveSessions.length === 0) {
@@ -3890,31 +4028,36 @@ export default function activate(orca: OrcaWorkerApi): void {
     // When the session itself or its subtree is still running, clicking Read/Done only clears its
     // unread attention badge and keeps the task alive in Working — never mark worklog/todo as finished.
     if (!stillRunning) {
-      // Record completion into daily worklog and auto-complete any linked dispatched todo.
-      await ensureWorklogLoaded()
-      const workspaces = await listHostWorkspaces()
-      const matchedWs = workspaces.find((w) => w.id === session.worktreeId || w.name === session.workspace)
-      const commits = await readRecentGitCommits(matchedWs?.path, now - 6 * 60 * 60 * 1000)
-      const wlRes = recordSessionToWorklog(cachedWorklog, session, 'completed', now, commits, matchedWs?.branch ?? null)
-      if (wlRes.changed) {
-        await persistWorklog(wlRes.store)
-        orca.panels.post('worklog.changed', buildWorklogSnapshot(wlRes.store, now, 14))
-      }
-
-      await ensureTodosLoaded()
-      const linkedTodo = Object.values(cachedTodos.items).find(
-        (t) => t.status === 'doing' && t.linkedSessionId && bareSessionId(t.linkedSessionId) === bareSessionId(session.id)
-      )
-      if (linkedTodo) {
-        const tRes = updateTodo(cachedTodos, { id: linkedTodo.id, status: 'done' }, now)
-        if (tRes.item) {
-          await persistTodos(tRes.store)
-          orca.panels.post('todo.changed', await buildTodoSnapshotView())
-        }
-      }
+      await recordCompletedSessionSideEffects(session, now)
     }
 
     return { ok: true, message: t('worker.ok.completed'), snapshot }
+  })
+
+  orca.panels.handle('card.completeWorking', async ({ id }): Promise<ActionResult> => {
+    await ensureStoreLoaded()
+    if (refreshedAt === 0 && liveSessions.length === 0) {
+      await refreshInternal({ track: 'slow', push: false })
+    }
+    const session = liveSessions.find((s) => s.id === id)
+    if (!session) return { ok: false, message: t('worker.err.chatMissing') }
+    if (session.rawState === 'blocked' || session.rawState === 'waiting') {
+      return { ok: false, message: t('worker.err.completeBlocked') }
+    }
+    const now = Date.now()
+    activeArrivalReviewMap.delete(id)
+    // Clear carry memory for this session before committing so Fast Track never resurrects it via confirmedBgTasks.
+    delete carryState.confirmedBgTasks[id]
+    delete carryState.workingSinceById[id]
+    const nextLedger = forceCompleteWorkingSessionIntent(cachedLedger, sessionFactForIntent(session), now)
+    const snapshot = await verifyZeroWorkingSnapshotIfStale(await commitUserMutation(nextLedger))
+    const stillRunning = Boolean(
+      latestBoardModel?.sessionsById[id] && isRunningLiveness(latestBoardModel.sessionsById[id].liveness)
+    )
+    if (!stillRunning) {
+      await recordCompletedSessionSideEffects(session, now)
+    }
+    return { ok: true, message: t('worker.ok.completedWorking'), snapshot }
   })
 
   orca.panels.handle('card.markRead', async ({ id }): Promise<ActionResult> => {

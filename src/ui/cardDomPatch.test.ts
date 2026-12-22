@@ -560,7 +560,7 @@ describe('ui/cardDomPatch — 流光 CSS 0% 零瞬闪与 panel.ts 接入不变�
     assert.ok(disabledRule.includes('cursor: not-allowed;'), 'disabled 与 aria-disabled 按钮必须为 cursor: not-allowed')
 
     // 4. 卡片内部真正可点击子控件与热区保持 cursor: pointer
-    for (const sel of ['.task-steps-toggle', '.btn-nav-chip-hit', '.subtask-steps-hit', '.subtask-quote-btn', '.card-quote-btn', '.inline-expand-btn']) {
+    for (const sel of ['.task-steps-toggle', '.subtask-steps-toggle', '.subtask-children-hit', '.btn-nav-chip-hit', '.subtask-quote-btn', '.card-quote-btn', '.inline-expand-btn']) {
       const escaped = sel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
       const block = css.match(new RegExp(`${escaped}\\s*\\{[\\s\\S]*?\\}`))?.[0] ?? ''
       assert.ok(block.includes('cursor: pointer;'), `${sel} 作为真实交互热区必须保持 cursor: pointer`)
@@ -814,7 +814,7 @@ describe('ui/cardDomPatch — 流光 CSS 0% 零瞬闪与 panel.ts 接入不变�
     assert.ok(cardEl.querySelector('[data-subtask-detail="sub-steps"]'), '步骤子任务默认展开')
     assert.ok(cardEl.querySelector('[data-subtask-detail="sub-detail"]'), '仅详情子任务默认展开')
 
-    // 2. 手动折叠 sub-steps 后局部 patch：原地移除 sub-steps 详情面板，保留 sub-detail 展开与外层 <article> / --beam-delay
+    // 2. 手动折叠 sub-steps 后局部 patch：原地移除 sub-steps 步骤列表（保留整条折叠头）、保留 sub-detail 展开与外层 <article> / --beam-delay
     assert.equal(toggleWorkingSubtaskDetailExpanded('sub-steps', collapsed), false)
     const afterCollapse = reconcileCardNodeInPlace(
       listEl as unknown as HTMLElement,
@@ -824,7 +824,9 @@ describe('ui/cardDomPatch — 流光 CSS 0% 零瞬闪与 panel.ts 接入不变�
     )
     assert.equal(afterCollapse.el, cardEl as unknown as HTMLElement)
     assert.equal(cardEl.getAttribute('style'), '--beam-delay: -1800ms;')
-    assert.equal(cardEl.querySelector('[data-subtask-detail="sub-steps"]'), null, '手动折叠后应收起')
+    const subStepsDetail = cardEl.querySelector('[data-subtask-detail="sub-steps"]')
+    assert.ok(subStepsDetail?.querySelector('.subtask-steps-toggle'), '手动折叠后保留整条可点步骤折叠栏')
+    assert.equal(subStepsDetail?.querySelector('.subtask-detail-steps-list'), null, '手动折叠后步骤列表应收起')
     assert.ok(cardEl.querySelector('[data-subtask-detail="sub-detail"]'), '未折叠的同级子任务保持展开')
 
     // 3. 轮询刷新并新增进行中子任务 sub-new：sub-steps 绝不反弹展开，sub-new 自动默认展开
@@ -836,9 +838,9 @@ describe('ui/cardDomPatch — 流光 CSS 0% 零瞬闪与 panel.ts 接入不变�
     )
     assert.equal(afterPoll.el, cardEl as unknown as HTMLElement)
     assert.equal(cardEl.getAttribute('style'), '--beam-delay: -1800ms;')
-    assert.equal(cardEl.querySelector('[data-subtask-detail="sub-steps"]'), null, '轮询刷新绝不反弹展开')
+    assert.equal(cardEl.querySelector('[data-subtask-detail="sub-steps"]')?.querySelector('.subtask-detail-steps-list'), null, '轮询刷新绝不反弹展开')
     assert.ok(cardEl.querySelector('[data-subtask-detail="sub-detail"]'))
-    assert.ok(cardEl.querySelector('[data-subtask-detail="sub-new"]'), '新出现的进行中子任务自动默认展开')
+    assert.ok(cardEl.querySelector('[data-subtask-detail="sub-new"]')?.querySelector('.subtask-detail-steps-list'), '新出现的进行中子任务自动默认展开')
   })
 
   test('in-place patch preserves focused inline title rename input node and typed draft across background polls', () => {
@@ -914,9 +916,7 @@ describe('ui/cardDomPatch — 流光 CSS 0% 零瞬闪与 panel.ts 接入不变�
       const markUnreadBtn = isRead
         ? `<button class="icon-btn card-head-icon-btn card-mark-unread-btn" type="button" data-action="mark-unread" data-id="${id}"></button>`
         : ''
-      const bar = !isRead
-        ? `<div class="reply-direct-bar is-unread-bar"><button class="btn reply-mark-read-btn" type="button" data-action="mark-read" data-id="${id}">已读</button><button class="btn btn-solid-success btn-mark-read reply-complete-btn" type="button" data-action="complete" data-id="${id}">完成</button><span class="reply-submit-wrap"><button class="btn btn-solid-accent reply-submit-btn" type="button" data-action="submit-reply" data-id="${id}" disabled>发送</button></span><button class="icon-btn reply-snooze-btn" type="button" data-action="snooze" data-id="${id}"></button></div>`
-        : `<div class="reply-direct-bar"><button class="btn btn-solid-success btn-mark-read reply-read-btn" type="button" data-action="complete" data-id="${id}">✓ 已完成</button><span class="reply-submit-wrap"><button class="btn btn-solid-accent reply-submit-btn" type="button" data-action="submit-reply" data-id="${id}" disabled>发送</button></span><button class="icon-btn reply-snooze-btn" type="button" data-action="snooze" data-id="${id}"></button></div>`
+      const bar = `<div class="reply-direct-bar"><button class="btn btn-solid-success btn-mark-read reply-read-btn" type="button" data-action="complete" data-id="${id}">✓ 已完成</button><span class="reply-submit-wrap"><button class="btn btn-solid-accent reply-submit-btn" type="button" data-action="submit-reply" data-id="${id}" disabled>发送</button></span><button class="icon-btn reply-snooze-btn" type="button" data-action="snooze" data-id="${id}"></button></div>`
       return `<article class="card is-clickable ${isRead ? 'is-read-pending is-current' : 'is-unread-pending'}" data-card-id="${id}" data-read-state="${isRead ? 'read' : 'unread'}"><div class="card-meta"><div class="card-meta-main"><span class="card-meta-time">10m</span><span class="card-meta-left">ws · claude</span></div><div class="card-tags">${badge}${markUnreadBtn}</div></div><div class="card-title">Title ${id}</div><div class="reply-box reply-box-direct"><textarea class="textarea-input reply-direct-input" rows="2" data-reply-input="${id}" data-reply-direct="1"></textarea>${bar}</div></article>`
     }
 
@@ -960,7 +960,8 @@ describe('ui/cardDomPatch — 流光 CSS 0% 零瞬闪与 panel.ts 接入不变�
     assert.equal(topCard.getAttribute('data-read-state'), 'read')
     assert.equal(topCard.querySelector('[data-unread-badge="1"]'), null, 'NEW badge must be removed on markRead')
     assert.ok(topCard.querySelector('[data-action="mark-unread"]'), 'mark-unread icon button appears cleanly')
-    assert.equal(topCard.querySelector('[data-action="mark-read"]'), null, 'Read button replaced by ✓ Done CTA')
+    assert.equal(topCard.querySelector('[data-action="mark-read"]'), null, 'no redundant mark-read button on unread/read cards')
+    assert.ok(topCard.querySelector('[data-action="complete"]'), '✓ Done CTA stays mounted in place')
     assert.equal(topCard.querySelector('.reply-direct-bar'), topBar, 'reply-direct-bar container reused in place')
     assert.equal(topCard.querySelector('[data-reply-input="chat:top"]'), topTa, 'textarea node reused in place')
     assert.equal((topTa as unknown as { value: string }).value, '半截草稿不能丢', 'typed draft preserved across read transition')

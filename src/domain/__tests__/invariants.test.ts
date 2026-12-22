@@ -9,6 +9,8 @@ import {
   createEmptyCarryState,
   createEmptyLedger,
   deriveBoardModel,
+  fitLedgerV3ToBudget,
+  forceCompleteWorkingSessionInLedger,
   markSessionReadInLedger,
   projectBoardModel,
   reopenSessionInLedger,
@@ -1636,5 +1638,121 @@ describe('Domain Engine — 12 Mandatory Invariants & 04:54:38 Incident Regressi
     assert.equal(projSub.counts.workingTotal, 2)
     assert.equal(projSub.workingCards.find((c) => c.id === 'chat:dec-bot')?.hasPendingDecision, true)
     assert.equal(projSub.reviewCards.some((c) => c.cardType === 'decision' && c.id === 'item:441'), true)
+  })
+
+  test('Working card subtle force-complete (`workingDismissal`): moves stuck waiting_external / working-item / running_self into Done without bouncing across slow & fast polls, preserves budget round-trip, and auto-wakes on new reply / new turn / post-dismissal subtree completion / reopen', () => {
+    const t0 = BASE_TS
+    const stuckWait = makeSession({
+      id: 'sess-stuck-wait',
+      rawState: 'done',
+      prompt: '还是没通吗',
+      reply: '巡检任务已不在自动化列表里，接下来怎么处理？',
+      updatedAt: t0
+    })
+    const stuckWorkItem = makeSession({
+      id: 'sess-stuck-item',
+      rawState: 'done',
+      activeWorkingItemCount: 1,
+      prompt: '跟进旧项目',
+      reply: '阶段一已交付。',
+      updatedAt: t0
+    })
+    const stuckSelf = makeSession({
+      id: 'sess-stuck-self',
+      rawState: 'working',
+      stateStartedAt: t0 - 45 * 60_000,
+      prompt: '长跑卡死命令',
+      reply: '',
+      updatedAt: t0
+    })
+
+    const w0 = makeWorld({
+      capturedAt: t0 + 10_000,
+      rawSessions: [stuckWait, stuckWorkItem, stuckSelf],
+      waitingExternalSessionIds: ['sess-stuck-wait']
+    })
+    const r0 = deriveBoardModel(w0, createEmptyLedger(true), createEmptyCarryState(), t0 + 10_000)
+    const p0 = projectBoardModel(r0.model)
+    assertAllTwelveInvariants({ world: w0, prevLedger: createEmptyLedger(true), result: r0, projection: p0, now: t0 + 10_000, label: 'wd-initial' })
+    assert.equal(p0.counts.workingTotal, 3)
+
+    // Dismiss all three stuck working cards at tDismiss.
+    const tDismiss = t0 + 20_000
+    let ledger = forceCompleteWorkingSessionInLedger(r0.ledger, stuckWait, tDismiss)
+    ledger = forceCompleteWorkingSessionInLedger(ledger, stuckWorkItem, tDismiss)
+    ledger = forceCompleteWorkingSessionInLedger(ledger, stuckSelf, tDismiss)
+
+    // Verify storage budget fitter preserves active workingDismissal records.
+    const fitted = fitLedgerV3ToBudget(ledger)
+    assert.ok(fitted.sessionIntents['sess-stuck-wait']?.workingDismissal)
+    assert.ok(fitted.sessionIntents['sess-stuck-item']?.workingDismissal)
+    assert.ok(fitted.sessionIntents['sess-stuck-self']?.workingDismissal)
+
+    // Fast Track partialSnapshot right after dismiss (even with old carryState containing confirmedBgTasks):
+    // MUST stay cleanly in Done with ZERO bounce back to Working!
+    const wFast = makeWorld({
+      capturedAt: tDismiss + 2_000,
+      partialSnapshot: true,
+      rawSessions: [stuckWait, stuckWorkItem, stuckSelf],
+      waitingExternalSessionIds: ['sess-stuck-wait']
+    })
+    const rFast = deriveBoardModel(wFast, fitted, r0.carryState, tDismiss + 2_000)
+    const pFast = projectBoardModel(rFast.model)
+    assertAllTwelveInvariants({ world: wFast, prevLedger: fitted, prevCarry: r0.carryState, result: rFast, projection: pFast, now: tDismiss + 2_000, label: 'wd-fast-no-bounce' })
+    assert.equal(pFast.counts.workingTotal, 0)
+    assert.equal(pFast.doneCards.length, 3)
+
+    // Slow Track refresh later: still zero bounce!
+    const wSlow = makeWorld({
+      capturedAt: tDismiss + 60_000,
+      partialSnapshot: false,
+      rawSessions: [stuckWait, stuckWorkItem, stuckSelf],
+      waitingExternalSessionIds: ['sess-stuck-wait']
+    })
+    const rSlow = deriveBoardModel(wSlow, rFast.ledger, rFast.carryState, tDismiss + 60_000)
+    const pSlow = projectBoardModel(rSlow.model)
+    assertAllTwelveInvariants({ world: wSlow, prevLedger: rFast.ledger, prevCarry: rFast.carryState, result: rSlow, projection: pSlow, now: tDismiss + 60_000, label: 'wd-slow-no-bounce' })
+    assert.equal(pSlow.counts.workingTotal, 0)
+    assert.equal(pSlow.doneCards.length, 3)
+
+    // Auto-wake 1: `sess-stuck-self` finishes with a brand-new reply -> wakes straight into Pending (unread)!
+    const tWake = tDismiss + 120_000
+    const wWakeReply = makeWorld({
+      capturedAt: tWake,
+      rawSessions: [
+        stuckWait,
+        stuckWorkItem,
+        { ...stuckSelf, rawState: 'done', reply: '后台任务最终执行完成并输出报告。', updatedAt: tWake }
+      ],
+      waitingExternalSessionIds: ['sess-stuck-wait']
+    })
+    const rWakeReply = deriveBoardModel(wWakeReply, rSlow.ledger, rSlow.carryState, tWake)
+    const pWakeReply = projectBoardModel(rWakeReply.model)
+    assertAllTwelveInvariants({ world: wWakeReply, prevLedger: rSlow.ledger, prevCarry: rSlow.carryState, result: rWakeReply, projection: pWakeReply, now: tWake, label: 'wd-wake-reply' })
+    assert.equal(pWakeReply.reviewCards.some((c) => c.id === 'sess-stuck-self'), true)
+    assert.equal(pWakeReply.doneCards.some((c) => c.id === 'sess-stuck-wait'), true)
+
+    // Auto-wake 2: `sess-stuck-item` starts a brand-new turn (`stateStartedAt > dismissedAt`) -> wakes back into Working!
+    const tNewTurn = tWake + 10_000
+    const wNewTurn = makeWorld({
+      capturedAt: tNewTurn,
+      rawSessions: [
+        stuckWait,
+        { ...stuckWorkItem, rawState: 'working', stateStartedAt: tNewTurn, prompt: '继续推进阶段二', updatedAt: tNewTurn }
+      ],
+      waitingExternalSessionIds: ['sess-stuck-wait']
+    })
+    const rNewTurn = deriveBoardModel(wNewTurn, rWakeReply.ledger, rWakeReply.carryState, tNewTurn)
+    const pNewTurn = projectBoardModel(rNewTurn.model)
+    assertAllTwelveInvariants({ world: wNewTurn, prevLedger: rWakeReply.ledger, prevCarry: rWakeReply.carryState, result: rNewTurn, projection: pNewTurn, now: tNewTurn, label: 'wd-wake-new-turn' })
+    assert.equal(pNewTurn.workingCards.some((c) => c.id === 'sess-stuck-item'), true)
+
+    // Auto-wake 3: Manual Reopen from Done clears `workingDismissal` -> restores live state cleanly!
+    const reopenedLedger = reopenSessionInLedger(rNewTurn.ledger, 'sess-stuck-wait', tNewTurn + 5_000)
+    assert.equal(reopenedLedger.sessionIntents['sess-stuck-wait']?.workingDismissal, null)
+    const rReopen = deriveBoardModel(wNewTurn, reopenedLedger, rNewTurn.carryState, tNewTurn + 5_000)
+    const pReopen = projectBoardModel(rReopen.model)
+    assertAllTwelveInvariants({ world: wNewTurn, prevLedger: reopenedLedger, prevCarry: rNewTurn.carryState, result: rReopen, projection: pReopen, now: tNewTurn + 5_000, label: 'wd-reopen' })
+    assert.equal(pReopen.workingCards.some((c) => c.id === 'sess-stuck-wait'), true)
   })
 })

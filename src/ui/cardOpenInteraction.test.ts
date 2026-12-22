@@ -23,8 +23,12 @@ import {
   renderNeedsYouComposerTriageRow,
   renderReviewCardActionRow,
   renderSnoozedCardActionRow,
+  renderWorkingCardDoneButton,
   resolveCardOpenIdOnKeydown,
-  resolveSubtaskOpenIdOnKeydown
+  resolveSubtaskOpenIdOnKeydown,
+  shouldConfirmWorkingDone,
+  WORKING_DONE_CONFIRM_MS,
+  WORKING_DONE_DIRECT_AGE_MS
 } from './cardOpenInteraction'
 import { renderModelSwitchButton } from './quotaSwitcher'
 import { renderSplitResume } from './resumeSwitcher'
@@ -615,7 +619,7 @@ describe('ui/cardOpenInteraction — 点击卡片空白处打开 & 防误跳', (
 })
 
 describe('ui/cardOpenInteraction — 待审卡片不再渲染查看按钮且剩余按钮均分宽度', () => {
-  test('普通待审卡（含离线补回卡/旧回合快照卡）：常驻内联回复框 + 大号左已读/中发送 + 最右单个暂缓按钮，底栏无引用与回复/取消按钮', () => {
+  test('普通待处理卡（含未读/已读/离线补回卡/旧回合快照卡）：常驻内联回复框 + 统一 2 枚大按钮（✓ 完成 + 发送）与最右单个暂缓按钮，彻底移除未读卡多余「已读」按钮且未读/已读切换 0 跳动', () => {
     const html = renderReviewCardActionRow(
       { id: 'chat:normal', needsDecision: false },
       { isCurrent: false, busy: false, hasPendingQuestions: false, hasInterruption: false }
@@ -628,34 +632,31 @@ describe('ui/cardOpenInteraction — 待审卡片不再渲染查看按钮且剩�
     assert.equal(html.includes('reply-side-stack'), false)
     assert.equal(html.includes('reply-stack-btn'), false)
     assert.equal(html.includes('data-action="quote"'), false)
+    assert.equal(html.includes('is-unread-bar'), false)
+    assert.equal(html.includes('data-action="mark-read"'), false)
+    assert.equal(html.includes('reply-mark-read-btn'), false)
     assert.ok(html.includes('class="reply-box reply-box-direct"'))
-    assert.ok(html.includes('class="reply-direct-bar is-unread-bar"'))
+    assert.ok(html.includes('class="reply-direct-bar"'))
     assert.ok(html.includes('data-reply-input="chat:normal"'))
     assert.ok(html.includes('data-reply-direct="1"'))
-    assert.ok(html.includes('data-action="mark-read"'))
     assert.ok(html.includes('data-action="complete"'))
     assert.ok(html.includes('data-action="submit-reply"'))
     assert.ok(html.includes('data-reply-submit="chat:normal"'))
     assert.ok(html.includes('disabled>Send</button>') || html.includes('disabled>发送</button>'))
     assert.ok(html.includes('class="icon-btn reply-snooze-btn"'))
     assert.equal((html.match(/data-action="snooze"/g) ?? []).length, 1)
-    // Order: mark-read -> complete -> submit-reply -> single snooze (right)
-    const idxMarkRead = html.indexOf('data-action="mark-read"')
+    // Order: complete -> submit-reply -> single snooze (right)
     const idxComplete = html.indexOf('data-action="complete"')
     const idxSubmit = html.indexOf('data-action="submit-reply"')
     const idxSnooze = html.indexOf('data-action="snooze"')
-    assert.ok(idxMarkRead < idxComplete && idxComplete < idxSubmit && idxSubmit < idxSnooze)
+    assert.ok(idxComplete < idxSubmit && idxSubmit < idxSnooze)
 
-    // Read-pending card uses 2-button large CTA (✓ Done + Send) + single snooze (right)
+    // Unread & read-pending render identical footer markup -> strictly 0px height/layout shift on card.open auto-read
     const readPendingHtml = renderReviewCardActionRow(
-      { id: 'chat:read-1', needsDecision: false },
+      { id: 'chat:normal', needsDecision: false },
       { isCurrent: false, busy: false, hasPendingQuestions: false, hasInterruption: false, isReadPending: true }
     )
-    assert.ok(readPendingHtml.includes('class="reply-direct-bar"'))
-    assert.equal(readPendingHtml.includes('data-action="mark-read"'), false)
-    assert.ok(readPendingHtml.includes('data-action="complete"'))
-    assert.ok(readPendingHtml.includes('data-action="submit-reply"'))
-    assert.ok(readPendingHtml.includes('class="icon-btn reply-snooze-btn"'))
+    assert.equal(readPendingHtml, html, 'unread and read-pending footer markup must match identically for 0px shift')
 
     // Current card renders the exact same clean single snooze button on the right (no quote in footer)
     const currentHtml = renderReviewCardActionRow(
@@ -664,11 +665,12 @@ describe('ui/cardOpenInteraction — 待审卡片不再渲染查看按钮且剩�
     )
     assert.equal(currentHtml.includes('reply-side-stack'), false)
     assert.equal(currentHtml.includes('data-action="quote"'), false)
+    assert.equal(currentHtml.includes('data-action="mark-read"'), false)
     assert.ok(currentHtml.includes('class="icon-btn reply-snooze-btn"'))
     assert.equal((currentHtml.match(/data-action="snooze"/g) ?? []).length, 1)
   })
 
-  test('中断待审卡：单一继续（无下拉箭头）+ 切换额度/切换模型直开弹窗 + 已读/完成 + 回复', () => {
+  test('中断待处理卡：单一继续（无下拉箭头）+ 切换额度/切换模型直开弹窗 + 完成 + 回复（未读卡不渲染多余「已读」按钮）', () => {
     const quotaCard = { id: 'chat:quota', resumeSwitch: 'relay' as const, interruption: { kind: 'quota' as const, label: '配额不足' } }
     const resumeHtml = renderSplitResume(quotaCard, { busy: false, resuming: false })
     const switchHtml = renderModelSwitchButton(quotaCard, { busy: false, open: false, locale: 'zh' })
@@ -679,6 +681,7 @@ describe('ui/cardOpenInteraction — 待审卡片不再渲染查看按钮且剩�
         busy: false,
         hasPendingQuestions: false,
         hasInterruption: true,
+        isReadPending: false,
         resumeButtonHtml: resumeHtml,
         quotaSwitchHtml: switchHtml
       }
@@ -687,12 +690,29 @@ describe('ui/cardOpenInteraction — 待审卡片不再渲染查看按钮且剩�
     assert.equal(html.includes('>查看<'), false)
     assert.equal(html.includes('split-btn'), false)
     assert.equal(html.includes('split-caret'), false)
+    assert.equal(html.includes('data-action="mark-read"'), false)
     assert.ok(html.includes('btn-grid cols-quota'))
     assert.ok(html.includes('data-action="resume"'))
     assert.ok(html.includes('data-action="rs-toggle"'))
     assert.ok(html.includes('切换额度并继续'))
     assert.ok(html.includes('data-action="complete"'))
     assert.ok(html.includes('data-action="open-reply"'))
+    assert.equal((html.match(/data-action="complete"/g) ?? []).length, 1)
+
+    // Unread & read-pending interrupted cards share identical action row markup for 0px shift
+    const readInterruptedHtml = renderReviewCardActionRow(
+      { id: 'chat:quota', needsDecision: false },
+      {
+        isCurrent: false,
+        busy: false,
+        hasPendingQuestions: false,
+        hasInterruption: true,
+        isReadPending: true,
+        resumeButtonHtml: resumeHtml,
+        quotaSwitchHtml: switchHtml
+      }
+    )
+    assert.equal(readInterruptedHtml, html)
 
     // Done card footer also exposes single Continue + direct switch button (no split dropdown)
     const doneFooter = renderDoneCardFooter(
@@ -1039,17 +1059,18 @@ describe('ui/cardOpenInteraction — 已完成与暂缓卡片按钮精简', () =
   })
 })
 
-describe('ui/cardOpenInteraction — 非阻塞未读「已读」按钮与阻塞决策卡置顶分层', () => {
-  test('非阻塞未读卡渲染 3 枚等高底栏按钮（已读 / 完成 / 发送）与右侧单个暂缓按钮，已读待操作卡渲染大号「✓ 已完成 / ✓ Done」+ 发送', () => {
+describe('ui/cardOpenInteraction — 非阻塞未读/已读统一两按钮底栏（去冗余「已读」按钮）与阻塞决策卡置顶分层', () => {
+  test('非阻塞未读卡与已读待操作卡统一渲染 2 枚大按钮（✓ 已完成 / ✓ Done + 发送 / Send）与右侧单个暂缓按钮，彻底移除未读卡「已读」大按钮', () => {
     const zhUnread = renderReviewCardActionRow(
       { id: 'chat:unread-1', needsDecision: false },
       { isCurrent: false, busy: false, hasPendingQuestions: false, hasInterruption: false, isReadPending: false, locale: 'zh' }
     )
-    assert.ok(zhUnread.includes('class="reply-direct-bar is-unread-bar"'))
-    assert.ok(zhUnread.includes('data-action="mark-read"'))
-    assert.ok(zhUnread.includes('>已读</button>'))
-    assert.ok(zhUnread.includes('class="btn btn-solid-success btn-mark-read reply-complete-btn"'))
-    assert.ok(zhUnread.includes('>完成</button>'))
+    assert.ok(zhUnread.includes('class="reply-direct-bar"'))
+    assert.equal(zhUnread.includes('is-unread-bar'), false)
+    assert.equal(zhUnread.includes('data-action="mark-read"'), false)
+    assert.equal(zhUnread.includes('>已读</button>'), false)
+    assert.ok(zhUnread.includes('class="btn btn-solid-success btn-mark-read reply-read-btn"'))
+    assert.ok(zhUnread.includes('>✓ 已完成</button>'))
     assert.ok(zhUnread.includes('data-hover-tooltip="⌘/Ctrl + Enter 发送"'))
     assert.equal(zhUnread.includes('reply-shortcut-hint'), false)
     assert.ok(zhUnread.includes('data-reply-submit="chat:unread-1" title="⌘/Ctrl + Enter 发送" disabled'))
@@ -1059,18 +1080,21 @@ describe('ui/cardOpenInteraction — 非阻塞未读「已读」按钮与阻塞�
     assert.ok(zhUnread.includes('class="icon-btn reply-snooze-btn"'))
 
     const zhReadPending = renderReviewCardActionRow(
-      { id: 'chat:read-1', needsDecision: false },
+      { id: 'chat:unread-1', needsDecision: false },
       { isCurrent: false, busy: false, hasPendingQuestions: false, hasInterruption: false, isReadPending: true, locale: 'zh' }
     )
-    assert.ok(zhReadPending.includes('class="btn btn-solid-success btn-mark-read reply-read-btn"'))
-    assert.ok(zhReadPending.includes('>✓ 已完成</button>'))
-    assert.equal(zhReadPending.includes('data-action="mark-read"'), false)
-    assert.ok(zhReadPending.includes('class="icon-btn reply-snooze-btn"'))
+    assert.equal(zhReadPending, zhUnread, 'zh unread and read-pending footer markup must be identical for zero layout shift')
 
+    const enUnread = renderReviewCardActionRow(
+      { id: 'chat:read-1', needsDecision: false },
+      { isCurrent: false, busy: false, hasPendingQuestions: false, hasInterruption: false, isReadPending: false, locale: 'en' }
+    )
     const enReadPending = renderReviewCardActionRow(
       { id: 'chat:read-1', needsDecision: false },
       { isCurrent: false, busy: false, hasPendingQuestions: false, hasInterruption: false, isReadPending: true, locale: 'en' }
     )
+    assert.equal(enUnread, enReadPending, 'en unread and read-pending footer markup must be identical for zero layout shift')
+    assert.equal(enUnread.includes('data-action="mark-read"'), false)
     assert.ok(enReadPending.includes('class="btn btn-solid-success btn-mark-read reply-read-btn"'))
     assert.ok(enReadPending.includes('>✓ Done</button>'))
     assert.ok(enReadPending.includes('data-hover-tooltip="⌘/Ctrl + Enter to send"'))
@@ -1079,24 +1103,26 @@ describe('ui/cardOpenInteraction — 非阻塞未读「已读」按钮与阻塞�
     assert.equal(enReadPending.includes('data-action="quote"'), false)
     assert.ok(enReadPending.includes('class="icon-btn reply-snooze-btn"'))
 
-    // Non-empty draft enables Send primary CTA and transitions Done button to secondary confirmation tone
-    const zhTyped = renderDirectReplyComposer('chat:unread-1', { draft: '继续补齐单测', busy: false, isReadPending: true, locale: 'zh' })
-    assert.equal(hasNonEmptyReplyDraft('   \n\t '), false)
-    assert.equal(hasNonEmptyReplyDraft('继续补齐单测'), true)
-    assert.ok(zhTyped.includes('reply-read-btn is-secondary'))
-    assert.equal(zhTyped.includes('btn-solid-success'), false)
-    assert.equal(zhTyped.includes('disabled>发送</button>'), false)
-    assert.ok(zhTyped.includes('继续补齐单测</textarea>'))
+    // Non-empty draft enables Send primary CTA and transitions Done button to secondary confirmation tone (both unread and read)
+    for (const isReadPending of [false, true]) {
+      const zhTyped = renderDirectReplyComposer('chat:unread-1', { draft: '继续补齐单测', busy: false, isReadPending, locale: 'zh' })
+      assert.equal(hasNonEmptyReplyDraft('   \n\t '), false)
+      assert.equal(hasNonEmptyReplyDraft('继续补齐单测'), true)
+      assert.ok(zhTyped.includes('reply-read-btn is-secondary'))
+      assert.equal(zhTyped.includes('btn-solid-success'), false)
+      assert.equal(zhTyped.includes('disabled>发送</button>'), false)
+      assert.ok(zhTyped.includes('继续补齐单测</textarea>'))
+    }
 
-    // Busy sending state disables textarea, snooze, read, and submit with localized sending label
-    const zhBusy = renderDirectReplyComposer('chat:unread-1', { draft: 'hi', busy: true, isReadPending: true, locale: 'zh' })
+    // Busy sending state disables textarea, snooze, done, and submit with localized sending label
+    const zhBusy = renderDirectReplyComposer('chat:unread-1', { draft: 'hi', busy: true, isReadPending: false, locale: 'zh' })
     assert.ok(zhBusy.includes('>发送中…</button>'))
     assert.ok(zhBusy.includes('data-reply-submit="chat:unread-1" title="⌘/Ctrl + Enter 发送" disabled'))
     assert.ok(zhBusy.includes('data-action="snooze" data-id="chat:unread-1" data-hover-tooltip="暂缓" title="暂缓" aria-label="暂缓" disabled'))
     assert.ok(zhBusy.includes('data-reply-read="chat:unread-1"'))
     assert.ok(zhBusy.includes('disabled>✓ 已完成</button>'))
 
-    // Narrow 3-column quota interruption row uses compact "Read" when unread and "✓ Done" when read-pending
+    // Narrow 3-column quota interruption row uniformly uses "✓ Done" / "✓ 完成" for both unread and read-pending (zero "Read" button)
     const enQuotaUnread = renderReviewCardActionRow(
       { id: 'chat:quota-1', needsDecision: false },
       {
@@ -1111,8 +1137,10 @@ describe('ui/cardOpenInteraction — 非阻塞未读「已读」按钮与阻塞�
       }
     )
     assert.ok(enQuotaUnread.includes('cols-quota'))
-    assert.ok(enQuotaUnread.includes('data-action="mark-read"'))
-    assert.ok(enQuotaUnread.includes('>Read</button>'))
+    assert.equal(enQuotaUnread.includes('data-action="mark-read"'), false)
+    assert.equal(enQuotaUnread.includes('>Read</button>'), false)
+    assert.ok(enQuotaUnread.includes('data-action="complete"'))
+    assert.ok(enQuotaUnread.includes('>✓ Done</button>'))
 
     const enQuotaRead = renderReviewCardActionRow(
       { id: 'chat:quota-1', needsDecision: false },
@@ -1127,8 +1155,25 @@ describe('ui/cardOpenInteraction — 非阻塞未读「已读」按钮与阻塞�
         locale: 'en'
       }
     )
-    assert.ok(enQuotaRead.includes('data-action="complete"'))
-    assert.ok(enQuotaRead.includes('>✓ Done</button>'))
+    assert.equal(enQuotaUnread, enQuotaRead)
+
+    // Generic non-quota interruption unread card also renders ✓ 已完成 / ✓ Done directly (no mark-read button)
+    const zhNetUnread = renderReviewCardActionRow(
+      { id: 'chat:net-1', needsDecision: false },
+      {
+        isCurrent: false,
+        busy: false,
+        hasPendingQuestions: false,
+        hasInterruption: true,
+        isReadPending: false,
+        resumeButtonHtml: '<button class="btn">继续</button>',
+        locale: 'zh'
+      }
+    )
+    assert.equal(zhNetUnread.includes('data-action="mark-read"'), false)
+    assert.ok(zhNetUnread.includes('data-action="complete"'))
+    assert.ok(zhNetUnread.includes('>✓ 已完成</button>'))
+    assert.ok(zhNetUnread.includes('data-action="open-reply"'))
   })
 
   test('阻塞决策卡（Needs you / needsDecision）保留决策操作与「待决策」角标，绝不误改为「已读」，且在未读列表中置顶', () => {
@@ -1178,6 +1223,8 @@ describe('ui/cardOpenInteraction — 非阻塞未读「已读」按钮与阻塞�
     assert.ok(panelSrc.includes('card-unread-new-badge'))
     assert.ok(panelSrc.includes('card-decision-badge'))
     assert.ok(cssSrc.includes('.btn-mark-read {'))
+    assert.equal(cssSrc.includes('.reply-mark-read-btn'), false, 'unused unread Read button CSS must be removed')
+    assert.equal(cssSrc.includes('.is-unread-bar'), false, 'unused 3-button unread bar CSS must be removed')
     assert.ok(cssSrc.includes('.pending-subbar {'))
     assert.ok(cssSrc.includes('.card-unread-new-badge {'))
     assert.ok(cssSrc.includes('.badge.card-decision-badge {'))
@@ -1542,6 +1589,121 @@ describe('ui/cardOpenInteraction — 整块子节点点击直达、冒泡隔离�
     assert.ok(hubSrc.includes('data-wl-sub-open='))
     assert.ok(cssSrc.includes('.wl-sub-item.is-clickable {\n  cursor: pointer;\n}'))
   })
+
+  test('v0.10.20 中间层子树折叠按钮（.subtask-children-hit / .subtask-children-btn）点击与指针滑出绝不穿透触发子节点或父卡跳转', () => {
+    const parentCard = makeClickableCard('chat:parent-tree-hit')
+    const drawer = makeChild(parentCard, {
+      tag: 'div',
+      classes: ['subtask-drawer'],
+      dataset: { subtaskDrawer: 'chat:parent-tree-hit' }
+    })
+    const f = buildSubtaskBlockFixture(drawer, 'chat:mid-bot-1')
+    const childrenHit = makeChild(f.line, {
+      tag: 'button',
+      classes: ['subtask-children-hit', 'is-expanded'],
+      dataset: { action: 'toggle-working-children', id: 'chat:mid-bot-1', autoExpand: '0' }
+    })
+    const childrenBtn = makeChild(childrenHit, {
+      tag: 'span',
+      classes: ['subtask-children-btn', 'is-expanded']
+    })
+    const childrenLabel = makeChild(childrenBtn, { tag: 'span', classes: ['subtask-children-label'] })
+    const childrenChevron = makeChild(childrenBtn, { tag: 'svg', classes: ['chevron-icon', 'subtask-detail-chevron', 'is-expanded'] })
+
+    for (const [label, el] of [
+      ['子树折叠热区 button', childrenHit],
+      ['子树折叠内部胶囊', childrenBtn],
+      ['子树折叠文字 span', childrenLabel],
+      ['子树折叠箭头 svg', childrenChevron]
+    ] as const) {
+      assert.equal(isSubtaskOpenInteractiveTarget(el, f.block), true, `${label} 必须被子节点交互隔离`)
+      assert.equal(isCardOpenInteractiveTarget(el), true, `${label} 必须被父卡交互隔离`)
+      const tracker = createCardPointerGestureTracker()
+      tracker.onPointerDown({ button: 0, clientX: 120, clientY: 40, target: el })
+      assert.equal(
+        tracker.resolveOpenTargetOnClick({ clientX: 120, clientY: 40, target: el, selection: '' }),
+        null,
+        `点击 ${label} 不得穿透触发对话跳转`
+      )
+      // 模拟手指在折叠按钮按下后微移滑到同行标题区抬起：因为 pointerdown 始于交互按钮，仍不得穿透跳转
+      const slipTracker = createCardPointerGestureTracker()
+      slipTracker.onPointerDown({ button: 0, clientX: 120, clientY: 40, target: el })
+      assert.equal(
+        slipTracker.resolveOpenTargetOnClick({ clientX: 122, clientY: 40, target: f.nameEl, selection: '' }),
+        null,
+        `从 ${label} 按下滑出不得穿透触发对话跳转`
+      )
+    }
+
+    assert.equal(childrenLabel.closest('[data-action]')?.dataset.action, 'toggle-working-children')
+    // 非按钮主体区域仍正常点击直达对应对话
+    const normalTracker = createCardPointerGestureTracker()
+    normalTracker.onPointerDown({ button: 0, clientX: 40, clientY: 40, target: f.nameEl })
+    assert.deepEqual(
+      normalTracker.resolveOpenTargetOnClick({ clientX: 40, clientY: 40, target: f.nameEl, selection: '' }),
+      { kind: 'subtask', id: 'chat:mid-bot-1' }
+    )
+  })
+
+  test('v0.10.22 Worker/子节点任务步骤整条可点折叠栏（.task-steps-toggle.subtask-steps-toggle）严格拦截冒泡不跳转，步骤正文区仍直达对应对话', () => {
+    const parentCard = makeClickableCard('chat:parent-steps-bar')
+    const drawer = makeChild(parentCard, {
+      tag: 'div',
+      classes: ['subtask-drawer'],
+      dataset: { subtaskDrawer: 'chat:parent-steps-bar' }
+    })
+    const f = buildSubtaskBlockFixture(drawer, 'chat:worker-steps-1')
+    const stepsToggle = makeChild(f.detailSteps, {
+      tag: 'button',
+      classes: ['task-steps-toggle', 'subtask-steps-toggle'],
+      dataset: { action: 'toggle-subtask-detail', id: 'chat:worker-steps-1' }
+    })
+    const stepsHead = makeChild(stepsToggle, { tag: 'span', classes: ['task-steps-head'] })
+    const stepsIco = makeChild(stepsHead, { tag: 'svg', classes: ['task-steps-ico'] })
+    const stepsCount = makeChild(stepsHead, { tag: 'span', classes: ['task-steps-count'] })
+    const stepsNum = makeChild(stepsCount, { tag: 'span', classes: ['task-steps-num'] })
+    const stepsCurrent = makeChild(stepsToggle, { tag: 'span', classes: ['task-steps-current'] })
+    const stepsRight = makeChild(stepsToggle, { tag: 'span', classes: ['task-steps-right'] })
+    const stepsTrack = makeChild(stepsRight, { tag: 'span', classes: ['task-steps-track', 'is-compact'] })
+    const stepsFill = makeChild(stepsTrack, { tag: 'span', classes: ['task-steps-fill'] })
+    const stepsChevron = makeChild(stepsRight, { tag: 'svg', classes: ['chevron-icon', 'subtask-detail-chevron', 'is-expanded'] })
+
+    for (const [label, el] of [
+      ['整条步骤折叠栏 button', stepsToggle],
+      ['折叠栏左侧图标 svg', stepsIco],
+      ['折叠栏任务计数', stepsNum],
+      ['折叠栏当前步骤摘要', stepsCurrent],
+      ['折叠栏右侧进度条', stepsFill],
+      ['折叠栏右侧折叠箭头', stepsChevron]
+    ] as const) {
+      assert.equal(isSubtaskOpenInteractiveTarget(el, f.block), true, `${label} 必须被子节点交互隔离`)
+      assert.equal(isCardOpenInteractiveTarget(el), true, `${label} 必须被父卡交互隔离`)
+      const tracker = createCardPointerGestureTracker()
+      tracker.onPointerDown({ button: 0, clientX: 160, clientY: 80, target: el })
+      assert.equal(
+        tracker.resolveOpenTargetOnClick({ clientX: 160, clientY: 80, target: el, selection: '' }),
+        null,
+        `点击 ${label} 绝不得穿透触发 Worker 对话跳转`
+      )
+      assert.equal(el.closest('[data-action]')?.dataset.action, 'toggle-subtask-detail')
+    }
+
+    // 正文区步骤清单（.subtask-detail-steps-list / .task-step-row / .task-step-title）仍直达 Worker 对话
+    for (const [label, bodyEl] of [
+      ['步骤列表 ul', f.detailStepsList],
+      ['步骤行 li', f.detailStepRow],
+      ['步骤文案 span', f.detailStepTitle]
+    ] as const) {
+      assert.equal(isSubtaskOpenInteractiveTarget(bodyEl, f.block), false, `${label} 属于正文区不得被交互隔离拦截`)
+      const tracker = createCardPointerGestureTracker()
+      tracker.onPointerDown({ button: 0, clientX: 90, clientY: 120, target: bodyEl })
+      assert.deepEqual(
+        tracker.resolveOpenTargetOnClick({ clientX: 90, clientY: 120, target: bodyEl, selection: '' }),
+        { kind: 'subtask', id: 'chat:worker-steps-1' },
+        `点击 ${label} 必须直达对应 Worker 对话`
+      )
+    }
+  })
 })
 
 describe('ui/cardOpenInteraction — v0.10.3 未读经典动态 3D NEW 徽标与未读/已读双主题视觉层级', () => {
@@ -1606,5 +1768,105 @@ describe('ui/cardOpenInteraction — v0.10.3 未读经典动态 3D NEW 徽标与
     assert.ok(cssSrc.includes('.card.is-read-pending:not(.is-current) .reply-read-btn.btn-solid-success {'))
     assert.ok(cssSrc.includes('html.dark .card.is-read-pending:not(.is-current) .reply-read-btn.btn-solid-success {'))
     assert.ok(cssSrc.includes('.card.is-current {\n  border-color: var(--active-emerald-border);\n  background: var(--active-emerald-bg);'))
+  })
+})
+
+describe('ui/cardOpenInteraction — 进行中卡片悬停极简完成按钮与 3 秒防误触轻确认', () => {
+  test('shouldConfirmWorkingDone 严格分层：等待/自中断/超30m单点直结，真自跑<30m或含活跃子任务需二次确认', () => {
+    const now = 1_800_000_000_000
+    assert.equal(
+      shouldConfirmWorkingDone(
+        { rawState: 'done', workingPhase: 'waiting_children', waitingForExternal: true, waitingForChildren: true, workingSinceAt: now - 60_000, updatedAt: now - 60_000 },
+        { now }
+      ),
+      false,
+      'waiting_external card completes in 1 click'
+    )
+    assert.equal(
+      shouldConfirmWorkingDone(
+        { rawState: 'done', workingPhase: 'waiting_children', waitingForChildren: true, workingSinceAt: now - 60_000, updatedAt: now - 60_000 },
+        { runningChildCount: 0, now }
+      ),
+      false,
+      'idle waiting card with 0 active children completes in 1 click'
+    )
+    assert.equal(
+      shouldConfirmWorkingDone(
+        { rawState: 'working', workingSinceAt: now - 5 * 60_000, updatedAt: now - 5 * 60_000 },
+        { isSelfInterrupted: true, now }
+      ),
+      false,
+      'self-interrupted working card completes in 1 click'
+    )
+    assert.equal(
+      shouldConfirmWorkingDone(
+        { rawState: 'working', workingSinceAt: now - WORKING_DONE_DIRECT_AGE_MS - 1_000, updatedAt: now - WORKING_DONE_DIRECT_AGE_MS - 1_000 },
+        { now }
+      ),
+      false,
+      'stuck working card >= 30m completes in 1 click'
+    )
+    assert.equal(
+      shouldConfirmWorkingDone(
+        { rawState: 'working', workingSinceAt: now - 3 * 60_000, updatedAt: now - 3 * 60_000 },
+        { now }
+      ),
+      true,
+      'actively running < 30m card requires 3s in-place confirmation'
+    )
+    assert.equal(
+      shouldConfirmWorkingDone(
+        { rawState: 'done', workingPhase: 'waiting_children', waitingForChildren: true, workingSinceAt: now - 3 * 60_000, updatedAt: now - 3 * 60_000 },
+        { runningChildCount: 2, now }
+      ),
+      true,
+      'parent card with active running child subtasks requires 3s in-place confirmation'
+    )
+    assert.equal(WORKING_DONE_CONFIRM_MS, 3_000)
+  })
+
+  test('renderWorkingCardDoneButton 渲染幽灵图标、双语提示、二次确认态与点击防穿透白名单', () => {
+    const idleZh = renderWorkingCardDoneButton('chat:w-1', { needsConfirm: false, confirming: false, locale: 'zh' })
+    assert.ok(idleZh.includes('class="card-working-done-btn"'))
+    assert.ok(idleZh.includes('data-action="complete-working"'))
+    assert.ok(idleZh.includes('data-working-done-btn="1"'))
+    assert.ok(idleZh.includes('data-needs-confirm="0"'))
+    assert.ok(idleZh.includes('data-confirm-armed="0"'))
+    assert.ok(idleZh.includes('aria-label="标记为已完成"'))
+
+    const armedEn = renderWorkingCardDoneButton('chat:w-2', { needsConfirm: true, confirming: true, locale: 'en' })
+    assert.ok(armedEn.includes('class="card-working-done-btn is-confirming"'))
+    assert.ok(armedEn.includes('data-needs-confirm="1"'))
+    assert.ok(armedEn.includes('data-confirm-armed="1"'))
+    assert.ok(armedEn.includes('aria-label="Click again to confirm moving to Done"'))
+    assert.ok(armedEn.includes('3s'))
+
+    const card = makeClickableCard('chat:w-1')
+    const doneBtn = makeChild(card, {
+      tag: 'button',
+      classes: ['card-working-done-btn'],
+      attrs: { 'data-action': 'complete-working', 'data-working-done-btn': '1' }
+    })
+    assert.equal(isCardOpenInteractiveTarget(doneBtn), true)
+
+    const uiDir = path.dirname(fileURLToPath(import.meta.url))
+    const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
+    const cssSrc = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
+    const workStart = panelSrc.indexOf('function renderWorkingCard(')
+    const workEnd = panelSrc.indexOf('function renderSnoozedCard(')
+    const workBody = panelSrc.slice(workStart, workEnd)
+    assert.ok(workBody.includes('renderWorkingCardDoneButton('))
+    assert.ok(workBody.includes('isFailedFlatSubtask'))
+    assert.ok(workBody.indexOf('${workingDoneBtnHtml}') < workBody.indexOf('renderCardQuoteButton('))
+    assert.ok(panelSrc.includes("action === 'complete-working'"))
+    assert.ok(panelSrc.includes("orca.plugin.request('card.completeWorking'"))
+
+    const baseRule = cssSrc.match(/\.card-working-done-btn\s*\{[\s\S]*?\}/)?.[0] ?? ''
+    assert.ok(baseRule.includes('width: 22px;'))
+    assert.ok(baseRule.includes('height: 20px;'))
+    assert.ok(baseRule.includes('opacity: 0;'))
+    assert.ok(baseRule.includes('pointer-events: none;'))
+    assert.ok(cssSrc.includes('.card:hover .card-working-done-btn,'))
+    assert.ok(cssSrc.includes('.card-working-done-btn.is-confirming {'))
   })
 })

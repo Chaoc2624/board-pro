@@ -22,6 +22,7 @@ export const CARD_OPEN_INTERACTIVE_SELECTOR = [
   '[contenteditable="true"]',
   '[data-action]',
   '[data-quote-btn]',
+  '[data-working-done-btn]',
   '[data-copy-path]',
   '[data-other-row]',
   '[data-other-input]',
@@ -42,6 +43,7 @@ export const CARD_OPEN_INTERACTIVE_SELECTOR = [
   '.card-title-edit-btn',
   '.card-title-input',
   '.card-quote-btn',
+  '.card-working-done-btn',
   '.card-mark-unread-btn',
   '.pending-subbar',
   '.pending-subbar-right',
@@ -50,6 +52,9 @@ export const CARD_OPEN_INTERACTIVE_SELECTOR = [
   '.pending-batch-bar',
   '.subtask-drawer',
   '.subtask-tree-row',
+  '.subtask-children-hit',
+  '.subtask-children-btn',
+  '.subtask-steps-toggle',
   '.subtask-steps-hit',
   '.subtask-steps-btn',
   '.subtask-quote-btn',
@@ -103,10 +108,15 @@ export const SUBTASK_OPEN_INTERACTIVE_SELECTOR = [
   '[contenteditable="true"]',
   '[data-action]',
   '[data-quote-btn]',
+  '[data-working-done-btn]',
   '[data-copy-path]',
   '[data-rs-card]',
   '[data-rs-search]',
   '[data-rs-slider]',
+  '.subtask-children-hit',
+  '.subtask-children-btn',
+  '.task-steps-toggle',
+  '.subtask-steps-toggle',
   '.subtask-steps-hit',
   '.subtask-steps-btn',
   '.subtask-quote-btn',
@@ -409,7 +419,7 @@ export interface DirectReplyComposerOptions {
   draft?: string
   busy?: boolean
   fieldError?: string
-  /** True when rendered for a card in the `Read · Pending` (`已读待操作`) section of Pending. */
+  /** Retained for caller compatibility; unread and read-pending share the exact same 2-CTA footer for 0px shift. */
   isReadPending?: boolean
   locale?: Locale
 }
@@ -423,7 +433,6 @@ export function renderDirectReplyComposer(cardId: string, opts: DirectReplyCompo
   const draft = opts.draft ?? ''
   const busy = Boolean(opts.busy)
   const fieldErr = opts.fieldError ?? ''
-  const isReadPending = Boolean(opts.isReadPending)
   const hasText = hasNonEmptyReplyDraft(draft)
   const submitDisabled = busy || !hasText
   const idAttr = esc(cardId)
@@ -436,28 +445,14 @@ export function renderDirectReplyComposer(cardId: string, opts: DirectReplyCompo
   const snoozeLbl = esc(t('card.action.snooze', undefined, locale))
   const submitLabel = busy ? t('card.replySending', undefined, locale) : t('card.replySend', undefined, locale)
 
-  let leftButtonsHtml = ''
-  let barClass = 'reply-direct-bar'
-  if (isReadPending) {
-    // Read-pending card: large ✓ Done CTA + Send + right-aligned single full-height Snooze button (v0.9.10).
-    const doneLbl = esc(t('card.action.complete', undefined, locale))
-    const doneTitle = esc(t('card.action.completeTitle', undefined, locale))
-    const doneBtnClass = hasText
-      ? 'btn btn-mark-read reply-read-btn is-secondary'
-      : 'btn btn-solid-success btn-mark-read reply-read-btn'
-    leftButtonsHtml = `<button class="${doneBtnClass}" type="button" data-action="complete" data-id="${idAttr}" data-reply-read="${idAttr}" title="${doneTitle}" aria-label="${doneTitle}" ${disabledAttr}>${doneLbl}</button>`
-  } else {
-    // Unread card: 3 equal-height 32px buttons (Read / Done / Send) + right-aligned single full-height Snooze button (v0.9.10).
-    barClass = 'reply-direct-bar is-unread-bar'
-    const markReadLbl = esc(t('card.action.markRead', undefined, locale))
-    const markReadTitle = esc(t('card.action.markReadTitle', undefined, locale))
-    const doneShortLbl = esc(t('card.action.doneShort', undefined, locale))
-    const doneTitle = esc(t('card.action.completeTitle', undefined, locale))
-    const doneBtnClass = hasText
-      ? 'btn btn-mark-read reply-complete-btn is-secondary'
-      : 'btn btn-solid-success btn-mark-read reply-complete-btn'
-    leftButtonsHtml = `<button class="btn reply-mark-read-btn" type="button" data-action="mark-read" data-id="${idAttr}" title="${markReadTitle}" aria-label="${markReadTitle}" ${disabledAttr}>${markReadLbl}</button><button class="${doneBtnClass}" type="button" data-action="complete" data-id="${idAttr}" data-reply-read="${idAttr}" title="${doneTitle}" aria-label="${doneTitle}" ${disabledAttr}>${doneShortLbl}</button>`
-  }
+  // Both unread and read-pending cards share the unified 2-CTA row (✓ Done + Send) + right Snooze icon
+  // so opening an unread card transitions read state in place with strictly 0px layout shift.
+  const doneLbl = esc(t('card.action.complete', undefined, locale))
+  const doneTitle = esc(t('card.action.completeTitle', undefined, locale))
+  const doneBtnClass = hasText
+    ? 'btn btn-mark-read reply-read-btn is-secondary'
+    : 'btn btn-solid-success btn-mark-read reply-read-btn'
+  const leftButtonsHtml = `<button class="${doneBtnClass}" type="button" data-action="complete" data-id="${idAttr}" data-reply-read="${idAttr}" title="${doneTitle}" aria-label="${doneTitle}" ${disabledAttr}>${doneLbl}</button>`
   return `<div class="reply-box reply-box-direct">
       <textarea
         class="textarea-input reply-direct-input${fieldErr ? ' is-field-invalid' : ''}"
@@ -469,7 +464,7 @@ export function renderDirectReplyComposer(cardId: string, opts: DirectReplyCompo
         ${disabledAttr}
       >${esc(draft)}</textarea>
       ${renderInlineFieldError(errId, fieldErr)}
-      <div class="${barClass}">
+      <div class="reply-direct-bar">
         ${leftButtonsHtml}
         <span class="reply-submit-wrap" data-hover-tooltip="${shortcutAttr}" title="${shortcutAttr}">
           <button class="btn btn-solid-accent reply-submit-btn" type="button" data-action="submit-reply" data-id="${idAttr}" data-reply-submit="${idAttr}" title="${shortcutAttr}" ${submitDisabled ? 'disabled' : ''}>${esc(submitLabel)}</button>
@@ -541,24 +536,6 @@ export function renderReviewCardActionRow(
 
   if (hasInterruption) {
     const replyLbl = esc(t('card.action.reply', undefined, locale))
-    if (!isReadPending) {
-      const readLbl = esc(t('card.action.markRead', undefined, locale))
-      const readTitle = esc(t('card.action.markReadTitle', undefined, locale))
-      const doneTitle = esc(t('card.action.completeTitle', undefined, locale))
-      const doneLabel = esc(t('card.action.markDoneShort', undefined, locale))
-      return `<div class="btn-row">
-           <div class="btn-grid ${quotaSwitchHtml ? 'cols-quota' : 'cols-2'}">
-             ${resumeButtonHtml}${quotaSwitchHtml}
-             <button class="btn btn-mark-read" type="button" data-action="mark-read" data-id="${idAttr}" title="${readTitle}" aria-label="${readTitle}" ${disabledAttr}>${readLbl}</button>
-           </div>
-           <button class="icon-btn" type="button" data-action="complete" data-id="${idAttr}" title="${doneTitle}" aria-label="${doneLabel}" ${disabledAttr}>
-             <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4 6.4 11.6 12.8 4.8" /></svg>
-           </button>
-           <button class="icon-btn" type="button" data-action="open-reply" data-id="${idAttr}" title="${replyLbl}" aria-label="${replyLbl}" ${disabledAttr}>
-             <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3.5h10a1 1 0 0 1 1 1v6.2a1 1 0 0 1-1 1H6.8L3.5 14v-2.3H3a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1Z" /></svg>
-           </button>
-         </div>`
-    }
     const doneLbl = esc(t(quotaSwitchHtml ? 'card.action.completeShort' : 'card.action.complete', undefined, locale))
     const doneTitle = esc(t('card.action.completeTitle', undefined, locale))
     return `<div class="btn-row">
@@ -696,4 +673,77 @@ export function renderCardQuoteButton(cardId: string, opts: CardQuoteButtonOptio
   }
 
   return `<button class="${classes.join(' ')}" type="button" data-action="quote" data-quote-btn="1" data-id="${idAttr}" title="${esc(quoteTitle)}" aria-label="${esc(quoteLabel)}" ${disabledAttr}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 7.8h3.4v3.8H3.2V7.8Zm0 0c0-2.1 1.1-3.4 2.9-3.9M9.4 7.8h3.4v3.8H9.4V7.8Zm0 0c0-2.1 1.1-3.4 2.9-3.9" /></svg></button>`
+}
+
+export const WORKING_DONE_CONFIRM_MS = 3_000
+export const WORKING_DONE_DIRECT_AGE_MS = 30 * 60 * 1000
+
+export interface WorkingDoneConfirmContext {
+  /** Active running child subtask count (excluding failed/interrupted subtasks). */
+  runningChildCount?: number
+  /** True when the working card itself is hard-interrupted. */
+  isSelfInterrupted?: boolean
+  /** Wall-clock timestamp for deterministic duration evaluation. */
+  now?: number
+}
+
+/**
+ * Returns true when clicking the subtle Working Done icon requires a 3-second in-place second click:
+ * - Genuinely running self (`rawState === 'working'` and elapsed < 30m) without hard interruption, OR
+ * - Has active running child subtasks (`runningChildCount > 0`).
+ * Waiting-only (`waiting_external` / idle bg-wait), self-interrupted, or stuck >= 30m cards complete in 1 click.
+ */
+export function shouldConfirmWorkingDone(
+  card: Partial<
+    Pick<
+      ReviewCard,
+      'rawState' | 'workingPhase' | 'waitingForChildren' | 'waitingForExternal' | 'workingSinceAt' | 'updatedAt'
+    >
+  >,
+  ctx: WorkingDoneConfirmContext = {}
+): boolean {
+  if (ctx.isSelfInterrupted) return false
+  if ((ctx.runningChildCount ?? 0) > 0) return true
+  const isWaitingOnly =
+    card.workingPhase === 'waiting_children' ||
+    Boolean(card.waitingForExternal) ||
+    (Boolean(card.waitingForChildren) && card.rawState !== 'working')
+  if (isWaitingOnly) return false
+  if (card.rawState !== 'working') return false
+  const now = ctx.now ?? Date.now()
+  const sinceMs = card.workingSinceAt || card.updatedAt || 0
+  if (sinceMs > 0 && now - sinceMs >= WORKING_DONE_DIRECT_AGE_MS) return false
+  return true
+}
+
+export interface WorkingCardDoneButtonOptions {
+  confirming?: boolean
+  needsConfirm?: boolean
+  busy?: boolean
+  locale?: Locale
+}
+
+/**
+ * Renders the ultra-quiet ghost Done icon button in a Working card's top-right `.card-tags`.
+ * Invisible at rest (`opacity: 0; pointer-events: none`), reveals on card hover/focus, and supports
+ * an in-place 3s amber confirmation state for genuinely active tasks with zero layout shift.
+ */
+export function renderWorkingCardDoneButton(
+  cardId: string,
+  opts: WorkingCardDoneButtonOptions = {}
+): string {
+  const locale = opts.locale ?? getLocale()
+  const idAttr = esc(cardId)
+  const confirming = Boolean(opts.confirming)
+  const needsConfirm = Boolean(opts.needsConfirm)
+  const disabledAttr = opts.busy ? 'disabled' : ''
+  const classes = ['card-working-done-btn']
+  if (confirming) classes.push('is-confirming')
+  const label = confirming
+    ? t('card.action.completeWorkingConfirm', undefined, locale)
+    : t('card.action.completeWorking', undefined, locale)
+  const title = confirming
+    ? t('card.action.completeWorkingConfirmTitle', undefined, locale)
+    : t('card.action.completeWorkingTitle', undefined, locale)
+  return `<button class="${classes.join(' ')}" type="button" data-action="complete-working" data-working-done-btn="1" data-id="${idAttr}" data-needs-confirm="${needsConfirm ? '1' : '0'}" data-confirm-armed="${confirming ? '1' : '0'}" title="${esc(title)}" aria-label="${esc(label)}" ${disabledAttr}><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.6" /><path d="M5.6 8.2 7.3 9.9 10.6 6.4" /></svg></button>`
 }

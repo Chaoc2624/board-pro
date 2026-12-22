@@ -1668,8 +1668,8 @@ html.dark .card.is-subtask.is-running-beam.is-current:not([data-duration-tier='w
   display: inline-flex;
   align-items: center;
   justify-content: flex-start;
-  margin: 0;
-  padding: 2px 0;
+  margin: -3px -8px -3px -4px;
+  padding: 5px 8px 5px 4px;
   border: 0;
   background: transparent;
   cursor: pointer;
@@ -1752,8 +1752,12 @@ html.dark .card.is-subtask.is-running-beam.is-current:not([data-duration-tier='w
 .subtask-drawer.is-animating {
   animation: subtask-drawer-expand 150ms var(--ease);
 }
+.subtask-tree-row.is-subtree-entering {
+  animation: subtask-drawer-expand 140ms var(--ease);
+}
 @media (prefers-reduced-motion: reduce) {
-  .subtask-drawer.is-animating { animation: none; }
+  .subtask-drawer.is-animating,
+  .subtask-tree-row.is-subtree-entering { animation: none; }
 }
 
 .subtask-tree-row {
@@ -1914,7 +1918,7 @@ html.dark .card.is-subtask.is-running-beam.is-current:not([data-duration-tier='w
 .subtask-block[data-subtask-open] {
   cursor: pointer;
 }
-.subtask-tree-row:not(.is-current):not(.is-failed) .subtask-block[data-subtask-open]:hover:not(:has(.subtask-steps-hit:hover, .subtask-quote-btn:hover, .subtask-actions:hover, .subtask-detail-actions:hover, button:hover, a:hover)) {
+.subtask-tree-row:not(.is-current):not(.is-failed) .subtask-block[data-subtask-open]:hover:not(:has(.subtask-children-hit:hover, .subtask-steps-toggle:hover, .task-steps-toggle:hover, .subtask-steps-hit:hover, .subtask-quote-btn:hover, .subtask-actions:hover, .subtask-detail-actions:hover, button:hover, a:hover)) {
   background: var(--hover);
 }
 .subtask-block[data-subtask-open]:focus:not(:focus-visible) {
@@ -2069,7 +2073,7 @@ html.dark .subtask-tree-row[data-subtask-sheen='1'].is-current:not([data-duratio
 .subtask-tree-row.is-failed .subtask-dur.is-failed-time {
   font-size: 10px;
 }
-.subtask-tree-row.is-failed:not(.is-current) .subtask-block[data-subtask-open]:hover:not(:has(.subtask-steps-hit:hover, .subtask-actions:hover, .subtask-detail-actions:hover, button:hover, a:hover)) {
+.subtask-tree-row.is-failed:not(.is-current) .subtask-block[data-subtask-open]:hover:not(:has(.subtask-children-hit:hover, .subtask-steps-toggle:hover, .task-steps-toggle:hover, .subtask-steps-hit:hover, .subtask-actions:hover, .subtask-detail-actions:hover, button:hover, a:hover)) {
   background: var(--danger-soft);
   border-color: var(--danger-border);
 }
@@ -2324,7 +2328,87 @@ html.dark .cli-badge-glyph {
 .card-title.is-retitling .cli-badge {
   vertical-align: middle;
 }
-/* Compact step/detail toggle button: stays scoped to the pill itself so empty space right of the title opens the subtask */
+/* Intermediate parent subtree expand/collapse trigger: enlarged hit target to prevent click-through */
+.subtask-children-hit {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex: 0 0 auto;
+  min-width: fit-content;
+  margin: -5px -3px -4px -2px;
+  padding: 5px 5px 4px 7px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  cursor: pointer;
+}
+.subtask-tree-row.is-failed .subtask-children-hit {
+  padding-left: 4px;
+}
+.subtask-tree-main:not(:has(.subtask-sub)) .subtask-children-hit {
+  margin-bottom: -5px;
+  padding-bottom: 5px;
+}
+.subtask-children-hit:focus:not(:focus-visible) {
+  outline: none;
+  box-shadow: none;
+}
+.subtask-children-hit:focus-visible {
+  outline: none;
+}
+.subtask-children-hit:focus-visible .subtask-children-btn {
+  border-color: var(--focus-ring);
+  box-shadow: 0 0 0 1px var(--focus-ring);
+}
+.subtask-children-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  font-family: var(--sans);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 16px;
+  white-space: nowrap;
+  pointer-events: none;
+  transition:
+    background-color 140ms var(--ease-out),
+    color 140ms var(--ease-out),
+    transform 140ms var(--ease-out);
+}
+.subtask-children-btn.is-collapsed {
+  color: var(--text);
+  background: var(--hover);
+}
+.subtask-children-hit:hover .subtask-children-btn,
+.subtask-children-hit:hover .subtask-children-btn.is-collapsed {
+  background: var(--active);
+  color: var(--text);
+}
+.subtask-children-hit:hover .subtask-detail-chevron {
+  transform: translateY(0.5px);
+}
+.subtask-children-hit:hover .subtask-detail-chevron.is-expanded {
+  transform: rotate(180deg) translateY(0.5px);
+}
+.subtask-children-hit:active .subtask-children-btn {
+  transform: scale(0.97);
+}
+.subtask-children-label {
+  white-space: nowrap;
+}
+.subtask-children-failed {
+  color: var(--danger);
+  font-weight: 600;
+  white-space: nowrap;
+}
+/* Compact step toggle button (leaf nodes with taskSteps): stays scoped to the pill itself so empty space right of the title opens the subtask */
 .subtask-steps-hit {
   position: relative;
   display: inline-flex;
@@ -2432,15 +2516,42 @@ html.dark .cli-badge-glyph {
 .subtask-detail-steps {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 2px;
+  min-width: 0;
 }
-.subtask-detail-steps-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+/* Full-width clickable task-step collapse bar inside subtask/Worker rows (aligned with Level-1 Bot cards) */
+.subtask-steps-toggle {
+  width: calc(100% + 8px);
+  min-height: 22px;
+  margin: 0 -4px;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
   font-size: 10.5px;
-  color: var(--text-2);
+  cursor: pointer;
+}
+.subtask-steps-toggle:focus:not(:focus-visible) {
+  outline: none;
+  box-shadow: none;
+}
+.subtask-steps-toggle:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1px var(--focus-ring);
+}
+.subtask-steps-toggle .task-steps-current {
+  font-size: 10.5px;
+}
+.subtask-steps-toggle .task-steps-right {
+  gap: 5px;
+}
+.subtask-steps-toggle .subtask-detail-chevron {
+  width: 11px;
+  height: 11px;
+  color: var(--text-3);
+}
+.subtask-steps-toggle:hover .subtask-detail-chevron {
+  color: var(--text);
 }
 .subtask-detail-steps-list {
   margin: 0;
@@ -3239,6 +3350,12 @@ html.dark .subtask-tree-row[data-duration-tier='critical'] .subtask-dur { color:
 }
 .task-steps-track.is-compact {
   width: 32px;
+}
+.subtask-steps-toggle .task-steps-track {
+  width: 44px;
+}
+.subtask-steps-toggle .task-steps-track.is-compact {
+  width: 26px;
 }
 .task-steps-fill {
   display: block;
@@ -4833,9 +4950,6 @@ html.dark .reply-direct-input:focus {
   min-width: 0;
   height: 32px;
 }
-.reply-direct-bar.is-unread-bar {
-  gap: 5px;
-}
 .card.compact .reply-direct-bar {
   height: 28px;
 }
@@ -4853,66 +4967,17 @@ html.dark .reply-direct-input:focus {
   font-size: 12px;
 }
 
-/* Unread card 3-button row: Read / Done / Send (equal 32px height, zero wrap at 320px width) */
-.reply-direct-bar.is-unread-bar .reply-mark-read-btn {
-  flex: 0.95 1 0;
-  min-width: 0;
-  height: 100%;
-  padding: 0 8px;
-  font-size: 12px;
-  font-weight: 600;
-  white-space: nowrap;
-  background: var(--surface-sub);
-  border-color: var(--border-strong);
-  color: var(--text);
-}
-.reply-direct-bar.is-unread-bar .reply-mark-read-btn:hover:not(:disabled) {
-  background: var(--hover);
-  border-color: var(--green-border);
-  color: var(--green);
-}
-html.dark .reply-direct-bar.is-unread-bar .reply-mark-read-btn {
-  background: rgba(255, 255, 255, 0.06);
-  border-color: rgba(255, 255, 255, 0.14);
-  color: var(--text);
-}
-html.dark .reply-direct-bar.is-unread-bar .reply-mark-read-btn:hover:not(:disabled) {
-  background: rgba(69, 196, 124, 0.14);
-  border-color: var(--green-border);
-  color: var(--green);
-}
-.reply-direct-bar.is-unread-bar .reply-complete-btn {
-  flex: 1.05 1 0;
-  min-width: 0;
-  height: 100%;
-  padding: 0 8px;
-  font-size: 12px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-.reply-direct-bar.is-unread-bar .reply-submit-wrap {
-  flex: 1 1 0;
-}
-.reply-direct-bar.is-unread-bar .reply-submit-btn {
-  padding: 0 8px;
-  font-size: 12px;
-  white-space: nowrap;
-}
-
-.reply-read-btn.is-secondary,
-.reply-complete-btn.is-secondary {
+.reply-read-btn.is-secondary {
   background: var(--green-soft);
   border-color: var(--green-border);
   color: var(--green);
   font-weight: 600;
 }
-.reply-read-btn.is-secondary:hover:not(:disabled),
-.reply-complete-btn.is-secondary:hover:not(:disabled) {
+.reply-read-btn.is-secondary:hover:not(:disabled) {
   background: rgba(34, 154, 87, 0.18);
   border-color: var(--green);
 }
-html.dark .reply-read-btn.is-secondary:hover:not(:disabled),
-html.dark .reply-complete-btn.is-secondary:hover:not(:disabled) {
+html.dark .reply-read-btn.is-secondary:hover:not(:disabled) {
   background: rgba(69, 196, 124, 0.22);
   border-color: var(--green);
 }
@@ -6878,6 +6943,93 @@ body.mode-hub .hub-header {
   border-color: transparent;
 }
 
+/* Ultra-quiet hover-revealed Working card Done icon button (0px layout shift; matches card-quote-btn geometry) */
+.card-working-done-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  min-width: 22px;
+  height: 20px;
+  min-height: 20px;
+  max-height: 20px;
+  padding: 0;
+  margin: 0;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-3);
+  opacity: 0;
+  pointer-events: none;
+  flex-shrink: 0;
+  cursor: pointer;
+  box-sizing: border-box;
+  transition:
+    opacity 140ms var(--ease-out),
+    background-color 140ms var(--ease-out),
+    border-color 140ms var(--ease-out),
+    color 140ms var(--ease-out),
+    transform 140ms var(--ease-out);
+}
+.card:hover .card-working-done-btn,
+.card:focus-within .card-working-done-btn,
+.card-working-done-btn:focus-visible {
+  opacity: 0.72;
+  pointer-events: auto;
+}
+.card-working-done-btn:hover:not(:disabled) {
+  opacity: 1;
+  background: var(--hover);
+  border-color: transparent;
+  color: var(--active-emerald-text);
+}
+.card-working-done-btn:active:not(:disabled) {
+  background: var(--active);
+  transform: scale(0.95);
+}
+.card-working-done-btn:focus:not(:focus-visible) {
+  outline: none;
+  box-shadow: none;
+}
+.card-working-done-btn:focus-visible {
+  opacity: 1;
+  outline: none;
+  border-color: var(--focus-ring);
+  box-shadow: 0 0 0 1px var(--focus-ring);
+}
+.card-working-done-btn.is-confirming {
+  opacity: 1;
+  pointer-events: auto;
+  color: var(--amber);
+  background: var(--amber-soft);
+  border-color: var(--amber-border);
+}
+.card-working-done-btn.is-confirming:hover:not(:disabled) {
+  opacity: 1;
+  color: var(--amber);
+  background: var(--amber-soft);
+  border-color: var(--amber);
+}
+.card-working-done-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.card-working-done-btn svg {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+@media (prefers-reduced-motion: reduce) {
+  .card-working-done-btn {
+    transition: none;
+  }
+}
+
 /* ============================================================================
  * Frontend UX Interaction Baseline (10 Standards) & Emil Micro-Interactions
  * ============================================================================ */
@@ -6887,6 +7039,7 @@ body.mode-hub .hub-header {
 .card-head-icon-btn,
 .toast .toast-close,
 .card-quote-btn,
+.card-working-done-btn,
 .subtask-quote-btn,
 .inline-expand-btn {
   position: relative;
@@ -6914,6 +7067,11 @@ body.mode-hub .hub-header {
   content: '';
   position: absolute;
   inset: -7px -8px -6px -3px;
+}
+.card-working-done-btn::after {
+  content: '';
+  position: absolute;
+  inset: -7px -4px -6px -4px;
 }
 .subtask-quote-btn::after {
   content: '';
@@ -7123,6 +7281,7 @@ body.mode-hub .hub-header {
   .card-head-icon-btn:active:not(:disabled),
   .card-quote-btn:active:not(:disabled),
   .btn-nav-chip-hit:active:not(:disabled) .btn-nav-chip,
+  .subtask-children-hit:active .subtask-children-btn,
   .subtask-steps-hit:active .subtask-steps-btn,
   .subtask-quote-btn:active:not(:disabled) .subtask-quote-box,
   .new-above-pill:active,
@@ -7138,6 +7297,7 @@ body.mode-hub .hub-header {
   .rs-btn,
   .card-head-icon-btn,
   .card-quote-btn,
+  .subtask-children-btn,
   .subtask-steps-btn,
   .subtask-quote-box,
   .new-above-pill,

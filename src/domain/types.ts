@@ -48,6 +48,10 @@ export interface RawSessionFact {
   turnCompleted?: boolean
   activeBgTaskCount: number
   ownActiveChildCount: number
+  /** Active `status = 'working'` (In progress) Bot items owned by this session from `bot-items.sqlite`. */
+  activeWorkingItemCount?: number
+  /** Latest `status = 'done'` Bot item close timestamp (ms) owned by this session from `bot-items.sqlite`. */
+  latestClosedItemAt?: number | null
   interruption?: RawSessionInterruption | null
   /** True when the latest turn ended via explicit user stop/cancellation (Scheme A: goes to Done, not Unread). */
   userCancelled?: boolean
@@ -72,15 +76,19 @@ export interface RawOrchestrationEdge {
   childId: SessionId
   runId?: string
   dispatchId?: string
+  /** Optional originating cross-Bot message ID (`dispatch_contexts.for_message_id`) proving causal ownership. */
+  forMessageId?: string | null
   active: boolean
   createdAt?: number
 }
+
+export type CrossBotDelegationPurpose = 'handoff' | 'question'
 
 export interface RawCrossBotEdge {
   id: string
   sourceSessionId: SessionId
   targetSessionId: SessionId
-  purpose: 'handoff' | 'question'
+  purpose: CrossBotDelegationPurpose
   rootKey: string | null
   depth: number | null
   answersRequest: string | null
@@ -155,10 +163,13 @@ export interface ExecutionEdge {
   strength: 'strong' | 'soft'
   active: boolean
   createdAt: number
-  purpose?: 'question' | 'handoff'
+  purpose?: CrossBotDelegationPurpose
   rootKey?: string | null
   depth?: number | null
   requestId?: string
+  forMessageId?: string | null
+  /** Original intermediate Home Chat coordinator when an orchestration worker was causally attributed to a cross-Bot requester via `forMessageId`. */
+  delegatedViaSessionId?: SessionId
 }
 
 export interface SubtreeStats {
@@ -182,6 +193,15 @@ export interface IntentSnooze {
   baselineReplyHash?: string | null
   baselineRawReplyHash?: string | null
   baselineTurnAt?: number
+}
+
+export interface IntentWorkingDismissal {
+  dismissedAt: number
+  baselineUpdatedAt: number
+  baselineStateStartedAt: number
+  baselineReplyHash?: string | null
+  baselineRawReplyHash?: string | null
+  baselinePromptHash?: string | null
 }
 
 export interface SessionEntity {
@@ -214,6 +234,7 @@ export interface SessionEntity {
   turnCompleted?: boolean
   activeBgTaskCount: number
   ownActiveChildCount: number
+  activeWorkingItemCount?: number
   pendingReplyAt?: number | null
   orphanParentLabel?: string
   meta?: Record<string, unknown>
@@ -235,6 +256,8 @@ export interface SessionEntity {
   readAt?: number | null
   completedAt: number | null
   archivedAt: number | null
+  /** Latest settled cross-Bot subtree completion/callback timestamp (ms) rolled up onto this parent. */
+  subtreeCompletedAt?: number | null
   snooze: IntentSnooze | null
   // Graph & decision references (never swallowed)
   linkedDecisionIds: DecisionId[]
@@ -284,6 +307,8 @@ export interface HistoricalTurn {
 export interface SessionIntentRecord {
   id: SessionId
   ackCursor: IntentAckCursor | null
+  /** Monotonic wall-clock timestamp of the latest explicit Complete/Archive action (never touched by Mark Read/Snooze/Reopen). */
+  ackedAt?: number | null
   /** Monotonic read cursor: clears unread state while keeping the card in Pending (`read`). Never cleared once set. */
   readCursor?: IntentAckCursor | null
   /** Wall-clock timestamp of the latest explicit mark-read action (resolves precedence against manual reopen & expired snooze). */
@@ -292,6 +317,8 @@ export interface SessionIntentRecord {
   /** Interruption signature acknowledged as read without completing (`ackedInterruptionSig`). */
   readInterruptionSig?: string | null
   snooze?: IntentSnooze | null
+  /** Explicit user dismissal of a stuck/unwanted working card; auto-invalidates on any newer turn/reply/start. */
+  workingDismissal?: IntentWorkingDismissal | null
   manualReopenAt?: number | null
   archivedAt?: number | null
   customTitle?: string
@@ -311,6 +338,13 @@ export interface DecisionIntentRecord {
 export interface UserIntentLedger {
   version: 3
   bootstrapped: boolean
+  /**
+   * Monotonic wall-clock epoch (ms) when this ledger was aligned to cross-Bot subtree
+   * completion watermark tracking. Pre-upgrade legacy `ackCursor` records (`ackedAt == null`)
+   * never resurrect from historical completions at or before this baseline; only completions
+   * strictly after this baseline (and after any explicit `ackedAt`) wake a completed parent.
+   */
+  subtreeWatermarkBaselineAt?: number | null
   sessionIntents: Record<SessionId, SessionIntentRecord>
   decisionIntents: Record<DecisionId, DecisionIntentRecord>
 }
@@ -325,6 +359,7 @@ export interface TurnHistoryStoreV3 {
 export interface ConfirmedBgTaskCarry {
   ownActiveChildCount: number
   activeBgTaskCount: number
+  activeWorkingItemCount?: number
   hadActiveDescendant: boolean
   confirmedAt: number
 }
@@ -362,6 +397,8 @@ export interface ExecutionDAG {
   depthById: Record<SessionId, number>
   hasActiveDescendantById: Record<SessionId, boolean>
   subtreeStatsById: Record<SessionId, SubtreeStats>
+  /** Dedicated non-home Bot topics whose cross-Bot `question`/`handoff` already settled while their caller left the live window. */
+  settledOrphanDelegationIds: SessionId[]
 }
 
 export interface BoardModel {

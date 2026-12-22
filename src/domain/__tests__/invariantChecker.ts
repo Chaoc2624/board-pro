@@ -3,8 +3,11 @@
 import assert from 'node:assert/strict'
 import {
   deriveBoardModel,
+  hasTargetStartedNewerTurnAfterClose,
+  isCrossBotEdgeClosedForTarget,
   isDecisionCollapsedPureReplySession,
   isRunningLiveness,
+  isWorkingDismissalActive,
   normalizeBareSessionId,
   type BoardProjection,
   type DeriveResult,
@@ -241,6 +244,9 @@ export function assertAllTwelveInvariants(ctx: InvariantCheckContext): void {
       if (!raw || raw.isBackfilledBotChat) continue
       if (raw.rawState === 'blocked' || raw.rawState === 'waiting') continue
       const entity = model.sessionsById[sid]
+      if (isWorkingDismissalActive(raw, result.ledger.sessionIntents[sid], entity.hasUnackedHardHealth)) {
+        continue
+      }
       assert.ok(
         entity.liveness === 'running_self' || entity.liveness === 'running_bg_tasks',
         `${tag}I3: partialSnapshot must not downgrade confirmed bg-task session ${sid} (got ${entity.liveness})`
@@ -481,25 +487,9 @@ export function assertAllTwelveInvariants(ctx: InvariantCheckContext): void {
       edge.endedAt ?? 0,
       edge.hasReply && edge.repliedAt == null && edge.endedAt == null ? edge.lastAt : 0
     )
-    const isClosed =
-      edge.endedAt != null ||
-      (edge.purpose === 'question' && Boolean(edge.hasReply || edge.repliedAt != null)) ||
-      (Boolean(edge.hasReply || edge.repliedAt != null) &&
-        (tgtRaw.isHomeChat ||
-          tgtRaw.origin === 'human' ||
-          tgtRaw.origin === 'automation' ||
-          tgtRaw.hadHumanInteraction))
+    const isClosed = isCrossBotEdgeClosedForTarget(edge, tgtRaw)
     if (!isClosed) continue
-    const isDedicatedHandoffDone =
-      edge.purpose === 'handoff' &&
-      !tgtRaw.isHomeChat &&
-      !tgtRaw.hadHumanInteraction &&
-      tgtRaw.origin === 'bot_topic' &&
-      tgtRaw.rawState === 'done'
-    const startedNewTurn = isDedicatedHandoffDone
-      ? false
-      : (tgtRaw.stateStartedAt ?? 0) > closedAt ||
-        (tgtRaw.origin === 'human' && tgtRaw.updatedAt > closedAt)
+    const startedNewTurn = hasTargetStartedNewerTurnAfterClose(edge, tgtRaw, closedAt)
     if (startedNewTurn) {
       const pe = dag.parentEdgeById[tgtId]
       if (pe && pe.kind === 'cross_bot_delegation' && pe.requestId === edge.id) {

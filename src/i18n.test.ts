@@ -218,6 +218,10 @@ describe('i18n dictionary integrity & strict key parity gate', () => {
       ['card.subtaskHealth.interrupted', undefined],
       ['card.subtaskDepthBadge', { level: 4 }],
       ['card.subtaskOpenWithParentTitle', { name: 'design-panorama', parent: 'NovaBot' }],
+      ['card.subtaskChildrenCount', { count: 2 }],
+      ['card.subtaskChildrenExpandAria', { summary: '2 running' }],
+      ['card.subtaskChildrenCollapseAria', { summary: '2 running' }],
+      ['card.subtaskChildrenActiveHint', undefined],
       ['card.treeHealth.running', { count: 2 }],
       ['card.treeHealth.waiting', { count: 1 }],
       ['card.treeHealth.failed', { count: 1 }],
@@ -246,6 +250,8 @@ describe('i18n dictionary integrity & strict key parity gate', () => {
     assert.equal(t('card.treeHealth.running', { count: 1 }, 'zh'), '1 运行中')
     assert.equal(t('card.treeHealth.waiting', { count: 1 }, 'zh'), '1 等下级')
     assert.equal(t('card.treeHealth.failed', { count: 1 }, 'zh'), '1 异常')
+    assert.equal(t('card.subtaskChildrenCount', { count: 2 }, 'zh'), '2 子任务')
+    assert.equal(t('card.subtaskChildrenCount', { count: 2 }, 'en'), '2 sub')
     assert.equal(t('resume.modalTitle', undefined, 'zh'), '切换模型继续')
     assert.equal(t('resume.modalTitle', undefined, 'en'), 'Switch model & continue')
   })
@@ -398,8 +404,9 @@ describe('i18n bilingual rendering gates (en & zh, zero raw-key leaks)', () => {
         assertNoRawKeyLeak(html, `panel.${locale}`)
       }
       if (locale === 'en') {
-        assert.ok(reviewRow.includes('>Read</button>'))
-        assert.ok(reviewRow.includes('>Done</button>'))
+        assert.equal(reviewRow.includes('data-action="mark-read"'), false)
+        assert.equal(reviewRow.includes('>Read</button>'), false)
+        assert.ok(reviewRow.includes('>✓ Done</button>'))
         assert.ok(reviewRow.includes('title="Mark as completed and move to Done (does not stop background tasks)"'))
         assert.ok(reviewRow.includes('aria-label="Mark as completed and move to Done (does not stop background tasks)"'))
         assert.ok(reviewRow.includes('data-reply-input="c1"'))
@@ -423,8 +430,9 @@ describe('i18n bilingual rendering gates (en & zh, zero raw-key leaks)', () => {
         assert.ok(mdHtml.includes('Recommended'))
         assert.equal(toolLbl, 'Running · Shell')
       } else {
-        assert.ok(reviewRow.includes('>已读</button>'))
-        assert.ok(reviewRow.includes('>完成</button>'))
+        assert.equal(reviewRow.includes('data-action="mark-read"'), false)
+        assert.equal(reviewRow.includes('>已读</button>'), false)
+        assert.ok(reviewRow.includes('>✓ 已完成</button>'))
         assert.ok(reviewRow.includes('title="明确标记为已完成并移入「已完成」（不会终止后台进行中的任务）"'))
         assert.ok(reviewRow.includes('aria-label="明确标记为已完成并移入「已完成」（不会终止后台进行中的任务）"'))
         assert.ok(reviewRow.includes('data-reply-input="c1"'))
@@ -483,8 +491,8 @@ describe('i18n bilingual rendering gates (en & zh, zero raw-key leaks)', () => {
     assert.equal(t('card.badge.needsDecision', undefined, 'zh'), '待决策')
     assert.equal(t('card.badge.needsYou', undefined, 'en'), 'Needs you')
     assert.equal(t('card.badge.needsDecision', undefined, 'en'), 'Needs decision')
-    assert.equal(t('card.action.markRead', undefined, 'zh'), '已读')
-    assert.equal(t('card.action.markRead', undefined, 'en'), 'Read')
+    assert.equal(t('card.action.markUnread', undefined, 'zh'), '标记为未读')
+    assert.equal(t('card.action.markUnread', undefined, 'en'), 'Mark as unread')
     assert.equal(t('card.action.complete', undefined, 'zh'), '✓ 已完成')
     assert.equal(t('card.action.complete', undefined, 'en'), '✓ Done')
     assert.equal(t('card.action.completeShort', undefined, 'zh'), '✓ 完成')

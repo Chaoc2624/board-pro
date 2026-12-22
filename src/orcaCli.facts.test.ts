@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { assert, describe, test } from 'orca/testing'
@@ -7,7 +7,10 @@ import {
   applyWorktreeHierarchy,
   buildCollectedWorldFacts,
   createOrcaCliAdapter,
+  isLiveWaitingBotItem,
   readBackgroundTasksForSessions,
+  readBotItemChatStates,
+  readEnabledAutomationIds,
   readOrchestrationCrossBotSignals,
   summarizeActiveBackgroundTasks,
   type EnrichedLiveSession,
@@ -1207,5 +1210,391 @@ describe('Board Pro collector facts and cross-Bot topology guardrails', () => {
       true,
       'ask to an off-window/remote target MUST remain waitingExternal'
     )
+  })
+
+  test('reads immutable dispatch_contexts.created_at + for_message_id and prevents pre-existing off-window Home Chat workers from contaminating caller ownActiveChildCount', async () => {
+    const tmpDir = mkdtempSync(path.join(tmpdir(), 'board-pro-dc-for-msg-'))
+    const prevUserData = process.env.ORCA_USER_DATA_PATH
+    try {
+      const orchPath = path.join(tmpDir, 'orchestration.db')
+      const chaoSid = '8d5c28ee-ac11-48aa-b225-c0b725dee661'
+      const soyHomeSid = '0009d7e6-972d-4454-aa8f-c0df55c9d41a'
+      const oldSdkWorkerSid = 'f0c15ed6-df9e-4ee8-9b0e-b6db58665e02'
+      const newCausalWorkerSid = 'b4b991c8-88dd-4182-b868-4251df220cb2'
+      const tHandoff = Date.parse('2026-12-20T14:11:33Z')
+      const tOldWorker = Date.parse('2026-12-20T14:01:03Z')
+      const tNewWorker = Date.parse('2026-12-20T14:12:38Z')
+
+      await runPython(
+        [
+          'import json, sqlite3, sys',
+          'db = sqlite3.connect(sys.argv[1])',
+          'chao, soy, old_w, new_w = sys.argv[2:6]',
+          't_ho, t_now = int(sys.argv[6]), int(sys.argv[7])',
+          'db.executescript("""',
+          '  CREATE TABLE worker_dock_delegations (source TEXT NOT NULL, target TEXT NOT NULL, last_at INTEGER NOT NULL, message_id TEXT NOT NULL, PRIMARY KEY(source, target));',
+          '  CREATE TABLE worker_dock_facts (dispatch_id TEXT PRIMARY KEY, source TEXT, home TEXT NOT NULL, state TEXT NOT NULL, changed_at INTEGER);',
+          '  CREATE TABLE worker_terminal_resources (id TEXT PRIMARY KEY, owner_dispatch_id TEXT NOT NULL, pane_key TEXT);',
+          '  CREATE TABLE dispatch_contexts (id TEXT PRIMARY KEY, created_at TEXT, dispatched_at TEXT, for_message_id TEXT);',
+          '  CREATE TABLE bot_requests (message_id TEXT PRIMARY KEY, root_key TEXT NOT NULL, from_bot_id TEXT, to_bot_id TEXT NOT NULL, purpose TEXT NOT NULL, depth INTEGER NOT NULL, record TEXT NOT NULL, created_at TEXT NOT NULL);',
+          '  CREATE TABLE bot_request_outcomes (message_id TEXT PRIMARY KEY, outcome TEXT NOT NULL, ended_at TEXT);',
+          '  CREATE TABLE messages (id TEXT NOT NULL, from_handle TEXT NOT NULL, to_handle TEXT NOT NULL, type TEXT NOT NULL, read INTEGER NOT NULL DEFAULT 0, thread_id TEXT, reply_to TEXT, created_at TEXT NOT NULL);',
+          '""")',
+          'db.execute("INSERT INTO worker_dock_delegations VALUES (?, ?, ?, ?)", (chao, soy, t_ho, "msg_7e372973f3d7"))',
+          'db.execute("INSERT INTO bot_requests VALUES (?, ?, ?, ?, ?, ?, ?, ?)", ("msg_7e372973f3d7", f"{chao}:rk1", "b1", "b2", "handoff", 1, json.dumps({"purpose":"handoff"}), "2026-12-20 14:11:33"))',
+          'db.execute("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?)", ("msg_7e372973f3d7", f"orca_session_id:{chao}", f"orca_session_id:{soy}", "handoff", 1, None, None, "2026-12-20 14:11:33"))',
+          // Old SDK worker started 10m BEFORE handoff (changed_at refreshed later to simulate mid-run status change!)
+          'db.execute("INSERT INTO worker_dock_facts VALUES (?, ?, ?, ?, ?)", ("ctx_old_sdk", soy, "home1", "ready", t_now - 1000))',
+          'db.execute("INSERT INTO worker_terminal_resources VALUES (?, ?, ?)", ("wtr_old", "ctx_old_sdk", f"structured-agent-session-{old_w}:tab1"))',
+          'db.execute("INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?)", ("ctx_old_sdk", "2026-12-20 14:01:03", "2026-12-20 14:01:03", None))',
+          // New worker explicitly stamped with for_message_id = msg_7e372973f3d7
+          'db.execute("INSERT INTO worker_dock_facts VALUES (?, ?, ?, ?, ?)", ("ctx_new_454", soy, "home1", "ready", t_now))',
+          'db.execute("INSERT INTO worker_terminal_resources VALUES (?, ?, ?)", ("wtr_new", "ctx_new_454", f"structured-agent-session-{new_w}:tab2"))',
+          'db.execute("INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?)", ("ctx_new_454", "2026-12-20 14:12:38", "2026-12-20 14:12:38", "msg_7e372973f3d7"))',
+          'db.commit(); db.close()'
+        ].join('\n'),
+        [orchPath, chaoSid, soyHomeSid, oldSdkWorkerSid, newCausalWorkerSid, String(tHandoff), String(tNewWorker + 10_000)]
+      )
+
+      process.env.ORCA_USER_DATA_PATH = tmpDir
+      const signals = await readOrchestrationCrossBotSignals([chaoSid])
+      assert.equal(signals.ok, true)
+
+      const oldDock = signals.activeDockWorkers.find((w) => w.dispatchId === 'ctx_old_sdk')
+      const newDock = signals.activeDockWorkers.find((w) => w.dispatchId === 'ctx_new_454')
+      assert.ok(oldDock)
+      assert.ok(newDock)
+      assert.equal(oldDock.dispatchedAt, tOldWorker, 'must read immutable dispatch_contexts.created_at even when changed_at refreshed')
+      assert.equal(oldDock.forMessageId, undefined)
+      assert.equal(newDock.dispatchedAt, tNewWorker)
+      assert.equal(newDock.forMessageId, 'msg_7e372973f3d7')
+
+      // In-window buildCollectedWorldFacts: orchestrationEdges carry true dispatchedAt & forMessageId
+      const inWindowFacts = buildCollectedWorldFacts({
+        capturedAt: tNewWorker + 10_000,
+        partialSnapshot: false,
+        sessions: [
+          makeSession(chaoSid, { rawState: 'working', workspace: '潮宝', isBotChat: true, isHomeChat: true }),
+          makeSession(soyHomeSid, { rawState: 'working', workspace: '大豆包', isBotChat: true, isHomeChat: true }),
+          makeSession(oldSdkWorkerSid, { rawState: 'working', workspace: 'sdk0117-auv', updatedAt: tNewWorker + 9_000 }),
+          makeSession(newCausalWorkerSid, { rawState: 'working', workspace: 'fix-relay-badge-stale', updatedAt: tNewWorker + 9_000 })
+        ],
+        dockDelegations: signals.dockDelegations,
+        activeDockWorkers: signals.activeDockWorkers
+      })
+      const oldEdge = inWindowFacts.orchestrationEdges.find((e) => e.childSessionId === oldSdkWorkerSid)
+      const newEdge = inWindowFacts.orchestrationEdges.find((e) => e.childSessionId === newCausalWorkerSid)
+      assert.equal(oldEdge?.createdAt, tOldWorker)
+      assert.equal(oldEdge?.forMessageId, undefined)
+      assert.equal(newEdge?.createdAt, tNewWorker)
+      assert.equal(newEdge?.forMessageId, 'msg_7e372973f3d7')
+
+      // Off-window SoyBot Home Chat: ONLY the forMessageId-matched new worker propagates to ChaoBao (count = 1, NOT 2)!
+      const offWindowFacts = buildCollectedWorldFacts({
+        capturedAt: tNewWorker + 10_000,
+        partialSnapshot: true,
+        sessions: [makeSession(chaoSid, { rawState: 'done', workspace: '潮宝', isBotChat: true, isHomeChat: true })],
+        dockDelegations: signals.dockDelegations,
+        activeDockWorkers: signals.activeDockWorkers
+      })
+      assert.equal(
+        offWindowFacts.rawSessions.find((s) => s.id === chaoSid)?.ownActiveChildCount,
+        1,
+        'pre-existing off-window worker predating handoff must NOT inflate caller ownActiveChildCount'
+      )
+
+      // When ONLY the pre-existing old worker exists off-window, ChaoBao ownActiveChildCount MUST be 0!
+      const offWindowOldOnly = buildCollectedWorldFacts({
+        capturedAt: tNewWorker + 10_000,
+        partialSnapshot: true,
+        sessions: [makeSession(chaoSid, { rawState: 'done', workspace: '潮宝', isBotChat: true, isHomeChat: true })],
+        dockDelegations: signals.dockDelegations,
+        activeDockWorkers: [oldDock]
+      })
+      assert.equal(offWindowOldOnly.rawSessions.find((s) => s.id === chaoSid)?.ownActiveChildCount, 0)
+    } finally {
+      if (prevUserData === undefined) delete process.env.ORCA_USER_DATA_PATH
+      else process.env.ORCA_USER_DATA_PATH = prevUserData
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test('readBotItemChatStates collects active working (In progress) Bot items & latest done closed_at timestamps, propagating into CollectedWorldFacts while preserving stale-ask guard when idle', async () => {
+    const tmpDir = mkdtempSync(path.join(tmpdir(), 'board-pro-bot-items-'))
+    const prevUserData = process.env.ORCA_USER_DATA_PATH
+    try {
+      const itemsPath = path.join(tmpDir, 'bot-items.sqlite')
+      const parentSid = '4fc68db8-a672-4c86-9ae8-a60c7572f41c'
+      const childWorkingSid = '4b04cd61-04a0-499b-bcac-3e104ad9ac50'
+      const childDoneSid = '1b2a03f3-9711-41c5-9e38-064d3c47c3f1'
+      const tClosedMs = 1_797_794_289_633
+      const tNow = tClosedMs + 60_000
+
+      await runPython(
+        [
+          'import sqlite3, sys',
+          'db = sqlite3.connect(sys.argv[1])',
+          'child_w, child_d, t_closed = sys.argv[2], sys.argv[3], int(sys.argv[4])',
+          'db.executescript("""',
+          '  CREATE TABLE items (uid TEXT PRIMARY KEY, number INTEGER, owner_bot_id TEXT, chat_id TEXT, status TEXT, title TEXT, updated_at INTEGER, last_activity_at INTEGER, closed_at INTEGER);',
+          '""")',
+          'db.execute("INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", ("uid-w", 467, "bot-soy", child_w, "working", "Active In-progress task", t_closed + 50000, t_closed + 50000, None))',
+          'db.execute("INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", ("uid-d", 464, "bot-soy", child_d, "done", "Completed task", t_closed, t_closed, t_closed))',
+          'db.commit(); db.close()'
+        ].join('\n'),
+        [itemsPath, childWorkingSid, childDoneSid, String(tClosedMs)]
+      )
+
+      process.env.ORCA_USER_DATA_PATH = tmpDir
+      const res = await readBotItemChatStates()
+      assert.equal(res.ok, true)
+      assert.equal(res.rows.some((r) => r.chatId === childWorkingSid && r.status === 'working'), true, 'must collect status=working items')
+      assert.equal(res.latestClosedAtByChatId?.[childDoneSid], tClosedMs, 'must collect latest done closed_at per chat_id')
+
+      // In-window child with active `working` item + done child with `latestClosedItemAt`
+      const facts = buildCollectedWorldFacts({
+        capturedAt: tNow,
+        partialSnapshot: false,
+        sessions: [
+          makeSession(parentSid, { rawState: 'done', workspace: '潮宝', isBotChat: true }),
+          makeSession(childWorkingSid, { rawState: 'done', workspace: '🇺🇸美国大豆包', isBotChat: true }),
+          makeSession(childDoneSid, { rawState: 'done', workspace: '🇺🇸美国大豆包', isBotChat: true, updatedAt: tClosedMs + 5_000 })
+        ],
+        botItemChatStates: res.rows,
+        botItemClosedAtByChatId: res.latestClosedAtByChatId,
+        dockDelegations: [
+          {
+            source: parentSid,
+            target: childWorkingSid,
+            lastAt: tClosedMs + 40_000,
+            messageId: 'msg_active_work',
+            purpose: 'handoff',
+            hasReply: false,
+            endedAt: null,
+            createdAt: tClosedMs + 40_000
+          }
+        ],
+        pendingBotAsks: [
+          {
+            fromHandle: `orca_session_id:${parentSid}`,
+            toHandle: `orca_session_id:${childDoneSid}`,
+            messageId: 'msg_stale_old',
+            purpose: 'handoff',
+            createdAt: tClosedMs - 120_000,
+            outcome: null,
+            hasReplyMessage: false,
+            hasAnsweringRequest: false
+          }
+        ]
+      })
+
+      assert.equal(facts.rawSessions.find((s) => s.id === childWorkingSid)?.activeWorkingItemCount, 1)
+      assert.equal(facts.rawSessions.find((s) => s.id === childDoneSid)?.latestClosedItemAt, tClosedMs)
+      // Stale open ask pointing to completely idle `childDoneSid` (0 working items, done) MUST STILL be suppressed!
+      assert.equal(facts.waitingExternalSessionIds.includes(parentSid), false, 'isStalePendingBotAskToIdleTarget must still suppress orphan ask to idle target')
+    } finally {
+      if (prevUserData === undefined) delete process.env.ORCA_USER_DATA_PATH
+      else process.env.ORCA_USER_DATA_PATH = prevUserData
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test('ChaoBao #442 incident regression: orphan automation wait & human-superseded linkless wait are dropped while active automation / dispatch / PR / working items stay protected', async () => {
+    const tmpDir = mkdtempSync(path.join(tmpdir(), 'board-pro-waiting-guard-'))
+    const prevUserData = process.env.ORCA_USER_DATA_PATH
+    try {
+      const itemsPath = path.join(tmpDir, 'bot-items.sqlite')
+      const profileDir = path.join(tmpDir, 'profiles', 'local-default')
+      mkdirSync(profileDir, { recursive: true })
+      const profileDbPath = path.join(profileDir, 'profile-state.db')
+      writeFileSync(
+        path.join(tmpDir, 'orca-profile-index.json'),
+        JSON.stringify({ schemaVersion: 1, activeProfileId: 'local-default' })
+      )
+
+      const tItem = 1_797_766_945_620 // 2026-12-20 19:42:25
+      const tHumanReply = 1_797_923_090_956 // 2026-12-22 15:04:50 (+43.5h)
+      const tNow = tHumanReply + 11 * 3600_000
+
+      const sidOrphanAuto = '1a47d8ab-3b2c-43f8-9bda-d0dadb95f187'
+      const sidActiveAuto = '2b47d8ab-3b2c-43f8-9bda-d0dadb95f188'
+      const sidSupersededLinkless = '3c47d8ab-3b2c-43f8-9bda-d0dadb95f189'
+      const sidFreshLinkless = '4d47d8ab-3b2c-43f8-9bda-d0dadb95f190'
+      const sidDispatchWait = '5e47d8ab-3b2c-43f8-9bda-d0dadb95f191'
+      const sidPrWait = '6f47d8ab-3b2c-43f8-9bda-d0dadb95f192'
+      const sidWorkingItem = '7a47d8ab-3b2c-43f8-9bda-d0dadb95f193'
+
+      await runPython(
+        [
+          'import json, sqlite3, sys',
+          'items_db, profile_db, t_item = sys.argv[1], sys.argv[2], int(sys.argv[3])',
+          's_orphan, s_active, s_super, s_fresh, s_disp, s_pr, s_work = sys.argv[4:11]',
+          'con = sqlite3.connect(items_db)',
+          'con.executescript("""',
+          '  CREATE TABLE items (uid TEXT PRIMARY KEY, number INTEGER, owner_bot_id TEXT, chat_id TEXT, status TEXT, title TEXT, updated_at INTEGER, last_activity_at INTEGER, closed_at INTEGER);',
+          '  CREATE TABLE active_item_links (kind TEXT, ref TEXT, item_uid TEXT);',
+          '""")',
+          'con.execute("INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", ("uid-442", 442, "bot-chaobao", s_orphan, "waiting", "跟进 QQG 客服回复（工单 #7663123）", t_item, t_item, None))',
+          'con.execute("INSERT INTO active_item_links VALUES (?, ?, ?)", ("automation", "45b4fed7-5e42-49dd-b35d-270deb122d8c", "uid-442"))',
+          'con.execute("INSERT INTO active_item_links VALUES (?, ?, ?)", ("automation", "788ff6ac-d9e5-44c1-83bb-a85ddca63c84", "uid-442"))',
+          'con.execute("INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", ("uid-live-auto", 443, "bot-growth", s_active, "waiting", "T+7 复验", t_item, t_item, None))',
+          'con.execute("INSERT INTO active_item_links VALUES (?, ?, ?)", ("automation", "auto-live-enabled", "uid-live-auto"))',
+          'con.execute("INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", ("uid-super", 444, "bot-chaobao", s_super, "waiting", "无 link 但已被新人类对话覆盖", t_item, t_item, None))',
+          'con.execute("INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", ("uid-fresh", 445, "bot-chaobao", s_fresh, "waiting", "刚挂起的无 link 等待", t_item, t_item, None))',
+          'con.execute("INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", ("uid-disp", 446, "bot-soy", s_disp, "waiting", "等待 Worker 完工", t_item, t_item, None))',
+          'con.execute("INSERT INTO active_item_links VALUES (?, ?, ?)", ("dispatch", "ctx_live_dispatch_1", "uid-disp"))',
+          'con.execute("INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", ("uid-pr", 447, "bot-soy", s_pr, "waiting", "等待 PR 合并", t_item, t_item, None))',
+          'con.execute("INSERT INTO active_item_links VALUES (?, ?, ?)", ("pr", "owner/repo#99", "uid-pr"))',
+          'con.execute("INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", ("uid-work", 530, "bot-soy", s_work, "working", "进行中的跨 Bot Item", t_item, t_item, None))',
+          'con.commit(); con.close()',
+          'pcon = sqlite3.connect(profile_db)',
+          'pcon.executescript("CREATE TABLE profile_state_documents (domain TEXT PRIMARY KEY, payload TEXT);")',
+          'autos = [{"id": "auto-live-enabled", "name": "T+7", "enabled": True}, {"id": "auto-disabled", "name": "Off", "enabled": False}]',
+          'pcon.execute("INSERT INTO profile_state_documents VALUES (?, ?)", ("automations", json.dumps(autos)))',
+          'pcon.commit(); pcon.close()'
+        ].join('\n'),
+        [
+          itemsPath,
+          profileDbPath,
+          String(tItem),
+          sidOrphanAuto,
+          sidActiveAuto,
+          sidSupersededLinkless,
+          sidFreshLinkless,
+          sidDispatchWait,
+          sidPrWait,
+          sidWorkingItem
+        ]
+      )
+
+      process.env.ORCA_USER_DATA_PATH = tmpDir
+      const autoRes = await readEnabledAutomationIds()
+      assert.equal(autoRes.ok, true)
+      assert.deepEqual(autoRes.ids, ['auto-live-enabled'])
+
+      const res = await readBotItemChatStates()
+      assert.equal(res.ok, true)
+      const row442 = res.rows.find((r) => r.uid === 'uid-442')
+      assert.ok(row442)
+      assert.deepEqual(
+        [...(row442.activeAutomationIds ?? [])].sort(),
+        ['45b4fed7-5e42-49dd-b35d-270deb122d8c', '788ff6ac-d9e5-44c1-83bb-a85ddca63c84']
+      )
+      assert.deepEqual(res.enabledAutomationIds, ['auto-live-enabled'])
+
+      const sessions: EnrichedLiveSession[] = [
+        makeSession(sidOrphanAuto, {
+          rawState: 'done',
+          isBotChat: true,
+          botName: '潮宝',
+          prompt: '还是没通吗',
+          lastAssistantMessage: '是的，依然彻底不通。另外提醒：之前那条每小时自动巡检任务目前已经不在自动化列表里了。接下来你想怎么处理？',
+          updatedAt: tHumanReply
+        }),
+        makeSession(sidActiveAuto, {
+          rawState: 'done',
+          isBotChat: true,
+          botName: '增长老师',
+          prompt: '再看一眼',
+          lastAssistantMessage: '自动化还在正常排程中。',
+          updatedAt: tHumanReply
+        }),
+        makeSession(sidSupersededLinkless, {
+          rawState: 'done',
+          isBotChat: true,
+          botName: '潮宝',
+          prompt: '最新怎么样了',
+          lastAssistantMessage: '已核实无后续进程，请问是否结束？',
+          updatedAt: tHumanReply
+        }),
+        makeSession(sidFreshLinkless, {
+          rawState: 'done',
+          isBotChat: true,
+          botName: '潮宝',
+          prompt: '帮我跟进这个外部工单',
+          lastAssistantMessage: '已提交，正在等待外部回复。',
+          updatedAt: tItem + 5_000
+        }),
+        makeSession(sidDispatchWait, {
+          rawState: 'done',
+          isBotChat: true,
+          botName: '🇺🇸美国大豆包',
+          prompt: '执行任务',
+          lastAssistantMessage: '已派发 Worker。',
+          updatedAt: tHumanReply
+        }),
+        makeSession(sidPrWait, {
+          rawState: 'done',
+          isBotChat: true,
+          botName: '🇺🇸美国大豆包',
+          prompt: '发 PR',
+          lastAssistantMessage: '已提 PR 等待 CI。',
+          updatedAt: tHumanReply
+        }),
+        makeSession(sidWorkingItem, {
+          rawState: 'done',
+          isBotChat: true,
+          botName: '🇺🇸美国大豆包',
+          prompt: '推进迭代',
+          lastAssistantMessage: '阶段一完成，继续阶段二。',
+          updatedAt: tHumanReply
+        })
+      ]
+
+      // 1. Primary path: buildCollectedWorldFacts
+      const facts = buildCollectedWorldFacts({
+        capturedAt: tNow,
+        partialSnapshot: false,
+        sessions,
+        workers: [{ dispatchId: 'ctx_live_dispatch_1', state: 'running' }],
+        botItemChatStates: res.rows,
+        enabledAutomationIds: res.enabledAutomationIds
+      })
+
+      assert.equal(facts.waitingExternalSessionIds.includes(sidOrphanAuto), false, 'Rule A: orphan deleted automation wait must NOT lock session in waiting_external')
+      assert.equal(facts.waitingExternalSessionIds.includes(sidSupersededLinkless), false, 'Rule B: linkless waiting item superseded by newer settled human turn must drop out of waiting_external')
+      assert.equal(facts.waitingExternalSessionIds.includes(sidActiveAuto), true, 'valid enabled automation wait MUST stay in waiting_external')
+      assert.equal(facts.waitingExternalSessionIds.includes(sidFreshLinkless), true, 'fresh linkless waiting item without newer human turn MUST stay conservatively in waiting_external')
+      assert.equal(facts.waitingExternalSessionIds.includes(sidDispatchWait), true, 'active dispatch-linked waiting item MUST stay in waiting_external')
+      assert.equal(facts.waitingExternalSessionIds.includes(sidPrWait), true, 'PR-linked waiting item MUST stay in waiting_external')
+      assert.equal(facts.rawSessions.find((s) => s.id === sidWorkingItem)?.activeWorkingItemCount, 1, 'v0.10.18 active working (In progress) Bot item MUST remain untouched')
+
+      // 2. Legacy compatibility path: applyWorktreeHierarchy must match identically
+      const enriched = applyWorktreeHierarchy(
+        sessions,
+        [],
+        [],
+        tNow,
+        [{ dispatchId: 'ctx_live_dispatch_1', state: 'running' }],
+        [],
+        new Map(),
+        new Map(),
+        new Map(),
+        new Map(),
+        [],
+        true,
+        [],
+        res.rows,
+        res.enabledAutomationIds
+      )
+      const byId = new Map(enriched.map((s) => [s.id, s]))
+      assert.equal(Boolean(byId.get(sidOrphanAuto)?.waitingForExternal), false)
+      assert.equal(Boolean(byId.get(sidSupersededLinkless)?.waitingForExternal), false)
+      assert.equal(byId.get(sidActiveAuto)?.waitingForExternal, true)
+      assert.equal(byId.get(sidFreshLinkless)?.waitingForExternal, true)
+      assert.equal(byId.get(sidDispatchWait)?.waitingForExternal, true)
+      assert.equal(byId.get(sidPrWait)?.waitingForExternal, true)
+
+      // 3. Conservative fail-safe when profile-state.db is unavailable (enabledAutomationIds === null)
+      assert.equal(
+        isLiveWaitingBotItem(row442, { enabledAutomationIds: null }),
+        true,
+        'when profile-state.db is unreadable, automation-linked waiting items fail-safe to live'
+      )
+    } finally {
+      if (prevUserData === undefined) delete process.env.ORCA_USER_DATA_PATH
+      else process.env.ORCA_USER_DATA_PATH = prevUserData
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
   })
 })

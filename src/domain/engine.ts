@@ -8,7 +8,14 @@
 // 5. Monotonic `ackCursor`: never cleared; unchanged reply never resurrects across flickers/restarts.
 // 6. Strict idempotence: repeated calls on identical inputs produce deep-equal output and `ledgerDirty === false`.
 
-import { buildExecutionDAG, computeSubtreeStats, type GraphNodeActivity } from './graph'
+import {
+  buildExecutionDAG,
+  computeSubtreeCompletionWatermarkById,
+  computeSubtreeStats,
+  isCrossBotDelegationPurpose,
+  isDedicatedCrossBotTopic,
+  type GraphNodeActivity
+} from './graph'
 import {
   dedupeHistoricalTurns,
   hashDomainText,
@@ -31,6 +38,7 @@ import {
   type HistoricalTurn,
   type IntentAckCursor,
   type IntentSnooze,
+  type IntentWorkingDismissal,
   type RawNeedsYouItemFact,
   type RawSessionFact,
   type RawWorldSnapshot,
@@ -145,6 +153,98 @@ export function hasNewReplySince(
   return updatedAt >= baselineTurnAt || baselineTurnAt <= 0
 }
 
+/**
+ * Pure SSOT predicate determining whether a user's explicit working-card dismissal is still active.
+ * Suppresses stuck/unwanted working liveness to `idle` until any genuinely NEW activity occurs
+ * strictly after the recorded watermark (new turn start, newer reply, new prompt, post-dismissal
+ * subtree completion, human blocker, new hard interruption, or manual reopen).
+ */
+export function isWorkingDismissalActive(
+  raw: Pick<
+    RawSessionFact,
+    'rawState' | 'updatedAt' | 'stateStartedAt' | 'prompt' | 'reply' | 'replyHash' | 'normalizedReplyHash'
+  >,
+  intent: SessionIntentRecord | undefined,
+  hasUnackedHardHealth = false,
+  subtreeCompletedAt = 0
+): boolean {
+  const d = intent?.workingDismissal
+  if (!d) return false
+  if (raw.rawState === 'blocked' || raw.rawState === 'waiting') return false
+  if (hasUnackedHardHealth) return false
+  if (intent?.manualReopenAt != null && intent.manualReopenAt > d.dismissedAt) return false
+  const updatedAt = raw.updatedAt || 0
+  if (updatedAt > d.baselineUpdatedAt + TIMESTAMP_JITTER_MS) return false
+  if (updatedAt > d.dismissedAt + TIMESTAMP_JITTER_MS) return false
+  const startedAt = raw.stateStartedAt ?? 0
+  if (startedAt > Math.max(d.baselineStateStartedAt, d.dismissedAt)) return false
+  if (subtreeCompletedAt > d.dismissedAt) return false
+  const { normalizedReplyHash, replyHash } = resolveReplyHashes(raw as RawSessionFact)
+  if (
+    hasNewReplySince(
+      normalizedReplyHash,
+      replyHash,
+      updatedAt,
+      d.baselineReplyHash ?? null,
+      d.baselineRawReplyHash ?? null,
+      d.baselineUpdatedAt
+    )
+  ) {
+    return false
+  }
+  const currentPromptHash = raw.prompt?.trim() ? hashDomainText(raw.prompt) : null
+  if (currentPromptHash && currentPromptHash !== (d.baselinePromptHash ?? null)) {
+    return false
+  }
+  return true
+}
+
+/**
+ * Resolves the authoritative monotonic completion timestamp for a session's `SessionIntentRecord`.
+ * For pre-upgrade legacy records (`ackedAt == null`), honors the ledger-level
+ * `subtreeWatermarkBaselineAt` (and legacy `lastSeenAt` when no newer read/snooze/reopen happened)
+ * so historical completions from 5m, 1h, 6h, or days before upgrade NEVER resurrect already-done cards.
+ */
+export function resolveEffectiveAckedAt(
+  intent: SessionIntentRecord | undefined,
+  ledgerBaselineAt?: number | null
+): number {
+  if (!intent?.ackCursor) return 0
+  let effective = Math.max(intent.ackCursor.turnAt || 0, intent.ackedAt || 0)
+  if (intent.ackedAt == null) {
+    if (ledgerBaselineAt != null && ledgerBaselineAt > effective) {
+      effective = ledgerBaselineAt
+    }
+    if (
+      intent.snooze == null &&
+      intent.manualReopenAt == null &&
+      intent.lastSeenAt != null &&
+      intent.lastSeenAt > effective
+    ) {
+      const readMatchesOrOlder =
+        intent.readAt == null ||
+        (intent.readCursor != null &&
+          intent.readCursor.turnAt <= intent.ackCursor.turnAt &&
+          intent.readAt === intent.lastSeenAt)
+      if (readMatchesOrOlder) {
+        effective = intent.lastSeenAt
+      }
+    }
+  }
+  return effective
+}
+
+/** Resolves the authoritative monotonic read timestamp (completion implies read). */
+export function resolveEffectiveReadAt(
+  intent: SessionIntentRecord | undefined,
+  ledgerBaselineAt?: number | null
+): number {
+  const ackedAt = resolveEffectiveAckedAt(intent, ledgerBaselineAt)
+  const readCursorAt = intent?.readCursor?.turnAt ?? 0
+  const readAt = intent?.readAt ?? 0
+  return Math.max(ackedAt, readCursorAt, readAt)
+}
+
 function isNonOwnerPromptText(prompt: string | undefined): boolean {
   if (!prompt) return false
   return NON_OWNER_PROMPT_RE.test(prompt)
@@ -175,17 +275,21 @@ function isManagedSubordinateSession(
 }
 
 /**
- * Dedicated non-home Bot topic spawned via cross-Bot `handoff` without direct owner messages.
+ * Dedicated non-home Bot topic spawned via cross-Bot `question` or `handoff` without direct owner messages.
  * Its normal completion rolls back into its parent task instead of popping an independent Pending review card
- * (while Needs-you DecisionEntities, `blocked_on_human`, and unacked hard interruptions still surface in Pending).
+ * (while Needs-you DecisionEntities, `blocked_on_human`, unacked hard interruptions, human takeover,
+ * and unreplied orphans whose parent vanished still surface in Pending).
  */
 function isDelegatedBotSubtaskSession(
   raw: RawSessionFact,
-  parentEdge: ExecutionEdge | null
+  parentEdge: ExecutionEdge | null,
+  isSettledOrphanDelegation: boolean
 ): boolean {
-  if (!raw.isBotChat || raw.isHomeChat || raw.hadHumanInteraction) return false
-  if (!parentEdge || parentEdge.kind !== 'cross_bot_delegation') return false
-  return parentEdge.purpose === 'handoff'
+  if (!isDedicatedCrossBotTopic(raw)) return false
+  if (parentEdge && parentEdge.kind === 'cross_bot_delegation') {
+    return isCrossBotDelegationPurpose(parentEdge.purpose)
+  }
+  return isSettledOrphanDelegation
 }
 
 function evaluateSessionHealth(
@@ -326,6 +430,7 @@ export function deriveBoardModel(
             rawReplyHash: replyHash || null,
             turnAt: raw.updatedAt || now
           },
+          ackedAt: Math.max(now, raw.updatedAt || 0),
           ...(raw.interruption?.hard ? { ackedInterruptionSig: raw.interruption.sig } : {}),
           lastSeenAt: now
         }
@@ -334,38 +439,75 @@ export function deriveBoardModel(
     nextLedger = {
       version: 3,
       bootstrapped: true,
+      subtreeWatermarkBaselineAt: now,
       sessionIntents: seededIntents,
       decisionIntents: { ...ledger.decisionIntents }
     }
     ledgerDirty = true
   }
 
+  // Resolve waiting-external session IDs and unread DecisionEntity sessions BEFORE building
+  // the execution DAG so child `waiting_external` & active `In progress` Bot items propagate
+  // upward to lock ancestor cards in Working (Breakpoint A).
+  const waitingExternalSet = new Set<SessionId>()
+  for (const rawWaitId of world.waitingExternalSessionIds) {
+    const resolved = resolveSessionId(rawWaitId)
+    if (resolved) waitingExternalSet.add(resolved)
+  }
+
+  const preUnreadDecisionSessionIds = new Set<SessionId>()
+  for (const item of world.needsYouItems) {
+    const linkedSessionId = item.chatId ? resolveSessionId(item.chatId) : null
+    if (!linkedSessionId) continue
+    const intent = nextLedger.decisionIntents[item.id]
+    if (evaluateDecisionAttention(item, intent, now) === 'unread') {
+      preUnreadDecisionSessionIds.add(linkedSessionId)
+    }
+  }
+
   // Preliminary per-session health (strictly isolated per session; zero cross-session quota contagion)
   // and Fast-Track non-degradation carry calculation.
-  const effectiveBgById: Record<SessionId, { ownChild: number; bgTask: number; carryDescendant: boolean }> = {}
+  const effectiveBgById: Record<
+    SessionId,
+    { ownChild: number; bgTask: number; workingItems: number; carryDescendant: boolean }
+  > = {}
   const preliminaryActivityById: Record<SessionId, GraphNodeActivity> = {}
 
   for (const raw of filteredSessions) {
+    const preIntent = nextLedger.sessionIntents[raw.id]
+    const preHasUnackedHardHealth = Boolean(
+      raw.interruption &&
+        raw.interruption.hard &&
+        !isSameAckedInterruptionSig(preIntent?.ackedInterruptionSig, raw.interruption.sig)
+    )
+    const preDismissed = isWorkingDismissalActive(raw, preIntent, preHasUnackedHardHealth)
     const prevCarry = prevState?.confirmedBgTasks[raw.id]
     const preserveFastBg =
+      !preDismissed &&
       world.partialSnapshot &&
       !raw.isBackfilledBotChat &&
       raw.rawState !== 'blocked' &&
       raw.rawState !== 'waiting' &&
       prevCarry != null
 
+    const rawWorkingItems =
+      typeof raw.activeWorkingItemCount === 'number' && Number.isFinite(raw.activeWorkingItemCount)
+        ? Math.max(0, raw.activeWorkingItemCount)
+        : 0
     const ownChild = preserveFastBg
       ? Math.max(raw.ownActiveChildCount, prevCarry.ownActiveChildCount)
       : raw.ownActiveChildCount
     const bgTask = preserveFastBg
       ? Math.max(raw.activeBgTaskCount, prevCarry.activeBgTaskCount)
       : raw.activeBgTaskCount
+    const workingItems = preserveFastBg
+      ? Math.max(rawWorkingItems, prevCarry.activeWorkingItemCount ?? 0)
+      : rawWorkingItems
     const carryDescendant = preserveFastBg ? prevCarry.hadActiveDescendant : false
 
-    effectiveBgById[raw.id] = { ownChild, bgTask, carryDescendant }
+    effectiveBgById[raw.id] = { ownChild, bgTask, workingItems, carryDescendant }
 
     const { normalizedReplyHash, replyHash } = resolveReplyHashes(raw)
-    const preIntent = nextLedger.sessionIntents[raw.id]
     const preAckCursor = preIntent?.ackCursor ?? null
     const preHasGenuineNewReply = preAckCursor
       ? hasNewReplySince(
@@ -378,19 +520,27 @@ export function deriveBoardModel(
         )
       : Boolean(normalizedReplyHash)
     const hasPendingReply =
+      !preDismissed &&
       raw.pendingReplyAt != null &&
       now - raw.pendingReplyAt < QUICK_REPLY_GRACE_MS &&
       !(raw.interruption && raw.interruption.hard) &&
       !preHasGenuineNewReply
 
+    const isBlocked = raw.rawState === 'blocked' || raw.rawState === 'waiting'
+    const isWaitingExternal =
+      !preDismissed &&
+      !isBlocked &&
+      !raw.isBackfilledBotChat &&
+      waitingExternalSet.has(raw.id) &&
+      !preUnreadDecisionSessionIds.has(raw.id)
+
     preliminaryActivityById[raw.id] = {
       isSelfRunning:
-        raw.rawState === 'working' ||
-        hasPendingReply ||
-        ownChild > 0 ||
-        bgTask > 0 ||
-        carryDescendant,
-      isSelfBlocked: raw.rawState === 'blocked' || raw.rawState === 'waiting',
+        !preDismissed &&
+        (raw.rawState === 'working' ||
+          hasPendingReply ||
+          (!isBlocked && (ownChild > 0 || bgTask > 0 || workingItems > 0 || carryDescendant || isWaitingExternal))),
+      isSelfBlocked: isBlocked,
       isSelfHardInterrupted: Boolean(raw.interruption && raw.interruption.hard)
     }
   }
@@ -479,13 +629,6 @@ export function deriveBoardModel(
     }
   }
 
-  // Resolve waiting-external session IDs canonically.
-  const waitingExternalSet = new Set<SessionId>()
-  for (const rawWaitId of world.waitingExternalSessionIds) {
-    const resolved = resolveSessionId(rawWaitId)
-    if (resolved) waitingExternalSet.add(resolved)
-  }
-
   // Evaluate orthogonal 3-axis SessionEntity + capture HistoricalTurns.
   const nextConfirmedBgTasks: Record<SessionId, ConfirmedBgTaskCarry> = {}
   const nextWorkingSinceById: Record<SessionId, number> = {}
@@ -497,6 +640,49 @@ export function deriveBoardModel(
   const sessions: SessionEntity[] = []
   const sessionsById: Record<SessionId, SessionEntity> = {}
 
+  // Count active orchestration workers that were causally attributed outward from a shared Home Chat
+  // to their cross-Bot requester via `forMessageId` so the Home Chat does not double-count them in `ownActiveChildCount`.
+  const delegatedOutActiveChildCountById = new Map<SessionId, number>()
+  for (const edge of initialDag.edges) {
+    if (edge.active && edge.delegatedViaSessionId) {
+      delegatedOutActiveChildCountById.set(
+        edge.delegatedViaSessionId,
+        (delegatedOutActiveChildCountById.get(edge.delegatedViaSessionId) ?? 0) + 1
+      )
+    }
+  }
+
+  // Pass 1: Evaluate Axis 1 (Liveness) across all sessions so we know every node's live running state
+  // before computing settled cross-Bot subtree completion watermarks (Breakpoint B).
+  interface PreSessionEval {
+    raw: RawSessionFact
+    intent: SessionIntentRecord | undefined
+    parentEdge: ExecutionEdge | null
+    childNodeIds: SessionId[]
+    depth: number
+    health: SessionHealth
+    isSubordinate: boolean
+    isDelegatedBotSubtask: boolean
+    normalizedReplyHash: string
+    replyHash: string
+    effBg: { ownChild: number; bgTask: number; workingItems: number; carryDescendant: boolean }
+    effectiveOwnChild: number
+    rawOwnChild: number
+    rawWorkingItems: number
+    hasActiveDescendant: boolean
+    hasUnackedHardHealth: boolean
+    hasUnreadHardHealth: boolean
+    ackCursor: IntentAckCursor | null
+    hasGenuineNewReply: boolean
+    readCursor: IntentAckCursor | null
+    hasNewReplySinceRead: boolean
+    liveness: SessionLiveness
+  }
+
+  const preEvals: PreSessionEval[] = []
+  const isSessionRunningById: Record<SessionId, boolean> = {}
+  const settledOrphanDelegationSet = new Set<SessionId>(initialDag.settledOrphanDelegationIds)
+
   for (const raw of filteredSessions) {
     const id = raw.id
     const intent = nextLedger.sessionIntents[id]
@@ -505,9 +691,20 @@ export function deriveBoardModel(
     const depth = initialDag.depthById[id] ?? 0
     const health = healthById[id]
     const isSubordinate = managedSubordinateById[id]
-    const isDelegatedBotSubtask = isDelegatedBotSubtaskSession(raw, parentEdge)
+    const isDelegatedBotSubtask = isDelegatedBotSubtaskSession(
+      raw,
+      parentEdge,
+      settledOrphanDelegationSet.has(id)
+    )
     const { normalizedReplyHash, replyHash } = resolveReplyHashes(raw)
     const effBg = effectiveBgById[id]
+    const delegatedOutCount = delegatedOutActiveChildCountById.get(id) ?? 0
+    const effectiveOwnChild = Math.max(0, effBg.ownChild - delegatedOutCount)
+    const rawOwnChild = Math.max(0, raw.ownActiveChildCount - delegatedOutCount)
+    const rawWorkingItems =
+      typeof raw.activeWorkingItemCount === 'number' && Number.isFinite(raw.activeWorkingItemCount)
+        ? Math.max(0, raw.activeWorkingItemCount)
+        : 0
     const hasActiveDescendant = Boolean(initialDag.hasActiveDescendantById[id])
 
     const hardHealthSig = health.kind !== 'ok' && health.hard ? health.sig : null
@@ -546,15 +743,20 @@ export function deriveBoardModel(
       !hasUnackedHardHealth &&
       !hasGenuineNewReply
 
-    // Axis 1: Liveness (strictly derived from live facts + DAG, never persisted).
+    const workingDismissalActive = isWorkingDismissalActive(raw, intent, hasUnackedHardHealth)
+
+    // Axis 1: Liveness (strictly derived from live facts + DAG, with explicit watermarked user working-dismissal override).
     let liveness: SessionLiveness
-    if (raw.rawState === 'working' || hasPendingReply) {
+    if (workingDismissalActive) {
+      liveness = raw.isBackfilledBotChat ? 'offline_backfill' : 'idle'
+    } else if (raw.rawState === 'working' || hasPendingReply) {
       liveness = 'running_self'
     } else if (raw.rawState === 'blocked' || raw.rawState === 'waiting') {
       liveness = 'blocked_on_human'
     } else if (
-      effBg.ownChild > 0 ||
+      effectiveOwnChild > 0 ||
       effBg.bgTask > 0 ||
+      effBg.workingItems > 0 ||
       hasActiveDescendant ||
       effBg.carryDescendant
     ) {
@@ -567,17 +769,109 @@ export function deriveBoardModel(
       liveness = 'idle'
     }
 
+    isSessionRunningById[id] = isRunningLiveness(liveness)
+    preEvals.push({
+      raw,
+      intent,
+      parentEdge,
+      childNodeIds,
+      depth,
+      health,
+      isSubordinate,
+      isDelegatedBotSubtask,
+      normalizedReplyHash,
+      replyHash,
+      effBg,
+      effectiveOwnChild,
+      rawOwnChild,
+      rawWorkingItems,
+      hasActiveDescendant,
+      hasUnackedHardHealth,
+      hasUnreadHardHealth,
+      ackCursor,
+      hasGenuineNewReply,
+      readCursor,
+      hasNewReplySinceRead,
+      liveness
+    })
+  }
+
+  // Compute settled cross-Bot subtree completion watermarks once all node liveness values are known.
+  const subtreeCompletedAtById = computeSubtreeCompletionWatermarkById({
+    sessions: filteredSessions,
+    crossBotEdges: world.crossBotEdges,
+    dag: initialDag,
+    isSessionRunningById
+  })
+
+  // One-time monotonic baseline alignment for upgraded pre-watermark v3 ledgers:
+  // Any legacy completed record (`ackCursor != null && ackedAt == null`) was already Done before
+  // subtree completion watermark tracking existed. Stamp a single ledger-level baseline (>= now
+  // and >= every idle legacy card's historical watermark) without mutating any historical `ackCursor`
+  // so ZERO pre-upgrade completed cards (whether 5m, 1h, 6h, or days old) resurface on upgrade,
+  // while any NEW subtree completion strictly after the baseline still wakes the parent into Pending.
+  if (nextLedger.bootstrapped && nextLedger.subtreeWatermarkBaselineAt == null) {
+    let hasLegacyUnbaselinedAck = false
+    let baselineAt = now
+    for (const [sid, rec] of Object.entries(nextLedger.sessionIntents)) {
+      if (rec.ackCursor != null && rec.ackedAt == null) {
+        hasLegacyUnbaselinedAck = true
+        if (!isSessionRunningById[sid]) {
+          const wm = subtreeCompletedAtById[sid] ?? 0
+          if (wm > baselineAt) baselineAt = wm
+        }
+      }
+    }
+    if (hasLegacyUnbaselinedAck) {
+      nextLedger = {
+        ...nextLedger,
+        subtreeWatermarkBaselineAt: baselineAt
+      }
+      ledgerDirty = true
+    }
+  }
+  const ledgerSubtreeBaselineAt = nextLedger.subtreeWatermarkBaselineAt ?? null
+
+  // Pass 2: Evaluate Axis 3 (Attention), stable timestamps, carry memory, and HistoricalTurn capture.
+  for (const ev of preEvals) {
+    const {
+      raw,
+      intent,
+      parentEdge,
+      childNodeIds,
+      depth,
+      health,
+      isSubordinate,
+      isDelegatedBotSubtask,
+      normalizedReplyHash,
+      replyHash,
+      effBg,
+      effectiveOwnChild,
+      rawOwnChild,
+      rawWorkingItems,
+      hasActiveDescendant,
+      hasUnackedHardHealth,
+      hasUnreadHardHealth,
+      ackCursor,
+      hasGenuineNewReply,
+      readCursor,
+      hasNewReplySinceRead,
+      liveness
+    } = ev
+    const id = raw.id
+
     // Update Fast/Slow non-degradation carry memory.
-    // Record confirmed bg/child tasks even when `liveness === 'running_self'` so a subsequent
+    // Record confirmed bg/child/working-item tasks even when `liveness === 'running_self'` so a subsequent
     // Fast Track `rawState: 'working' -> 'done'` transition smoothly hands over to `running_bg_tasks`
     // instead of dropping to `idle` and leaking into Done (Item #398 Root Cause 3).
     const hasConfirmedBgOrChild =
-      raw.ownActiveChildCount > 0 || raw.activeBgTaskCount > 0 || hasActiveDescendant
+      rawOwnChild > 0 || raw.activeBgTaskCount > 0 || rawWorkingItems > 0 || hasActiveDescendant
     if (!world.partialSnapshot) {
       if (liveness === 'running_bg_tasks' || (liveness === 'running_self' && hasConfirmedBgOrChild)) {
         nextConfirmedBgTasks[id] = {
-          ownActiveChildCount: raw.ownActiveChildCount,
+          ownActiveChildCount: rawOwnChild,
           activeBgTaskCount: raw.activeBgTaskCount,
+          ...(rawWorkingItems > 0 ? { activeWorkingItemCount: rawWorkingItems } : {}),
           hadActiveDescendant: hasActiveDescendant,
           confirmedAt: now
         }
@@ -589,18 +883,40 @@ export function deriveBoardModel(
       }
     }
 
-    // Axis 3: Attention (deterministic pure function of UserIntentLedger + turnKey).
+    // Subtree completion watermark roll-up (Breakpoint B):
+    // When a mounted cross-Bot subtree completes/reports back — even if parent only replied `NO_REPLY`
+    // without advancing visible `normalizedReplyHash` — push parent back into Pending (unread) until
+    // the owner explicitly marks read / completes AFTER `subtreeCompletedAt`.
+    const subtreeCompletedAt = subtreeCompletedAtById[id] ?? 0
+    const effectiveAckedAt = resolveEffectiveAckedAt(intent, ledgerSubtreeBaselineAt)
+    const effectiveReadAt = resolveEffectiveReadAt(intent, ledgerSubtreeBaselineAt)
+    const hasUnackedSubtreeCompletion =
+      subtreeCompletedAt > 0 &&
+      !isSubordinate &&
+      !isDelegatedBotSubtask &&
+      (ackCursor == null || subtreeCompletedAt > effectiveAckedAt)
+    const hasUnreadSubtreeCompletion =
+      hasUnackedSubtreeCompletion &&
+      (readCursor == null && intent?.readAt == null && ackCursor == null
+        ? true
+        : subtreeCompletedAt > effectiveReadAt)
+
+    // Axis 3: Attention (deterministic pure function of UserIntentLedger + turnKey + subtreeCompletedAt).
     const manualReopenActive =
       intent?.manualReopenAt != null && intent.manualReopenAt > (ackCursor?.turnAt ?? 0)
 
     const snooze = intent?.snooze ?? null
     const snoozeExpired =
       snooze != null && snooze.mode === 'until_time' && snooze.untilAt != null && now >= snooze.untilAt
+    const snoozeBaselineAt = snooze ? Math.max(snooze.baselineTurnAt ?? 0, snooze.snoozedAt) : 0
+    const hasSubtreeCompletionSinceSnooze =
+      snooze != null && hasUnackedSubtreeCompletion && subtreeCompletedAt > snoozeBaselineAt
     const snoozeStillValid =
       snooze != null &&
       liveness !== 'blocked_on_human' &&
       !hasUnackedHardHealth &&
       !snoozeExpired &&
+      !hasSubtreeCompletionSinceSnooze &&
       !hasNewReplySince(
         normalizedReplyHash,
         replyHash,
@@ -620,6 +936,7 @@ export function deriveBoardModel(
       liveness !== 'blocked_on_human' &&
       !hasUnreadHardHealth &&
       !hasNewReplySinceRead &&
+      !hasUnreadSubtreeCompletion &&
       readAfterReopen &&
       readAfterSnoozeExpiry
 
@@ -628,6 +945,7 @@ export function deriveBoardModel(
       liveness !== 'blocked_on_human' &&
       !hasUnackedHardHealth &&
       !hasGenuineNewReply &&
+      !hasUnackedSubtreeCompletion &&
       !manualReopenActive
 
     // Scheme A: explicit user stop/cancellation is already known to the user — goes straight to Done (acked),
@@ -649,7 +967,7 @@ export function deriveBoardModel(
       attention = readCoversCurrentTurn ? 'read' : 'unread'
     } else if (ackCoversCurrentTurn) {
       attention = intent?.archivedAt != null ? 'archived' : 'acked'
-    } else if (isManualCancelled) {
+    } else if (isManualCancelled && !hasUnackedSubtreeCompletion) {
       attention = intent?.archivedAt != null ? 'archived' : 'acked'
     } else if (liveness === 'offline_backfill') {
       attention = intent?.archivedAt != null ? 'archived' : 'acked'
@@ -658,7 +976,7 @@ export function deriveBoardModel(
       hiddenInDone = true
     } else if (isDelegatedBotSubtask) {
       attention = intent?.archivedAt != null ? 'archived' : 'acked'
-    } else if (!normalizedReplyHash) {
+    } else if (!normalizedReplyHash && !hasUnackedSubtreeCompletion) {
       attention = 'acked'
     } else if (readCoversCurrentTurn) {
       attention = 'read'
@@ -674,6 +992,7 @@ export function deriveBoardModel(
       nextWorkingSinceById[id] = workingSinceAt
     }
 
+    const effectiveArrivalAt = Math.max(raw.updatedAt || 0, subtreeCompletedAt)
     let reviewSinceAt: number | null = null
     const inUnreadReview =
       liveness === 'blocked_on_human' ||
@@ -689,15 +1008,16 @@ export function deriveBoardModel(
         inUnreadReview &&
         prevReviewSince != null &&
         prevState?.unreadSinceById?.[id] == null &&
-        (hasNewReplySinceRead || hasUnreadHardHealth) &&
-        raw.updatedAt > prevReviewSince
+        (hasNewReplySinceRead || hasUnreadHardHealth || hasUnreadSubtreeCompletion) &&
+        effectiveArrivalAt > prevReviewSince
       reviewSinceAt = returnedUnreadWithNewTurn
-        ? raw.updatedAt
-        : (prevReviewSince ?? raw.updatedAt ?? now)
+        ? effectiveArrivalAt
+        : (prevReviewSince ?? (effectiveArrivalAt > 0 ? effectiveArrivalAt : now))
       nextReviewSinceById[id] = reviewSinceAt
     }
     if (inUnreadReview) {
-      nextUnreadSinceById[id] = prevState?.unreadSinceById?.[id] ?? raw.updatedAt ?? now
+      nextUnreadSinceById[id] =
+        prevState?.unreadSinceById?.[id] ?? (effectiveArrivalAt > 0 ? effectiveArrivalAt : now)
     }
 
     const readAt =
@@ -705,7 +1025,7 @@ export function deriveBoardModel(
 
     const completedAt =
       attention === 'acked' || attention === 'archived'
-        ? ackCursor?.turnAt ?? raw.updatedAt ?? null
+        ? Math.max(ackCursor?.turnAt ?? 0, intent?.ackedAt ?? 0) || raw.updatedAt || null
         : null
 
     const title = intent?.customTitle?.trim() || raw.title
@@ -739,7 +1059,8 @@ export function deriveBoardModel(
       ...(raw.turnFingerprint !== undefined ? { turnFingerprint: raw.turnFingerprint } : {}),
       ...(raw.turnCompleted !== undefined ? { turnCompleted: raw.turnCompleted } : {}),
       activeBgTaskCount: effBg.bgTask,
-      ownActiveChildCount: effBg.ownChild,
+      ownActiveChildCount: effectiveOwnChild,
+      ...(effBg.workingItems > 0 ? { activeWorkingItemCount: effBg.workingItems } : {}),
       ...(raw.pendingReplyAt !== undefined ? { pendingReplyAt: raw.pendingReplyAt } : {}),
       ...(raw.orphanParentLabel !== undefined ? { orphanParentLabel: raw.orphanParentLabel } : {}),
       ...(raw.meta !== undefined ? { meta: raw.meta } : {}),
@@ -756,6 +1077,7 @@ export function deriveBoardModel(
       readAt,
       completedAt,
       archivedAt: attention === 'archived' ? (intent?.archivedAt ?? null) : null,
+      ...(subtreeCompletedAt > 0 ? { subtreeCompletedAt } : {}),
       snooze: attention === 'snoozed' ? snooze : null,
       linkedDecisionIds: linkedDecisionIdsBySession.get(id) ?? [],
       parentEdge,
@@ -906,26 +1228,33 @@ export function ackSessionInLedger(
   session: Pick<
     RawSessionFact,
     'id' | 'reply' | 'replyHash' | 'normalizedReplyHash' | 'prompt' | 'updatedAt' | 'interruption'
-  >,
+  > & { subtreeCompletedAt?: number | null },
   now: number
 ): UserIntentLedger {
   const prev = ledger.sessionIntents[session.id]
   const { normalizedReplyHash, replyHash } = resolveReplyHashes(session as RawSessionFact)
   const promptHash = session.prompt?.trim() ? hashDomainText(session.prompt) : null
+  const effectiveTurnAt =
+    Math.max(
+      session.updatedAt > 0 ? session.updatedAt : 0,
+      session.subtreeCompletedAt && session.subtreeCompletedAt > 0 ? session.subtreeCompletedAt : 0
+    ) || now
   const cursorPatch: IntentAckCursor = {
     replyHash: normalizedReplyHash || null,
     rawReplyHash: replyHash || null,
-    turnAt: session.updatedAt > 0 ? session.updatedAt : now,
+    turnAt: effectiveTurnAt,
     promptHash
   }
   const nextCursor = mergeIntentAckCursor(prev?.ackCursor, cursorPatch)!
   const nextReadCursor = mergeIntentAckCursor(prev?.readCursor, nextCursor)
+  const nextAckedAt = Math.max(prev?.ackedAt ?? 0, now, nextCursor.turnAt)
   const nextRecord: SessionIntentRecord = {
     ...(prev ?? { id: session.id, ackCursor: null }),
     id: session.id,
     ackCursor: nextCursor,
+    ackedAt: nextAckedAt,
     ...(nextReadCursor ? { readCursor: nextReadCursor } : {}),
-    ...(prev?.readAt != null ? { readAt: Math.max(prev.readAt, now) } : {}),
+    ...(prev?.readAt != null ? { readAt: Math.max(prev.readAt, now, nextCursor.turnAt) } : {}),
     ...(session.interruption?.hard
       ? {
           ackedInterruptionSig: session.interruption.sig,
@@ -949,6 +1278,48 @@ export function ackSessionInLedger(
 }
 
 /**
+ * Explicitly dismisses a stuck or unwanted working session into Done (`acked`) with a monotonic
+ * activity watermark (`workingDismissal`). Survives refreshes without bouncing back to Working,
+ * and automatically yields if a genuinely new turn/reply/start/subtree-completion/blocker arrives.
+ */
+export function forceCompleteWorkingSessionInLedger(
+  ledger: UserIntentLedger,
+  session: Pick<
+    RawSessionFact,
+    'id' | 'reply' | 'replyHash' | 'normalizedReplyHash' | 'prompt' | 'updatedAt' | 'stateStartedAt' | 'interruption'
+  > & { subtreeCompletedAt?: number | null },
+  now: number
+): UserIntentLedger {
+  const acked = ackSessionInLedger(ledger, session, now)
+  const prev = acked.sessionIntents[session.id]
+  const { normalizedReplyHash, replyHash } = resolveReplyHashes(session as RawSessionFact)
+  const promptHash = session.prompt?.trim() ? hashDomainText(session.prompt) : null
+  const baselineUpdatedAt = session.updatedAt > 0 ? session.updatedAt : 0
+  const baselineStateStartedAt =
+    typeof session.stateStartedAt === 'number' && Number.isFinite(session.stateStartedAt)
+      ? session.stateStartedAt
+      : 0
+  const workingDismissal: IntentWorkingDismissal = {
+    dismissedAt: Math.max(now, baselineUpdatedAt, baselineStateStartedAt),
+    baselineUpdatedAt,
+    baselineStateStartedAt,
+    baselineReplyHash: normalizedReplyHash || null,
+    baselineRawReplyHash: replyHash || null,
+    baselinePromptHash: promptHash
+  }
+  return {
+    ...acked,
+    sessionIntents: {
+      ...acked.sessionIntents,
+      [session.id]: {
+        ...prev,
+        workingDismissal
+      }
+    }
+  }
+}
+
+/**
  * Marks a session's current reply / hard interruption as read without completing it (`ackCursor` stays intact).
  * Moves an unread Pending card into the `read` (已读待操作) section without touching Done/Snoozed/Archived states.
  */
@@ -957,19 +1328,24 @@ export function markSessionReadInLedger(
   session: Pick<
     RawSessionFact,
     'id' | 'reply' | 'replyHash' | 'normalizedReplyHash' | 'prompt' | 'updatedAt' | 'interruption'
-  >,
+  > & { subtreeCompletedAt?: number | null },
   now: number
 ): UserIntentLedger {
   const prev = ledger.sessionIntents[session.id]
   const { normalizedReplyHash, replyHash } = resolveReplyHashes(session as RawSessionFact)
   const promptHash = session.prompt?.trim() ? hashDomainText(session.prompt) : null
+  const effectiveTurnAt =
+    Math.max(
+      session.updatedAt > 0 ? session.updatedAt : 0,
+      session.subtreeCompletedAt && session.subtreeCompletedAt > 0 ? session.subtreeCompletedAt : 0
+    ) || now
   const nextReadCursor = mergeIntentAckCursor(prev?.readCursor, {
     replyHash: normalizedReplyHash || null,
     rawReplyHash: replyHash || null,
-    turnAt: session.updatedAt > 0 ? session.updatedAt : now,
+    turnAt: effectiveTurnAt,
     promptHash
   })!
-  const nextReadAt = Math.max(now, prev?.readAt ?? 0, prev?.manualReopenAt ?? 0)
+  const nextReadAt = Math.max(now, prev?.readAt ?? 0, prev?.manualReopenAt ?? 0, nextReadCursor.turnAt)
   const nextRecord: SessionIntentRecord = {
     ...(prev ?? { id: session.id, ackCursor: null }),
     id: session.id,
@@ -998,20 +1374,25 @@ export function snoozeSessionInLedger(
   session: Pick<
     RawSessionFact,
     'id' | 'reply' | 'replyHash' | 'normalizedReplyHash' | 'updatedAt' | 'interruption'
-  >,
+  > & { subtreeCompletedAt?: number | null },
   mode: 'until_new_reply' | 'until_time',
   untilAt: number | null,
   now: number
 ): UserIntentLedger {
   const prev = ledger.sessionIntents[session.id]
   const { normalizedReplyHash, replyHash } = resolveReplyHashes(session as RawSessionFact)
+  const effectiveTurnAt =
+    Math.max(
+      session.updatedAt > 0 ? session.updatedAt : 0,
+      session.subtreeCompletedAt && session.subtreeCompletedAt > 0 ? session.subtreeCompletedAt : 0
+    ) || now
   const snooze: IntentSnooze = {
     mode,
     snoozedAt: now,
     untilAt: mode === 'until_time' ? untilAt : null,
     baselineReplyHash: normalizedReplyHash || null,
     baselineRawReplyHash: replyHash || null,
-    baselineTurnAt: session.updatedAt > 0 ? session.updatedAt : now
+    baselineTurnAt: effectiveTurnAt
   }
   const nextRecord: SessionIntentRecord = {
     ...(prev ?? { id: session.id, ackCursor: null }),
@@ -1023,6 +1404,7 @@ export function snoozeSessionInLedger(
         ? { ackedInterruptionSig: prev.ackedInterruptionSig }
         : {}),
     snooze,
+    workingDismissal: null,
     archivedAt: null,
     lastSeenAt: now
   }
@@ -1051,6 +1433,7 @@ export function reopenSessionInLedger(
     ...(prev?.readCursor ? { readCursor: prev.readCursor } : {}),
     readInterruptionSig: null,
     snooze: null,
+    workingDismissal: null,
     archivedAt: null,
     manualReopenAt: minReopenAt,
     lastSeenAt: now
@@ -1070,7 +1453,7 @@ export function archiveSessionInLedger(
   session: Pick<
     RawSessionFact,
     'id' | 'reply' | 'replyHash' | 'normalizedReplyHash' | 'prompt' | 'updatedAt' | 'interruption'
-  >,
+  > & { subtreeCompletedAt?: number | null },
   now: number
 ): UserIntentLedger {
   const acked = ackSessionInLedger(ledger, session, now)

@@ -13,6 +13,7 @@ import {
 import {
   buildActiveChildHighlightByParentId,
   buildRunningHierarchy,
+  collectActiveWorkingParentIds,
   collectActiveWorkingProgressIds,
   computeRunningTreeHealth,
   formatRunningSubbarStats,
@@ -856,7 +857,10 @@ describe('ui/runningGrouping — cardOpenInteraction 防冒泡白名单与 panel
       'card.subtaskOrphanEyebrow',
       'card.subtaskOpenTitle',
       'card.subtaskDrawerAria',
-      'card.subtaskDetailBtn',
+      'card.subtaskChildrenCount',
+      'card.subtaskChildrenExpandAria',
+      'card.subtaskChildrenCollapseAria',
+      'card.subtaskChildrenActiveHint',
       'card.subtaskDetailExpandAria',
       'card.subtaskDetailCollapseAria',
       'panel.review.newAboveBanner'
@@ -867,7 +871,7 @@ describe('ui/runningGrouping — cardOpenInteraction 防冒泡白名单与 panel
     }
   })
 
-  test('归组子任务行支持点击进度胶囊（2/6 ▾）原地展开完整步骤清单与任务正文，绝不误触发跳会话', () => {
+  test('归组子任务行任务步骤改为整条可点折叠栏（对齐一级 Bot），移除标题行狭窄重复的 x/y ^ 小按钮，绝不误触发跳会话', () => {
     const sub = makeWorkingCard({
       id: 'chat:sub-detail',
       workspace: 'feat-perf-virtual-scroll-v089',
@@ -884,7 +888,7 @@ describe('ui/runningGrouping — cardOpenInteraction 防冒泡白名单与 panel
     })
 
     const collapsed = new Set<string>()
-    // 默认展开态：有步骤 checklist 的子任务默认展开显示进度条、6 条步骤清单与任务摘要
+    // 默认展开态：标题行不再出现重复狭窄的 subtask-steps-hit，改为下方整条 .task-steps-toggle.subtask-steps-toggle + 6 条步骤清单
     assert.equal(isWorkingSubtaskDetailExpanded(sub.id, collapsed), true)
     const defaultExpandedHtml = renderSubtaskTreeDrawer('chat:p1', [sub], {
       currentId: null,
@@ -896,16 +900,19 @@ describe('ui/runningGrouping — cardOpenInteraction 防冒泡白名单与 panel
       isCurrentConversation: () => false
     })
     assert.equal(RAW_KEY_PATTERN.test(defaultExpandedHtml), false)
+    assert.equal(defaultExpandedHtml.includes('subtask-steps-hit'), false, '标题行不得再渲染狭窄重复的 x/y ^ 小按钮')
+    assert.ok(defaultExpandedHtml.includes('class="task-steps-toggle subtask-steps-toggle"'))
     assert.ok(defaultExpandedHtml.includes('data-action="toggle-subtask-detail"'))
     assert.ok(defaultExpandedHtml.includes('aria-expanded="true"'))
-    assert.ok(defaultExpandedHtml.includes('>2/6</span>'))
-    assert.ok(defaultExpandedHtml.includes('class="subtask-detail-panel"'))
+    assert.equal((defaultExpandedHtml.match(/2\/6/g) ?? []).length, 2, '仅在整条折叠栏文案和 tooltip 出现，零重复显示两处 2/6 胶囊')
+    assert.ok(defaultExpandedHtml.includes('<span class="task-steps-num">2/6</span>'))
+    assert.ok(defaultExpandedHtml.includes('<span class="task-steps-current">优化 cardExpand 缓存与防回流</span>'))
+    assert.ok(defaultExpandedHtml.includes('<ul class="task-steps-list subtask-detail-steps-list"'))
     assert.ok(defaultExpandedHtml.includes('剖析前后端性能并固化基线数据'))
-    assert.ok(defaultExpandedHtml.includes('优化 cardExpand 缓存与防回流'))
     assert.ok(defaultExpandedHtml.includes('通过五项门禁并提交隔离分支'))
     assert.ok(defaultExpandedHtml.includes('Board Pro 全插件性能深度剖析与「已完成」大列表虚拟滚动改造'))
 
-    // 手动点击收起：加入 collapsed 集合，不渲染详情面板且 aria-expanded="false"
+    // 手动点击整条折叠栏收起：保留整条折叠头（aria-expanded="false"），隐藏下方步骤列表 <ul>
     assert.equal(toggleWorkingSubtaskDetailExpanded(sub.id, collapsed), false)
     assert.equal(collapsed.has(sub.id), true)
     const collapsedHtml = renderSubtaskTreeDrawer('chat:p1', [sub], {
@@ -917,12 +924,13 @@ describe('ui/runningGrouping — cardOpenInteraction 防冒泡白名单与 panel
       resolveQuoteState: () => 'idle',
       isCurrentConversation: () => false
     })
+    assert.ok(collapsedHtml.includes('class="task-steps-toggle subtask-steps-toggle"'))
     assert.ok(collapsedHtml.includes('data-action="toggle-subtask-detail"'))
     assert.ok(collapsedHtml.includes('aria-expanded="false"'))
-    assert.ok(collapsedHtml.includes('>2/6</span>'))
-    assert.equal(collapsedHtml.includes('class="subtask-detail-panel"'), false)
+    assert.ok(collapsedHtml.includes('<span class="task-steps-num">2/6</span>'))
+    assert.equal(collapsedHtml.includes('<ul class="task-steps-list subtask-detail-steps-list"'), false, '收起后必须隐藏步骤列表正文')
 
-    // 再次点击恢复展开：从 collapsed 集合移除，重新渲染详情面板
+    // 再次点击整条折叠栏恢复展开：重新渲染步骤列表 <ul>
     assert.equal(toggleWorkingSubtaskDetailExpanded(sub.id, collapsed), true)
     assert.equal(collapsed.has(sub.id), false)
     const reopenedHtml = renderSubtaskTreeDrawer('chat:p1', [sub], {
@@ -935,9 +943,9 @@ describe('ui/runningGrouping — cardOpenInteraction 防冒泡白名单与 panel
       isCurrentConversation: () => false
     })
     assert.ok(reopenedHtml.includes('aria-expanded="true"'))
-    assert.ok(reopenedHtml.includes('class="subtask-detail-panel"'))
+    assert.ok(reopenedHtml.includes('<ul class="task-steps-list subtask-detail-steps-list"'))
 
-    // 无步骤清单但有任务摘要的子任务（「详情 ^」形态）同样默认展开，可手动收起并再次展开
+    // 无步骤清单但有任务摘要的叶子节点：绝不渲染误导性的「详情 ^ / v」伪收起按钮，直接干净内联展示摘要
     const detailOnlySub = makeWorkingCard({
       id: 'chat:sub-detail-only',
       parentSessionId: 'chat:p1',
@@ -955,31 +963,21 @@ describe('ui/runningGrouping — cardOpenInteraction 防冒泡白名单与 panel
       isCurrentConversation: () => false
     })
     assert.equal(RAW_KEY_PATTERN.test(detailOnlyHtml), false)
-    assert.ok(detailOnlyHtml.includes('class="subtask-steps-hit is-info-only is-expanded"'))
-    assert.ok(detailOnlyHtml.includes('>详情</span>'))
-    assert.ok(detailOnlyHtml.includes('aria-expanded="true"'))
+    assert.equal(detailOnlyHtml.includes('subtask-steps-hit'), false, '无步骤叶子节点严禁渲染伪详情收起按钮')
+    assert.equal(detailOnlyHtml.includes('toggle-subtask-detail'), false, '无步骤叶子节点严禁挂载 toggle-subtask-detail')
+    assert.equal(detailOnlyHtml.includes('>详情</span>'), false, '严禁保留误导性详情收起文案')
     assert.ok(detailOnlyHtml.includes('class="subtask-detail-panel"'))
     assert.ok(detailOnlyHtml.includes('核查测试环境部署配置并确认健康检查指标'))
 
-    assert.equal(toggleWorkingSubtaskDetailExpanded(detailOnlySub.id, collapsed), false)
-    const detailOnlyCollapsedHtml = renderSubtaskTreeDrawer('chat:p1', [detailOnlySub], {
-      currentId: null,
-      compact: false,
-      locale: 'zh',
-      collapsedDetailIds: collapsed,
-      isBusy: () => false,
-      resolveQuoteState: () => 'idle',
-      isCurrentConversation: () => false
-    })
-    assert.ok(detailOnlyCollapsedHtml.includes('aria-expanded="false"'))
-    assert.equal(detailOnlyCollapsedHtml.includes('class="subtask-detail-panel"'), false)
-
-    // panel.ts 必须处理 toggle-subtask-detail 并阻止冒泡
+    // panel.ts 必须处理 toggle-working-children 与 toggle-subtask-detail 并阻止冒泡
     const uiDir = path.dirname(fileURLToPath(import.meta.url))
     const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
     const idx = panelSrc.indexOf("action === 'toggle-subtask-detail'")
     assert.ok(idx >= 0)
-    assert.ok(panelSrc.slice(idx, idx + 160).includes('ev.stopPropagation()'))
+    assert.ok(panelSrc.slice(idx, idx + 180).includes('ev.stopPropagation()'))
+    const idxTree = panelSrc.indexOf("action === 'toggle-working-children'")
+    assert.ok(idxTree >= 0)
+    assert.ok(panelSrc.slice(idxTree, idxTree + 180).includes('ev.stopPropagation()'))
   })
 
   test('热区扩展分区与边界不变量：3 处红框宽热区零重叠、仅缩内部胶囊，无步骤子任务不渲染空展开热区', () => {
@@ -1019,24 +1017,25 @@ describe('ui/runningGrouping — cardOpenInteraction 防冒泡白名单与 panel
       const rowWithSteps = rows[1]
       const rowNoSteps = rows[2]
 
-      // 有步骤子行：默认展开，渲染弹性步骤热区、胶囊内部包装、左侧跳转头、详情面板与右侧全高引用盒
-      assert.ok(rowWithSteps.includes('class="subtask-tree-main has-steps-hit"'))
+      // 有步骤子行：标题行清爽无重复小 x/y ^ 按钮，下方渲染整条可点 .subtask-steps-toggle 与展开步骤清单
+      assert.equal(rowWithSteps.includes('subtask-steps-hit'), false, '标题行不得再渲染狭窄重复的 x/y ^ 小按钮')
       assert.ok(rowWithSteps.includes('class="subtask-open-head"'))
-      assert.ok(rowWithSteps.includes('class="subtask-steps-hit is-expanded"'))
-      assert.ok(rowWithSteps.includes('class="subtask-steps subtask-steps-btn is-expanded"'))
+      assert.ok(rowWithSteps.includes('class="task-steps-toggle subtask-steps-toggle"'))
+      assert.ok(rowWithSteps.includes('data-action="toggle-subtask-detail"'))
       assert.ok(rowWithSteps.includes('class="subtask-detail-panel"'))
+      assert.ok(rowWithSteps.includes('<ul class="task-steps-list subtask-detail-steps-list"'))
       assert.ok(rowWithSteps.includes('class="subtask-quote-btn"'))
       assert.ok(rowWithSteps.includes('class="subtask-quote-box"'))
 
       // 无步骤且无详情正文子行：绝不渲染空展开热区，整块 .subtask-block 正常跳转
-      assert.equal(rowNoSteps.includes('has-steps-hit'), false)
+      assert.equal(rowNoSteps.includes('subtask-steps-toggle'), false)
       assert.equal(rowNoSteps.includes('subtask-steps-hit'), false)
       assert.equal(rowNoSteps.includes('toggle-subtask-detail'), false)
       assert.ok(rowNoSteps.includes('class="subtask-block is-clickable" role="button" tabindex="0" data-subtask-open="chat:sub-no-steps"'))
       assert.ok(rowNoSteps.includes('class="subtask-quote-box"'))
     }
 
-    // 校验 app.css 与 panel.ts 的整块子任务热区、紧致详情按钮与零重叠不变量
+    // 校验 app.css 与 panel.ts 的整块子任务热区、整条步骤折叠栏与零重叠不变量
     const uiDir = path.dirname(fileURLToPath(import.meta.url))
     const cssSrc = readFileSync(path.join(uiDir, 'app.css'), 'utf8')
     const panelSrc = readFileSync(path.join(uiDir, 'panel.ts'), 'utf8')
@@ -1047,14 +1046,12 @@ describe('ui/runningGrouping — cardOpenInteraction 防冒泡白名单与 panel
     assert.ok(cssSrc.includes('.btn-nav-chip-hit:hover:not(:disabled) .btn-nav-chip'))
     assert.ok(cssSrc.includes('.btn-nav-chip-hit:active:not(:disabled) .btn-nav-chip'))
 
-    // 2：整块 .subtask-block[data-subtask-open] 承载整块 pointer 与克制 hover，首行空白归还整块跳转，步骤/详情按钮紧致贴身
+    // 2：整块 .subtask-block[data-subtask-open] 承载整块 pointer 与克制 hover，悬停子树/步骤折叠栏时精确抑制整块 hover
     assert.ok(cssSrc.includes('.subtask-block[data-subtask-open] {\n  cursor: pointer;\n}'))
-    assert.ok(cssSrc.includes('.subtask-tree-row:not(.is-current):not(.is-failed) .subtask-block[data-subtask-open]:hover:not(:has(.subtask-steps-hit:hover'))
+    assert.ok(cssSrc.includes('.subtask-tree-row:not(.is-current):not(.is-failed) .subtask-block[data-subtask-open]:hover:not(:has(.subtask-children-hit:hover, .subtask-steps-toggle:hover, .task-steps-toggle:hover'))
+    assert.ok(cssSrc.includes('.subtask-children-hit {'))
+    assert.ok(cssSrc.includes('.subtask-steps-toggle {'))
     assert.ok(cssSrc.includes('.subtask-block[data-subtask-open] .subtask-detail-panel,'))
-    const stepsHitRule = cssSrc.match(/\.subtask-steps-hit\s*\{[\s\S]*?\}/)?.[0] ?? ''
-    assert.ok(stepsHitRule.includes('flex: 0 0 auto;'), '.subtask-steps-hit 不得用 flex: 1 吞噬标题右侧空白区')
-    assert.ok(cssSrc.includes('.subtask-steps-hit:hover .subtask-steps-btn'))
-    assert.ok(cssSrc.includes('.subtask-steps-hit:active .subtask-steps-btn'))
 
     // 3：右侧紧凑幽灵引用图标（默认淡隐、hover/激活浮现、顶部锚定不漂移、无常驻边框）
     const quoteRule = cssSrc.match(/\.subtask-quote-btn\s*\{[\s\S]*?\}/)?.[0] ?? ''
@@ -1130,8 +1127,9 @@ describe('ui/runningGrouping — cardOpenInteraction 防冒泡白名单与 panel
       assert.ok(rowCli.includes(`>&gt;_</span><span class="cli-badge-text">${expectedText}</span>`))
       assert.ok(rowCli.indexOf('subtask-dot') < rowCli.indexOf('class="cli-badge'))
       assert.ok(rowCli.indexOf('class="cli-badge') < rowCli.indexOf('class="subtask-name"'))
-      // 保留 v0.8.12 步骤弹性热区与右侧全高引用盒（且有步骤默认展开）
-      assert.ok(rowCli.includes('class="subtask-steps-hit is-expanded"'))
+      // 有步骤的命令行子任务同样复用整条可点步骤折叠栏（标题行零狭窄小 x/y ^ 按钮）与右侧全高引用盒
+      assert.equal(rowCli.includes('subtask-steps-hit'), false)
+      assert.ok(rowCli.includes('class="task-steps-toggle subtask-steps-toggle"'))
       assert.ok(rowCli.includes('class="subtask-quote-btn"'))
 
       assert.ok(rowCliByPane.includes('class="cli-badge is-subtask"'))
@@ -2722,5 +2720,231 @@ describe('ui/runningGrouping — 多层任务树健康态模型、3 层异常中
     assert.equal(staticHtml.includes('data-subtask-open'), false)
     assert.equal(staticHtml.includes('role="button"'), false)
     assert.equal(staticHtml.includes('tabindex="0"'), false)
+  })
+
+  test('v0.10.20 多级子树逐层展开与收起：中间层 Bot 真正隐藏/展开下级 Worker，收起态展示汇总与流光接力，严禁伪详情按钮，支持 4 层独立保态与过滤自动展开', () => {
+    const now = 1_797_835_304_000
+    const rootCard = makeWorkingCard({
+      id: 'chat:root',
+      isBotChat: true,
+      botName: 'Coordinator',
+      title: '为所有Bot添加派活规则，禁止直派主聊天',
+      waitingForChildren: true,
+      rawState: 'done',
+      activeChildCount: 5,
+      childSessionIds: ['chat:mid-a', 'chat:mid-b'],
+      workingSinceAt: now - 30 * 60_000
+    })
+    const midA = makeWorkingCard({
+      id: 'chat:mid-a',
+      parentSessionId: 'chat:root',
+      isBotChat: true,
+      botName: '美国大豆包',
+      workspace: 'Bots',
+      title: '为所有Bot添加派活规则，禁止直派主聊天',
+      promptPreview: '为所有Bot添加派活规则，禁止直派主聊天',
+      waitingForChildren: true,
+      rawState: 'done',
+      activeChildCount: 3,
+      childSessionIds: ['chat:mid-a1', 'chat:leaf-a2'],
+      workingSinceAt: now - 23 * 60_000
+    })
+    const midA1 = makeWorkingCard({
+      id: 'chat:mid-a1',
+      parentSessionId: 'chat:mid-a',
+      isBotChat: true,
+      botName: 'RegionSubBot',
+      workspace: 'Bots',
+      title: '子区调度',
+      waitingForChildren: true,
+      rawState: 'done',
+      activeChildCount: 1,
+      childSessionIds: ['chat:leaf-a1a'],
+      workingSinceAt: now - 15 * 60_000
+    })
+    const leafA1a = makeWorkingCard({
+      id: 'chat:leaf-a1a',
+      parentSessionId: 'chat:mid-a1',
+      workspace: 'cpj-w1-region4',
+      title: 'cpj-w1-region4',
+      promptPreview: '执行 region4 深度校验',
+      workingSinceAt: now - 12 * 60_000
+    })
+    const leafA2 = makeWorkingCard({
+      id: 'chat:leaf-a2',
+      parentSessionId: 'chat:mid-a',
+      workspace: 'cpj-w1-region1',
+      title: 'cpj-w1-region1',
+      promptPreview: 'cpj-w1-region1: 检查多区内容质量并输出清单',
+      workingSinceAt: now - 20 * 60_000
+    })
+    const midB = makeWorkingCard({
+      id: 'chat:mid-b',
+      parentSessionId: 'chat:root',
+      isBotChat: true,
+      botName: 'ReviewBot',
+      workspace: 'Bots',
+      title: '质量抽检',
+      waitingForChildren: true,
+      rawState: 'done',
+      activeChildCount: 1,
+      childSessionIds: ['chat:leaf-b1'],
+      workingSinceAt: now - 10 * 60_000
+    })
+    const leafB1 = makeWorkingCard({
+      id: 'chat:leaf-b1',
+      parentSessionId: 'chat:mid-b',
+      workspace: 'lookdown',
+      title: 'lookdown',
+      workingSinceAt: now - 8 * 60_000
+    })
+
+    const { tree, allCards } = makeTestExecutionTree([
+      {
+        card: rootCard,
+        children: [
+          {
+            card: midA,
+            children: [
+              {
+                card: midA1,
+                children: [{ card: leafA1a }]
+              },
+              { card: leafA2 }
+            ]
+          },
+          {
+            card: midB,
+            children: [{ card: leafB1 }]
+          }
+        ]
+      }
+    ])
+    const summary = buildRunningHierarchy(tree, allCards, { locale: 'zh' })
+    const g = summary.groups[0]
+    assert.ok(g && g.childNodes && g.childNodes.length === 6)
+
+    // 1. 默认全展开：中间层节点渲染专属子树折叠按钮（toggle-working-children），严禁渲染伪详情按钮；无步骤叶子不渲染任何折叠箭头
+    const collapsedParents = new Set<string>()
+    const filterCollapsedParents = new Set<string>()
+    for (const locale of ['zh', 'en'] as const) {
+      const htmlAllOpen = renderSubtaskTreeDrawer(rootCard.id, g.children, {
+        currentId: leafA1a.id,
+        compact: false,
+        now,
+        locale,
+        collapsedParentIds: collapsedParents,
+        filterCollapsedParentIds: filterCollapsedParents,
+        childNodes: g.childNodes,
+        isBusy: () => false,
+        resolveQuoteState: () => 'idle',
+        isCurrentConversation: (c) => c.id === leafA1a.id
+      })
+      assert.equal(RAW_KEY_PATTERN.test(htmlAllOpen), false, `no raw i18n keys in ${locale}`)
+      assert.ok(htmlAllOpen.includes('data-action="toggle-working-children" data-id="chat:mid-a"'))
+      assert.ok(htmlAllOpen.includes('data-action="toggle-working-children" data-id="chat:mid-a1"'))
+      assert.ok(htmlAllOpen.includes('data-action="toggle-working-children" data-id="chat:mid-b"'))
+      assert.equal(htmlAllOpen.includes('toggle-subtask-detail'), false, '无步骤叶子与中间层均不得渲染伪详情按钮')
+      assert.equal(htmlAllOpen.includes('>详情</span>'), false)
+      assert.ok(htmlAllOpen.includes(locale === 'zh' ? '3 子任务' : '3 sub'))
+      assert.ok(htmlAllOpen.includes('data-subtask-open="chat:leaf-a1a"'))
+      assert.ok(htmlAllOpen.includes('data-subtask-open="chat:leaf-a2"'))
+      assert.ok(htmlAllOpen.includes('data-subtask-open="chat:leaf-b1"'))
+    }
+
+    // 2. 先收起 L3 (mid-a1)：仅隐藏 leaf-a1a，同级 leaf-a2 与 mid-b/leaf-b1 保持可见，mid-a1 展示收起汇总并接力流光
+    collapsedParents.add('chat:mid-a1')
+    const htmlMidA1Collapsed = renderSubtaskTreeDrawer(rootCard.id, g.children, {
+      currentId: leafA1a.id,
+      compact: false,
+      now,
+      locale: 'zh',
+      collapsedParentIds: collapsedParents,
+      filterCollapsedParentIds: filterCollapsedParents,
+      childNodes: g.childNodes,
+      isBusy: () => false,
+      resolveQuoteState: () => 'idle',
+      isCurrentConversation: (c) => c.id === leafA1a.id
+    })
+    assert.equal(htmlMidA1Collapsed.includes('data-subtask-open="chat:leaf-a1a"'), false, '收起 mid-a1 必须隐藏其下级 leaf-a1a')
+    assert.ok(htmlMidA1Collapsed.includes('data-subtask-open="chat:mid-a1"'))
+    assert.ok(htmlMidA1Collapsed.includes('data-subtask-open="chat:leaf-a2"'), '同级兄弟 leaf-a2 不受影响')
+    assert.ok(htmlMidA1Collapsed.includes('data-subtask-open="chat:mid-b"'), '兄弟分支 mid-b 不受影响')
+    assert.ok(htmlMidA1Collapsed.includes('data-subtask-open="chat:leaf-b1"'))
+    assert.ok(htmlMidA1Collapsed.includes('is-subtree-collapsed'))
+    assert.ok(htmlMidA1Collapsed.includes('data-subtask-expanded="false"'))
+    assert.ok(htmlMidA1Collapsed.includes('1 运行中'), '收起态显示清晰的运行中汇总')
+    const midA1Row = htmlMidA1Collapsed.split('<div class="subtask-tree-row').find((r) => r.includes('data-subtask-open="chat:mid-a1"'))!
+    assert.ok(midA1Row.includes('data-subtask-sheen="1"'), '收起包含运行中后代的子树时流光接力包裹可见节点')
+    assert.ok(midA1Row.includes('subtask-dot is-running'), '收起包含运行中后代的子树时不丢运行指示点')
+    assert.ok(midA1Row.includes('含当前对话'), '收起包含当前聚焦会话时在无障碍提示中标明')
+
+    // 3. 再收起 L2 (mid-a)：隐藏 mid-a1、leaf-a1a、leaf-a2 整棵子树，mid-b 分支不受影响
+    collapsedParents.add('chat:mid-a')
+    const htmlMidACollapsed = renderSubtaskTreeDrawer(rootCard.id, g.children, {
+      currentId: leafA1a.id,
+      compact: false,
+      now,
+      locale: 'zh',
+      collapsedParentIds: collapsedParents,
+      filterCollapsedParentIds: filterCollapsedParents,
+      childNodes: g.childNodes,
+      isBusy: () => false,
+      resolveQuoteState: () => 'idle',
+      isCurrentConversation: (c) => c.id === leafA1a.id
+    })
+    assert.equal(htmlMidACollapsed.includes('data-subtask-open="chat:mid-a1"'), false)
+    assert.equal(htmlMidACollapsed.includes('data-subtask-open="chat:leaf-a1a"'), false)
+    assert.equal(htmlMidACollapsed.includes('data-subtask-open="chat:leaf-a2"'), false)
+    assert.ok(htmlMidACollapsed.includes('data-subtask-open="chat:mid-a"'))
+    assert.ok(htmlMidACollapsed.includes('data-subtask-open="chat:mid-b"'))
+    assert.ok(htmlMidACollapsed.includes('data-subtask-open="chat:leaf-b1"'))
+    assert.ok(htmlMidACollapsed.includes('2 运行中 · 1 等下级'), 'L2 收起汇总覆盖整棵后代子树（2 运行中 + 1 等下级）')
+
+    // 4. 再展开 L2 (mid-a)：mid-a1 与 leaf-a2 恢复可见，且 L3 (mid-a1) 仍记住自己的收起态（leaf-a1a 仍隐藏）
+    collapsedParents.delete('chat:mid-a')
+    const htmlMidAReopened = renderSubtaskTreeDrawer(rootCard.id, g.children, {
+      currentId: leafA1a.id,
+      compact: false,
+      now,
+      locale: 'zh',
+      collapsedParentIds: collapsedParents,
+      filterCollapsedParentIds: filterCollapsedParents,
+      animatingParentId: 'chat:mid-a',
+      childNodes: g.childNodes,
+      isBusy: () => false,
+      resolveQuoteState: () => 'idle',
+      isCurrentConversation: (c) => c.id === leafA1a.id
+    })
+    assert.ok(htmlMidAReopened.includes('data-subtask-open="chat:mid-a1"'))
+    assert.ok(htmlMidAReopened.includes('data-subtask-open="chat:leaf-a2"'))
+    assert.equal(htmlMidAReopened.includes('data-subtask-open="chat:leaf-a1a"'), false, '展开上层父节点时必须保持下层 mid-a1 既有收起态')
+    assert.ok(htmlMidAReopened.includes('is-subtree-entering'), '新展开的中间层子树携带轻量过渡动画类')
+
+    // 5. 搜索/过滤命中（autoExpandForFilter=true）临时自动展开被手动收起的分支；退出过滤后保持原收起态
+    const htmlAutoExpand = renderSubtaskTreeDrawer(rootCard.id, g.children, {
+      currentId: null,
+      compact: false,
+      now,
+      locale: 'zh',
+      collapsedParentIds: collapsedParents,
+      filterCollapsedParentIds: filterCollapsedParents,
+      autoExpandForFilter: true,
+      childNodes: g.childNodes,
+      isBusy: () => false,
+      resolveQuoteState: () => 'idle',
+      isCurrentConversation: () => false
+    })
+    assert.ok(htmlAutoExpand.includes('data-subtask-open="chat:leaf-a1a"'), '搜索命中后代时临时展开已手动收起的中间层')
+
+    // 6. collectActiveWorkingParentIds 同时保留顶层与所有中间层活跃节点，离开 working 自动清理
+    const liveParentIds = collectActiveWorkingParentIds(tree, allCards)
+    assert.equal(liveParentIds.has('chat:root'), true)
+    assert.equal(liveParentIds.has('chat:mid-a'), true)
+    assert.equal(liveParentIds.has('chat:mid-a1'), true)
+    assert.equal(pruneCollapsedWorkingParentIds(collapsedParents, liveParentIds), false, '活跃中间层收起态不得被误清理')
+    assert.equal(collapsedParents.has('chat:mid-a1'), true)
+    assert.equal(pruneCollapsedWorkingParentIds(collapsedParents, new Set(['chat:root'])), true, '离场中间层自动清理')
+    assert.equal(collapsedParents.size, 0)
   })
 })

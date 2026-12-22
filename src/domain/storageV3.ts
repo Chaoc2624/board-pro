@@ -232,11 +232,13 @@ function sparseSessionIntent(rec: SessionIntentRecord): SessionIntentRecord {
     id: rec.id,
     ackCursor: rec.ackCursor ? { ...rec.ackCursor } : null
   }
+  if (rec.ackedAt != null && rec.ackedAt > 0) out.ackedAt = rec.ackedAt
   if (rec.readCursor) out.readCursor = { ...rec.readCursor }
   if (rec.readAt != null && rec.readAt > 0) out.readAt = rec.readAt
   if (rec.ackedInterruptionSig) out.ackedInterruptionSig = rec.ackedInterruptionSig
   if (rec.readInterruptionSig) out.readInterruptionSig = rec.readInterruptionSig
   if (rec.snooze) out.snooze = { ...rec.snooze }
+  if (rec.workingDismissal) out.workingDismissal = { ...rec.workingDismissal }
   if (rec.manualReopenAt != null) out.manualReopenAt = rec.manualReopenAt
   if (rec.archivedAt != null) out.archivedAt = rec.archivedAt
   if (rec.customTitle) out.customTitle = rec.customTitle
@@ -535,6 +537,9 @@ export function migrateV2ToV3(
   const ledger: UserIntentLedger = {
     version: 3,
     bootstrapped,
+    ...(bootstrapped && typeof options.now === 'number' && Number.isFinite(options.now) && options.now > 0
+      ? { subtreeWatermarkBaselineAt: options.now }
+      : {}),
     sessionIntents,
     decisionIntents
   }
@@ -580,6 +585,9 @@ export function fitLedgerV3ToBudget(
   const build = (): UserIntentLedger => ({
     version: 3,
     bootstrapped: ledger.bootstrapped,
+    ...(ledger.subtreeWatermarkBaselineAt != null && ledger.subtreeWatermarkBaselineAt > 0
+      ? { subtreeWatermarkBaselineAt: ledger.subtreeWatermarkBaselineAt }
+      : {}),
     sessionIntents,
     decisionIntents
   })
@@ -590,8 +598,8 @@ export function fitLedgerV3ToBudget(
   const idsByAge = Object.keys(sessionIntents).sort((a, b) => {
     const ra = sessionIntents[a]
     const rb = sessionIntents[b]
-    const ta = Math.max(ra.ackCursor?.turnAt ?? 0, ra.lastSeenAt ?? 0)
-    const tb = Math.max(rb.ackCursor?.turnAt ?? 0, rb.lastSeenAt ?? 0)
+    const ta = Math.max(ra.ackCursor?.turnAt ?? 0, ra.ackedAt ?? 0, ra.lastSeenAt ?? 0)
+    const tb = Math.max(rb.ackCursor?.turnAt ?? 0, rb.ackedAt ?? 0, rb.lastSeenAt ?? 0)
     if (ta !== tb) return ta - tb
     return a < b ? -1 : a > b ? 1 : 0
   })
@@ -618,19 +626,26 @@ export function fitLedgerV3ToBudget(
     return false
   }
 
-  // Pass 2: drop oldest pure-acked anchors (preserving snoozed / reopened / active read-pending / archived intents).
+  // Pass 2: drop oldest pure-acked anchors (preserving snoozed / working-dismissed / reopened / active read-pending / archived intents).
   for (const id of idsByAge) {
     if (measureUtf8JsonBytes(build()) <= budgetBytes) return build()
     const rec = sessionIntents[id]
-    if (rec.snooze || rec.manualReopenAt != null || rec.archivedAt != null || hasActiveReadPending(rec)) continue
+    if (
+      rec.snooze ||
+      rec.workingDismissal ||
+      rec.manualReopenAt != null ||
+      rec.archivedAt != null ||
+      hasActiveReadPending(rec)
+    )
+      continue
     delete sessionIntents[id]
   }
 
-  // Pass 3: last resort, drop oldest archived anchors (still keeping active snoozes / reopens / read-pending).
+  // Pass 3: last resort, drop oldest archived anchors (still keeping active snoozes / working-dismissals / reopens / read-pending).
   for (const id of idsByAge) {
     if (measureUtf8JsonBytes(build()) <= budgetBytes) return build()
     const rec = sessionIntents[id]
-    if (rec.snooze || rec.manualReopenAt != null || hasActiveReadPending(rec)) continue
+    if (rec.snooze || rec.workingDismissal || rec.manualReopenAt != null || hasActiveReadPending(rec)) continue
     delete sessionIntents[id]
   }
 
