@@ -11,6 +11,7 @@ import type {
   NeedsYouQuestion,
   NeedsYouQuestionOption,
   RawAgentState,
+  ActiveBgTaskItem,
   SessionInterruption,
   TaskStepItem,
   TaskStepStatus,
@@ -1442,6 +1443,70 @@ export function isWorkerActivelyRunning(w: RawWorkerRow): boolean {
 }
 
 export const STALLED_GRACE_WINDOW_MS = 45 * 1000
+/** Grace window after a worker dispatch starts before an idle/done child state can demote it. */
+export const WORKER_DISPATCH_START_GRACE_MS = STALLED_GRACE_WINDOW_MS
+
+export interface WorkerActiveEvalInput {
+  /** Raw state from `worker_dock_facts.state` (e.g. `'ready'`, `'working'`, `'starting'`). */
+  dockState?: string | null
+  /** Authoritative `worker-list --full` row matched by dispatchId or childSessionId, if available. */
+  workerRow?: RawWorkerRow | null
+  /** Live child session snapshot when present in the current window (`null`/`undefined` if off-window). */
+  childSession?: {
+    rawState?: RawAgentState
+    hasActivePsChildren?: boolean
+    activeBgTaskCount?: number
+    activeWorkingItemCount?: number
+    hasActiveDescendants?: boolean
+  } | null
+  /** Dispatch creation timestamp ms (`dispatch_contexts.created_at`/`dispatched_at` or `worker_dock_facts.changed_at`). */
+  dispatchedAt?: number | null
+  /** Current wall-clock time ms. */
+  now: number
+}
+
+/**
+ * Unified liveness predicate aligning `worker_dock_facts` (`state='ready'`), `worker-list --full`
+ * (`projection.stage.activity`), and live child session signals so an idle paused worker does not
+ * keep its parent locked in Working while never demoting truly active, grace-window, or off-window workers.
+ */
+export function isWorkerDispatchEffectivelyActive(input: WorkerActiveEvalInput): boolean {
+  const dockState = (input.dockState || '').trim().toLowerCase()
+  if (input.workerRow && isWorkerDispatchClosed(input.workerRow)) return false
+  if (dockState && TERMINAL_DOCK_WORKER_STATES.has(dockState)) return false
+
+  const cs = input.childSession
+  if (cs) {
+    if (
+      cs.rawState === 'working' ||
+      cs.rawState === 'waiting' ||
+      cs.rawState === 'blocked' ||
+      cs.hasActivePsChildren === true ||
+      (cs.activeBgTaskCount ?? 0) > 0 ||
+      (cs.activeWorkingItemCount ?? 0) > 0 ||
+      cs.hasActiveDescendants === true
+    ) {
+      return true
+    }
+  }
+
+  const withinStartGrace = Boolean(
+    typeof input.dispatchedAt === 'number' &&
+      Number.isFinite(input.dispatchedAt) &&
+      input.dispatchedAt > 0 &&
+      input.now >= input.dispatchedAt &&
+      input.now - input.dispatchedAt < WORKER_DISPATCH_START_GRACE_MS
+  )
+
+  if (input.workerRow) {
+    if (isWorkerActivelyRunning(input.workerRow)) return true
+    return withinStartGrace
+  }
+
+  if (dockState && ACTIVE_RUNNING_STATES.has(dockState)) return true
+  if (cs) return withinStartGrace
+  return true
+}
 
 export const INTERRUPTION_RECENCY_WINDOW_MS = 12 * 60 * 60 * 1000
 export const OPEN_DISPATCH_INTERRUPTION_WINDOW_MS = 24 * 60 * 60 * 1000
@@ -3132,6 +3197,7 @@ export function applyWorktreeHierarchy(
   for (const w of workers) {
     const st = (w.state || '').trim().toLowerCase()
     if (!st || TERMINAL_DOCK_WORKER_STATES.has(st)) continue
+    if (!isWorkerActivelyRunning(w)) continue
     const did = (w.dispatchId || '').trim()
     if (did) activeDispatchIdsForWait.add(did)
   }
@@ -5359,6 +5425,7 @@ export interface BackgroundTaskFact {
 export interface SessionBackgroundTasksSummary {
   activeBgTaskCount: number
   activeBgTaskLabels: string[]
+  activeBgTasks?: ActiveBgTaskItem[]
   activeTasks: BackgroundTaskFact[]
 }
 
@@ -5383,6 +5450,8 @@ export interface TaskStepsLookupEntry {
   activeBgTaskCount?: number
   /** Compact single-line labels for currently active background tasks (up to 5). */
   activeBgTaskLabels?: string[]
+  /** Structured active background tasks (label, startedAt, kind; up to 5). */
+  activeBgTasks?: ActiveBgTaskItem[]
 }
 
 const TERMINAL_BG_TASK_STATES = new Set([
@@ -5539,6 +5608,7 @@ export function summarizeActiveBackgroundTasks(
   const activeTasks: BackgroundTaskFact[] = []
   const labels: string[] = []
   const seenLabels = new Set<string>()
+  const activeBgTasks: ActiveBgTaskItem[] = []
 
   for (const row of rows) {
     const facts = parseBackgroundTaskBlocksFromPayload(row.payloadJson, row.itemId)
@@ -5551,12 +5621,23 @@ export function summarizeActiveBackgroundTasks(
         seenLabels.add(fact.label)
         labels.push(fact.label)
       }
+      if (activeBgTasks.length < 5) {
+        const displayLabel = fact.label || (fact.kind ? fact.kind : null)
+        if (displayLabel) {
+          activeBgTasks.push({
+            label: displayLabel,
+            ...(fact.startedAt != null && fact.startedAt > 0 ? { startedAt: fact.startedAt } : {}),
+            ...(fact.kind ? { kind: fact.kind } : {})
+          })
+        }
+      }
     }
   }
 
   return {
     activeBgTaskCount: activeTasks.length,
     activeBgTaskLabels: labels,
+    activeBgTasks,
     activeTasks
   }
 }
@@ -6287,6 +6368,7 @@ async function readTaskStepsForSessions(
               : null
             const activeBgTaskCount = bgSummary?.activeBgTaskCount ?? 0
             const activeBgTaskLabels = bgSummary?.activeBgTaskLabels ?? []
+            const activeBgTasks = bgSummary?.activeBgTasks ?? []
 
             if (
               steps.length > 0 ||
@@ -6312,7 +6394,8 @@ async function readTaskStepsForSessions(
                 ...(manualCancelled ? { manualCancelled: true } : {}),
                 ...(latestPromptIsAutomation ? { latestPromptIsAutomation: true } : {}),
                 ...(activeBgTaskCount > 0 ? { activeBgTaskCount } : {}),
-                ...(activeBgTaskLabels.length > 0 ? { activeBgTaskLabels } : {})
+                ...(activeBgTaskLabels.length > 0 ? { activeBgTaskLabels } : {}),
+                ...(activeBgTasks.length > 0 ? { activeBgTasks } : {})
               })
             }
           }
@@ -6461,6 +6544,8 @@ export type EnrichedLiveSession = LiveSession & {
   activeBgTaskCount?: number
   /** Compact single-line labels of currently active background tasks. */
   activeBgTaskLabels?: string[]
+  /** Structured active background tasks (label, startedAt, kind). */
+  activeBgTasks?: ActiveBgTaskItem[]
   /** True when collected via Fast Track (no fresh `worktree ps` / orchestration refresh). */
   partialSnapshot?: boolean
 }
@@ -6486,6 +6571,7 @@ export interface CollectedSessionFact {
   taskSteps?: TaskStepItem[]
   activeBgTaskCount: number
   activeBgTaskLabels: string[]
+  activeBgTasks?: ActiveBgTaskItem[]
   ownActiveChildCount: number
   activeWorkingItemCount?: number
   latestClosedItemAt?: number | null
@@ -6969,6 +7055,140 @@ export function buildCollectedWorldFacts(input: BuildCollectedWorldFactsInput): 
     }
   }
 
+  // Index authoritative `worker-list --full` rows by dispatchId and by resolved sessionId for liveness alignment.
+  const workerRowByDispatchId = new Map<string, RawWorkerRow>()
+  const workerRowBySessionId = new Map<string, RawWorkerRow>()
+  for (const w of workers) {
+    const closed = isWorkerDispatchClosed(w)
+    for (const rawDid of [w.dispatchId, w.resource?.ownerDispatchId, w.resource?.originDispatchId]) {
+      const did = (rawDid || '').replace(/^dispatch:/i, '').trim()
+      if (!did) continue
+      const prev = workerRowByDispatchId.get(did)
+      if (!prev || (!closed && isWorkerDispatchClosed(prev))) {
+        workerRowByDispatchId.set(did, w)
+      }
+    }
+    const wSid =
+      extractIncarnationSessionId(w.resource?.endpointIncarnation) ||
+      resolveHandleSid(w.agentTerminalHandle) ||
+      resolveHandleSid(w.resource?.terminalHandle) ||
+      resolveHandleSid(w.terminal) ||
+      resolveHandleSid(normalizeDispatchHandle(w.dispatchId))
+    if (wSid) {
+      const prev = workerRowBySessionId.get(wSid)
+      if (!prev || (!closed && isWorkerDispatchClosed(prev))) {
+        workerRowBySessionId.set(wSid, w)
+      }
+    }
+  }
+
+  // Pre-collect active `In progress` (`status='working'`) Bot items so worker liveness evaluation sees them.
+  const activeWorkingItemCountByChatId = new Map<string, number>()
+  const activeBotItemWaitOrBlockSet = new Set<string>()
+  for (const row of botItemChatStates) {
+    const cid = bareSessionId(row.chatId)
+    if (!cid) continue
+    const st = (row.status || '').trim().toLowerCase()
+    if (st === 'working') {
+      activeWorkingItemCountByChatId.set(cid, (activeWorkingItemCountByChatId.get(cid) ?? 0) + 1)
+      activeBotItemWaitOrBlockSet.add(cid)
+    } else if (st === 'needs_you' || st === 'needs-you') {
+      activeBotItemWaitOrBlockSet.add(cid)
+    }
+  }
+
+  const getChildSessionRuntimeSignal = (
+    childSid: string,
+    activeParentSids: ReadonlySet<string>
+  ): WorkerActiveEvalInput['childSession'] => {
+    const childSess = childSid ? sessionById.get(childSid) : undefined
+    if (!childSess) return null
+    const ps = (childSess.paneKey ? psByPane.get(childSess.paneKey) : undefined) ?? psBySessionId.get(childSid)
+    const dbStepEntry = taskStepsBySessionId.get(childSid) ?? null
+    const bgSummary = bgTasksBySessionId.get(childSid)
+    const activeBgTaskCount =
+      bgSummary?.activeBgTaskCount ??
+      dbStepEntry?.activeBgTaskCount ??
+      (typeof childSess.activeBgTaskCount === 'number' && Number.isFinite(childSess.activeBgTaskCount)
+        ? childSess.activeBgTaskCount
+        : 0)
+    return {
+      rawState: childSess.rawState,
+      hasActivePsChildren: (ps?.children ?? []).some(isChildActive),
+      activeBgTaskCount,
+      activeWorkingItemCount: activeWorkingItemCountByChatId.get(childSid) ?? 0,
+      hasActiveDescendants: activeParentSids.has(childSid)
+    }
+  }
+
+  // Compute transitive active-descendant membership (parent -> idle middle worker -> active grandchild worker)
+  // before adjudicating direct worker activity so multi-hop running trees are never demoted.
+  const sessionsWithActiveWorkerDescendant = new Set<string>()
+  for (let pass = 0; pass < 4; pass += 1) {
+    let addedAny = false
+    for (const [workerSid, runIds] of allWorkerRunIdsBySession.entries()) {
+      for (const runId of runIds) {
+        const runHandle = runId.startsWith('run:') ? runId : `run:${runId}`
+        const coordSid = resolveHandleSid(runHandle)
+        if (!coordSid || coordSid === workerSid || sessionsWithActiveWorkerDescendant.has(coordSid)) continue
+        const row = workerRowsBySessionAndRun.get(`${workerSid}|${runId}`)
+        const dispatchId =
+          (row?.dispatchId || row?.resource?.ownerDispatchId || row?.resource?.originDispatchId || '')
+            .replace(/^dispatch:/i, '')
+            .trim() || null
+        const dockMeta = dispatchId ? dockWorkerByDispatchId.get(dispatchId) : undefined
+        const childSess = sessionById.get(workerSid)
+        const dispatchedAt =
+          dockMeta?.dispatchedAt && dockMeta.dispatchedAt > 0
+            ? dockMeta.dispatchedAt
+            : dockMeta?.changedAt && dockMeta.changedAt > 0
+              ? dockMeta.changedAt
+              : childSess?.stateStartedAt && childSess.stateStartedAt > 0
+                ? childSess.stateStartedAt
+                : null
+        const isActive = isWorkerDispatchEffectivelyActive({
+          dockState: dockMeta?.state,
+          workerRow: row ?? null,
+          childSession: getChildSessionRuntimeSignal(workerSid, sessionsWithActiveWorkerDescendant),
+          dispatchedAt,
+          now: capturedAt
+        })
+        if (isActive) {
+          sessionsWithActiveWorkerDescendant.add(coordSid)
+          addedAny = true
+        }
+      }
+    }
+    for (const dockWorker of activeDockWorkers) {
+      const srcSid = bareSessionId(dockWorker.sourceSessionId)
+      const dispatchId = (dockWorker.dispatchId || '').trim()
+      const st = (dockWorker.state || '').trim().toLowerCase()
+      if (!srcSid || !dispatchId || !st || TERMINAL_DOCK_WORKER_STATES.has(st)) continue
+      if (sessionsWithActiveWorkerDescendant.has(srcSid)) continue
+      const childSid = bareSessionId(dockWorker.childSessionId || '')
+      const matchedRow =
+        workerRowByDispatchId.get(dispatchId) ?? (childSid ? workerRowBySessionId.get(childSid) : undefined) ?? null
+      const dockCreatedAt =
+        dockWorker.dispatchedAt && dockWorker.dispatchedAt > 0
+          ? dockWorker.dispatchedAt
+          : dockWorker.changedAt > 0
+            ? dockWorker.changedAt
+            : null
+      const isActive = isWorkerDispatchEffectivelyActive({
+        dockState: st,
+        workerRow: matchedRow,
+        childSession: childSid ? getChildSessionRuntimeSignal(childSid, sessionsWithActiveWorkerDescendant) : null,
+        dispatchedAt: dockCreatedAt,
+        now: capturedAt
+      })
+      if (isActive) {
+        sessionsWithActiveWorkerDescendant.add(srcSid)
+        addedAny = true
+      }
+    }
+    if (!addedAny) break
+  }
+
   const orchestrationEdgeMap = new Map<string, CollectedOrchestrationEdge>()
   const upsertOrchEdge = (edge: CollectedOrchestrationEdge): void => {
     if (!edge.parentSessionId || !edge.childSessionId || edge.parentSessionId === edge.childSessionId) return
@@ -6985,7 +7205,6 @@ export function buildCollectedWorldFacts(input: BuildCollectedWorldFactsInput): 
       const coordSid = resolveHandleSid(runHandle)
       if (!coordSid || coordSid === workerSid) continue
       const row = workerRowsBySessionAndRun.get(`${workerSid}|${runId}`)
-      const active = row ? !isWorkerDispatchClosed(row) : false
       const dispatchId =
         (row?.dispatchId || row?.resource?.ownerDispatchId || row?.resource?.originDispatchId || '')
           .replace(/^dispatch:/i, '')
@@ -7002,6 +7221,23 @@ export function buildCollectedWorldFacts(input: BuildCollectedWorldFactsInput): 
               : childSess?.updatedAt && childSess.updatedAt > 0
                 ? childSess.updatedAt
                 : null
+      const dispatchedAtForGrace =
+        dockMeta?.dispatchedAt && dockMeta.dispatchedAt > 0
+          ? dockMeta.dispatchedAt
+          : dockMeta?.changedAt && dockMeta.changedAt > 0
+            ? dockMeta.changedAt
+            : childSess?.stateStartedAt && childSess.stateStartedAt > 0
+              ? childSess.stateStartedAt
+              : null
+      const active = row
+        ? isWorkerDispatchEffectivelyActive({
+            dockState: dockMeta?.state,
+            workerRow: row,
+            childSession: getChildSessionRuntimeSignal(workerSid, sessionsWithActiveWorkerDescendant),
+            dispatchedAt: dispatchedAtForGrace,
+            now: capturedAt
+          })
+        : false
       upsertOrchEdge({
         id: `orch:${runId}:${dispatchId || workerSid}`,
         parentSessionId: coordSid,
@@ -7045,7 +7281,9 @@ export function buildCollectedWorldFacts(input: BuildCollectedWorldFactsInput): 
   }
 
   // Supplement active orchestration worker edges and direct active worker counts from Orca's native
-  // `worker_dock_facts` (+ `worker_terminal_resources` + `dispatch_contexts`), matching Orca's bottom `::: N 个运行中 ^` capsule.
+  // `worker_dock_facts` (+ `worker_terminal_resources` + `dispatch_contexts`), aligned with real worker activity
+  // so paused idle workers (`state='ready'`, `activity='idle'`) preserve static parent-child edges (`active: false`)
+  // without locking their parent conversation in Working.
   const directActiveDockDispatchesBySource = new Map<string, Set<string>>()
   const directActiveDockMetaBySource = new Map<string, RawActiveDockWorkerFact[]>()
   for (const dockWorker of activeDockWorkers) {
@@ -7053,30 +7291,43 @@ export function buildCollectedWorldFacts(input: BuildCollectedWorldFactsInput): 
     const dispatchId = (dockWorker.dispatchId || '').trim()
     const st = (dockWorker.state || '').trim().toLowerCase()
     if (!srcSid || !dispatchId || !st || TERMINAL_DOCK_WORKER_STATES.has(st)) continue
-    let dispSet = directActiveDockDispatchesBySource.get(srcSid)
-    if (!dispSet) {
-      dispSet = new Set<string>()
-      directActiveDockDispatchesBySource.set(srcSid, dispSet)
-    }
-    if (!dispSet.has(dispatchId)) {
-      dispSet.add(dispatchId)
-      let metaList = directActiveDockMetaBySource.get(srcSid)
-      if (!metaList) {
-        metaList = []
-        directActiveDockMetaBySource.set(srcSid, metaList)
-      }
-      metaList.push(dockWorker)
-    }
     const childSid = bareSessionId(dockWorker.childSessionId || '')
+    const dockCreatedAt =
+      dockWorker.dispatchedAt && dockWorker.dispatchedAt > 0
+        ? dockWorker.dispatchedAt
+        : dockWorker.changedAt > 0
+          ? dockWorker.changedAt
+          : null
+    const matchedRow =
+      workerRowByDispatchId.get(dispatchId) ?? (childSid ? workerRowBySessionId.get(childSid) : undefined) ?? null
+    const isActive = isWorkerDispatchEffectivelyActive({
+      dockState: st,
+      workerRow: matchedRow,
+      childSession: childSid ? getChildSessionRuntimeSignal(childSid, sessionsWithActiveWorkerDescendant) : null,
+      dispatchedAt: dockCreatedAt,
+      now: capturedAt
+    })
+
+    if (isActive) {
+      let dispSet = directActiveDockDispatchesBySource.get(srcSid)
+      if (!dispSet) {
+        dispSet = new Set<string>()
+        directActiveDockDispatchesBySource.set(srcSid, dispSet)
+      }
+      if (!dispSet.has(dispatchId)) {
+        dispSet.add(dispatchId)
+        let metaList = directActiveDockMetaBySource.get(srcSid)
+        if (!metaList) {
+          metaList = []
+          directActiveDockMetaBySource.set(srcSid, metaList)
+        }
+        metaList.push(dockWorker)
+      }
+    }
+
     if (childSid && childSid !== srcSid) {
-      const dockCreatedAt =
-        dockWorker.dispatchedAt && dockWorker.dispatchedAt > 0
-          ? dockWorker.dispatchedAt
-          : dockWorker.changedAt > 0
-            ? dockWorker.changedAt
-            : null
       const existingEdge = [...orchestrationEdgeMap.values()].find(
-        (e) => e.parentSessionId === srcSid && e.childSessionId === childSid && e.active
+        (e) => e.parentSessionId === srcSid && e.childSessionId === childSid && (isActive ? e.active : true)
       )
       if (existingEdge) {
         if (!existingEdge.forMessageId && dockWorker.forMessageId) {
@@ -7097,7 +7348,7 @@ export function buildCollectedWorldFacts(input: BuildCollectedWorldFactsInput): 
           runId: null,
           dispatchId,
           ...(dockWorker.forMessageId ? { forMessageId: dockWorker.forMessageId } : {}),
-          active: true,
+          active: isActive,
           createdAt: dockCreatedAt
         })
       }
@@ -7205,20 +7456,7 @@ export function buildCollectedWorldFacts(input: BuildCollectedWorldFactsInput): 
     }
   }
 
-  // 4. Active `In progress` (`status='working'`) Bot items (never filtered — preserves v0.10.18 Breakpoint A).
-  const activeWorkingItemCountByChatId = new Map<string, number>()
-  const activeBotItemWaitOrBlockSet = new Set<string>()
-  for (const row of botItemChatStates) {
-    const cid = bareSessionId(row.chatId)
-    if (!cid) continue
-    const st = (row.status || '').trim().toLowerCase()
-    if (st === 'working') {
-      activeWorkingItemCountByChatId.set(cid, (activeWorkingItemCountByChatId.get(cid) ?? 0) + 1)
-      activeBotItemWaitOrBlockSet.add(cid)
-    } else if (st === 'needs_you' || st === 'needs-you') {
-      activeBotItemWaitOrBlockSet.add(cid)
-    }
-  }
+  // 4. (Active `In progress` Bot items were pre-collected above before worker liveness evaluation.)
 
   // 5. Normalized raw session facts (no bucketing, no suppression).
   // Built before evaluating `waiting` Bot items so `isLiveWaitingBotItem` uses authoritative
@@ -7261,9 +7499,17 @@ export function buildCollectedWorldFacts(input: BuildCollectedWorldFactsInput): 
       dbStepEntry?.activeBgTaskCount ??
       (typeof s.activeBgTaskCount === 'number' && Number.isFinite(s.activeBgTaskCount) ? s.activeBgTaskCount : 0)
     const activeBgTaskLabels =
-      bgSummary?.activeBgTaskLabels ??
-      dbStepEntry?.activeBgTaskLabels ??
-      (Array.isArray(s.activeBgTaskLabels) ? [...s.activeBgTaskLabels] : [])
+      activeBgTaskCount > 0
+        ? (bgSummary?.activeBgTaskLabels ??
+            dbStepEntry?.activeBgTaskLabels ??
+            (Array.isArray(s.activeBgTaskLabels) ? [...s.activeBgTaskLabels] : []))
+        : []
+    const activeBgTasks =
+      activeBgTaskCount > 0
+        ? (bgSummary?.activeBgTasks ??
+            dbStepEntry?.activeBgTasks ??
+            (Array.isArray(s.activeBgTasks) ? s.activeBgTasks.map((item) => ({ ...item })) : []))
+        : []
     const ownActiveChildCount = Math.max(
       (ps?.children ?? []).filter(isChildActive).length,
       directActiveDockDispatchesBySource.get(sid)?.size ?? 0,
@@ -7349,6 +7595,7 @@ export function buildCollectedWorldFacts(input: BuildCollectedWorldFactsInput): 
       ...(s.taskSteps && s.taskSteps.length > 0 ? { taskSteps: s.taskSteps } : {}),
       activeBgTaskCount,
       activeBgTaskLabels,
+      ...(activeBgTasks.length > 0 ? { activeBgTasks } : {}),
       ownActiveChildCount,
       ...((activeWorkingItemCountByChatId.get(sid) ?? 0) > 0
         ? { activeWorkingItemCount: activeWorkingItemCountByChatId.get(sid)! }
@@ -7447,6 +7694,7 @@ export function buildCollectedWorldFacts(input: BuildCollectedWorldFactsInput): 
   for (const w of workers) {
     const st = (w.state || '').trim().toLowerCase()
     if (!st || TERMINAL_DOCK_WORKER_STATES.has(st)) continue
+    if (!isWorkerActivelyRunning(w)) continue
     const did = (w.dispatchId || '').trim()
     if (did) factsActiveDispatchIds.add(did)
   }
@@ -8084,9 +8332,9 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
     applyTaskStepsLookupToCache(taskStepsCache, stepQueryIds, freshStepsRes, updatedAtByBare, rawStateByBare)
     if (fastBgRes.ok && fastBgRes.entries.size > 0) {
       for (const [bare, bgSummary] of fastBgRes.entries.entries()) {
-        if (bgSummary.activeBgTaskCount <= 0) continue
         const prev = taskStepsCache.get(bare)
         const prevEntry = prev?.entry
+        if (bgSummary.activeBgTaskCount <= 0 && (prevEntry?.activeBgTaskCount ?? 0) <= 0) continue
         taskStepsCache.set(bare, {
           updatedAt: updatedAtByBare.get(bare) ?? prev?.updatedAt ?? 0,
           rawState: rawStateByBare.get(bare) ?? prev?.rawState ?? 'done',
@@ -8098,8 +8346,15 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
             stepPos: prevEntry?.stepPos ?? null,
             latestTurnPos: prevEntry?.latestTurnPos ?? null,
             latestUserPromptPos: prevEntry?.latestUserPromptPos ?? null,
+            ...(prevEntry?.turnOutcome !== undefined ? { turnOutcome: prevEntry.turnOutcome } : {}),
+            ...(prevEntry?.turnState !== undefined ? { turnState: prevEntry.turnState } : {}),
+            ...(prevEntry?.statusErrorText !== undefined ? { statusErrorText: prevEntry.statusErrorText } : {}),
+            ...(prevEntry?.statusFailureKind !== undefined ? { statusFailureKind: prevEntry.statusFailureKind } : {}),
+            ...(prevEntry?.manualCancelled ? { manualCancelled: true } : {}),
+            ...(prevEntry?.latestPromptIsAutomation ? { latestPromptIsAutomation: true } : {}),
             activeBgTaskCount: bgSummary.activeBgTaskCount,
-            activeBgTaskLabels: bgSummary.activeBgTaskLabels
+            activeBgTaskLabels: bgSummary.activeBgTaskCount > 0 ? bgSummary.activeBgTaskLabels : [],
+            activeBgTasks: bgSummary.activeBgTaskCount > 0 ? bgSummary.activeBgTasks : []
           }
         })
       }
@@ -8112,12 +8367,14 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
       const cachedStep = s.kind === 'chat' ? taskStepsCache.get(bare)?.entry : null
       const activeBgTaskCount = cachedStep?.activeBgTaskCount ?? 0
       const activeBgTaskLabels = cachedStep?.activeBgTaskLabels ?? []
+      const activeBgTasks = cachedStep?.activeBgTasks ?? []
       const partialField = opts.partialSnapshot !== undefined ? { partialSnapshot: opts.partialSnapshot } : {}
       const bgFields =
         activeBgTaskCount > 0
           ? {
               activeBgTaskCount,
-              ...(activeBgTaskLabels.length > 0 ? { activeBgTaskLabels } : {})
+              ...(activeBgTaskLabels.length > 0 ? { activeBgTaskLabels } : {}),
+              ...(activeBgTasks.length > 0 ? { activeBgTasks } : {})
             }
           : {}
       const taskSteps =
@@ -8184,7 +8441,9 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
         (interruption?.detail ?? '') !== (s.interruption?.detail ?? '')
       const bgChanged =
         (prevEnriched.activeBgTaskCount ?? 0) !== activeBgTaskCount ||
-        (prevEnriched.activeBgTaskLabels?.join('\n') ?? '') !== activeBgTaskLabels.join('\n')
+        (prevEnriched.activeBgTaskLabels?.join('\n') ?? '') !== activeBgTaskLabels.join('\n') ||
+        (prevEnriched.activeBgTasks?.map((x) => `${x.label}|${x.startedAt ?? 0}|${x.kind ?? ''}`).join('\n') ?? '') !==
+          activeBgTasks.map((x) => `${x.label}|${x.startedAt ?? 0}|${x.kind ?? ''}`).join('\n')
       const partialChanged =
         opts.partialSnapshot !== undefined && prevEnriched.partialSnapshot !== opts.partialSnapshot
       if (
@@ -8204,6 +8463,7 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
         isAutomationRun: _prevAuto,
         activeBgTaskCount: _prevBgCount,
         activeBgTaskLabels: _prevBgLabels,
+        activeBgTasks: _prevBgTasks,
         ...base
       } = prevEnriched
       return {

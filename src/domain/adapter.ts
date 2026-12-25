@@ -138,7 +138,12 @@ function buildSessionMeta(
   else if (live?.pendingQuestions?.length) meta.pendingQuestions = live.pendingQuestions
   if (fact.taskSteps?.length) meta.taskSteps = fact.taskSteps
   else if (live?.taskSteps?.length) meta.taskSteps = live.taskSteps
-  if (fact.activeBgTaskLabels.length > 0) meta.activeBgTaskLabels = fact.activeBgTaskLabels
+  if (fact.activeBgTaskCount > 0 && fact.activeBgTaskLabels.length > 0) {
+    meta.activeBgTaskLabels = fact.activeBgTaskLabels
+  }
+  if (fact.activeBgTaskCount > 0 && fact.activeBgTasks && fact.activeBgTasks.length > 0) {
+    meta.activeBgTasks = fact.activeBgTasks
+  }
   if (live?.delegatedReviewerName) meta.delegatedReviewerName = live.delegatedReviewerName
   if (live?.promptMailType) meta.promptMailType = live.promptMailType
   if (live?.promptMailFromSessionId) meta.promptMailFromSessionId = live.promptMailFromSessionId

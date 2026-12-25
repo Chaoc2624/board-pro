@@ -143,6 +143,7 @@ import {
   RESUME_CATALOG_STORE_KEY,
   bareSessionId,
   createOrcaCliAdapter,
+  isWorkerDispatchEffectivelyActive,
   resumeCatalogFingerprint,
   type CollectedSessionFact,
   type CollectedWorldFacts,
@@ -3756,19 +3757,40 @@ export default function activate(orca: OrcaWorkerApi): void {
         const bare = bareSessionId(s.id)
         if (bare) liveByBare.set(bare, idx)
       })
+      const bgTasksSig = (
+        tasks?: ReadonlyArray<{ label: string; startedAt?: number; kind?: string }>
+      ): string => (tasks && tasks.length > 0 ? tasks.map((x) => `${x.label}|${x.startedAt ?? 0}|${x.kind ?? ''}`).join('\n') : '')
       for (const [bare, summary] of res.entries.entries()) {
         if (summary.activeBgTaskCount > 0) detectedActive = true
+        const nextTasks = summary.activeBgTaskCount > 0 ? (summary.activeBgTasks ?? []) : []
+        const nextLabels = summary.activeBgTaskCount > 0 ? summary.activeBgTaskLabels : []
+        const nextSig = bgTasksSig(nextTasks)
         const idx = liveByBare.get(bare)
         if (idx !== undefined) {
           const prev = liveSessions[idx]
           const prevCount = prev.activeBgTaskCount ?? 0
-          if (prevCount !== summary.activeBgTaskCount) {
+          const prevLabelsSig = prev.activeBgTaskLabels?.join('\n') ?? ''
+          const prevTasksSig = bgTasksSig(prev.activeBgTasks)
+          if (
+            prevCount !== summary.activeBgTaskCount ||
+            prevLabelsSig !== nextLabels.join('\n') ||
+            prevTasksSig !== nextSig
+          ) {
             mutated = true
+            const {
+              activeBgTaskCount: _oldCnt,
+              activeBgTaskLabels: _oldLbls,
+              activeBgTasks: _oldTasks,
+              ...restPrev
+            } = prev
             liveSessions[idx] = {
-              ...prev,
-              activeBgTaskCount: summary.activeBgTaskCount,
-              ...(summary.activeBgTaskLabels.length > 0
-                ? { activeBgTaskLabels: summary.activeBgTaskLabels }
+              ...restPrev,
+              ...(summary.activeBgTaskCount > 0
+                ? {
+                    activeBgTaskCount: summary.activeBgTaskCount,
+                    ...(nextLabels.length > 0 ? { activeBgTaskLabels: [...nextLabels] } : {}),
+                    ...(nextTasks.length > 0 ? { activeBgTasks: nextTasks.map((x) => ({ ...x })) } : {})
+                  }
                 : {})
             }
           }
@@ -3776,10 +3798,17 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (lastCollectedFacts) {
           for (const raw of lastCollectedFacts.rawSessions) {
             if (bareSessionId(raw.id) === bare || bareSessionId(raw.rawId) === bare) {
-              if (raw.activeBgTaskCount !== summary.activeBgTaskCount) {
+              const rawLabelsSig = raw.activeBgTaskLabels.join('\n')
+              const rawTasksSig = bgTasksSig(raw.activeBgTasks)
+              if (
+                raw.activeBgTaskCount !== summary.activeBgTaskCount ||
+                rawLabelsSig !== nextLabels.join('\n') ||
+                rawTasksSig !== nextSig
+              ) {
                 mutated = true
                 raw.activeBgTaskCount = summary.activeBgTaskCount
-                raw.activeBgTaskLabels = [...summary.activeBgTaskLabels]
+                raw.activeBgTaskLabels = [...nextLabels]
+                raw.activeBgTasks = nextTasks.length > 0 ? nextTasks.map((x) => ({ ...x })) : undefined
               }
             }
           }
@@ -3828,13 +3857,86 @@ export default function activate(orca: OrcaWorkerApi): void {
         'completed',
         'gone'
       ])
+      const nowMs = Date.now()
+      const factByBareForEval = new Map<string, CollectedSessionFact>()
+      if (lastCollectedFacts) {
+        for (const raw of lastCollectedFacts.rawSessions) {
+          const b = bareSessionId(raw.id) || bareSessionId(raw.rawId)
+          if (b) factByBareForEval.set(b, raw)
+        }
+      }
+      const liveByBareForEval = new Map<string, EnrichedLiveSession>()
+      for (const s of liveSessions) {
+        const b = bareSessionId(s.id)
+        if (b) liveByBareForEval.set(b, s)
+      }
+      const evalDockChildSession = (childSid: string, activeParentSids: ReadonlySet<string>) => {
+        if (!childSid) return null
+        const raw = factByBareForEval.get(childSid)
+        if (raw) {
+          return {
+            rawState: raw.rawState,
+            activeBgTaskCount: raw.activeBgTaskCount,
+            activeWorkingItemCount: raw.activeWorkingItemCount ?? 0,
+            hasActiveDescendants: raw.ownActiveChildCount > 0 || activeParentSids.has(childSid)
+          }
+        }
+        const live = liveByBareForEval.get(childSid)
+        if (live) {
+          return {
+            rawState: live.rawState,
+            activeBgTaskCount: live.activeBgTaskCount ?? 0,
+            hasActiveDescendants: (live.activeChildCount ?? 0) > 0 || activeParentSids.has(childSid)
+          }
+        }
+        return null
+      }
+      const activeDockParentSids = new Set<string>()
+      for (let pass = 0; pass < 3; pass += 1) {
+        let addedAny = false
+        for (const w of activeWorkers) {
+          const src = bareSessionId(w.sourceSessionId)
+          const did = (w.dispatchId || '').trim()
+          const st = (w.state || '').trim().toLowerCase()
+          if (!src || !did || !st || terminalStates.has(st) || activeDockParentSids.has(src)) continue
+          const child = bareSessionId(w.childSessionId || '')
+          const wCreatedAt = w.dispatchedAt && w.dispatchedAt > 0 ? w.dispatchedAt : w.changedAt > 0 ? w.changedAt : null
+          if (
+            isWorkerDispatchEffectivelyActive({
+              dockState: st,
+              childSession: child ? evalDockChildSession(child, activeDockParentSids) : null,
+              dispatchedAt: wCreatedAt,
+              now: nowMs
+            })
+          ) {
+            activeDockParentSids.add(src)
+            addedAny = true
+          }
+        }
+        if (!addedAny) break
+      }
+
       const directDispatchesBySource = new Map<string, Set<string>>()
       const directDockWorkersBySource = new Map<string, RawActiveDockWorkerFact[]>()
+      const activeDockDispatchIds = new Set<string>()
       for (const w of activeWorkers) {
         const src = bareSessionId(w.sourceSessionId)
         const did = (w.dispatchId || '').trim()
         const st = (w.state || '').trim().toLowerCase()
         if (!src || !did || !st || terminalStates.has(st)) continue
+        const child = bareSessionId(w.childSessionId || '')
+        const wCreatedAt = w.dispatchedAt && w.dispatchedAt > 0 ? w.dispatchedAt : w.changedAt > 0 ? w.changedAt : null
+        if (
+          !isWorkerDispatchEffectivelyActive({
+            dockState: st,
+            childSession: child ? evalDockChildSession(child, activeDockParentSids) : null,
+            dispatchedAt: wCreatedAt,
+            now: nowMs
+          })
+        ) {
+          continue
+        }
+        activeDockDispatchIds.add(did)
         let set = directDispatchesBySource.get(src)
         if (!set) {
           set = new Set<string>()
@@ -3871,7 +3973,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           const src = bareSessionId(w.sourceSessionId)
           const did = (w.dispatchId || '').trim()
           const st = (w.state || '').trim().toLowerCase()
-          if (!src || !did || !st || terminalStates.has(st)) continue
+          if (!src || !did || !st || terminalStates.has(st) || !activeDockDispatchIds.has(did)) continue
           const child = bareSessionId(w.childSessionId || '')
           if (child && child !== src) {
             const wCreatedAt =
@@ -4324,6 +4426,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         ...(botName ? { botName } : {}),
         activeBgTaskCount: matched?.activeBgTaskCount ?? 0,
         activeBgTaskLabels: matched?.activeBgTaskLabels ? [...matched.activeBgTaskLabels] : [],
+        ...(matched?.activeBgTasks && matched.activeBgTasks.length > 0
+          ? { activeBgTasks: matched.activeBgTasks.map((x) => ({ ...x })) }
+          : {}),
         ownActiveChildCount: matched?.activeChildCount ?? 0,
         isTidyUp: false,
         isHomeChat,

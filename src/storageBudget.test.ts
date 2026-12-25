@@ -293,6 +293,64 @@ describe('storage byte budget guard (Storage v3 + safeStorageSet)', () => {
     assert.equal(fitted.counts.done, 180)
     assert.equal(fitted.counts.turnHistory, 90)
   })
+
+  test('strips activeBgTasks from done cards and caps activeBgTasks count/label length on working cards when slimming for wire', () => {
+    const longCmd = `bun test ${'x'.repeat(200)}`
+    const workingCard = {
+      id: 'w-bg',
+      bucket: 'working',
+      title: 'Working with bg cmds',
+      promptPreview: 'p',
+      replyPreview: 'r'.repeat(400),
+      activeBgTaskCount: 6,
+      activeBgTaskLabels: Array.from({ length: 6 }, (_, i) => `${longCmd}-${i}`),
+      activeBgTasks: Array.from({ length: 6 }, (_, i) => ({
+        label: `${longCmd}-${i}`,
+        startedAt: T0 + i * 1000,
+        kind: 'command'
+      })),
+      updatedAt: T0
+    } as unknown as ReviewCard
+    const doneCard = {
+      id: 'd-bg',
+      bucket: 'done',
+      title: 'Done with stale bg cmds',
+      promptPreview: 'p',
+      replyPreview: 'r'.repeat(400),
+      activeBgTaskCount: 1,
+      activeBgTaskLabels: ['stale'],
+      activeBgTasks: [{ label: 'stale', startedAt: T0 }],
+      updatedAt: T0
+    } as unknown as ReviewCard
+
+    const snap = {
+      cards: [workingCard, doneCard],
+      archivedCards: [],
+      counts: {
+        review: 0,
+        needsDecision: 0,
+        working: 1,
+        workingRoots: 1,
+        workingSubtasks: 0,
+        workingTotal: 1,
+        snoozed: 0,
+        done: 1,
+        turnHistory: 0,
+        archived: 0
+      }
+    } as unknown as BoardSnapshot
+
+    // Force wire slimming by passing a tight budget below raw size
+    const fitted = fitBoardViewCacheForStorage(snap, measureJsonBytes(snap) - 10)
+    const fittedWorking = fitted.cards.find((c) => c.id === 'w-bg')
+    const fittedDone = fitted.cards.find((c) => c.id === 'd-bg')
+    assert.ok(fittedWorking)
+    assert.equal(fittedWorking?.activeBgTasks?.length, 4)
+    assert.ok((fittedWorking?.activeBgTasks?.[0]?.label.length ?? 0) <= 100)
+    assert.equal(fittedDone?.activeBgTasks, undefined)
+    assert.equal(fittedDone?.activeBgTaskLabels, undefined)
+    assert.equal(fittedDone?.activeBgTaskCount, undefined)
+  })
 })
 
 describe('safeStorageSet never throws', () => {

@@ -8,11 +8,13 @@ import {
   buildCollectedWorldFacts,
   createOrcaCliAdapter,
   isLiveWaitingBotItem,
+  isWorkerDispatchEffectivelyActive,
   readBackgroundTasksForSessions,
   readBotItemChatStates,
   readEnabledAutomationIds,
   readOrchestrationCrossBotSignals,
   summarizeActiveBackgroundTasks,
+  WORKER_DISPATCH_START_GRACE_MS,
   type EnrichedLiveSession,
   type RawBotItemChatState,
   type RawDockDelegation,
@@ -1596,5 +1598,287 @@ describe('Board Pro collector facts and cross-Bot topology guardrails', () => {
       else process.env.ORCA_USER_DATA_PATH = prevUserData
       rmSync(tmpDir, { recursive: true, force: true })
     }
+  })
+
+  test('summarizeActiveBackgroundTasks exposes structured activeBgTasks with startedAt and clears immediately when settled', () => {
+    const startedMs = 1_797_900_000_000
+    const running = summarizeActiveBackgroundTasks([
+      {
+        itemId: 'bg-1',
+        kind: 'background-task',
+        payloadJson: JSON.stringify({
+          type: 'background-task',
+          taskId: 'cmd-1',
+          kind: 'command',
+          state: 'working',
+          label: 'bun test --watch',
+          startedAt: startedMs
+        })
+      },
+      {
+        itemId: 'bg-2',
+        kind: 'background-task',
+        payloadJson: JSON.stringify({
+          type: 'background-task',
+          taskId: 'cmd-2',
+          kind: 'command',
+          state: 'working',
+          label: 'npm run dev',
+          startedAt: startedMs + 5_000
+        })
+      }
+    ])
+    assert.equal(running.activeBgTaskCount, 2)
+    assert.deepEqual(running.activeBgTaskLabels, ['bun test --watch', 'npm run dev'])
+    assert.deepEqual(running.activeBgTasks, [
+      { label: 'bun test --watch', startedAt: startedMs, kind: 'command' },
+      { label: 'npm run dev', startedAt: startedMs + 5_000, kind: 'command' }
+    ])
+
+    // Newer settled revision for cmd-1 and cmd-2 clears activeBgTasks completely
+    const settled = summarizeActiveBackgroundTasks([
+      {
+        itemId: 'bg-1-done',
+        kind: 'background-task',
+        payloadJson: JSON.stringify({
+          type: 'background-task',
+          taskId: 'cmd-1',
+          kind: 'command',
+          state: 'done',
+          label: 'bun test --watch',
+          startedAt: startedMs,
+          settledAt: startedMs + 30_000
+        })
+      },
+      {
+        itemId: 'bg-2-done',
+        kind: 'background-task',
+        payloadJson: JSON.stringify({
+          type: 'background-task',
+          taskId: 'cmd-2',
+          kind: 'command',
+          state: 'completed',
+          label: 'npm run dev',
+          startedAt: startedMs + 5_000,
+          settledAt: startedMs + 40_000
+        })
+      },
+      {
+        itemId: 'bg-1',
+        kind: 'background-task',
+        payloadJson: JSON.stringify({
+          type: 'background-task',
+          taskId: 'cmd-1',
+          kind: 'command',
+          state: 'working',
+          label: 'bun test --watch',
+          startedAt: startedMs
+        })
+      }
+    ])
+    assert.equal(settled.activeBgTaskCount, 0)
+    assert.deepEqual(settled.activeBgTaskLabels, [])
+    assert.deepEqual(settled.activeBgTasks, [])
+  })
+
+  test('idle paused worker (open dispatch + worker_dock_facts.state=ready + activity=idle) does NOT lock parent in Working, while active/bg-task/grace-window/grandchild/cross-Bot cases stay Working', () => {
+    const tNow = 1_798_000_000_000
+    const tOldDispatch = tNow - 3 * 60 * 60 * 1000 // 3 hours ago (well past 45s grace)
+    const tFreshDispatch = tNow - 10_000 // 10s ago (inside 45s grace)
+
+    const parentSid = '11111111-1111-4111-8111-111111111111'
+    const workerSid = '22222222-2222-4222-8222-222222222222'
+    const grandWorkerSid = '33333333-3333-4333-8333-333333333333'
+
+    const makeIdleWorkerRow = (overrides: Partial<RawWorkerRow> = {}): RawWorkerRow => ({
+      runId: 'run_idle_1',
+      dispatchId: 'ctx_idle_1',
+      state: 'ready',
+      workerState: 'ready',
+      dispatchStatus: 'dispatched',
+      resource: { endpointIncarnation: `structured:${workerSid}` },
+      projection: {
+        stage: { dispatch: 'dispatched', worker: 'ready', activity: 'idle' },
+        outcome: 'in_progress',
+        liveness: { verdict: 'live' }
+      },
+      ...overrides
+    })
+
+    // 1. Regression: open dispatch + state='ready' + activity='idle' + child done (no bg tasks) -> NOT active
+    const idleFacts = buildCollectedWorldFacts({
+      capturedAt: tNow,
+      partialSnapshot: false,
+      sessions: [
+        makeSession(parentSid, { rawState: 'done', updatedAt: tOldDispatch + 60_000 }),
+        makeSession(workerSid, { rawState: 'done', updatedAt: tOldDispatch + 60_000 })
+      ],
+      runs: [{ id: 'run_idle_1', coordinator_handle: `orca_session_id:${parentSid}` }],
+      workers: [makeIdleWorkerRow()],
+      activeDockWorkers: [
+        {
+          dispatchId: 'ctx_idle_1',
+          sourceSessionId: parentSid,
+          childSessionId: workerSid,
+          state: 'ready',
+          changedAt: tOldDispatch + 60_000,
+          dispatchedAt: tOldDispatch
+        }
+      ]
+    })
+    assert.equal(idleFacts.rawSessions.find((s) => s.id === parentSid)?.ownActiveChildCount, 0)
+    const staticEdge = idleFacts.orchestrationEdges.find(
+      (e) => e.parentSessionId === parentSid && e.childSessionId === workerSid
+    )
+    assert.ok(staticEdge, 'static parent-child orchestration edge must still be preserved for hierarchy/batch-relay')
+    assert.equal(staticEdge?.active, false, 'idle worker edge must be marked active: false')
+
+    // 2. Positive control A: same state='ready', but activity='working' -> stays active
+    const workingFacts = buildCollectedWorldFacts({
+      capturedAt: tNow,
+      partialSnapshot: false,
+      sessions: [
+        makeSession(parentSid, { rawState: 'done', updatedAt: tOldDispatch + 60_000 }),
+        makeSession(workerSid, { rawState: 'done', updatedAt: tOldDispatch + 60_000 })
+      ],
+      runs: [{ id: 'run_idle_1', coordinator_handle: `orca_session_id:${parentSid}` }],
+      workers: [
+        makeIdleWorkerRow({
+          projection: {
+            stage: { dispatch: 'dispatched', worker: 'ready', activity: 'working' },
+            outcome: 'in_progress',
+            liveness: { verdict: 'live' }
+          }
+        })
+      ],
+      activeDockWorkers: [
+        {
+          dispatchId: 'ctx_idle_1',
+          sourceSessionId: parentSid,
+          childSessionId: workerSid,
+          state: 'ready',
+          changedAt: tOldDispatch + 60_000,
+          dispatchedAt: tOldDispatch
+        }
+      ]
+    })
+    assert.equal(workingFacts.rawSessions.find((s) => s.id === parentSid)?.ownActiveChildCount, 1)
+    assert.equal(
+      workingFacts.orchestrationEdges.some(
+        (e) => e.parentSessionId === parentSid && e.childSessionId === workerSid && e.active
+      ),
+      true
+    )
+
+    // 3. Positive control B: activity='idle' but child has a running background command -> stays active
+    const bgTaskFacts = buildCollectedWorldFacts({
+      capturedAt: tNow,
+      partialSnapshot: false,
+      sessions: [
+        makeSession(parentSid, { rawState: 'done', updatedAt: tOldDispatch + 60_000 }),
+        makeSession(workerSid, {
+          rawState: 'done',
+          updatedAt: tOldDispatch + 60_000,
+          activeBgTaskCount: 1,
+          activeBgTaskLabels: ['bun test --watch']
+        })
+      ],
+      runs: [{ id: 'run_idle_1', coordinator_handle: `orca_session_id:${parentSid}` }],
+      workers: [makeIdleWorkerRow()],
+      activeDockWorkers: [
+        {
+          dispatchId: 'ctx_idle_1',
+          sourceSessionId: parentSid,
+          childSessionId: workerSid,
+          state: 'ready',
+          changedAt: tOldDispatch + 60_000,
+          dispatchedAt: tOldDispatch
+        }
+      ]
+    })
+    assert.equal(bgTaskFacts.rawSessions.find((s) => s.id === parentSid)?.ownActiveChildCount, 1)
+    assert.equal(
+      bgTaskFacts.orchestrationEdges.some(
+        (e) => e.parentSessionId === parentSid && e.childSessionId === workerSid && e.active
+      ),
+      true
+    )
+
+    // 4. Positive control C: freshly dispatched worker inside start grace window (<45s) -> stays active
+    const graceFacts = buildCollectedWorldFacts({
+      capturedAt: tNow,
+      partialSnapshot: false,
+      sessions: [
+        makeSession(parentSid, { rawState: 'done', updatedAt: tFreshDispatch }),
+        makeSession(workerSid, { rawState: 'done', updatedAt: tFreshDispatch })
+      ],
+      runs: [{ id: 'run_idle_1', coordinator_handle: `orca_session_id:${parentSid}` }],
+      workers: [makeIdleWorkerRow()],
+      activeDockWorkers: [
+        {
+          dispatchId: 'ctx_idle_1',
+          sourceSessionId: parentSid,
+          childSessionId: workerSid,
+          state: 'ready',
+          changedAt: tFreshDispatch,
+          dispatchedAt: tFreshDispatch
+        }
+      ]
+    })
+    assert.equal(graceFacts.rawSessions.find((s) => s.id === parentSid)?.ownActiveChildCount, 1)
+
+    // 5. Positive control D: idle middle worker with an actively working grandchild worker -> parent stays active
+    const grandchildFacts = buildCollectedWorldFacts({
+      capturedAt: tNow,
+      partialSnapshot: false,
+      sessions: [
+        makeSession(parentSid, { rawState: 'done', updatedAt: tOldDispatch + 60_000 }),
+        makeSession(workerSid, { rawState: 'done', updatedAt: tOldDispatch + 60_000 }),
+        makeSession(grandWorkerSid, { rawState: 'working', updatedAt: tNow - 2_000 })
+      ],
+      workers: [makeIdleWorkerRow()],
+      activeDockWorkers: [
+        {
+          dispatchId: 'ctx_idle_1',
+          sourceSessionId: parentSid,
+          childSessionId: workerSid,
+          state: 'ready',
+          changedAt: tOldDispatch + 60_000,
+          dispatchedAt: tOldDispatch
+        },
+        {
+          dispatchId: 'ctx_grand_1',
+          sourceSessionId: workerSid,
+          childSessionId: grandWorkerSid,
+          state: 'ready',
+          changedAt: tNow - 2_000,
+          dispatchedAt: tOldDispatch + 120_000
+        }
+      ]
+    })
+    assert.equal(grandchildFacts.rawSessions.find((s) => s.id === workerSid)?.ownActiveChildCount, 1)
+    assert.equal(grandchildFacts.rawSessions.find((s) => s.id === parentSid)?.ownActiveChildCount, 1)
+
+    // Direct predicate sanity check around grace boundary
+    assert.equal(
+      isWorkerDispatchEffectivelyActive({
+        dockState: 'ready',
+        workerRow: makeIdleWorkerRow(),
+        childSession: { rawState: 'done', activeBgTaskCount: 0 },
+        dispatchedAt: tNow - WORKER_DISPATCH_START_GRACE_MS - 1,
+        now: tNow
+      }),
+      false
+    )
+    assert.equal(
+      isWorkerDispatchEffectivelyActive({
+        dockState: 'ready',
+        workerRow: makeIdleWorkerRow(),
+        childSession: { rawState: 'done', activeBgTaskCount: 0 },
+        dispatchedAt: tNow - WORKER_DISPATCH_START_GRACE_MS + 1_000,
+        now: tNow
+      }),
+      true
+    )
   })
 })

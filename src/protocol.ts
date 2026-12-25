@@ -56,6 +56,12 @@ export interface TaskStepItem {
   status: TaskStepStatus
 }
 
+export interface ActiveBgTaskItem {
+  label: string
+  startedAt?: number
+  kind?: string
+}
+
 export type InterruptionKind = 'quota' | 'network' | 'cancelled' | 'failed' | 'stalled'
 
 export interface SessionInterruption {
@@ -306,6 +312,7 @@ export interface ReviewCard {
   /** Active unsettled background commands (`background-task`) currently running on this session (Item #398). */
   activeBgTaskCount?: number
   activeBgTaskLabels?: string[]
+  activeBgTasks?: ActiveBgTaskItem[]
   waitingForChildren: boolean
   /** True when the card is held in `working` by a cross-Bot pending ask or linked `Waiting` Orca item. */
   waitingForExternal?: boolean

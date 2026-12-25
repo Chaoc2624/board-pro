@@ -59,6 +59,7 @@ import {
 } from './domain/index'
 import type { Locale } from './i18n/index'
 import type {
+  ActiveBgTaskItem,
   BoardSnapshotCounts,
   LiveSession,
   NeedsYouItem,
@@ -1413,6 +1414,26 @@ function toReviewCardFromSession(
   const activeBgTaskLabels = Array.isArray(meta.activeBgTaskLabels)
     ? (meta.activeBgTaskLabels as string[]).filter((x) => typeof x === 'string' && x.trim().length > 0).slice(0, 4)
     : undefined
+  const activeBgTasks: ActiveBgTaskItem[] | undefined = Array.isArray(meta.activeBgTasks)
+    ? (meta.activeBgTasks as unknown[])
+        .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
+        .map((x): ActiveBgTaskItem | null => {
+          const label = typeof x.label === 'string' ? x.label.trim() : ''
+          if (!label) return null
+          const startedAt =
+            typeof x.startedAt === 'number' && Number.isFinite(x.startedAt) && x.startedAt > 0
+              ? x.startedAt
+              : undefined
+          const kind = typeof x.kind === 'string' && x.kind.trim() ? x.kind.trim() : undefined
+          return {
+            label,
+            ...(startedAt !== undefined ? { startedAt } : {}),
+            ...(kind !== undefined ? { kind } : {})
+          }
+        })
+        .filter((x): x is ActiveBgTaskItem => x !== null)
+        .slice(0, 4)
+    : undefined
   const waitingForExternal = s.liveness === 'waiting_external'
   const waitingForChildren = s.liveness === 'running_bg_tasks' || waitingForExternal
 
@@ -1515,6 +1536,9 @@ function toReviewCardFromSession(
     ...(s.activeBgTaskCount > 0 ? { activeBgTaskCount: s.activeBgTaskCount } : {}),
     ...(s.activeBgTaskCount > 0 && activeBgTaskLabels && activeBgTaskLabels.length > 0
       ? { activeBgTaskLabels }
+      : {}),
+    ...(s.activeBgTaskCount > 0 && activeBgTasks && activeBgTasks.length > 0
+      ? { activeBgTasks }
       : {}),
     waitingForChildren,
     ...(waitingForExternal ? { waitingForExternal: true } : {}),

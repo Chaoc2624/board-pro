@@ -310,6 +310,12 @@ import {
   toggleTaskStepsOverride
 } from './taskStepsState'
 import {
+  buildBgTasksFingerprint,
+  pruneBgTasksExpandedIds,
+  renderBgTasksBlock,
+  toggleBgTasksExpanded
+} from './bgTasksState'
+import {
   LANGUAGE_STORAGE_KEY,
   applyStaticI18n,
   getLocale,
@@ -526,6 +532,7 @@ const switchSuccess = new Map<string, SwitchSuccess>()
 let seenReviewIds = new Set<string>()
 let expandedDetailIds = new Set<string>()
 let taskStepsOpenOverride = new Map<string, boolean>()
+let expandedBgTaskCardIds = new Set<string>()
 let collapsedContextIds = new Set<string>()
 let expandedWlChildrenIds = new Set<string>()
 let runningViewMode: RunningViewMode = 'grouped'
@@ -569,6 +576,7 @@ function pruneStaleWorkingProgressStates(snapshot: BoardSnapshot): void {
     liveWorkingProgressIds,
     prunedCollapsedIds
   )
+  pruneBgTasksExpandedIds(expandedBgTaskCardIds, snapshot.cards)
   knownWorkingProgressIds.clear()
   for (const id of liveWorkingProgressIds) {
     knownWorkingProgressIds.add(id)
@@ -1792,6 +1800,7 @@ function buildCardListFingerprint(
     const quoteState = resolveCardQuoteState(c.id)
     const stepsLen = c.taskSteps?.length ?? 0
     const stepsOpen = stepsLen > 0 ? (taskStepsOpenOverride.get(c.id) ?? 'd') : ''
+    const bgTasksSig = buildBgTasksFingerprint(c, expandedBgTaskCardIds)
     const isExp = expandedDetailIds.has(c.id) ? '1' : '0'
     const isBusy = busyIds.has(c.id) ? '1' : '0'
     const isResuming = resumingIds.has(c.id) ? '1' : '0'
@@ -1802,7 +1811,7 @@ function buildCardListFingerprint(
       ? `${c.linkedSessionSummary.sessionId}:${c.linkedSessionSummary.liveness}:${c.linkedSessionSummary.workingSinceAt || 0}:${c.linkedSessionSummary.updatedAt}:${c.linkedSessionSummary.hasUnackedHardHealth ? 1 : 0}:${c.linkedSessionSummary.promptPreview?.length || 0}`
       : ''
     const healthSig = c.health && c.health.kind !== 'ok' ? `${c.health.kind}:${c.health.hard ? 1 : 0}` : ''
-    const rowSig = `${c.id}\x1f${c.updatedAt}\x1f${c.completedAt || 0}\x1f${c.archivedAt || 0}\x1f${c.title}\x1f${c.replyHash || ''}\x1f${c.promptPreview?.length || 0}\x1f${c.replyPreview?.length || 0}\x1f${c.promptTruncated ? 1 : 0}\x1f${c.replyTruncated ? 1 : 0}\x1f${c.interruption?.kind || ''}\x1f${healthSig}\x1f${linkedSig}\x1f${recoveryFingerprint(c)}\x1f${c.hasPendingDecision ? 1 : 0}\x1f${c.handoff?.toAgent || ''}\x1f${c.snooze?.untilAt || 0}\x1f${stepsLen}:${stepsOpen}\x1f${isExp}${isBusy}${isResuming}${isCurConv}${isNewRev}${quoteState}\x1f${hitSig}\x1e`
+    const rowSig = `${c.id}\x1f${c.updatedAt}\x1f${c.completedAt || 0}\x1f${c.archivedAt || 0}\x1f${c.title}\x1f${c.replyHash || ''}\x1f${c.promptPreview?.length || 0}\x1f${c.replyPreview?.length || 0}\x1f${c.promptTruncated ? 1 : 0}\x1f${c.replyTruncated ? 1 : 0}\x1f${c.interruption?.kind || ''}\x1f${healthSig}\x1f${linkedSig}\x1f${recoveryFingerprint(c)}\x1f${c.hasPendingDecision ? 1 : 0}\x1f${c.handoff?.toAgent || ''}\x1f${c.snooze?.untilAt || 0}\x1f${stepsLen}:${stepsOpen}\x1f${bgTasksSig}\x1f${isExp}${isBusy}${isResuming}${isCurConv}${isNewRev}${quoteState}\x1f${hitSig}\x1e`
     h = hashFingerprintStep(h, rowSig)
   }
   return `${listKey}:${cards.length}:${(h >>> 0).toString(36)}`
@@ -3512,6 +3521,7 @@ function renderWorkingCard(
           autoExpandForFilter: Boolean(opts.autoExpandForFilter),
           animatingParentId: opts.animatingSubtreeParentId ?? null,
           collapsedDetailIds: collapsedWorkingProgressIds,
+          expandedBgTaskCardIds,
           childNodes: opts.childNodes,
           parentBotName: card.botName,
           isBusy: (cid) => busyIds.has(cid),
@@ -3565,6 +3575,14 @@ function renderWorkingCard(
       </div>
       ${renderCardTitleEl(card)}
       ${renderTaskStepsBlock(card)}
+      ${
+        isFailedFlatSubtask
+          ? ''
+          : renderBgTasksBlock(card, {
+              expanded: expandedBgTaskCardIds.has(card.id),
+              compact
+            })
+      }
       ${bodyAndDrawerHtml}
     </article>`
 }
@@ -6274,6 +6292,13 @@ reviewListEl.addEventListener('click', (ev) => {
     if (syncWorkingTaskStepsToggle(id, defaultOpen, nextExpanded, collapsedWorkingProgressIds)) {
       persistCollapsedWorkingProgressIds()
     }
+    renderReviewView()
+    return
+  }
+  if (action === 'toggle-bg-tasks') {
+    ev.preventDefault()
+    ev.stopPropagation()
+    toggleBgTasksExpanded(id, expandedBgTaskCardIds)
     renderReviewView()
     return
   }

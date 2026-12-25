@@ -286,6 +286,7 @@ export function slimDoneCardForWire(c: ReviewCard): ReviewCard {
   delete next.reviewReadState
   delete next.activeBgTaskCount
   delete next.activeBgTaskLabels
+  delete next.activeBgTasks
   if (next.workingSinceAt === null) delete next.workingSinceAt
   if (next.reviewSinceAt === null) delete next.reviewSinceAt
   if (next.readAt === null) delete next.readAt
@@ -335,7 +336,31 @@ function slimBoardSnapshotForWire(snapshot: BoardSnapshot): BoardSnapshot {
     ? snapshot.turnHistoryCards.map(slimTurnHistoryCardForWire)
     : snapshot.turnHistoryCards
 
-  const cards = snapshot.cards.map((c) => (c.bucket === 'done' ? slimDoneCardForWire(c) : c))
+  const cards = snapshot.cards.map((c) => {
+    if (c.bucket === 'done') return slimDoneCardForWire(c)
+    if (!c.activeBgTasks && !c.activeBgTaskLabels) return c
+    if ((c.activeBgTaskCount ?? 0) <= 0) {
+      const next: Record<string, unknown> = { ...c }
+      delete next.activeBgTaskCount
+      delete next.activeBgTaskLabels
+      delete next.activeBgTasks
+      return next as unknown as ReviewCard
+    }
+    const slimBgLabels = Array.isArray(c.activeBgTaskLabels)
+      ? c.activeBgTaskLabels.slice(0, 4).map((l) => slimText(l, 100) ?? '')
+      : undefined
+    const slimBgTasks = Array.isArray(c.activeBgTasks)
+      ? c.activeBgTasks.slice(0, 4).map((item) => ({
+          ...item,
+          label: slimText(item.label, 100) ?? ''
+        }))
+      : undefined
+    return {
+      ...c,
+      ...(slimBgLabels ? { activeBgTaskLabels: slimBgLabels } : {}),
+      ...(slimBgTasks ? { activeBgTasks: slimBgTasks } : {})
+    }
+  })
 
   return {
     ...snapshot,

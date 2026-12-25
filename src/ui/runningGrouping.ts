@@ -14,6 +14,7 @@ import { getLocale, interruptionLabel, localizeSentinelText, t, type Locale } fr
 import { inferDefaultBatchMode } from '../batchRelay'
 import { isQuotaFailure } from '../quotaErrors'
 import type { CardQuoteButtonState } from './cardOpenInteraction'
+import { renderBgTasksBlock, resolveVisibleBgTasks } from './bgTasksState'
 import {
   agentLabel,
   cleanCardPrompt,
@@ -801,6 +802,7 @@ function makeFallbackWorkingCardFromNode(node: ExecutionTreeNode, locale: Locale
     ...(node.interruptedChildRefs.length > 0 ? { interruptedChildRefs: node.interruptedChildRefs } : {}),
     needsDecision: node.card.needsDecision,
     activeChildCount: Math.max(s.ownActiveChildCount, s.activeBgTaskCount, s.subtreeStats.running),
+    ...(s.activeBgTaskCount > 0 ? { activeBgTaskCount: s.activeBgTaskCount } : {}),
     waitingForChildren: s.liveness === 'running_bg_tasks' || s.liveness === 'waiting_external',
     ...(s.liveness === 'waiting_external' ? { waitingForExternal: true } : {}),
     ...(node.parentId ? { parentSessionId: node.parentId } : {}),
@@ -1603,6 +1605,8 @@ export interface SubtaskTreeDrawerOptions {
   animatingParentId?: string | null
   /** Manually collapsed leaf subtask task-step checklist IDs (default-open: leaf subtasks with taskSteps expand unless present here). */
   collapsedDetailIds?: ReadonlySet<string>
+  /** Expanded card IDs for multi-command running background task lists (survives 1s polling). */
+  expandedBgTaskCardIds?: ReadonlySet<string>
   /** Pre-computed tree depth metadata adapted directly from `ExecutionTree`. */
   childNodes?: readonly RunningSubtaskNode[]
   /** Optional parent Bot name used to strip redundant `<parentBotName>: ` prefix on cross-Bot subtask subtitles. */
@@ -1960,6 +1964,7 @@ export function renderSubtaskTreeDrawer(
       const failedBadgeText = interruptionFullLabel || failedShortLabel
       const failedTooltip = interruptionDetail || failedBadgeText
       const hasSteps = Boolean(stepsSummary && child.taskSteps && child.taskSteps.length > 0)
+      const hasBgTasks = !isFailed && resolveVisibleBgTasks(child).length > 0
       const hasErrorDetail = Boolean(isFailed && (interruptionDetail || failedBadgeText))
 
       // Collapse/expand control semantics (strictly zero misleading "Details ^/v" or cramped top-right "3/5 ^" buttons):
@@ -1983,9 +1988,9 @@ export function renderSubtaskTreeDrawer(
         const toggleInnerHtml = renderSubtaskChildrenToggleInner(subtreeSummary, isSubtreeExpanded, locale)
         rowToggleHtml = `<button class="subtask-children-hit${stateCls}${failCls}${curCls}" type="button" data-action="toggle-working-children" data-id="${esc(child.id)}" data-auto-expand="${autoAttr}" aria-expanded="${isSubtreeExpanded}" aria-label="${esc(toggleAria)}" title="${esc(toggleAria)}"><span class="subtask-children-btn${stateCls}${failCls}${curCls}">${toggleInnerHtml}${renderSubtaskDetailChevron(isSubtreeExpanded)}</span></button>`
         // Intermediate parents surface errors, full-width step bar, or concise subtitle cleanly without duplicate top-row controls.
-        showDetailPanel = hasErrorDetail || hasSteps || (!secondaryLabel && !opts.compact && Boolean(detailPrompt))
+        showDetailPanel = hasErrorDetail || hasSteps || hasBgTasks || (!secondaryLabel && !opts.compact && Boolean(detailPrompt))
       } else {
-        showDetailPanel = hasErrorDetail || hasSteps || Boolean(detailPrompt)
+        showDetailPanel = hasErrorDetail || hasSteps || hasBgTasks || Boolean(detailPrompt)
       }
 
       const roleBadgeHtml = renderSubtaskRoleBadge(role, locale)
@@ -2078,8 +2083,17 @@ export function renderSubtaskTreeDrawer(
                 ${stepsUlHtml}
               </div>`
         }
+        const bgTasksHtml = hasBgTasks
+          ? renderBgTasksBlock(child, {
+              expanded: Boolean(opts.expandedBgTaskCardIds?.has(child.id)),
+              compact: true,
+              subtask: true,
+              now,
+              locale
+            })
+          : ''
         const detailActionsHtml = ''
-        detailPanelHtml = `<div class="subtask-detail-panel${isFailed ? ' is-failed' : ''}" data-subtask-detail="${esc(child.id)}">${errorBannerHtml}${promptHtml}${stepsListHtml}${detailActionsHtml}</div>`
+        detailPanelHtml = `<div class="subtask-detail-panel${isFailed ? ' is-failed' : ''}" data-subtask-detail="${esc(child.id)}">${errorBannerHtml}${promptHtml}${stepsListHtml}${bgTasksHtml}${detailActionsHtml}</div>`
       }
 
       const rowClasses = ['subtask-tree-row', `is-depth-${visualDepth}`]
