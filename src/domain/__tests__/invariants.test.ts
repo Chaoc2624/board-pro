@@ -1,4 +1,4 @@
-// Comprehensive tests for all 12 mandatory domain invariants + 04:54:38 ChaoBao 3-hop incident regression.
+// Comprehensive tests for all 12 mandatory domain invariants + 04:54:38 CoordBot 3-hop incident regression.
 
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
@@ -27,7 +27,7 @@ import {
 } from './invariantChecker'
 
 describe('Domain Engine — 12 Mandatory Invariants & 04:54:38 Incident Regression', () => {
-  test('INCIDENT REGRESSION (04:54:38 ChaoBao 3-hop cross-Bot callback + historical turn): ChaoBao MUST be top-level working root, Trace Bot & Growth Teacher MUST stay idle', () => {
+  test('INCIDENT REGRESSION (04:54:38 CoordBot 3-hop cross-Bot callback + historical turn): CoordBot MUST be top-level working root, Trace Bot & Growth Teacher MUST stay idle', () => {
     const t0356 = BASE_TS
     const t0358 = BASE_TS + 2 * 60_000
     const t0424 = BASE_TS + 28 * 60_000
@@ -38,16 +38,16 @@ describe('Domain Engine — 12 Mandatory Invariants & 04:54:38 Incident Regressi
     const t0452 = BASE_TS + 56 * 60_000
     const t0454 = BASE_TS + 58 * 60_000
 
-    const CHAOBAO = '11111111-1111-4111-8111-111111111111'
+    const COORDBOT = '11111111-1111-4111-8111-111111111111'
     const TRACE_BOT = '22222222-2222-4222-8222-222222222222'
     const GROWTH_BOT = '33333333-3333-4333-8333-333333333333'
     const ROOT_KEY = 'rk_incident_045438'
 
     const crossBotEdges = [
-      // Depth 1: ChaoBao -> Trace Bot (handoff at 03:56)
+      // Depth 1: CoordBot -> Trace Bot (handoff at 03:56)
       makeCrossBotEdge({
         id: 'msg_5c3c8eaac96c',
-        sourceSessionId: CHAOBAO,
+        sourceSessionId: COORDBOT,
         targetSessionId: TRACE_BOT,
         purpose: 'handoff',
         rootKey: ROOT_KEY,
@@ -59,10 +59,10 @@ describe('Domain Engine — 12 Mandatory Invariants & 04:54:38 Incident Regressi
         createdAt: t0356,
         lastAt: t0356
       }),
-      // Depth 1: ChaoBao -> Growth Teacher (handoff at 03:56)
+      // Depth 1: CoordBot -> Growth Teacher (handoff at 03:56)
       makeCrossBotEdge({
         id: 'msg_eacf7b790369',
-        sourceSessionId: CHAOBAO,
+        sourceSessionId: COORDBOT,
         targetSessionId: GROWTH_BOT,
         purpose: 'handoff',
         rootKey: ROOT_KEY,
@@ -89,11 +89,11 @@ describe('Domain Engine — 12 Mandatory Invariants & 04:54:38 Incident Regressi
         createdAt: t0358,
         lastAt: t0358
       }),
-      // Depth 3: Growth Teacher -> ChaoBao (3-hop reverse callback answering depth 2 at 04:26, replied at 04:27, NO endedAt!)
+      // Depth 3: Growth Teacher -> CoordBot (3-hop reverse callback answering depth 2 at 04:26, replied at 04:27, NO endedAt!)
       makeCrossBotEdge({
         id: 'msg_88be6a616d49',
         sourceSessionId: GROWTH_BOT,
-        targetSessionId: CHAOBAO,
+        targetSessionId: COORDBOT,
         purpose: 'question',
         rootKey: ROOT_KEY,
         depth: 3,
@@ -106,9 +106,9 @@ describe('Domain Engine — 12 Mandatory Invariants & 04:54:38 Incident Regressi
       })
     ]
 
-    // Step A (04:47): All three finished; ChaoBao just completed the 04:47 "外网访问" turn.
-    const chaobao0447 = makeSession({
-      id: CHAOBAO,
+    // Step A (04:47): All three finished; CoordBot just completed the 04:47 "外网访问" turn.
+    const coordbot0447 = makeSession({
+      id: COORDBOT,
       title: 'Orca 远程桌面链接外网访问',
       botName: 'AtlasBot',
       isBotChat: true,
@@ -132,23 +132,23 @@ describe('Domain Engine — 12 Mandatory Invariants & 04:54:38 Incident Regressi
     })
     const growth0430 = makeSession({
       id: GROWTH_BOT,
-      title: 'seo-kit 跨平台迁移与部署准备',
+      title: 'docs-kit 跨平台迁移与部署准备',
       botName: 'GrowthBot',
       isBotChat: true,
       origin: 'bot_topic',
       rawState: 'done',
       updatedAt: t0430,
-      reply: 'seo-kit 迁移方案已确认完毕。'
+      reply: 'docs-kit 迁移方案已确认完毕。'
     })
 
     let ledger = createEmptyLedger(true)
-    ledger = ackSessionInLedger(ledger, chaobao0447, t0447 + 1_000)
+    ledger = ackSessionInLedger(ledger, coordbot0447, t0447 + 1_000)
     ledger = ackSessionInLedger(ledger, trace0424, t0424 + 1_000)
     ledger = ackSessionInLedger(ledger, growth0430, t0430 + 1_000)
 
     const world0447 = makeWorld({
       capturedAt: t0447 + 2_000,
-      rawSessions: [chaobao0447, trace0424, growth0430],
+      rawSessions: [coordbot0447, trace0424, growth0430],
       crossBotEdges
     })
     const step1 = deriveBoardModel(world0447, ledger, createEmptyCarryState(), t0447 + 2_000)
@@ -162,9 +162,9 @@ describe('Domain Engine — 12 Mandatory Invariants & 04:54:38 Incident Regressi
       label: '04:47 baseline'
     })
 
-    // Step B (04:54:38): Owner sent new turn at 04:52:28; ChaoBao is actively working with 1 background command.
-    const chaobao0454 = makeSession({
-      id: CHAOBAO,
+    // Step B (04:54:38): Owner sent new turn at 04:52:28; CoordBot is actively working with 1 background command.
+    const coordbot0454 = makeSession({
+      id: COORDBOT,
       title: '远程桌面分辨率修复',
       botName: 'AtlasBot',
       isBotChat: true,
@@ -181,7 +181,7 @@ describe('Domain Engine — 12 Mandatory Invariants & 04:54:38 Incident Regressi
 
     const world0454 = makeWorld({
       capturedAt: t0454,
-      rawSessions: [chaobao0454, trace0424, growth0430],
+      rawSessions: [coordbot0454, trace0424, growth0430],
       crossBotEdges
     })
     const step2 = deriveBoardModel(world0454, step1.ledger, step1.carryState, t0454, {
@@ -199,13 +199,13 @@ describe('Domain Engine — 12 Mandatory Invariants & 04:54:38 Incident Regressi
     })
 
     // Core assertions for the real-world incident:
-    const chaobaoEntity = step2.model.sessionsById[CHAOBAO]
+    const coordbotEntity = step2.model.sessionsById[COORDBOT]
     const traceEntity = step2.model.sessionsById[TRACE_BOT]
     const growthEntity = step2.model.sessionsById[GROWTH_BOT]
 
-    assert.equal(chaobaoEntity.parentEdge, null, 'ChaoBao MUST be a top-level root (parentEdge === null)')
-    assert.equal(chaobaoEntity.depth, 0)
-    assert.equal(chaobaoEntity.liveness, 'running_self')
+    assert.equal(coordbotEntity.parentEdge, null, 'CoordBot MUST be a top-level root (parentEdge === null)')
+    assert.equal(coordbotEntity.depth, 0)
+    assert.equal(coordbotEntity.liveness, 'running_self')
 
     assert.equal(traceEntity.liveness, 'idle', 'Trace Bot MUST NOT be pulled back into working')
     assert.equal(growthEntity.liveness, 'idle', 'Growth Teacher MUST NOT be pulled back into working')
@@ -213,7 +213,7 @@ describe('Domain Engine — 12 Mandatory Invariants & 04:54:38 Incident Regressi
     assert.equal(proj2.counts.workingRoots, 1)
     assert.equal(proj2.counts.workingSubtasks, 0)
     assert.equal(proj2.counts.workingTotal, 1)
-    assert.deepEqual(proj2.workingTree.roots, [CHAOBAO])
+    assert.deepEqual(proj2.workingTree.roots, [COORDBOT])
 
     // 04:47 historical turn is isolated in `turnHistoryCards`, NEVER mixed into `doneCards`,
     // and dynamically flags `sourceSessionRunning === true`.
@@ -590,13 +590,13 @@ describe('Domain Engine — 12 Mandatory Invariants & 04:54:38 Incident Regressi
     const proj = projectBoardModel(res.model)
     assertAllTwelveInvariants({ world, prevLedger: createEmptyLedger(true), result: res, projection: proj, now: BASE_TS })
 
-    // Only root + child-run are in workingTree; child-fail stays in review AND is referenced read-only on root!
+    // Only root + child-run are in workingTree; child-fail is shown on root and nowhere else.
     assert.equal(proj.counts.workingRoots, 1)
     assert.equal(proj.counts.workingSubtasks, 1)
     assert.equal(proj.counts.workingTotal, 2)
     assert.equal(proj.workingTree.nodesById['root'].interruptedChildRefs.length, 1)
     assert.equal(proj.workingTree.nodesById['root'].interruptedChildRefs[0].sessionId, 'child-fail')
-    assert.ok(proj.reviewCards.some((c) => c.cardType === 'session' && c.id === 'child-fail'))
+    assert.equal(proj.reviewCards.some((c) => c.id === 'child-fail'), false)
   })
 
   test('I12 (Closed Soft Edge Auto-Severing): closed cross-Bot edge severs once target opens newer human turn', () => {
@@ -1337,7 +1337,7 @@ describe('Domain Engine — 12 Mandatory Invariants & 04:54:38 Incident Regressi
 
     const parentBot = makeSession({
       id: PARENT_ID,
-      title: '中国游网站配置CF邮箱转发与飞书通知',
+      title: '示例站点配置邮箱转发与告警通知',
       isBotChat: true,
       botName: 'GrowthBot',
       origin: 'bot_topic',
@@ -1349,16 +1349,16 @@ describe('Domain Engine — 12 Mandatory Invariants & 04:54:38 Incident Regressi
     })
     const handoffChild = makeSession({
       id: CHILD_ID,
-      title: '启动 Worker 接单施工并回复增长老师',
+      title: '启动 Worker 接单施工并回复分析助手',
       isBotChat: true,
-      botName: 'SoyBot',
+      botName: 'WorkerBot',
       origin: 'bot_topic',
       hadHumanInteraction: false,
       rawState: 'done',
       stateStartedAt: tDoneMs,
       updatedAt: tDoneMs + 1,
       prompt: '──── From: STRUCTWORKER_28D72D7C (worker_done) ──── done',
-      reply: '已核验一致并向增长老师回报结果。'
+      reply: '已核验一致并向分析助手回报结果。'
     })
     const multiHopChild = makeSession({
       id: GRANDCHILD_BOT_ID,
@@ -1388,7 +1388,7 @@ describe('Domain Engine — 12 Mandatory Invariants & 04:54:38 Incident Regressi
       id: HUMAN_TAKEOVER_CHILD_ID,
       title: '主人亲自追问接管的子任务',
       isBotChat: true,
-      botName: 'SoyBot',
+      botName: 'WorkerBot',
       origin: 'bot_topic',
       hadHumanInteraction: true,
       rawState: 'done',
@@ -1472,7 +1472,7 @@ describe('Domain Engine — 12 Mandatory Invariants & 04:54:38 Incident Regressi
     // Exception 1: When the handoff child raises a `Needs you` decision item, the DecisionCard MUST appear in Pending!
     const decisionOnChild = makeDecision({
       id: 'item:999',
-      botName: 'SoyBot',
+      botName: 'WorkerBot',
       chatId: CHILD_ID,
       title: '需要拍板：确认生产配置变更',
       version: 1,
@@ -1489,7 +1489,7 @@ describe('Domain Engine — 12 Mandatory Invariants & 04:54:38 Incident Regressi
     assert.equal(p2.reviewCards.some((c) => c.cardType === 'decision' && c.id === 'item:999'), true, 'Needs-you DecisionCard from handoff child MUST appear in Pending')
 
     // Exception 2: When the handoff child suffers an unacked hard interruption (e.g., failed/quota),
-    // it preserves hard health visibility & surfaces in parent's `interruptedChildRefs`.
+    // it surfaces in the parent's `interruptedChildRefs` only.
     const failedChild = {
       ...handoffChild,
       interruption: { kind: 'failed' as const, sig: `failed|${tDoneMs + 1}|err`, hard: true, label: '执行失败' }
@@ -1502,9 +1502,9 @@ describe('Domain Engine — 12 Mandatory Invariants & 04:54:38 Incident Regressi
     const r3 = deriveBoardModel(worldWithFailure, createEmptyLedger(true), createEmptyCarryState(), tNow + 2_000)
     const p3 = projectBoardModel(r3.model)
     assertAllTwelveInvariants({ world: worldWithFailure, prevLedger: createEmptyLedger(true), result: r3, projection: p3, now: tNow + 2_000, label: 'caseB-hard-fail' })
-    assert.equal(r3.model.sessionsById[CHILD_ID].hasUnackedHardHealth, true)
+    assert.equal(r3.model.sessionsById[CHILD_ID].failureOwnerId, PARENT_ID)
     assert.equal(p3.workingTree.nodesById[PARENT_ID].interruptedChildRefs.some((ref) => ref.sessionId === CHILD_ID), true)
-    assert.equal(p3.reviewCards.some((c) => c.cardType === 'session' && c.id === CHILD_ID), true)
+    assert.equal(p3.reviewCards.some((c) => c.cardType === 'session' && c.id === CHILD_ID), false)
 
     // Safety guard: Closed handoff edge (`active: false`) MUST NEVER revive a finished parent if child later restarts `working`,
     // and restarting `working` after `endedAt` severs the old closed edge cleanly!
@@ -1567,7 +1567,10 @@ describe('Domain Engine — 12 Mandatory Invariants & 04:54:38 Incident Regressi
     // Zero false Working revival:
     assert.equal(res.model.sessionsById['coord-quota'].liveness, 'idle')
     assert.equal(proj.counts.workingTotal, 0)
-    assert.equal(proj.counts.pending, 3)
+    assert.equal(proj.counts.pending, 1)
+    const coordCard = proj.reviewCards[0]
+    assert.ok(coordCard.cardType === 'session')
+    assert.deepEqual(coordCard.interruptedChildRefs?.map((r) => r.sessionId).sort(), ['worker-quota-1', 'worker-quota-2'])
   })
 
   test('v0.10.14 DecisionCard pure follow-up reply single-card collapse + snooze & subtask escape hatches', () => {

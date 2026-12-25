@@ -7,7 +7,7 @@ import {
   queryDonePage
 } from './donePagination'
 import { STORAGE_V3_LEDGER_KEY, STORAGE_V3_TURNS_KEY, type HistoricalTurn, type UserIntentLedger } from './domain/index'
-import type { OrcaCliAdapter } from './orcaCli'
+import { buildCollectedWorldFacts, type OrcaCliAdapter } from './orcaCli'
 import type {
   BoardQueryDoneInput,
   BoardQueryDoneResult,
@@ -377,8 +377,15 @@ describe('worker E2E — board.queryDone RPC + 220 KiB guard across mutations on
     const focusedIds: string[] = []
     const focusedTabs: string[] = []
     const cli: OrcaCliAdapter = {
-      async listSessions() {
-        return [...sessions]
+      async listSessionsWithMeta() {
+        const nowMs = Date.now()
+        const list = [...sessions]
+        return {
+          sessions: list,
+          partialSnapshot: false,
+          capturedAt: nowMs,
+          facts: buildCollectedWorldFacts({ capturedAt: nowMs, partialSnapshot: false, sessions: list })
+        }
       },
       async listNeedsYouItems() {
         return []

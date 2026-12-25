@@ -1,6 +1,6 @@
 import { assert, describe, test } from 'orca/testing'
 import type { BoardSnapshot, ReviewCard } from '../protocol'
-import { applyOptimisticBoardMutation } from './optimisticState'
+import { applyOptimisticBoardMutation, createOptimisticBoardOverlay } from './optimisticState'
 
 function makeCard(overrides: Partial<ReviewCard> & { id: string; bucket: ReviewCard['bucket'] }): ReviewCard {
   return {
@@ -344,5 +344,66 @@ describe('ui/optimisticState — live working session guards', () => {
     assert.equal(matches[0].completedAt, 5_100)
     assert.equal(forced.counts.working, 1)
     assert.equal(forced.counts.done, 1)
+  })
+
+  test('optimistic resume & relay immediately transition pending and self-interrupted working cards with surgical rollback', () => {
+    const base = makeSnapshot(
+      [
+        makeCard({
+          id: 'pending-quota',
+          bucket: 'review',
+          liveness: 'idle',
+          attention: 'unread',
+          reviewReadState: 'unread',
+          interruption: { kind: 'quota', label: '配额不足', detail: 'limit' },
+          health: { kind: 'quota', hard: true, label: '配额不足', detail: 'limit', sig: 'q1' },
+          updatedAt: 1_000,
+          reviewSinceAt: 1_000
+        }),
+        makeCard({
+          id: 'working-parent-quota',
+          bucket: 'working',
+          rawState: 'done',
+          liveness: 'running_bg_tasks',
+          waitingForChildren: true,
+          activeChildCount: 3,
+          interruption: { kind: 'quota', label: '配额不足', detail: 'limit' },
+          health: { kind: 'quota', hard: true, label: '配额不足', detail: 'limit', sig: 'q2' },
+          updatedAt: 1_200,
+          workingSinceAt: 900
+        })
+      ],
+      1,
+      0
+    )
+
+    const overlay = createOptimisticBoardOverlay()
+    const opResume = overlay.add({ type: 'resume', cardId: 'pending-quota', at: 2_000 } as any)
+    const afterResume = overlay.project(base)!
+    const resumedCard = afterResume.cards.find((c) => c.id === 'pending-quota')!
+    assert.equal(resumedCard.bucket, 'working', 'pending card immediately leaves review into working on resume click')
+    assert.equal(resumedCard.interruption, undefined)
+    assert.equal(afterResume.counts.review, 0)
+    assert.equal(afterResume.counts.working, 2)
+
+    const opRelay = overlay.add({
+      type: 'relay',
+      cardId: 'working-parent-quota',
+      summary: 'Antigravity · Gemini Neon',
+      at: 2_100
+    } as any)
+    const afterRelay = overlay.project(base)!
+    const relayedWorking = afterRelay.cards.find((c) => c.id === 'working-parent-quota')!
+    assert.equal(relayedWorking.bucket, 'working')
+    assert.equal(relayedWorking.interruption, undefined, 'self-interrupted working parent clears red banner immediately on relay click')
+    assert.equal(relayedWorking.health?.kind, 'ok')
+    assert.ok(relayedWorking.handoff, 'optimistic handoff marker locks out duplicate clicks')
+
+    // Surgical rollback on failure restores exact base state.
+    overlay.remove(opRelay)
+    overlay.remove(opResume)
+    const rolledBack = overlay.project(base)!
+    assert.equal(rolledBack.cards.find((c) => c.id === 'pending-quota')?.bucket, 'review')
+    assert.equal(rolledBack.cards.find((c) => c.id === 'working-parent-quota')?.interruption?.kind, 'quota')
   })
 })

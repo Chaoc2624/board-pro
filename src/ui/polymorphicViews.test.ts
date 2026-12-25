@@ -293,6 +293,7 @@ describe('Path B Wave 2B UI — 统一计数口径、多态决策卡、硬异常
           depth: 0,
           parentId: null,
           edgeKind: null,
+          attachment: { kind: 'root' },
           childIds: ['chat:child'],
           subtreeStats: { running: 1, blocked: 0, interrupted: 1, total: 2 },
           card: {
@@ -354,6 +355,7 @@ describe('Path B Wave 2B UI — 统一计数口径、多态决策卡、硬异常
           depth: 1,
           parentId: 'chat:root',
           edgeKind: 'orchestration_worker',
+          attachment: { kind: 'attached_child', parentId: 'chat:root', edgeKind: 'orchestration_worker' },
           childIds: [],
           subtreeStats: { running: 0, blocked: 0, interrupted: 0, total: 0 },
           card: {

@@ -1,6 +1,6 @@
 // End-to-end integration tests for Board Pro Path B (W1 domain SSOT + W2 collector facts + W3 worker/storageV3/commandRoom).
 import { afterEach, assert, describe, mockHost, mountWorker, test } from 'orca/testing'
-import type { CollectedSessionsResult, CollectedWorldFacts, OrcaCliAdapter } from './orcaCli'
+import { buildCollectedWorldFacts, type CollectedSessionsResult, type CollectedWorldFacts, type OrcaCliAdapter } from './orcaCli'
 import type { LiveSession, NeedsYouItem } from './protocol'
 import * as workerModule from './worker'
 
@@ -14,8 +14,14 @@ afterEach(() => {
 
 function makeBaseAdapter(overrides: Partial<OrcaCliAdapter>): OrcaCliAdapter {
   return {
-    async listSessions() {
-      return []
+    async listSessionsWithMeta() {
+      const nowMs = Date.now()
+      return {
+        sessions: [],
+        partialSnapshot: false,
+        capturedAt: nowMs,
+        facts: buildCollectedWorldFacts({ capturedAt: nowMs, partialSnapshot: false, sessions: [] })
+      }
     },
     async listNeedsYouItems() {
       return []
@@ -45,19 +51,19 @@ function makeBaseAdapter(overrides: Partial<OrcaCliAdapter>): OrcaCliAdapter {
 describe('Path B end-to-end integration (W1 + W2 + W3)', () => {
   test('Fast/Slow non-degradation via CollectedWorldFacts, unified status bar + Command Room counts, and 3-hop cross-Bot callback protection', async () => {
     const t0 = 1_800_000_000_000
-    const chaobaoLive: LiveSession = {
-      id: 'chat:chaobao',
+    const coordbotLive: LiveSession = {
+      id: 'chat:coordbot',
       kind: 'chat',
       agent: 'antigravity',
       rawState: 'done',
-      worktreeId: 'wt-chaobao',
-      workspace: 'ChaoBao',
+      worktreeId: 'wt-coordbot',
+      workspace: 'CoordBot',
       repo: 'Bots',
       paneKey: 'pane-cb',
       title: '主聊天',
       isBotChat: true,
       isHomeChat: true,
-      botName: 'ChaoBao',
+      botName: 'CoordBot',
       lastAssistantMessage: '正在后台跑测试与巡检',
       updatedAt: t0
     }
@@ -71,10 +77,10 @@ describe('Path B end-to-end integration (W1 + W2 + W3)', () => {
       repo: 'app-repo',
       paneKey: 'pane-sub',
       title: '子任务执行中',
-      ownerBotName: 'ChaoBao',
+      ownerBotName: 'CoordBot',
       isSupervisedWorker: true,
       hasLiveParent: true,
-      parentSessionId: 'chat:chaobao',
+      parentSessionId: 'chat:coordbot',
       lastAssistantMessage: '',
       updatedAt: t0 + 100
     }
@@ -100,16 +106,16 @@ describe('Path B end-to-end integration (W1 + W2 + W3)', () => {
       partialSnapshot,
       rawSessions: [
         {
-          id: 'chaobao',
-          rawId: chaobaoLive.id,
+          id: 'coordbot',
+          rawId: coordbotLive.id,
           kind: 'chat',
           agent: 'antigravity',
-          worktreeId: 'wt-chaobao',
-          workspace: 'ChaoBao',
+          worktreeId: 'wt-coordbot',
+          workspace: 'CoordBot',
           repo: 'Bots',
           paneKey: 'pane-cb',
           title: '主聊天',
-          botName: 'ChaoBao',
+          botName: 'CoordBot',
           activeBgTaskCount: bgTasks,
           activeBgTaskLabels: bgTasks > 0 ? ['npm test'] : [],
           ownActiveChildCount: 0,
@@ -145,7 +151,7 @@ describe('Path B end-to-end integration (W1 + W2 + W3)', () => {
                 repo: 'app-repo',
                 paneKey: 'pane-sub',
                 title: '子任务执行中',
-                ownerBotName: 'ChaoBao',
+                ownerBotName: 'CoordBot',
                 activeBgTaskCount: 0,
                 activeBgTaskLabels: [],
                 ownActiveChildCount: 0,
@@ -209,7 +215,7 @@ describe('Path B end-to-end integration (W1 + W2 + W3)', () => {
         : [
             {
               id: 'orch-1',
-              parentSessionId: 'chaobao',
+              parentSessionId: 'coordbot',
               childSessionId: 'worker-sub',
               runId: 'run-1',
               dispatchId: 'ctx-1',
@@ -220,7 +226,7 @@ describe('Path B end-to-end integration (W1 + W2 + W3)', () => {
       crossBotEdges: [
         {
           id: 'cb-forward',
-          sourceSessionId: 'chaobao',
+          sourceSessionId: 'coordbot',
           targetSessionId: 'trace',
           purpose: 'question',
           rootKey: 'root-incident',
@@ -235,7 +241,7 @@ describe('Path B end-to-end integration (W1 + W2 + W3)', () => {
         {
           id: 'cb-callback',
           sourceSessionId: 'trace',
-          targetSessionId: 'chaobao',
+          targetSessionId: 'coordbot',
           purpose: 'handoff',
           rootKey: 'root-incident',
           depth: 2,
@@ -256,8 +262,8 @@ describe('Path B end-to-end integration (W1 + W2 + W3)', () => {
       number: 501,
       uid: 'uid-501',
       title: '确认是否发布灰度',
-      botName: 'ChaoBao',
-      chatId: chaobaoLive.id,
+      botName: 'CoordBot',
+      chatId: coordbotLive.id,
       questions: [{ prompt: '立即发布？', options: [{ label: '发布' }] }],
       updatedAt: t0 + 50,
       version: 1
@@ -267,7 +273,7 @@ describe('Path B end-to-end integration (W1 + W2 + W3)', () => {
     const cli = makeBaseAdapter({
       async listSessionsWithMeta(): Promise<CollectedSessionsResult> {
         const isFast = phase === 'fast'
-        const sessions = isFast ? [chaobaoLive, traceLive] : [chaobaoLive, workerLive, traceLive]
+        const sessions = isFast ? [coordbotLive, traceLive] : [coordbotLive, workerLive, traceLive]
         const facts = buildFacts(isFast, isFast ? 0 : 1)
         return { sessions, facts, partialSnapshot: isFast, capturedAt: facts.capturedAt }
       },
@@ -276,7 +282,7 @@ describe('Path B end-to-end integration (W1 + W2 + W3)', () => {
       },
       async listBots() {
         return [
-          { id: 'bot:ChaoBao', name: 'ChaoBao', agent: 'antigravity' },
+          { id: 'bot:CoordBot', name: 'CoordBot', agent: 'antigravity' },
           { id: 'bot:TraceBot', name: 'TraceBot', agent: 'claude' }
         ]
       }
@@ -286,11 +292,11 @@ describe('Path B end-to-end integration (W1 + W2 + W3)', () => {
     const host = mockHost({ settings: { language: 'zh', seedExistingDoneOnFirstRun: true } })
     const worker = await mountWorker(workerModule, { host })
 
-    // 1. Slow Track: ChaoBao is top-level working root (running_bg_tasks), worker-sub is nested subtask,
+    // 1. Slow Track: CoordBot is top-level working root (running_bg_tasks), worker-sub is nested subtask,
     //    TraceBot stays idle (done), and item:501 stays pinned in review (I2 dual-track orthogonality).
     const snapSlow = await worker.request('board.get', { refresh: true, track: 'slow' })
-    assert.deepEqual(snapSlow.workingTree?.roots, ['chat:chaobao'])
-    assert.deepEqual(snapSlow.workingTree?.nodesById['chat:chaobao'].childIds, ['chat:worker-sub'])
+    assert.deepEqual(snapSlow.workingTree?.roots, ['chat:coordbot'])
+    assert.deepEqual(snapSlow.workingTree?.nodesById['chat:coordbot'].childIds, ['chat:worker-sub'])
     assert.equal(snapSlow.counts.workingRoots, 1)
     assert.equal(snapSlow.counts.workingSubtasks, 1)
     assert.equal(snapSlow.counts.workingTotal, 2)
@@ -298,7 +304,7 @@ describe('Path B end-to-end integration (W1 + W2 + W3)', () => {
     assert.equal(snapSlow.counts.review, 1)
     assert.equal(snapSlow.counts.needsDecision, 1)
     assert.equal(snapSlow.cards.find((c) => c.id === 'item:501')?.cardType, 'decision')
-    assert.equal(snapSlow.cards.find((c) => c.id === 'chat:chaobao')?.liveness, 'running_bg_tasks')
+    assert.equal(snapSlow.cards.find((c) => c.id === 'chat:coordbot')?.liveness, 'running_bg_tasks')
     assert.equal(snapSlow.cards.find((c) => c.id === 'chat:trace')?.bucket, 'done')
 
     // Status bar uses the exact same `workingRoots` count and mentions subtasks in tooltip!
@@ -307,19 +313,19 @@ describe('Path B end-to-end integration (W1 + W2 + W3)', () => {
     assert.ok(lastStatus.text.includes('1'), `expected status bar working=1, got ${lastStatus.text}`)
     assert.ok(lastStatus.tooltip.includes('1 条子任务'), `expected subtask note in tooltip, got ${lastStatus.tooltip}`)
 
-    // Command Room consumes the exact same unified BoardModel (ChaoBao waiting on item:501 & workingCount includes bg_tasks + worker, TraceBot idle).
+    // Command Room consumes the exact same unified BoardModel (CoordBot waiting on item:501 & workingCount includes bg_tasks + worker, TraceBot idle).
     const room = await worker.request('room.get', {})
-    const cbRoomNode = room.bots.find((b) => b.name === 'ChaoBao')
+    const cbRoomNode = room.bots.find((b) => b.name === 'CoordBot')
     const trRoomNode = room.bots.find((b) => b.name === 'TraceBot')
     assert.equal(cbRoomNode?.status, 'waiting')
     assert.equal(cbRoomNode?.workingCount, 2)
     assert.equal(trRoomNode?.status, 'idle')
 
-    // 2. Fast Track (`partialSnapshot: true`, bgTasks=0, worker missing): ChaoBao MUST NOT degrade to idle (I3)!
+    // 2. Fast Track (`partialSnapshot: true`, bgTasks=0, worker missing): CoordBot MUST NOT degrade to idle (I3)!
     phase = 'fast'
     const snapFast = await worker.request('board.get', { refresh: true, track: 'fast' })
-    assert.equal(snapFast.cards.find((c) => c.id === 'chat:chaobao')?.liveness, 'running_bg_tasks')
-    assert.equal(snapFast.cards.find((c) => c.id === 'chat:chaobao')?.bucket, 'working')
+    assert.equal(snapFast.cards.find((c) => c.id === 'chat:coordbot')?.liveness, 'running_bg_tasks')
+    assert.equal(snapFast.cards.find((c) => c.id === 'chat:coordbot')?.bucket, 'working')
     assert.equal(snapFast.counts.workingRoots, 1)
 
     await worker.deactivate()
@@ -406,21 +412,29 @@ describe('Path B end-to-end integration (W1 + W2 + W3)', () => {
     const now = 1_800_000_000_000
     workerModule.__setCliAdapterForTests(
       makeBaseAdapter({
-        listSessions: async () => [
-          {
-            id: 'chat:working-1',
-            kind: 'chat',
-            agent: 'claude',
-            rawState: 'working',
-            worktreeId: 'wt-1',
-            workspace: 'ws',
-            repo: 'repo',
-            paneKey: 'pane-1',
-            title,
-            lastAssistantMessage: '',
-            updatedAt: now
+        listSessionsWithMeta: async () => {
+          const sessions: LiveSession[] = [
+            {
+              id: 'chat:working-1',
+              kind: 'chat',
+              agent: 'claude',
+              rawState: 'working',
+              worktreeId: 'wt-1',
+              workspace: 'ws',
+              repo: 'repo',
+              paneKey: 'pane-1',
+              title,
+              lastAssistantMessage: '',
+              updatedAt: now
+            }
+          ]
+          return {
+            sessions,
+            partialSnapshot: false,
+            capturedAt: now,
+            facts: buildCollectedWorldFacts({ capturedAt: now, partialSnapshot: false, sessions })
           }
-        ]
+        }
       })
     )
     const host = mockHost({})
@@ -445,23 +459,39 @@ describe('Path B end-to-end integration (W1 + W2 + W3)', () => {
 
     workerModule.__setCliAdapterForTests(
       makeBaseAdapter({
-        listSessions: async () => [
-          {
-            id: 'chat:stuck-442',
-            kind: 'chat',
-            agent: 'antigravity',
-            rawState: sessionState,
-            waitingForExternal,
-            worktreeId: 'wt-bot',
-            workspace: '潮宝',
-            repo: 'Bots',
-            paneKey: 'pane-bot',
-            title: '每小时监听客服回复并通知进展',
-            prompt: '还是没通吗',
-            lastAssistantMessage: reply,
-            updatedAt
+        listSessionsWithMeta: async () => {
+          const nowMs = Date.now()
+          const sessions: LiveSession[] = [
+            {
+              id: 'chat:stuck-442',
+              kind: 'chat',
+              agent: 'antigravity',
+              rawState: sessionState,
+              waitingForExternal,
+              worktreeId: 'wt-bot',
+              workspace: '协调助手',
+              repo: 'Bots',
+              paneKey: 'pane-bot',
+              title: '每小时监听客服回复并通知进展',
+              prompt: '还是没通吗',
+              lastAssistantMessage: reply,
+              updatedAt
+            }
+          ]
+          return {
+            sessions,
+            partialSnapshot: false,
+            capturedAt: nowMs,
+            facts: buildCollectedWorldFacts({
+              capturedAt: nowMs,
+              partialSnapshot: false,
+              sessions,
+              pendingBotAsks: waitingForExternal
+                ? [{ fromHandle: 'chat:stuck-442', toHandle: 'peer-bot', createdAt: nowMs, messageId: 'msg-stuck-442', purpose: 'question' }]
+                : []
+            })
           }
-        ]
+        }
       })
     )
     const host = mockHost({})

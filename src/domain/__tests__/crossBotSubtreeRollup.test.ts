@@ -35,25 +35,25 @@ describe('Cross-Bot Subtree Roll-up (Active Locking & Completion Watermark)', ()
   test('Breakpoint A: parent idle (even previously completed) stays locked in Working when cross-Bot child holds waiting_external or active In-progress Bot item', () => {
     const t0 = BASE_TS
     const tMid = t0 + 60_000
-    const PARENT = 'parent-chaobao'
+    const PARENT = 'parent-coordbot'
     const CHILD = 'child-soy-topic'
 
     const parent = makeSession({
       id: PARENT,
       title: '父任务',
-      botName: '潮宝',
+      botName: '协调助手',
       isBotChat: true,
       isHomeChat: false,
       origin: 'bot_topic',
       rawState: 'done',
       stateStartedAt: t0,
       updatedAt: t0 + 5_000,
-      reply: '已通过独立新会话移交 🇺🇸美国大豆包。'
+      reply: '已通过独立新会话移交 🤖执行助手。'
     })
     const childWaitingExternal = makeSession({
       id: CHILD,
-      title: '潮宝: 独立子任务',
-      botName: '🇺🇸美国大豆包',
+      title: '协调助手: 独立子任务',
+      botName: '🤖执行助手',
       isBotChat: true,
       isHomeChat: false,
       origin: 'bot_topic',
@@ -61,7 +61,7 @@ describe('Cross-Bot Subtree Roll-up (Active Locking & Completion Watermark)', ()
       rawState: 'done',
       stateStartedAt: t0 + 10_000,
       updatedAt: t0 + 20_000,
-      prompt: '──── From: ORCA_SESSION_ID:parent-chaobao (handoff) ──── 落地改造',
+      prompt: '──── From: ORCA_SESSION_ID:parent-coordbot (handoff) ──── 落地改造',
       reply: ''
     })
     const handoffEdge = makeCrossBotEdge({
@@ -121,8 +121,8 @@ describe('Cross-Bot Subtree Roll-up (Active Locking & Completion Watermark)', ()
   })
 
   test('Full production incident replay (4fc68db8 -> 1b2a03f3 -> 2 grandchild workers): locked in Working throughout execution & gaps, pops back to Pending (unread) on NO_REPLY completion, Mark Read keeps in Pending, Complete settles permanently', () => {
-    const CHAOBAO = '4fc68db8-a672-4c86-9ae8-a60c7572f41c'
-    const SOY_CHILD = '1b2a03f3-9711-41c5-9e38-064d3c47c3f1'
+    const COORDBOT = '4fc68db8-a672-4c86-9ae8-a60c7572f41c'
+    const WORKER_CHILD = '1b2a03f3-9711-41c5-9e38-064d3c47c3f1'
     const GC_SEOKIT = '867f985d-99c1-45ad-9d15-6fc87735dcf3'
     const GC_MONO = '419a3917-a9eb-428c-acde-31438c8db69e'
 
@@ -131,20 +131,20 @@ describe('Cross-Bot Subtree Roll-up (Active Locking & Completion Watermark)', ()
     const tOwnerPreAck = Date.parse('2026-12-20T18:59:40.000Z') // 02:59:40 (owner completed dispatch card early)
     const tWorkersStart = Date.parse('2026-12-20T19:01:48Z') // 03:01:48
     const tAcceptReplySec = Date.parse('2026-12-20T19:02:07Z') // 03:02:07 (msg_9128bfe01312)
-    const tParentNoReply1 = Date.parse('2026-12-20T19:02:17.097Z') // 03:02:17 (ChaoBao replied NO_REPLY)
+    const tParentNoReply1 = Date.parse('2026-12-20T19:02:17.097Z') // 03:02:17 (CoordBot replied NO_REPLY)
     const tGap = Date.parse('2026-12-20T19:16:30.000Z') // 03:16:30 (between workers; Item #464 still working)
     const tItemClosedMs = Date.parse('2026-12-20T19:18:09.633Z') // 03:18:09.633 (Item #464 -> done)
     const tFinalReplySec = Date.parse('2026-12-20T19:18:09Z') // 03:18:09 (msg_36545dfd4ea7)
     const tEndedSec = Date.parse('2026-12-20T19:18:15Z') // 03:18:15 (bot_request_outcomes.ended_at)
     const tChildDoneMs = Date.parse('2026-12-20T19:18:15.407Z') // 03:18:15.407
-    const tParentNoReply2 = Date.parse('2026-12-20T19:18:27.163Z') // 03:18:27.163 (ChaoBao replied NO_REPLY!)
+    const tParentNoReply2 = Date.parse('2026-12-20T19:18:27.163Z') // 03:18:27.163 (CoordBot replied NO_REPLY!)
 
-    const dispatchReplyText = '已通过独立新会话移交 🇺🇸美国大豆包，完成后会回报。'
+    const dispatchReplyText = '已通过独立新会话移交 🤖执行助手，完成后会回报。'
 
-    const chaobaoInitial = makeSession({
-      id: CHAOBAO,
+    const coordbotInitial = makeSession({
+      id: COORDBOT,
       title: '接续 Codex 双仓效率优化',
-      botName: '潮宝',
+      botName: '协调助手',
       isBotChat: true,
       isHomeChat: false,
       origin: 'bot_topic',
@@ -156,22 +156,22 @@ describe('Cross-Bot Subtree Roll-up (Active Locking & Completion Watermark)', ()
       reply: dispatchReplyText
     })
 
-    // Owner previously clicked Done on ChaoBao right after dispatch.
-    let ledger = ackSessionInLedger(createEmptyLedger(true), chaobaoInitial, tOwnerPreAck)
+    // Owner previously clicked Done on CoordBot right after dispatch.
+    let ledger = ackSessionInLedger(createEmptyLedger(true), coordbotInitial, tOwnerPreAck)
     let carry = createEmptyCarryState()
 
     // Phase 1 (03:02:20): Soy child accepted (`msg_9128bfe01312`), is now `done` itself, holds Item #464 (`working`),
-    // and supervises 2 running grandchild workers; ChaoBao received `msg_9128` and replied `NO_REPLY` (reply unchanged).
-    const chaobaoAt0302: RawSessionFact = {
-      ...chaobaoInitial,
+    // and supervises 2 running grandchild workers; CoordBot received `msg_9128` and replied `NO_REPLY` (reply unchanged).
+    const coordbotAt0302: RawSessionFact = {
+      ...coordbotInitial,
       rawState: 'done',
       updatedAt: tParentNoReply1,
       reply: dispatchReplyText // unchanged visible reply after NO_REPLY
     }
     const soyAt0302: RawSessionFact = makeSession({
-      id: SOY_CHILD,
-      title: '潮宝: 接续 Codex (01a29483)：双仓 Agent 接手效率优化',
-      botName: '🇺🇸美国大豆包',
+      id: WORKER_CHILD,
+      title: '协调助手: 接续 Codex (01a29483)：双仓 Agent 接手效率优化',
+      botName: '🤖执行助手',
       isBotChat: true,
       isHomeChat: false,
       origin: 'bot_topic',
@@ -186,8 +186,8 @@ describe('Cross-Bot Subtree Roll-up (Active Locking & Completion Watermark)', ()
     })
     const gc1Running = makeSession({
       id: GC_SEOKIT,
-      title: 'seo-kit worker',
-      workspace: 'seo-kit',
+      title: 'docs-kit worker',
+      workspace: 'docs-kit',
       origin: 'worker',
       isSupervisedWorker: true,
       isDispatchedWorkerPrompt: true,
@@ -198,8 +198,8 @@ describe('Cross-Bot Subtree Roll-up (Active Locking & Completion Watermark)', ()
     })
     const gc2Running = makeSession({
       id: GC_MONO,
-      title: 'shiponce-monorepo worker',
-      workspace: 'shiponce-monorepo',
+      title: 'core-monorepo worker',
+      workspace: 'core-monorepo',
       origin: 'worker',
       isSupervisedWorker: true,
       isDispatchedWorkerPrompt: true,
@@ -210,10 +210,10 @@ describe('Cross-Bot Subtree Roll-up (Active Locking & Completion Watermark)', ()
     })
     const edgeRunning = makeCrossBotEdge({
       id: 'msg_69f6e8734aea',
-      sourceSessionId: CHAOBAO,
-      targetSessionId: SOY_CHILD,
+      sourceSessionId: COORDBOT,
+      targetSessionId: WORKER_CHILD,
       purpose: 'handoff',
-      rootKey: `${CHAOBAO}:orca:rk_464`,
+      rootKey: `${COORDBOT}:orca:rk_464`,
       depth: 1,
       hasReply: true,
       repliedAt: tAcceptReplySec,
@@ -223,10 +223,10 @@ describe('Cross-Bot Subtree Roll-up (Active Locking & Completion Watermark)', ()
     })
     const worldPhase1 = makeWorld({
       capturedAt: tParentNoReply1 + 2_000,
-      rawSessions: [chaobaoAt0302, soyAt0302, gc1Running, gc2Running],
+      rawSessions: [coordbotAt0302, soyAt0302, gc1Running, gc2Running],
       orchestrationEdges: [
-        { parentId: SOY_CHILD, childId: GC_SEOKIT, dispatchId: 'ctx_5e74904a0ad0', active: true, createdAt: tWorkersStart },
-        { parentId: SOY_CHILD, childId: GC_MONO, dispatchId: 'ctx_f2915e01c90d', active: true, createdAt: tWorkersStart + 4_000 }
+        { parentId: WORKER_CHILD, childId: GC_SEOKIT, dispatchId: 'ctx_5e74904a0ad0', active: true, createdAt: tWorkersStart },
+        { parentId: WORKER_CHILD, childId: GC_MONO, dispatchId: 'ctx_f2915e01c90d', active: true, createdAt: tWorkersStart + 4_000 }
       ],
       crossBotEdges: [edgeRunning]
     })
@@ -235,55 +235,55 @@ describe('Cross-Bot Subtree Roll-up (Active Locking & Completion Watermark)', ()
     const p1 = projectBoardModel(r1.model)
     assertAllTwelveInvariants({ world: worldPhase1, prevLedger: ledger, result: r1, projection: p1, now: tParentNoReply1 + 2_000, label: 'repro-phase1-running' })
 
-    // Breakpoint A verification: ChaoBao MUST be locked in Working, NOT Done, NOT prematurely Pending!
-    assert.equal(r1.model.sessionsById[CHAOBAO].liveness, 'running_bg_tasks')
-    assert.equal(p1.workingCards.some((c) => c.id === CHAOBAO), true)
-    assert.equal(p1.doneCards.some((c) => c.id === CHAOBAO), false)
-    assert.equal(p1.reviewCards.some((c) => c.id === CHAOBAO), false, 'must NOT prematurely pop to Pending on acceptance status reply while running')
-    assert.equal(r1.model.sessionsById[CHAOBAO].subtreeStats.running, 3)
-    assert.deepEqual(p1.workingTree.nodesById[CHAOBAO].childIds, [SOY_CHILD])
-    assert.equal(p1.workingTree.nodesById[SOY_CHILD].childIds.length, 2)
+    // Breakpoint A verification: CoordBot MUST be locked in Working, NOT Done, NOT prematurely Pending!
+    assert.equal(r1.model.sessionsById[COORDBOT].liveness, 'running_bg_tasks')
+    assert.equal(p1.workingCards.some((c) => c.id === COORDBOT), true)
+    assert.equal(p1.doneCards.some((c) => c.id === COORDBOT), false)
+    assert.equal(p1.reviewCards.some((c) => c.id === COORDBOT), false, 'must NOT prematurely pop to Pending on acceptance status reply while running')
+    assert.equal(r1.model.sessionsById[COORDBOT].subtreeStats.running, 3)
+    assert.deepEqual(p1.workingTree.nodesById[COORDBOT].childIds, [WORKER_CHILD])
+    assert.equal(p1.workingTree.nodesById[WORKER_CHILD].childIds.length, 2)
     // Snapshot projection shows active child count & child IDs for expand view.
     const snap1 = projectBoardSnapshotData(r1.model, { hiddenWorkspaces: [] })
-    const parentCard1 = snap1.cards.find((c) => c.id === CHAOBAO)!
+    const parentCard1 = snap1.cards.find((c) => c.id === COORDBOT)!
     assert.equal(parentCard1.bucket, 'working')
     assert.equal(parentCard1.activeChildCount, 3)
-    assert.deepEqual(parentCard1.childSessionIds, [SOY_CHILD])
+    assert.deepEqual(parentCard1.childSessionIds, [WORKER_CHILD])
 
     ledger = r1.ledger
     carry = r1.carryState
 
-    // Phase 2 (03:16:30): Both initial workers finished, SoyBot is transiently `done` before spawning follow-up worker,
-    // ONLY Item #464 (`activeWorkingItemCount: 1`) is still open -> ChaoBao MUST STAY locked in Working!
+    // Phase 2 (03:16:30): Both initial workers finished, WorkerBot is transiently `done` before spawning follow-up worker,
+    // ONLY Item #464 (`activeWorkingItemCount: 1`) is still open -> CoordBot MUST STAY locked in Working!
     const worldPhase2 = makeWorld({
       capturedAt: tGap,
       rawSessions: [
-        chaobaoAt0302,
+        coordbotAt0302,
         { ...soyAt0302, ownActiveChildCount: 0, activeWorkingItemCount: 1, updatedAt: tGap - 5_000 },
         { ...gc1Running, rawState: 'done', updatedAt: tGap - 29_000 },
         { ...gc2Running, rawState: 'done', updatedAt: tGap - 500_000 }
       ],
       orchestrationEdges: [
-        { parentId: SOY_CHILD, childId: GC_SEOKIT, dispatchId: 'ctx_5e74904a0ad0', active: false, createdAt: tWorkersStart },
-        { parentId: SOY_CHILD, childId: GC_MONO, dispatchId: 'ctx_f2915e01c90d', active: false, createdAt: tWorkersStart + 4_000 }
+        { parentId: WORKER_CHILD, childId: GC_SEOKIT, dispatchId: 'ctx_5e74904a0ad0', active: false, createdAt: tWorkersStart },
+        { parentId: WORKER_CHILD, childId: GC_MONO, dispatchId: 'ctx_f2915e01c90d', active: false, createdAt: tWorkersStart + 4_000 }
       ],
       crossBotEdges: [edgeRunning]
     })
     const r2 = deriveBoardModel(worldPhase2, ledger, carry, tGap)
     const p2 = projectBoardModel(r2.model)
     assertAllTwelveInvariants({ world: worldPhase2, prevLedger: ledger, prevCarry: carry, result: r2, projection: p2, now: tGap, label: 'repro-phase2-gap' })
-    assert.equal(r2.model.sessionsById[CHAOBAO].liveness, 'running_bg_tasks', 'parent must stay Working during worker gap while child Item #464 is In progress')
-    assert.equal(p2.workingCards.some((c) => c.id === CHAOBAO), true)
-    assert.equal(p2.doneCards.some((c) => c.id === CHAOBAO), false)
+    assert.equal(r2.model.sessionsById[COORDBOT].liveness, 'running_bg_tasks', 'parent must stay Working during worker gap while child Item #464 is In progress')
+    assert.equal(p2.workingCards.some((c) => c.id === COORDBOT), true)
+    assert.equal(p2.doneCards.some((c) => c.id === COORDBOT), false)
 
     ledger = r2.ledger
     carry = r2.carryState
 
     // Phase 3 (03:18:30): Everything finished! Item #464 closed -> done (`tItemClosedMs`), `msg_36545dfd4ea7` delivered
-    // (`repliedAt = tFinalReplySec`, `endedAt = tEndedSec`), SoyBot finished (`tChildDoneMs`), and ChaoBao replied `NO_REPLY`
+    // (`repliedAt = tFinalReplySec`, `endedAt = tEndedSec`), WorkerBot finished (`tChildDoneMs`), and CoordBot replied `NO_REPLY`
     // (same old `dispatchReplyText`, NO new visible assistant text!).
-    const chaobaoAt0318: RawSessionFact = {
-      ...chaobaoAt0302,
+    const coordbotAt0318: RawSessionFact = {
+      ...coordbotAt0302,
       rawState: 'done',
       updatedAt: tParentNoReply2,
       reply: dispatchReplyText // EXACT same replyHash as pre-acked dispatch turn!
@@ -307,14 +307,14 @@ describe('Cross-Bot Subtree Roll-up (Active Locking & Completion Watermark)', ()
     const worldPhase3 = makeWorld({
       capturedAt: tParentNoReply2 + 3_000,
       rawSessions: [
-        chaobaoAt0318,
+        coordbotAt0318,
         soyDone,
         { ...gc1Running, rawState: 'done', updatedAt: tItemClosedMs - 30_000 },
         { ...gc2Running, rawState: 'done', updatedAt: tItemClosedMs - 500_000 }
       ],
       orchestrationEdges: [
-        { parentId: SOY_CHILD, childId: GC_SEOKIT, dispatchId: 'ctx_5e74904a0ad0', active: false, createdAt: tWorkersStart },
-        { parentId: SOY_CHILD, childId: GC_MONO, dispatchId: 'ctx_f2915e01c90d', active: false, createdAt: tWorkersStart + 4_000 }
+        { parentId: WORKER_CHILD, childId: GC_SEOKIT, dispatchId: 'ctx_5e74904a0ad0', active: false, createdAt: tWorkersStart },
+        { parentId: WORKER_CHILD, childId: GC_MONO, dispatchId: 'ctx_f2915e01c90d', active: false, createdAt: tWorkersStart + 4_000 }
       ],
       crossBotEdges: [edgeEnded]
     })
@@ -324,68 +324,68 @@ describe('Cross-Bot Subtree Roll-up (Active Locking & Completion Watermark)', ()
     assertAllTwelveInvariants({ world: worldPhase3, prevLedger: ledger, prevCarry: carry, result: r3, projection: p3, now: tParentNoReply2 + 3_000, label: 'repro-phase3-completed-noreply' })
 
     // Breakpoint B verification:
-    // 1. ChaoBao MUST pop back into Pending (`reviewCards`) with Unread red dot (`attention === 'unread'`)!
-    assert.equal(r3.model.sessionsById[CHAOBAO].liveness, 'idle')
-    assert.equal(r3.model.sessionsById[CHAOBAO].attention, 'unread', 'parent MUST pop to Pending (unread) after delegated subtree finishes even on NO_REPLY')
-    assert.equal(p3.unreadReviewCards.some((c) => c.id === CHAOBAO), true)
-    assert.equal(p3.doneCards.some((c) => c.id === CHAOBAO), false)
-    // 2. Dedicated non-home child SoyBot stays folded/acked (v0.10.10) and NEVER pops a duplicate Pending card!
-    assert.equal(r3.model.sessionsById[SOY_CHILD].parentEdge?.parentId, CHAOBAO)
-    assert.equal(r3.model.sessionsById[SOY_CHILD].attention, 'acked')
-    assert.equal(p3.reviewCards.some((c) => c.id === SOY_CHILD), false)
+    // 1. CoordBot MUST pop back into Pending (`reviewCards`) with Unread red dot (`attention === 'unread'`)!
+    assert.equal(r3.model.sessionsById[COORDBOT].liveness, 'idle')
+    assert.equal(r3.model.sessionsById[COORDBOT].attention, 'unread', 'parent MUST pop to Pending (unread) after delegated subtree finishes even on NO_REPLY')
+    assert.equal(p3.unreadReviewCards.some((c) => c.id === COORDBOT), true)
+    assert.equal(p3.doneCards.some((c) => c.id === COORDBOT), false)
+    // 2. Dedicated non-home child WorkerBot stays folded/acked (v0.10.10) and NEVER pops a duplicate Pending card!
+    assert.equal(r3.model.sessionsById[WORKER_CHILD].parentEdge?.parentId, COORDBOT)
+    assert.equal(r3.model.sessionsById[WORKER_CHILD].attention, 'acked')
+    assert.equal(p3.reviewCards.some((c) => c.id === WORKER_CHILD), false)
 
     // Phase 4 (03:19:00): Owner clicks Mark Read -> red dot clears (`read`), card STAYS in Pending!
     const tMarkRead = tParentNoReply2 + 33_000
-    const chaobaoEntity3 = r3.model.sessionsById[CHAOBAO]
+    const coordbotEntity3 = r3.model.sessionsById[COORDBOT]
     const ledgerAfterRead = markSessionReadInLedger(
       r3.ledger,
       {
-        id: CHAOBAO,
-        reply: chaobaoEntity3.reply,
-        replyHash: chaobaoEntity3.replyHash,
-        normalizedReplyHash: chaobaoEntity3.normalizedReplyHash,
-        prompt: chaobaoEntity3.prompt,
-        updatedAt: chaobaoEntity3.updatedAt,
-        subtreeCompletedAt: chaobaoEntity3.subtreeCompletedAt
+        id: COORDBOT,
+        reply: coordbotEntity3.reply,
+        replyHash: coordbotEntity3.replyHash,
+        normalizedReplyHash: coordbotEntity3.normalizedReplyHash,
+        prompt: coordbotEntity3.prompt,
+        updatedAt: coordbotEntity3.updatedAt,
+        subtreeCompletedAt: coordbotEntity3.subtreeCompletedAt
       },
       tMarkRead
     )
     const r4 = deriveBoardModel(worldPhase3, ledgerAfterRead, r3.carryState, tMarkRead)
     const p4 = projectBoardModel(r4.model)
     assertAllTwelveInvariants({ world: worldPhase3, prevLedger: ledgerAfterRead, prevCarry: r3.carryState, result: r4, projection: p4, now: tMarkRead, label: 'repro-phase4-mark-read' })
-    assert.equal(r4.model.sessionsById[CHAOBAO].attention, 'read', 'Mark Read must clear red dot while keeping parent in Pending')
-    assert.equal(p4.readPendingCards.some((c) => c.id === CHAOBAO), true)
-    assert.equal(p4.unreadReviewCards.some((c) => c.id === CHAOBAO), false)
-    assert.equal(p4.doneCards.some((c) => c.id === CHAOBAO), false)
+    assert.equal(r4.model.sessionsById[COORDBOT].attention, 'read', 'Mark Read must clear red dot while keeping parent in Pending')
+    assert.equal(p4.readPendingCards.some((c) => c.id === COORDBOT), true)
+    assert.equal(p4.unreadReviewCards.some((c) => c.id === COORDBOT), false)
+    assert.equal(p4.doneCards.some((c) => c.id === COORDBOT), false)
 
     // Phase 5 (03:20:00): Owner explicitly clicks Complete -> moves to Done and NEVER resurrects on refresh/restart!
     const tComplete = tMarkRead + 60_000
     const ledgerAfterDone = ackSessionInLedger(
       r4.ledger,
       {
-        id: CHAOBAO,
-        reply: chaobaoEntity3.reply,
-        replyHash: chaobaoEntity3.replyHash,
-        normalizedReplyHash: chaobaoEntity3.normalizedReplyHash,
-        prompt: chaobaoEntity3.prompt,
-        updatedAt: chaobaoEntity3.updatedAt,
-        subtreeCompletedAt: chaobaoEntity3.subtreeCompletedAt
+        id: COORDBOT,
+        reply: coordbotEntity3.reply,
+        replyHash: coordbotEntity3.replyHash,
+        normalizedReplyHash: coordbotEntity3.normalizedReplyHash,
+        prompt: coordbotEntity3.prompt,
+        updatedAt: coordbotEntity3.updatedAt,
+        subtreeCompletedAt: coordbotEntity3.subtreeCompletedAt
       },
       tComplete
     )
     const r5 = deriveBoardModel(worldPhase3, ledgerAfterDone, r4.carryState, tComplete)
     const p5 = projectBoardModel(r5.model)
     assertAllTwelveInvariants({ world: worldPhase3, prevLedger: ledgerAfterDone, prevCarry: r4.carryState, result: r5, projection: p5, now: tComplete, label: 'repro-phase5-complete' })
-    assert.equal(r5.model.sessionsById[CHAOBAO].attention, 'acked')
-    assert.equal(p5.doneCards.some((c) => c.id === CHAOBAO), true)
-    assert.equal(p5.reviewCards.some((c) => c.id === CHAOBAO), false)
+    assert.equal(r5.model.sessionsById[COORDBOT].attention, 'acked')
+    assert.equal(p5.doneCards.some((c) => c.id === COORDBOT), true)
+    assert.equal(p5.reviewCards.some((c) => c.id === COORDBOT), false)
 
     // Simulate plugin restart (fresh empty carryState) + later poll -> must stay Done permanently!
     const rRestart = deriveBoardModel(worldPhase3, ledgerAfterDone, createEmptyCarryState(), tComplete + 300_000)
     const pRestart = projectBoardModel(rRestart.model)
-    assert.equal(rRestart.model.sessionsById[CHAOBAO].attention, 'acked')
-    assert.equal(pRestart.doneCards.some((c) => c.id === CHAOBAO), true)
-    assert.equal(pRestart.reviewCards.some((c) => c.id === CHAOBAO), false)
+    assert.equal(rRestart.model.sessionsById[COORDBOT].attention, 'acked')
+    assert.equal(pRestart.doneCards.some((c) => c.id === COORDBOT), true)
+    assert.equal(pRestart.reviewCards.some((c) => c.id === COORDBOT), false)
   })
 
   test('Breakpoint B (silent parent): parent with empty/NO_REPLY lastAssistantMessage still pops to Pending (unread) when delegated subtree finishes', () => {
@@ -396,7 +396,7 @@ describe('Cross-Bot Subtree Roll-up (Active Locking & Completion Watermark)', ()
 
     const parent = makeSession({
       id: PARENT,
-      botName: '潮宝',
+      botName: '协调助手',
       isBotChat: true,
       origin: 'bot_topic',
       rawState: 'done',
@@ -405,7 +405,7 @@ describe('Cross-Bot Subtree Roll-up (Active Locking & Completion Watermark)', ()
     })
     const child = makeSession({
       id: CHILD,
-      botName: '🇺🇸美国大豆包',
+      botName: '🤖执行助手',
       isBotChat: true,
       isHomeChat: false,
       origin: 'bot_topic',
@@ -458,7 +458,7 @@ describe('Cross-Bot Subtree Roll-up (Active Locking & Completion Watermark)', ()
 
     const oldParent1 = makeSession({
       id: OLD_PARENT_HOME_DELEGATE,
-      botName: '潮宝',
+      botName: '协调助手',
       isBotChat: true,
       origin: 'bot_topic',
       rawState: 'done',
@@ -467,7 +467,7 @@ describe('Cross-Bot Subtree Roll-up (Active Locking & Completion Watermark)', ()
     })
     const oldParent2 = makeSession({
       id: OLD_PARENT_LEGACY_GAP,
-      botName: '潮宝',
+      botName: '协调助手',
       isBotChat: true,
       origin: 'bot_topic',
       rawState: 'done',
@@ -476,7 +476,7 @@ describe('Cross-Bot Subtree Roll-up (Active Locking & Completion Watermark)', ()
     })
     const snoozedParent = makeSession({
       id: SNOOZED_PARENT,
-      botName: '潮宝',
+      botName: '协调助手',
       isBotChat: true,
       isHomeChat: true,
       origin: 'bot_home',
@@ -486,7 +486,7 @@ describe('Cross-Bot Subtree Roll-up (Active Locking & Completion Watermark)', ()
     })
     const sharedHome = makeSession({
       id: SHARED_HOME_CHAT,
-      botName: '🇺🇸美国大豆包',
+      botName: '🤖执行助手',
       isBotChat: true,
       isHomeChat: true,
       origin: 'bot_home',
@@ -497,7 +497,7 @@ describe('Cross-Bot Subtree Roll-up (Active Locking & Completion Watermark)', ()
     })
     const oldDedicatedChild = makeSession({
       id: OLD_DEDICATED_CHILD,
-      botName: '🇺🇸美国大豆包',
+      botName: '🤖执行助手',
       isBotChat: true,
       isHomeChat: false,
       origin: 'bot_topic',
@@ -609,7 +609,7 @@ describe('Cross-Bot Subtree Roll-up (Active Locking & Completion Watermark)', ()
     const tNewWake = tHomeReuseNow + 60_000
     const newChild = makeSession({
       id: 'new-dedicated-child',
-      botName: '🇺🇸美国大豆包',
+      botName: '🤖执行助手',
       isBotChat: true,
       isHomeChat: false,
       origin: 'bot_topic',
@@ -664,7 +664,7 @@ describe('Cross-Bot Subtree Roll-up (Active Locking & Completion Watermark)', ()
       const childDoneAt = tUpgrade - row.childDoneAgo
       const parent = makeSession({
         id: row.id,
-        botName: '潮宝',
+        botName: '协调助手',
         isBotChat: true,
         origin: 'bot_topic',
         rawState: 'done',
@@ -747,7 +747,7 @@ describe('Cross-Bot Subtree Roll-up (Active Locking & Completion Watermark)', ()
         ...legacyParents,
         makeSession({
           id: NEW_CHILD,
-          botName: '🇺🇸美国大豆包',
+          botName: '🤖执行助手',
           isBotChat: true,
           isHomeChat: false,
           origin: 'bot_topic',
@@ -783,7 +783,7 @@ describe('Cross-Bot Subtree Roll-up (Active Locking & Completion Watermark)', ()
         ...legacyParents.map((p) => (p.id === wokenParentId ? { ...p, updatedAt: tNewDone + 2_000 } : p)),
         makeSession({
           id: NEW_CHILD,
-          botName: '🇺🇸美国大豆包',
+          botName: '🤖执行助手',
           isBotChat: true,
           isHomeChat: false,
           origin: 'bot_topic',
@@ -869,12 +869,12 @@ describe('Cross-Bot Subtree Roll-up (Active Locking & Completion Watermark)', ()
 
     const parent = makeSession({
       id: PARENT,
-      botName: '潮宝',
+      botName: '协调助手',
       isBotChat: true,
       origin: 'bot_topic',
       rawState: 'done',
       updatedAt: tDispatch + 5_000,
-      reply: '已移交大豆包执行。'
+      reply: '已移交执行助手执行。'
     })
     const baseAck = ackSessionInLedger(createEmptyLedger(true), parent, tPreAck).sessionIntents[PARENT]
     const { ackedAt: _omit, ...legacyIntent } = baseAck as SessionIntentRecord & { ackedAt?: number | null }
@@ -887,7 +887,7 @@ describe('Cross-Bot Subtree Roll-up (Active Locking & Completion Watermark)', ()
 
     const childRunning = makeSession({
       id: CHILD,
-      botName: '🇺🇸美国大豆包',
+      botName: '🤖执行助手',
       isBotChat: true,
       isHomeChat: false,
       origin: 'bot_topic',

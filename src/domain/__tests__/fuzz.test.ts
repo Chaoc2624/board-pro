@@ -70,7 +70,7 @@ describe('Domain Engine — 500-Sequence Property-Based Fuzz Replay (20-50 steps
       const sessions: RawSessionFact[] = [
         makeSession({
           id: 'bot-root',
-          botName: 'ChaoBao',
+          botName: 'CoordBot',
           isBotChat: true,
           isHomeChat: true,
           origin: 'bot_home',

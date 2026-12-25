@@ -1,10 +1,7 @@
 // Pure Command Room snapshot builder consuming the unified Path B `BoardModel` SSOT
 // (zero independent `rawState === 'working' || activeChildCount > 0` status re-derivation).
 import {
-  createEmptyLedger,
-  deriveBoardModel,
   isRunningLiveness,
-  liveSessionsToRawWorldSnapshot,
   type BoardModel,
   type DecisionEntity,
   type SessionEntity,
@@ -18,7 +15,6 @@ import type {
   CommandRoomRoom,
   CommandRoomSnapshot,
   CommandRoomWorkerNode,
-  LiveSession,
   NeedsYouItem
 } from './protocol'
 import { compactReply } from './state'
@@ -56,28 +52,15 @@ function ownerBotOf(s: SessionEntity): string | undefined {
 
 export function buildCommandRoomSnapshot(input: {
   bots: readonly BotCatalogRow[]
-  /** Authoritative domain model from the single SSOT engine (preferred). */
-  model?: BoardModel | null
-  /** Fallback raw inputs when callers invoke `buildCommandRoomSnapshot` directly in tests. */
-  sessions?: readonly LiveSession[]
-  needsYouItems?: readonly NeedsYouItem[]
+  /** Authoritative domain model from the single SSOT engine. */
+  model: BoardModel
   hiddenWorkspaces?: readonly string[]
   now?: number
   locale?: Locale
 }): CommandRoomSnapshot {
   const locale = input.locale ?? getLocale()
   const now = input.now ?? Date.now()
-  const model: BoardModel =
-    input.model ??
-    deriveBoardModel(
-      liveSessionsToRawWorldSnapshot(input.sessions ?? [], input.needsYouItems ?? [], {
-        capturedAt: now,
-        partialSnapshot: false
-      }),
-      createEmptyLedger(true),
-      undefined,
-      now
-    ).model
+  const model = input.model
 
   const hiddenSet = new Set(
     (input.hiddenWorkspaces ?? []).map((s) => s.trim().toLowerCase()).filter(Boolean)

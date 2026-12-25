@@ -1,6 +1,7 @@
 import { afterEach, assert, describe, mockHost, mountWorker, test } from 'orca/testing'
 import type { LiveSession, NeedsYouItem } from './protocol'
 import {
+  buildCollectedWorldFacts,
   extractPluginKeyFromModuleUrl,
   extractPluginKeyFromPanelCallerId,
   isValidPluginKey,
@@ -44,8 +45,15 @@ function makeSidebarTestCli(opts: {
     focusedBots,
     focusedSessions,
     openedPanels,
-    async listSessions() {
-      return [...sessions]
+    async listSessionsWithMeta() {
+      const nowMs = Date.now()
+      const list = [...sessions]
+      return {
+        sessions: list,
+        partialSnapshot: false,
+        capturedAt: nowMs,
+        facts: buildCollectedWorldFacts({ capturedAt: nowMs, partialSnapshot: false, sessions: list, needsYouItems: needsYou })
+      }
     },
     async listNeedsYouItems() {
       return [...needsYou]
@@ -116,7 +124,7 @@ describe('Bot right-sidebar restore: dynamic pluginKey resolution', () => {
     )
     // Dev checkout or non-installed `local-path` segment MUST return null so resolver falls back to `orca plugin list`.
     assert.equal(
-      extractPluginKeyFromModuleUrl('file:///Users/alice/code/orca-review-board-local/src/worker.ts'),
+      extractPluginKeyFromModuleUrl('file:///Users/alice/code/board-pro-workspace/src/worker.ts'),
       null
     )
     assert.equal(
@@ -153,7 +161,7 @@ describe('Bot right-sidebar restore: dynamic pluginKey resolution', () => {
         status: 'running',
         isDev: true,
         panels: [{ id: 'board-pro' }],
-        source: { kind: 'local-path', reference: '/Users/dev/code/orca-review-board-local' }
+        source: { kind: 'local-path', reference: '/Users/dev/code/board-pro-workspace' }
       }
     ]
 
@@ -161,7 +169,7 @@ describe('Bot right-sidebar restore: dynamic pluginKey resolution', () => {
     assert.equal(
       await resolveBoardProPluginKey({
         panelCallerId: 'plugin:chaoc2624.board-pro/board-pro',
-        moduleUrl: 'file:///Users/dev/code/orca-review-board-local/src/worker.ts',
+        moduleUrl: 'file:///Users/dev/code/board-pro-workspace/src/worker.ts',
         env: {}
       }),
       'chaoc2624.board-pro'
@@ -186,7 +194,7 @@ describe('Bot right-sidebar restore: dynamic pluginKey resolution', () => {
     // 3. Dev path falls back to `listPlugins`, picking running board-pro matching source reference.
     assert.equal(
       await resolveBoardProPluginKey({
-        moduleUrl: 'file:///Users/dev/code/orca-review-board-local/src/worker.ts',
+        moduleUrl: 'file:///Users/dev/code/board-pro-workspace/src/worker.ts',
         env: { ORCA_PLUGIN_ID: 'local-path' },
         listPlugins: async () => {
           listCalled += 1

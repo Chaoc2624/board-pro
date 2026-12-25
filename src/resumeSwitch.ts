@@ -1494,6 +1494,7 @@ export function normalizeResumeSwitchStore(raw: unknown): ResumeSwitchStore {
         ...(cleanStr(h.newSessionId, 80) ? { newSessionId: cleanStr(h.newSessionId, 80) } : {}),
         ...(h.route === 'handoff' || h.route === 'relay' || h.route === 'reroute' ? { route: h.route } : {}),
         ...(cleanStr(h.coordinator, 80) ? { coordinator: cleanStr(h.coordinator, 80) } : {}),
+        ...(h.viaTakeover === true ? { viaTakeover: true } : {}),
         ...(cleanStr(h.targetTitle, 120) ? { targetTitle: cleanStr(h.targetTitle, 120) } : {}),
         ...(originUpdatedAt !== undefined ? { originUpdatedAt } : {}),
         ...(cleanStr(h.originReplyHash, 120) ? { originReplyHash: cleanStr(h.originReplyHash, 120) } : {}),

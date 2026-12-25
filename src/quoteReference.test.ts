@@ -4,7 +4,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, assert, describe, mockHost, mountWorker, test } from 'orca/testing'
 import { DEFAULT_LOCALE, setLocale, t } from './i18n/index'
-import type { OrcaCliAdapter } from './orcaCli'
+import { buildCollectedWorldFacts, type OrcaCliAdapter } from './orcaCli'
 import type { LiveSession, NeedsYouItem, ReviewCard } from './protocol'
 import {
   QUOTE_SHORT_ID_LEN,
@@ -45,7 +45,7 @@ function makeCard(overrides: Partial<ReviewCard> = {}): ReviewCard {
     waitingForChildren: false,
     worktreeId: 'wt-1',
     workspace: 'board-pro',
-    repo: 'orca-review-board-local',
+    repo: 'board-pro-workspace',
     paneKey: 'pane-1',
     title: '实现卡片一键引用功能',
     replyPreview: '已完成方案 A 设计，并验证了 0px 高度抖动与防误发送红线。',
@@ -822,8 +822,14 @@ describe('worker card.quote RPC integration', () => {
     let insertMode: 'inserted' | 'clipboard' = 'inserted'
     const insertedTexts: string[] = []
     const stubAdapter: OrcaCliAdapter = {
-      async listSessions() {
-        return sessions
+      async listSessionsWithMeta() {
+        const nowMs = Date.now()
+        return {
+          sessions,
+          partialSnapshot: false,
+          capturedAt: nowMs,
+          facts: buildCollectedWorldFacts({ capturedAt: nowMs, partialSnapshot: false, sessions, needsYouItems: items })
+        }
       },
       async listNeedsYouItems() {
         return items
@@ -1173,8 +1179,14 @@ describe('activeChatProbe & isCardCurrentConversation — 当前打开会话识�
     let currentPrompt = '帮我检查 BoardPro 按钮样式'
     let currentTranscript = '已核对完成 BoardPro 的按钮样式和高度锁定。'
     const stubAdapter: OrcaCliAdapter = {
-      async listSessions() {
-        return sessions
+      async listSessionsWithMeta() {
+        const nowMs = Date.now()
+        return {
+          sessions,
+          partialSnapshot: false,
+          capturedAt: nowMs,
+          facts: buildCollectedWorldFacts({ capturedAt: nowMs, partialSnapshot: false, sessions })
+        }
       },
       async listNeedsYouItems() {
         return []
@@ -1364,11 +1376,11 @@ describe('activeChatProbe & isCardCurrentConversation — 当前打开会话识�
       '\t1 container Orca',
       '\t\t115 pop up button 聊天设置',
       '\t\t118 container 对话',
-      '\t\t\t120 text 收到，太关键了——我把待处理计数判定不含暂缓项直接写进规格，马上转交给 🇺🇸美国大豆包。',
-      '\t\t\t121 button 已交给 🇺🇸美国大豆包 · Board Pro 待处理清空时自动切换到进行中 Tab（暂缓不算待处理有东西）',
+      '\t\t\t120 text 收到，太关键了——我把待处理计数判定不含暂缓项直接写进规格，马上转交给 🤖执行助手。',
+      '\t\t\t121 button 已交给 🤖执行助手 · Board Pro 待处理清空时自动切换到进行中 Tab（暂缓不算待处理有东西）',
       '\t\t\t\t122 text Board Pro 待处理清空时自动切换到进行中 Tab（暂缓不算待处理有东西）',
-      '\t\t\t123 text Handed off to 🇺🇸美国大豆包 · Board Pro empty pending auto-switch',
-      '\t\t\t124 text 已转交给 🇺🇸美国大豆包 单开任务处理：只要「待处理」常规视图里的活跃项归 0（暂缓项不算有东西）且「进行中」有任务，就自动切到「进行中」Tab。',
+      '\t\t\t123 text Handed off to 🤖执行助手 · Board Pro empty pending auto-switch',
+      '\t\t\t124 text 已转交给 🤖执行助手 单开任务处理：只要「待处理」常规视图里的活跃项归 0（暂缓项不算有东西）且「进行中」有任务，就自动切到「进行中」Tab。',
       '\t\t449 button 第 1 条消息，共 1 条：待处理的暂缓不算有东西，我跟你说',
       '\t\t458 text entry area (settable) 有问题尽管问，@ 或 /'
     ].join('\n')
@@ -1377,10 +1389,10 @@ describe('activeChatProbe & isCardCurrentConversation — 当前打开会话识�
     assert.equal(parsedParent.kind, 'chat_content')
     if (parsedParent.kind === 'chat_content') {
       assert.deepEqual(parsedParent.messagePrompts, ['待处理的暂缓不算有东西，我跟你说'])
-      assert.equal(parsedParent.transcriptText.includes('已交给 🇺🇸美国大豆包'), false, 'outgoing Chinese handoff pill must be stripped')
-      assert.equal(parsedParent.transcriptText.includes('Handed off to 🇺🇸美国大豆包'), false, 'outgoing English handoff pill must be stripped')
+      assert.equal(parsedParent.transcriptText.includes('已交给 🤖执行助手'), false, 'outgoing Chinese handoff pill must be stripped')
+      assert.equal(parsedParent.transcriptText.includes('Handed off to 🤖执行助手'), false, 'outgoing English handoff pill must be stripped')
       assert.ok(
-        parsedParent.transcriptText.includes('已转交给 🇺🇸美国大豆包 单开任务处理'),
+        parsedParent.transcriptText.includes('已转交给 🤖执行助手 单开任务处理'),
         'parent Bot normal assistant prose must be preserved'
       )
     }
@@ -1391,33 +1403,33 @@ describe('activeChatProbe & isCardCurrentConversation — 当前打开会话识�
       '\t1 container Orca',
       '\t\t115 pop up button 聊天设置',
       '\t\t118 container 对话',
-      '\t\t\t120 button 消息来自 潮宝: Board Pro 待处理清空时自动切换到进行中 Tab（暂缓不算待处理有东西）',
+      '\t\t\t120 button 消息来自 协调助手: Board Pro 待处理清空时自动切换到进行中 Tab（暂缓不算待处理有东西）',
       '\t\t\t121 text 已接单推进，已派 worker fix-empty-pending-auto-switch 开始排查。',
       '\t\t458 text entry area (settable) 有问题尽管问，@ 或 /'
     ].join('\n')
     const parsedChild = parseActiveChatFromAxTree(childAxTree)
     assert.equal(parsedChild.kind, 'chat_content')
     if (parsedChild.kind === 'chat_content') {
-      assert.ok(parsedChild.transcriptText.includes('消息来自 潮宝'))
+      assert.ok(parsedChild.transcriptText.includes('消息来自 协调助手'))
       assert.ok(parsedChild.transcriptText.includes('已接单推进'))
     }
 
     const parentSession: LiveSession = {
-      id: 'chat:chaobao-1',
+      id: 'chat:coordbot-1',
       kind: 'chat',
       agent: 'antigravity',
       rawState: 'done',
-      worktreeId: 'bot:潮宝',
-      workspace: '潮宝',
+      worktreeId: 'bot:协调助手',
+      workspace: '协调助手',
       repo: 'Bots',
-      paneKey: 'pane:chaobao-1',
+      paneKey: 'pane:coordbot-1',
       isBotChat: true,
-      botName: '潮宝',
+      botName: '协调助手',
       title: '待处理判空含暂缓时自动切进行中',
       // Overwritten by child Bot's internal acceptance mail
       prompt: '──── From: ORCA_SESSION_ID:soybean-1 (handoff) ──── Board Pro 待处理清空时自动切换到进行中 Tab（暂缓不算待处理有东西）已接单推进',
       promptMailType: 'handoff',
-      lastAssistantMessage: '已转交给 🇺🇸美国大豆包 单开任务处理：只要「待处理」常规视图里的活跃项归 0（暂缓项不算有东西）且「进行中」有任务，就自动切到「进行中」Tab。',
+      lastAssistantMessage: '已转交给 🤖执行助手 单开任务处理：只要「待处理」常规视图里的活跃项归 0（暂缓项不算有东西）且「进行中」有任务，就自动切到「进行中」Tab。',
       activeChildCount: 1,
       activeChildSessionIds: ['chat:soybean-1'],
       updatedAt: 200
@@ -1427,15 +1439,15 @@ describe('activeChatProbe & isCardCurrentConversation — 当前打开会话识�
       kind: 'chat',
       agent: 'antigravity',
       rawState: 'done',
-      worktreeId: 'bot:🇺🇸美国大豆包',
-      workspace: '🇺🇸美国大豆包',
+      worktreeId: 'bot:🤖执行助手',
+      workspace: '🤖执行助手',
       repo: 'Bots',
       paneKey: 'pane:soybean-1',
       isBotChat: true,
-      botName: '🇺🇸美国大豆包',
-      parentSessionId: 'chat:chaobao-1',
+      botName: '🤖执行助手',
+      parentSessionId: 'chat:coordbot-1',
       title: 'Board Pro 待处理清空时自动切换到进行中 Tab',
-      prompt: '──── From: ORCA_SESSION_ID:chaobao-1 (handoff) ────\nSubject: Board Pro 待处理清空时自动切换到进行中 Tab（暂缓不算待处理有东西）\n请对本地 Orca 插件 Board Pro 进行排查',
+      prompt: '──── From: ORCA_SESSION_ID:coordbot-1 (handoff) ────\nSubject: Board Pro 待处理清空时自动切换到进行中 Tab（暂缓不算待处理有东西）\n请对本地 Orca 插件 Board Pro 进行排查',
       promptMailType: 'handoff',
       lastAssistantMessage: '已接单推进，已派 worker fix-empty-pending-auto-switch 开始排查。',
       activeChildCount: 1,
@@ -1449,7 +1461,7 @@ describe('activeChatProbe & isCardCurrentConversation — 当前打开会话识�
       rawState: 'working',
       worktreeId: 'wt-fix-auto-switch',
       workspace: 'fix-empty-pending-auto-switch',
-      repo: 'orca-review-board-local',
+      repo: 'board-pro-workspace',
       paneKey: 'pane:worker-1',
       parentSessionId: 'chat:soybean-1',
       title: 'Worker fix-empty-pending-auto-switch',
@@ -1460,7 +1472,7 @@ describe('activeChatProbe & isCardCurrentConversation — 当前打开会话识�
     const allSessions = [parentSession, childBotSession, grandchildWorkerSession]
     const fallbackById = new Map([
       [
-        'chat:chaobao-1',
+        'chat:coordbot-1',
         {
           prompt: '待处理的暂缓不算有东西，我跟你说',
           reply: parentSession.lastAssistantMessage
@@ -1474,7 +1486,7 @@ describe('activeChatProbe & isCardCurrentConversation — 当前打开会话识�
       kind: 'chat_content' as const,
       messagePrompts: ['待处理的暂缓不算有东西，我跟你说'],
       transcriptText:
-        '已交给 🇺🇸美国大豆包 · Board Pro 待处理清空时自动切换到进行中 Tab（暂缓不算待处理有东西）'
+        '已交给 🤖执行助手 · Board Pro 待处理清空时自动切换到进行中 Tab（暂缓不算待处理有东西）'
     }
     const parentWithoutReply = { ...parentSession, lastAssistantMessage: '' }
     assert.equal(
@@ -1488,16 +1500,16 @@ describe('activeChatProbe & isCardCurrentConversation — 当前打开会话识�
       matchActiveSessionByTab([parentWithoutReply, childBotSession, grandchildWorkerSession], 'wt-stale-repo', 'main', rawParentProbeNoReply, {
         fallbackContentById: fallbackById
       }),
-      'chat:chaobao-1'
+      'chat:coordbot-1'
     )
 
     // 3. With parsed AX tree of parent Bot, parent Bot matches decisively; neither child Bot nor Worker steals focus.
     assert.equal(
       matchActiveSessionByTab(allSessions, null, null, parsedParent, { fallbackContentById: fallbackById }),
-      'chat:chaobao-1'
+      'chat:coordbot-1'
     )
 
-    // 4. When user actually opens child Bot (incoming `消息来自 潮宝:` + own reply), child Bot matches cleanly & exclusively.
+    // 4. When user actually opens child Bot (incoming `消息来自 协调助手:` + own reply), child Bot matches cleanly & exclusively.
     assert.equal(
       matchActiveSessionByTab(allSessions, null, null, parsedChild, { fallbackContentById: fallbackById }),
       'chat:soybean-1'
@@ -1505,11 +1517,11 @@ describe('activeChatProbe & isCardCurrentConversation — 当前打开会话识�
 
     // 5. Non-authoritative synthetic Bot workspace (1-session child Bot) must NOT trap focus when user switches back to parent Bot.
     assert.equal(
-      matchActiveSessionByTab(allSessions, 'bot:🇺🇸美国大豆包', '🇺🇸美国大豆包', parsedParent, {
+      matchActiveSessionByTab(allSessions, 'bot:🤖执行助手', '🤖执行助手', parsedParent, {
         fallbackContentById: fallbackById,
         workspaceAuthoritative: false
       }),
-      'chat:chaobao-1'
+      'chat:coordbot-1'
     )
   })
 })

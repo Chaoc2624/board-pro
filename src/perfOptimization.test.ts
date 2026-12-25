@@ -1,8 +1,8 @@
 import { afterEach, assert, describe, mockHost, mountWorker, test } from 'orca/testing'
 import { clearActiveChatProbeCacheForTests, matchActiveSessionByTab } from './activeChatProbe'
-import type { OrcaCliAdapter } from './orcaCli'
+import { buildCollectedWorldFacts, type OrcaCliAdapter } from './orcaCli'
 import type { LiveSession } from './protocol'
-import { createEmptyCarryState, emptyLedgerV3, liveSessionsToRawWorldSnapshot } from './domain/index'
+import { collectedFactsToRawWorldSnapshot, createEmptyCarryState, emptyLedgerV3 } from './domain/index'
 import {
   clearCardDerivedCacheForTests,
   completeSessionIntent,
@@ -54,7 +54,10 @@ describe('perfOptimization — 后端派生字段缓存、指纹缓存与无变�
         now
       )
     }
-    const world = liveSessionsToRawWorldSnapshot(sessions, [], { capturedAt: now, partialSnapshot: false })
+    const world = collectedFactsToRawWorldSnapshot(
+      buildCollectedWorldFacts({ capturedAt: now, partialSnapshot: false, sessions }),
+      { liveSessions: sessions, capturedAt: now }
+    )
     const derived = deriveBoardState(world, ledger, createEmptyCarryState(), { now })
 
     const cold = projectBoardSnapshotData(derived.model, { hiddenWorkspaces: [] })
@@ -73,7 +76,10 @@ describe('perfOptimization — 后端派生字段缓存、指纹缓存与无变�
     const mutated = sessions.map((s, idx) =>
       idx === 0 ? { ...s, lastAssistantMessage: '全新的二次回复内容，用于校验缓存不会陈旧。' } : s
     )
-    const mutWorld = liveSessionsToRawWorldSnapshot(mutated, [], { capturedAt: now + 1000, partialSnapshot: false })
+    const mutWorld = collectedFactsToRawWorldSnapshot(
+      buildCollectedWorldFacts({ capturedAt: now + 1000, partialSnapshot: false, sessions: mutated }),
+      { liveSessions: mutated, capturedAt: now + 1000 }
+    )
     const mutDerived = deriveBoardState(mutWorld, ledger, derived.carryState, { now: now + 1000 })
     const afterMut = projectBoardSnapshotData(mutDerived.model, { hiddenWorkspaces: [] })
     assert.equal(afterMut.cards.find((c) => c.id === 'chat:perf-0')?.replyPreview, '全新的二次回复内容，用于校验缓存不会陈旧。')
@@ -105,8 +111,14 @@ describe('perfOptimization — 后端派生字段缓存、指纹缓存与无变�
     const sessions = Array.from({ length: 50 }, (_, i) => makeSession(i))
     let probeCalls = 0
     const mockCli: OrcaCliAdapter = {
-      async listSessions() {
-        return sessions
+      async listSessionsWithMeta() {
+        const nowMs = Date.now()
+        return {
+          sessions,
+          partialSnapshot: false,
+          capturedAt: nowMs,
+          facts: buildCollectedWorldFacts({ capturedAt: nowMs, partialSnapshot: false, sessions })
+        }
       },
       async listNeedsYouItems() {
         return []

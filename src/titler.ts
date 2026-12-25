@@ -126,6 +126,7 @@ const AUTOMATION_RESULT_START_RE = /^Result of\s+["“][^"”\r\n]+["”]\s*:/i
 const AUTOMATION_TIME_MARKER_RE = /\[Orca:\s*it is \d{4}-\d{2}-\d{2}T[\d:.]+Z,\s*the time you were asked to act at\b/i
 const ORCA_RESTARTED_START_RE = /^Orca restarted\.\s+Resume the original unfinished user task\b/i
 const ORCA_CONTINUE_RETRY_START_RE = /^Continue where you left off\.\s+Retry with the same models you were using\b/i
+const BOARD_CONTINUE_START_RE = /^\[Board Pro 续跑\]/
 const ORCA_TIDY_UP_START_RE = /^Tidy-?up\s*:/i
 const ORCA_BOT_CREATED_START_RE = /^Orca:\s*you were just created\./i
 const ORCA_WORKER_PREAMBLE_START_RE = /^You are working inside Orca,\s*a multi-agent IDE\./i
@@ -262,6 +263,7 @@ export function isNonOwnerTurnPrompt(raw: string | null | undefined, meta?: NonO
   if (AUTOMATION_RESULT_START_RE.test(stripped)) return true
   if (ORCA_RESTARTED_START_RE.test(stripped)) return true
   if (ORCA_CONTINUE_RETRY_START_RE.test(stripped)) return true
+  if (BOARD_CONTINUE_START_RE.test(stripped)) return true
   if (ORCA_TIDY_UP_START_RE.test(stripped)) return true
   if (ORCA_BOT_CREATED_START_RE.test(stripped)) return true
   if (ORCA_WORKER_PREAMBLE_START_RE.test(stripped)) return true
@@ -335,6 +337,18 @@ export function rememberTitle(
     return { version: 1, records: Object.fromEntries(entries.slice(0, LEDGER_MAX_RECORDS)) }
   }
   return { version: 1, records: next }
+}
+
+const REQUEST_MAIL_RE = /^[─—–━-]{2,}\s*From:[^\n]*\((?:handoff|question)\)[^\n]*\n+Subject:\s*([^\n]+)/i
+const REQUEST_WITHDRAWN_RE = /^(?:收回|撤回|取消|withdraw|recall|cancel)/i
+
+/**
+ * Subject of the request a Bot side chat was just handed. One side chat is reused for several requests, so its title
+ * must follow the current one instead of staying on the first.
+ */
+export function requestTitleFromPrompt(prompt: string | null | undefined): string {
+  const subject = (REQUEST_MAIL_RE.exec((prompt || '').trim())?.[1] ?? '').trim()
+  return subject && !REQUEST_WITHDRAWN_RE.test(subject) ? subject.slice(0, 60) : ''
 }
 
 /** Strips old date/category prefixes like `1211 | 探索 | ` or `1211｜优化｜` from display or raw titles. */

@@ -664,31 +664,23 @@ describe('smart default batch mode inference, adaptive entry labels, and manual 
     assert.ok(enQuotaBtn.includes('Batch handoff (2)'))
     assert.ok(enQuotaBtn.includes('data-default-mode="relay"'))
 
-    // Running parent subtask tree shortcut adapts to the failed subtasks' reasons
+    // Parent-only failure entry: parent drawer must NOT render secondary subtask batch-retry bar
     const netDrawerZh = renderSubtaskTreeDrawer(
       'chat:parent-1',
       [makeSubtaskCard('chat:w1', 'network'), makeSubtaskCard('chat:w2', 'network')],
       makeDrawerOpts('zh')
     )
-    assert.ok(netDrawerZh.includes('data-action="batch-relay-open-tree"'))
-    assert.ok(netDrawerZh.includes('data-default-mode="resume"'))
-    assert.ok(netDrawerZh.includes('批量继续 (2)'))
-
-    const netDrawerEn = renderSubtaskTreeDrawer(
-      'chat:parent-1',
-      [makeSubtaskCard('chat:w1', 'network'), makeSubtaskCard('chat:w2', 'stalled')],
-      makeDrawerOpts('en')
-    )
-    assert.ok(netDrawerEn.includes('data-default-mode="resume"'))
-    assert.ok(netDrawerEn.includes('Batch continue (2)'))
+    assert.equal(netDrawerZh.includes('data-action="batch-relay-open-tree"'), false)
+    assert.equal(netDrawerZh.includes('data-action="resume"'), false)
 
     const quotaDrawerZh = renderSubtaskTreeDrawer(
       'chat:parent-1',
       [makeSubtaskCard('chat:w1', 'network'), makeSubtaskCard('chat:w2', 'quota')],
       makeDrawerOpts('zh')
     )
-    assert.ok(quotaDrawerZh.includes('data-default-mode="relay"'))
-    assert.ok(quotaDrawerZh.includes('批量交接 (2)'))
+    assert.equal(quotaDrawerZh.includes('data-action="batch-relay-open-tree"'), false)
+    assert.equal(quotaDrawerZh.includes('data-action="rs-toggle"'), false)
+    assert.equal(quotaDrawerZh.includes('批量交接 (2)'), false)
   })
 
   test('drawer auto-selects resume vs relay with localized reason hint and preserves manual mode across SWR & plan refreshes', () => {

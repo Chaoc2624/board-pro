@@ -392,11 +392,11 @@ describe('Tidy-up internal Bot chat filtering across live fast/slow tracks', () 
       }
     })
 
-    const slowSessions = await cli.listSessions({ track: 'slow' })
+    const slowSessions = (await cli.listSessionsWithMeta({ track: 'slow' })).sessions
     const slowIds = slowSessions.map((s) => s.id).sort()
     assert.deepEqual(slowIds, ['offline-valid-bot-topic', 'slow-fast-bg-topic', 'slow-fast-home'])
 
-    const fastSessions = await cli.listSessions({ track: 'fast' })
+    const fastSessions = (await cli.listSessionsWithMeta({ track: 'fast' })).sessions
     const fastIds = fastSessions.map((s) => s.id).sort()
     assert.deepEqual(fastIds, ['offline-valid-bot-topic', 'slow-fast-bg-topic', 'slow-fast-home'])
   })
@@ -2567,7 +2567,7 @@ describe('Cross-Bot pending ask & Waiting Item external wait tracking', () => {
         }
       })
 
-      const slowList = await cli.listSessions({ track: 'slow' })
+      const slowList = (await cli.listSessionsWithMeta({ track: 'slow' })).sessions
       assert.equal(slowList.find((s) => s.id === 'chat:bot-ask-1')?.waitingForExternal, true)
       assert.equal(slowList.find((s) => s.id === 'chat:bot-wait-item')?.waitingForExternal, true)
       assert.equal(slowList.find((s) => s.id === 'chat:bot-notice-1')?.waitingForExternal, undefined)
@@ -2581,7 +2581,7 @@ describe('Cross-Bot pending ask & Waiting Item external wait tracking', () => {
 
       // Fast track must reuse cached cross-Bot signals with only 1 `agent list` CLI call.
       const beforeFastCalls = cliCalls.length
-      const fastList = await cli.listSessions({ track: 'fast' })
+      const fastList = (await cli.listSessionsWithMeta({ track: 'fast' })).sessions
       assert.equal(cliCalls.length - beforeFastCalls, 1)
       assert.deepEqual(cliCalls[cliCalls.length - 1], ['agent', 'list', '--json'])
       assert.equal(fastList.find((s) => s.id === 'chat:bot-ask-1')?.waitingForExternal, true)
@@ -2817,6 +2817,9 @@ describe('Cross-Bot pending ask & Waiting Item external wait tracking', () => {
         depth,
         parentId,
         edgeKind: parentId ? ('cross_bot_delegation' as const) : null,
+        attachment: parentId
+          ? { kind: 'attached_child' as const, parentId, edgeKind: 'cross_bot_delegation' as const }
+          : { kind: 'root' as const },
         childIds,
         subtreeStats: { running: childIds.length, blocked: 0, interrupted: 0, total: childIds.length },
         card: {

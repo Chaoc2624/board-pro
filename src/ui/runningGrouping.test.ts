@@ -157,6 +157,16 @@ function makeTestExecutionTree(rootSpecs: TreeSpecNode[]): { tree: ExecutionTree
       depth,
       parentId,
       edgeKind: parentId ? 'orchestration_worker' : null,
+      attachment: parentId
+        ? { kind: 'attached_child', parentId, edgeKind: 'orchestration_worker' }
+        : spec.isOrphan
+          ? {
+              kind: 'orphan_subtask',
+              reason: 'parent_off_window',
+              parentId: null,
+              ...(c.parentSessionTitle ? { parentLabel: c.parentSessionTitle } : {})
+            }
+          : { kind: 'root' },
       childIds,
       subtreeStats: {
         running: childIds.length,
@@ -1623,8 +1633,8 @@ describe('ui/runningGrouping — 跨 Bot Handoff 两层嵌套归组、抽屉二�
       assert.ok(html.includes('subtask-dot is-failed'))
       assert.ok(html.includes('subtask-failed-badge'))
       assert.ok(html.includes(loc === 'zh' ? '>⚠ 执行失败<' : '>⚠ Failed<'))
-      assert.ok(html.includes('data-action="resume" data-id="chat:worker-failed"'))
-      assert.ok(html.includes('data-action="rs-toggle" data-id="chat:worker-failed"'))
+      assert.equal(html.includes('data-action="resume" data-id="chat:worker-failed"'), false)
+      assert.equal(html.includes('data-action="rs-toggle" data-id="chat:worker-failed"'), false)
       assert.ok(html.includes('subtask-detail-error'))
       assert.ok(html.includes('Antigravity stopped while this response was in progress'))
       // Failed row must NOT have running sheen or live-incrementing timer
@@ -1636,7 +1646,7 @@ describe('ui/runningGrouping — 跨 Bot Handoff 两层嵌套归组、抽屉二�
       assert.equal(failedSlice.includes('data-live-since='), false)
     }
 
-    // 6. Resuming state disables the quick resume controls and shows busy copy
+    // 6. Failed subtask rows stay read-only even when parent or subtask is marked busy/resuming
     const resumingHtml = renderSubtaskTreeDrawer(mainCard.id, [failedChild], {
       currentId: null,
       compact: false,
@@ -1647,8 +1657,9 @@ describe('ui/runningGrouping — 跨 Bot Handoff 两层嵌套归组、抽屉二�
       resolveQuoteState: () => 'idle',
       isCurrentConversation: () => false
     })
-    assert.ok(resumingHtml.includes('继续中…'))
-    assert.ok(resumingHtml.includes('disabled'))
+    assert.ok(resumingHtml.includes('is-busy'))
+    assert.equal(resumingHtml.includes('data-action="resume"'), false)
+    assert.equal(resumingHtml.includes('data-action="rs-toggle"'), false)
 
     // 7. Anti-bubbling whitelist intercepts failed-subtask Resume button, caret, and detail actions
     const mkTarget = (sel: string) => ({
@@ -1755,7 +1766,7 @@ describe('ui/runningGrouping — 跨 Bot Handoff 两层嵌套归组、抽屉二�
     })
     assert.ok(nestedDrawerHtml.includes('data-subtask-depth="2"'))
     assert.ok(nestedDrawerHtml.includes('data-subtask-failed="1"'))
-    assert.ok(nestedDrawerHtml.includes('data-action="resume" data-id="chat:grandson-failed"'))
+    assert.equal(nestedDrawerHtml.includes('data-action="resume" data-id="chat:grandson-failed"'), false)
   })
 })
 
@@ -2532,8 +2543,8 @@ describe('ui/runningGrouping — 多层任务树健康态模型、3 层异常中
       false,
       'noisy escalation envelope header must not drown out real interruption detail'
     )
-    assert.ok(rowL2.includes('data-action="resume" data-id="chat:080a2b6b"'))
-    assert.ok(rowL2.includes('data-action="rs-toggle" data-id="chat:080a2b6b"'))
+    assert.equal(rowL2.includes('data-action="resume" data-id="chat:080a2b6b"'), false)
+    assert.equal(rowL2.includes('data-action="rs-toggle" data-id="chat:080a2b6b"'), false)
     assert.ok(rowL2.includes('aria-expanded="true"'))
     assert.equal(rowL2.includes('data-subtask-sheen="1"'), false)
 
@@ -2658,11 +2669,11 @@ describe('ui/runningGrouping — 多层任务树健康态模型、3 层异常中
   test('v0.9.8 整块子节点热区与静态节点边界：可跳转子 Bot/子任务/子 Workflow 整块挂载 data-subtask-open，静态无目标节点严禁可点击标记', () => {
     const now = 1_700_000_240_000
     const subBot = makeWorkingCard({
-      id: 'chat:sub-bot-chaobao',
+      id: 'chat:sub-bot-coordbot',
       isBotChat: true,
-      botName: '潮宝',
+      botName: '协调助手',
       workspace: 'Bots',
-      title: '潮宝',
+      title: '协调助手',
       promptPreview: '同步新站雷达升级、RackNerd Magpie 多账号与 Halo Board 代理配置至设备知识库',
       workingSinceAt: now - 4 * 60_000
     })
@@ -2701,7 +2712,7 @@ describe('ui/runningGrouping — 多层任务树健康态模型、3 层异常中
 
     // 1. 子 Bot 整块 .subtask-block 承载 data-subtask-open，且完整包裹首行与「任务：…」摘要正文
     const botRow = rows[1]
-    const botBlockStart = botRow.indexOf('<div class="subtask-block is-clickable" role="button" tabindex="0" data-subtask-open="chat:sub-bot-chaobao"')
+    const botBlockStart = botRow.indexOf('<div class="subtask-block is-clickable" role="button" tabindex="0" data-subtask-open="chat:sub-bot-coordbot"')
     const botPromptIdx = botRow.indexOf('同步新站雷达升级')
     assert.ok(botBlockStart >= 0, '子 Bot 整块 .subtask-block 必须挂载 data-subtask-open 与可点击语义')
     assert.ok(botPromptIdx > botBlockStart, '「任务：…」摘要正文必须位于可跳转 .subtask-block 内部')
@@ -2739,7 +2750,7 @@ describe('ui/runningGrouping — 多层任务树健康态模型、3 层异常中
       id: 'chat:mid-a',
       parentSessionId: 'chat:root',
       isBotChat: true,
-      botName: '美国大豆包',
+      botName: '执行助手',
       workspace: 'Bots',
       title: '为所有Bot添加派活规则，禁止直派主聊天',
       promptPreview: '为所有Bot添加派活规则，禁止直派主聊天',

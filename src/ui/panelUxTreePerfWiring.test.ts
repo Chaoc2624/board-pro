@@ -225,6 +225,9 @@ describe('Panel standalone modal, 0ms SWR, 3-level degraded tree, and 5 interrup
       depth,
       parentId,
       edgeKind: parentId ? ('orchestration_worker' as const) : null,
+      attachment: parentId
+        ? { kind: 'attached_child' as const, parentId, edgeKind: 'orchestration_worker' as const }
+        : { kind: 'root' as const },
       childIds,
       subtreeStats: { running: childIds.length, blocked: 0, interrupted: 0, total: childIds.length },
       card: {
@@ -317,8 +320,8 @@ describe('Panel standalone modal, 0ms SWR, 3-level degraded tree, and 5 interrup
       assert.ok(drawerHtml.includes('subtask-role-badge is-bot'), `${locale} L2 Bot must render Bot role badge`)
       assert.ok(drawerHtml.includes('subtask-role-badge is-worker'), `${locale} L3 Worker must render Worker role badge`)
       assert.ok(drawerHtml.includes('data-subtask-depth="2"'), `${locale} L3 Worker must render visual depth 2`)
-      assert.ok(drawerHtml.includes('data-action="rs-toggle"'), `${locale} L2 native Bot must expose direct rs-toggle switch button`)
-      assert.ok(drawerHtml.includes('subtask-switch-btn is-open'), `${locale} active switcher card shows open switch button state`)
+      assert.equal(drawerHtml.includes('data-action="rs-toggle"'), false, `${locale} L2 subtask stays read-only without per-child switch button`)
+      assert.equal(drawerHtml.includes('data-action="resume"'), false, `${locale} L2 subtask stays read-only without per-child resume button`)
       assert.equal(drawerHtml.includes('subtask-resume-caret'), false, `${locale} drawer must not render legacy split caret`)
       assert.ok(!drawerHtml.includes('class="rs-panel"'), `${locale} drawer must never inline rs-panel inside subtask rows`)
       assert.ok(

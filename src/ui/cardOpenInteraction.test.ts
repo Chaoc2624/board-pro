@@ -1339,7 +1339,7 @@ describe('ui/cardOpenInteraction — 整块子节点点击直达、冒泡隔离�
       dataset: { subtaskDrawer: 'chat:parent-main' }
     })
 
-    for (const subtaskId of ['chat:sub-bot-chaobao', 'term:sub-worker-1', 'chat:sub-workflow-2']) {
+    for (const subtaskId of ['chat:sub-bot-coordbot', 'term:sub-worker-1', 'chat:sub-workflow-2']) {
       const f = buildSubtaskBlockFixture(drawer, subtaskId)
       const clickableZones: Array<[string, unknown]> = [
         ['整块容器空白区 .subtask-block', f.block],

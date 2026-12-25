@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "board-pro",
   "name": "Board Pro",
-  "version": "0.10.24",
+  "version": "0.10.28",
   "icon": "assets/icon.png",
   "cover": {
     "path": "assets/cover.png",
@@ -210,6 +210,21 @@
         "type": "string",
         "default": "",
         "placeholder": "e.g., Archive, Scratch"
+      },
+      {
+        "key": "autoRecoveryEnabled",
+        "title": "Automatic Recovery of Interrupted Tasks",
+        "description": "On by default. When a task stops because its quota ran out or the network failed, Board Pro waits for Orca to continue it, then switches that one chat to the next allowed model, or retries the network with backoff. You are asked only when that does not work.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "recoveryAllowlist",
+        "title": "Models Allowed for Automatic Switching",
+        "description": "Comma-separated agent/model/effort entries in order of preference. Board Pro only switches to these, and only while their remaining quota is known. It never signs in to accounts and never turns on paid extra usage.",
+        "type": "string",
+        "default": "claude/claude-opus-5-6/high, antigravity/gemini-4-neon/high",
+        "placeholder": "claude/claude-opus-5-6/high, antigravity/gemini-4-neon/high"
       },
       {
         "key": "autoTitleEnabled",

@@ -275,6 +275,9 @@ function buildTestWorkingTree(cards: ReviewCard[]): ExecutionTree {
       depth,
       parentId,
       edgeKind: parentId ? 'orchestration_worker' : null,
+      attachment: parentId
+        ? { kind: 'attached_child', parentId, edgeKind: 'orchestration_worker' }
+        : { kind: 'root' },
       childIds,
       subtreeStats: { running: childIds.length, blocked: 0, interrupted: 0, total: childIds.length },
       card: {
@@ -719,7 +722,7 @@ describe('panel working tab — 主/子任务进度与详情默认展开、持�
     const botA = makeCard('chat:bot-a', 'working', {
       parentSessionId: 'chat:tree-root',
       isBotChat: true,
-      botName: '美国大豆包',
+      botName: '执行助手',
       workspace: 'Bots',
       title: '派发区域 Worker',
       waitingForChildren: true,

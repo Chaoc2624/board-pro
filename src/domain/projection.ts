@@ -21,7 +21,8 @@ import {
   type SessionCard,
   type SessionEntity,
   type SessionId,
-  type TurnHistoryCard
+  type TurnHistoryCard,
+  type WorkingTreeAttachment
 } from './types'
 
 function makeSessionCard(
@@ -157,7 +158,7 @@ function collectInterruptedChildRefs(
     visited.add(id)
     const child = model.sessionsById[id]
     if (!child) continue
-    if (!workingSet.has(id) && child.hasUnackedHardHealth) {
+    if (!workingSet.has(id) && (child.hasUnackedHardHealth || child.failureOwnerId)) {
       refs.push({
         sessionId: child.id,
         title: child.title,
@@ -200,6 +201,7 @@ function buildWorkingExecutionTree(
 
   const nodesById: Record<SessionId, ExecutionTreeNode> = {}
   const childIdsByParent: Record<SessionId, SessionId[]> = {}
+  const attachmentById: Record<SessionId, WorkingTreeAttachment> = {}
   const roots: SessionId[] = []
   const orphanRoots: SessionId[] = []
 
@@ -214,13 +216,35 @@ function buildWorkingExecutionTree(
 
     if (hasActiveWorkingParent) {
       childIdsByParent[parentEdge.parentId].push(s.id)
+      attachmentById[s.id] = {
+        kind: 'attached_child',
+        parentId: parentEdge.parentId,
+        edgeKind: parentEdge.kind
+      }
     } else {
       roots.push(s.id)
-      const isOrphan =
-        (parentEdge != null && !workingSet.has(parentEdge.parentId)) ||
-        Boolean(s.orphanParentLabel)
-      if (isOrphan) {
+      if (parentEdge != null && parentEdge.active && !workingSet.has(parentEdge.parentId)) {
+        const parentEntity = model.sessionsById[parentEdge.parentId]
+        const parentLabel = parentEntity
+          ? parentEntity.botName || parentEntity.title || parentEntity.workspace
+          : s.orphanParentLabel
+        attachmentById[s.id] = {
+          kind: 'orphan_subtask',
+          reason: 'parent_not_working',
+          parentId: parentEdge.parentId,
+          ...(parentLabel ? { parentLabel } : {})
+        }
         orphanRoots.push(s.id)
+      } else if (parentEdge == null && Boolean(s.orphanParentLabel)) {
+        attachmentById[s.id] = {
+          kind: 'orphan_subtask',
+          reason: 'parent_off_window',
+          parentId: null,
+          ...(s.orphanParentLabel ? { parentLabel: s.orphanParentLabel } : {})
+        }
+        orphanRoots.push(s.id)
+      } else {
+        attachmentById[s.id] = { kind: 'root' }
       }
     }
   }
@@ -243,15 +267,16 @@ function buildWorkingExecutionTree(
   }
 
   for (const s of workingSessions) {
-    const parentEdge = s.parentEdge
-    const hasActiveWorkingParent =
-      parentEdge != null && parentEdge.active && workingSet.has(parentEdge.parentId)
+    const attachment = attachmentById[s.id] ?? { kind: 'root' as const }
+    const attachedParentId = attachment.kind === 'attached_child' ? attachment.parentId : null
+    const attachedEdgeKind = attachment.kind === 'attached_child' ? attachment.edgeKind : null
 
     nodesById[s.id] = {
       sessionId: s.id,
       depth: treeDepthById[s.id] ?? 0,
-      parentId: hasActiveWorkingParent ? parentEdge.parentId : null,
-      edgeKind: hasActiveWorkingParent ? parentEdge.kind : null,
+      parentId: attachedParentId,
+      edgeKind: attachedEdgeKind,
+      attachment,
       childIds: childIdsByParent[s.id] ?? [],
       subtreeStats: s.subtreeStats,
       card: makeSessionCard(s, unreadDecisionSessionIds),
@@ -283,6 +308,37 @@ function buildWorkingExecutionTree(
     },
     workingCards
   }
+}
+
+/**
+ * One cause, one card: pending sessions stopped by the same incident collapse onto the earliest failure.
+ * The others stay reachable through `incidentMembers`; nothing is dropped.
+ */
+function collapseSameCauseCards(cards: Array<DecisionCard | SessionCard>): Array<DecisionCard | SessionCard> {
+  const byIncident = new Map<string, SessionCard[]>()
+  for (const card of cards) {
+    if (card.cardType !== 'session' || card.needsDecision || !card.hasUnackedHardHealth) continue
+    const key = card.session.recovery?.incidentKey
+    if (!key) continue
+    const list = byIncident.get(key)
+    if (list) list.push(card)
+    else byIncident.set(key, [card])
+  }
+  const folded = new Set<SessionId>()
+  for (const list of byIncident.values()) {
+    if (list.length < 2) continue
+    list.sort((a, b) => a.session.updatedAt - b.session.updatedAt || (a.id < b.id ? -1 : 1))
+    const [lead, ...rest] = list
+    lead.incidentMembers = rest.map((c) => ({
+      sessionId: c.id,
+      title: c.session.title,
+      ...(c.session.botName ? { botName: c.session.botName } : {})
+    }))
+    // Seen once is seen: a later member of the same incident must not light the dot again.
+    if (list.some((c) => c.isReadPending)) lead.isReadPending = true
+    for (const c of rest) folded.add(c.id)
+  }
+  return folded.size > 0 ? cards.filter((c) => c.cardType !== 'session' || !folded.has(c.id)) : cards
 }
 
 export function projectBoardModel(model: BoardModel): BoardProjection {
@@ -395,7 +451,18 @@ export function projectBoardModel(model: BoardModel): BoardProjection {
     }
   }
 
-  const sortedReview = sortReviewCards(reviewCards)
+  // Pending parents show their own failed subtasks; running parents already do through the working tree.
+  const workingIds = new Set<SessionId>(Object.keys(workingTree.nodesById))
+  const failureOwnerIds = new Set(model.sessions.map((s) => s.failureOwnerId).filter(Boolean))
+  for (const card of reviewCards) {
+    if (card.cardType !== 'session' || !failureOwnerIds.has(card.id) || workingIds.has(card.id)) continue
+    const refs = collectInterruptedChildRefs(card.id, model, workingIds).filter(
+      (ref) => model.sessionsById[ref.sessionId]?.failureOwnerId
+    )
+    if (refs.length > 0) card.interruptedChildRefs = refs
+  }
+
+  const sortedReview = sortReviewCards(collapseSameCauseCards(reviewCards))
   const sortedSnoozed = sortByUpdatedDesc(snoozedCards)
   const sortedDone = sortByUpdatedDesc(doneCards)
   const sortedArchived = sortByUpdatedDesc(archivedCards)

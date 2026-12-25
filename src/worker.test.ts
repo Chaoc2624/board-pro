@@ -8,6 +8,7 @@ import type { LiveSession, NeedsYouItem, PersistedResumeCatalogCache, ResumeAgen
 import {
   RESUME_CATALOG_STORE_KEY,
   buildCollectedWorldFacts,
+  type BuildCollectedWorldFactsInput,
   type FocusNativeChatOptions,
   type ListResumeAgentsOptions,
   type ListSessionsOptions,
@@ -21,6 +22,7 @@ afterEach(() => {
   workerModule.__setCliAdapterForTests(null)
   workerModule.__setLegacyDataDirForTests(undefined)
   workerModule.__setUtteranceFallbackPathForTests(undefined)
+  workerModule.__setSummaryContextDirForTests(undefined)
   workerModule.__setTitleGeneratorForTests(null)
   workerModule.__setStartupBootInTestsForTests(false)
   workerModule.__setSidebarRestoreDelayForTests(null)
@@ -29,7 +31,13 @@ afterEach(() => {
 
 function makeMockCli(
   sessionsRef: { list: LiveSession[] },
-  needsYouRef: { list: NeedsYouItem[] } = { list: [] }
+  needsYouRef: { list: NeedsYouItem[] } = { list: [] },
+  extraFactsFn?: () => Partial<
+    Pick<
+      BuildCollectedWorldFactsInput,
+      'activeDockWorkers' | 'dockDelegations' | 'pendingBotAsks' | 'botItemChatStates' | 'botItemClosedAtByChatId' | 'worktrees'
+    >
+  >
 ): OrcaCliAdapter & {
   sentReplies: { id: string; text: string }[]
   answeredItems: { id: string; number: number; botName: string; answer: string }[]
@@ -57,9 +65,23 @@ function makeMockCli(
     focusedTabOptions,
     readDetailCalls,
     listCalls,
-    async listSessions(opts) {
+    async listSessionsWithMeta(opts) {
       listCalls.push(opts)
-      return [...sessionsRef.list]
+      const nowMs = Date.now()
+      const sessions = [...sessionsRef.list]
+      const extra = extraFactsFn ? extraFactsFn() : {}
+      return {
+        sessions,
+        partialSnapshot: false,
+        capturedAt: nowMs,
+        facts: buildCollectedWorldFacts({
+          capturedAt: nowMs,
+          partialSnapshot: false,
+          sessions,
+          needsYouItems: [...needsYouRef.list],
+          ...extra
+        })
+      }
     },
     async listNeedsYouItems() {
       return [...needsYouRef.list]
@@ -194,9 +216,9 @@ test('transient listSessions failure on first run does not bootstrap empty store
   const baseCli = makeMockCli(sessionsRef)
   workerModule.__setCliAdapterForTests({
     ...baseCli,
-    async listSessions(opts) {
+    async listSessionsWithMeta(opts) {
       if (shouldFail) throw new Error('Orca busy')
-      return baseCli.listSessions(opts)
+      return baseCli.listSessionsWithMeta(opts)
     }
   })
 
@@ -304,14 +326,14 @@ test('Fencing Token drops stale background poll when user mutates state mid-flig
   const baseCli = makeMockCli(sessionsRef)
   workerModule.__setCliAdapterForTests({
     ...baseCli,
-    async listSessions(opts) {
+    async listSessionsWithMeta(opts) {
       if (blockNext) {
         blockNext = false
         await new Promise<void>((resolve) => {
           releaseSlowPoll = resolve
         })
       }
-      return baseCli.listSessions(opts)
+      return baseCli.listSessionsWithMeta(opts)
     }
   })
 
@@ -1309,7 +1331,7 @@ test('card.resume resumes normal interrupted sessions via sendReply and wakes op
   assert.equal(workerWorking?.bucket, 'working')
   assert.equal(workerWorking?.interruption, undefined)
 
-  // 3. Fallback when adapter doesn't implement resumeSession -> calls sendReply(session, '继续').
+  // 3. Fallback when adapter doesn't implement resumeSession -> calls sendReply with the same prompt.
   const fallbackCli = makeMockCli(sessionsRef)
   workerModule.__setCliAdapterForTests(fallbackCli)
   const worker2 = await mountWorker(workerModule, { host: mockHost({ settings: { seedExistingDoneOnFirstRun: false } }) })
@@ -1317,7 +1339,9 @@ test('card.resume resumes normal interrupted sessions via sendReply and wakes op
   const resFallback = await worker2.request('card.resume', { id: 'worker-int-2' })
   assert.equal(resFallback.ok, true)
   assert.equal(resFallback.message, 'Continue command sent')
-  assert.deepEqual(fallbackCli.sentReplies, [{ id: 'worker-int-2', text: 'Continue' }])
+  // The continue message says which turn stopped and why; a bare「继续」lets the agent wander to other work.
+  assert.deepEqual(fallbackCli.sentReplies.map((r) => r.id), ['worker-int-2'])
+  assert.ok(fallbackCli.sentReplies[0].text.startsWith('[Board Pro 续跑]') && fallbackCli.sentReplies[0].text.includes('网络中断'))
 
   assert.deepEqual(worker.refusals, [])
   assert.deepEqual(worker2.refusals, [])
@@ -3056,7 +3080,12 @@ test('card.open suppresses success workspace toast, prevents stale poll or slow 
   }
 
   const slowTabGateA: { release: (() => void) | null } = { release: null }
-  const cli = makeMockCli(sessionsRef)
+  const cli = makeMockCli(sessionsRef, { list: [] }, () => ({
+    activeDockWorkers: [
+      { sourceSessionId: 'parent-1', childSessionId: 'child-a', dispatchId: 'ctx_child_a', state: 'running', changedAt: now - 10_000 },
+      { sourceSessionId: 'parent-1', childSessionId: 'child-b', dispatchId: 'ctx_child_b', state: 'running', changedAt: now - 5_000 }
+    ]
+  }))
   cli.focusNativeChatTab = async (title) => {
     if (title === '子任务 A') {
       await new Promise<void>((resolve) => {
@@ -3320,8 +3349,15 @@ test('Bot card.open resists null workspace.changed & routine null polls, and AX 
   })
 
   const stub: OrcaCliAdapter = {
-    async listSessions() {
-      return [botSession, repoSession]
+    async listSessionsWithMeta() {
+      const nowMs = Date.now()
+      const list = [botSession, repoSession]
+      return {
+        sessions: list,
+        partialSnapshot: false,
+        capturedAt: nowMs,
+        facts: buildCollectedWorldFacts({ capturedAt: nowMs, partialSnapshot: false, sessions: list })
+      }
     },
     async listNeedsYouItems() {
       return []
@@ -4054,7 +4090,12 @@ test('Needs-you item stays pinned in review across linked chat activity while li
     ]
   }
   const focusedChats: Array<{ botName: string; chatId: string }> = []
-  const cli = makeMockCli(sessionsRef, { list: [item] })
+  let hasActiveChildFor404 = false
+  const cli = makeMockCli(sessionsRef, { list: [item] }, () => ({
+    activeDockWorkers: hasActiveChildFor404
+      ? [{ sourceSessionId: 'chat:bot-404', childSessionId: 'worker-404-1', dispatchId: 'ctx_404_1', state: 'running', changedAt: t0 + 15_000 }]
+      : []
+  }))
   cli.focusBotChat = async (botName, chatId) => {
     focusedChats.push({ botName, chatId })
     return { ok: true }
@@ -4096,6 +4137,7 @@ test('Needs-you item stays pinned in review across linked chat activity while li
   assert.equal(snapWorking.counts.working, 0)
 
   // Escape hatch (Scenario 2): once the linked chat has real active child tasks / subtasks, it surfaces in Working with `hasPendingDecision: true`.
+  hasActiveChildFor404 = true
   sessionsRef.list = [
     {
       ...sessionsRef.list[0],
@@ -4113,6 +4155,7 @@ test('Needs-you item stays pinned in review across linked chat activity while li
   assert.equal(openRes.ok, true)
   assert.deepEqual(focusedChats, [{ botName: 'AtlasBot', chatId: 'chat:bot-404' }])
 
+  hasActiveChildFor404 = false
   sessionsRef.list = [
     {
       ...sessionsRef.list[0],
@@ -4401,8 +4444,15 @@ test('regular multi-turn chat switches card title in 0ms on new turn, polishes v
   }
 
   workerModule.__setCliAdapterForTests({
-    async listSessions() {
-      return sessionsRef
+    async listSessionsWithMeta() {
+      const nowMs = Date.now()
+      const list = [...sessionsRef]
+      return {
+        sessions: list,
+        partialSnapshot: false,
+        capturedAt: nowMs,
+        facts: buildCollectedWorldFacts({ capturedAt: nowMs, partialSnapshot: false, sessions: list })
+      }
     },
     async listNeedsYouItems() {
       return []
@@ -4608,8 +4658,15 @@ test('title.rename supports regular chats (syncs sidebar + locks current turn + 
   let aiCallCount = 0
 
   workerModule.__setCliAdapterForTests({
-    async listSessions() {
-      return sessionsRef
+    async listSessionsWithMeta() {
+      const nowMs = Date.now()
+      const list = [...sessionsRef]
+      return {
+        sessions: list,
+        partialSnapshot: false,
+        capturedAt: nowMs,
+        facts: buildCollectedWorldFacts({ capturedAt: nowMs, partialSnapshot: false, sessions: list })
+      }
     },
     async listNeedsYouItems() {
       return [
@@ -4809,8 +4866,15 @@ test('qoder CLI terminal session falls back cleanly when transcript is empty and
   let renameAttempts = 0
 
   const cli: OrcaCliAdapter = {
-    async listSessions() {
-      return sessionsRef.map((s) => ({ ...s }))
+    async listSessionsWithMeta() {
+      const nowMs = Date.now()
+      const list = sessionsRef.map((s) => ({ ...s }))
+      return {
+        sessions: list,
+        partialSnapshot: false,
+        capturedAt: nowMs,
+        facts: buildCollectedWorldFacts({ capturedAt: nowMs, partialSnapshot: false, sessions: list })
+      }
     },
     async listNeedsYouItems() {
       return []
@@ -4923,7 +4987,11 @@ test('worker keeps cross-Bot externally waiting chat in working with zero idle s
     ]
   }
   const itemsRef: { list: NeedsYouItem[] } = { list: [] }
-  const cli = makeMockCli(sessionsRef)
+  const cli = makeMockCli(sessionsRef, itemsRef, () => ({
+    pendingBotAsks: sessionsRef.list[0]?.waitingForExternal
+      ? [{ fromHandle: 'chat:growth-crossbot', toHandle: 'chat:shipbot', createdAt: Date.now(), messageId: 'msg-ask-growth-1', purpose: 'question' }]
+      : []
+  }))
   cli.listNeedsYouItems = async () => itemsRef.list
   workerModule.__setCliAdapterForTests(cli)
 
@@ -5732,7 +5800,17 @@ test('v0.9.3: card.complete on an interrupted session with active child keeps it
       }
     ]
   }
-  const cli = makeMockCli(sessionsRef)
+  const cli = makeMockCli(sessionsRef, { list: [] }, () => ({
+    activeDockWorkers: [
+      {
+        sourceSessionId: 'chat:parent-running',
+        childSessionId: 'chat:child-running',
+        dispatchId: 'ctx_parent_child_run',
+        state: 'running',
+        changedAt: now - 2_000
+      }
+    ]
+  }))
   workerModule.__setCliAdapterForTests(cli)
   const host = mockHost({
     settings: { seedExistingDoneOnFirstRun: false },
@@ -6361,7 +6439,7 @@ test('Item #405: card.complete & card.markRead probe live orchestration worker_d
 
 test('nested cross-Bot handoff subtask never flickers active focus when parent Bot is open, and stays steady across stale host readContext polls once actually selected', async () => {
   const now = Date.now()
-  const PARENT_BOT = 'chat:chaobao-topic-425'
+  const PARENT_BOT = 'chat:coordbot-topic-425'
   const CHILD_BOT = 'chat:soybean-handoff-425'
   const WORKER_CHILD = 'chat:worker-auto-switch-425'
 
@@ -6371,14 +6449,14 @@ test('nested cross-Bot handoff subtask never flickers active focus when parent B
     agent: 'antigravity',
     rawState: 'working',
     isBotChat: true,
-    botName: '潮宝',
-    worktreeId: 'bot:潮宝',
-    workspace: '潮宝',
+    botName: '协调助手',
+    worktreeId: 'bot:协调助手',
+    workspace: '协调助手',
     repo: 'Bots',
-    paneKey: 'pane:chaobao-425',
+    paneKey: 'pane:coordbot-425',
     title: '待处理判空含暂缓时自动切进行中',
     prompt: '待处理的暂缓不算有东西，我跟你说',
-    lastAssistantMessage: '收到，我把待处理计数判定不含暂缓项直接写进规格，马上转交给 🇺🇸美国大豆包。',
+    lastAssistantMessage: '收到，我把待处理计数判定不含暂缓项直接写进规格，马上转交给 🤖执行助手。',
     activeChildCount: 1,
     activeChildSessionIds: [CHILD_BOT],
     updatedAt: now - 5_000
@@ -6389,15 +6467,15 @@ test('nested cross-Bot handoff subtask never flickers active focus when parent B
     agent: 'antigravity',
     rawState: 'done',
     isBotChat: true,
-    botName: '🇺🇸美国大豆包',
+    botName: '🤖执行助手',
     parentSessionId: PARENT_BOT,
-    worktreeId: 'bot:🇺🇸美国大豆包',
-    workspace: '🇺🇸美国大豆包',
+    worktreeId: 'bot:🤖执行助手',
+    workspace: '🤖执行助手',
     repo: 'Bots',
     paneKey: 'pane:soybean-425',
     title: 'Board Pro 待处理清空时自动切换到进行中 Tab',
     prompt:
-      '──── From: ORCA_SESSION_ID:chaobao-topic-425 (handoff) ────\nSubject: Board Pro 待处理清空时自动切换到进行中 Tab（暂缓不算待处理有东西）\n请对本地 Orca 插件 Board Pro 进行修复',
+      '──── From: ORCA_SESSION_ID:coordbot-topic-425 (handoff) ────\nSubject: Board Pro 待处理清空时自动切换到进行中 Tab（暂缓不算待处理有东西）\n请对本地 Orca 插件 Board Pro 进行修复',
     promptMailType: 'handoff',
     lastAssistantMessage: '已接单推进，已拉起 worker fix-empty-pending-auto-switch 修复。',
     activeChildCount: 1,
@@ -6412,7 +6490,7 @@ test('nested cross-Bot handoff subtask never flickers active focus when parent B
     parentSessionId: CHILD_BOT,
     worktreeId: 'wt-fix-auto-switch',
     workspace: 'fix-empty-pending-auto-switch',
-    repo: 'orca-review-board-local',
+    repo: 'board-pro-workspace',
     paneKey: 'pane:worker-425',
     title: 'Worker fix-empty-pending-auto-switch',
     prompt: 'You are working inside Orca, a multi-agent IDE.\nYour task ID is: task_auto_switch_425\n=== TASK ===\n修复待处理判空自动切换',
@@ -6430,26 +6508,49 @@ test('nested cross-Bot handoff subtask never flickers active focus when parent B
   let hostCtx: { workspaceId: string; branch: string; displayName: string; terminals: [] } | null = {
     workspaceId: 'wt-stale-board-pro',
     branch: 'main',
-    displayName: 'orca-review-board-local',
+    displayName: 'board-pro-workspace',
     terminals: []
   }
 
   let activePane: 'parent' | 'child' = 'parent'
-  const cli = makeMockCli(sessionsRef, itemsRef)
+  const cli = makeMockCli(sessionsRef, itemsRef, () => ({
+    dockDelegations: [
+      {
+        source: PARENT_BOT,
+        target: CHILD_BOT,
+        lastAt: now - 3_000,
+        messageId: 'msg_425_handoff',
+        purpose: 'handoff',
+        hasReply: true,
+        repliedAt: now - 3_000,
+        endedAt: null,
+        createdAt: now - 4_000
+      }
+    ],
+    activeDockWorkers: [
+      {
+        sourceSessionId: CHILD_BOT,
+        childSessionId: WORKER_CHILD,
+        dispatchId: 'ctx_425_worker',
+        state: 'running',
+        changedAt: now - 1_000
+      }
+    ]
+  }))
   cli.probeActiveChatTab = async () => {
     if (activePane === 'parent') {
       return {
         kind: 'chat_content',
         messagePrompts: ['待处理的暂缓不算有东西，我跟你说'],
         transcriptText:
-          '已交给 🇺🇸美国大豆包 · Board Pro 待处理清空时自动切换到进行中 Tab（暂缓不算待处理有东西） 正在等待下级完成'
+          '已交给 🤖执行助手 · Board Pro 待处理清空时自动切换到进行中 Tab（暂缓不算待处理有东西） 正在等待下级完成'
       }
     }
     return {
       kind: 'chat_content',
       messagePrompts: ['请对本地 Orca 插件 Board Pro 进行修复'],
       transcriptText:
-        '消息来自 潮宝: Board Pro 待处理清空时自动切换到进行中 Tab（暂缓不算待处理有东西） 已接单推进，已拉起 worker fix-empty-pending-auto-switch 修复。'
+        '消息来自 协调助手: Board Pro 待处理清空时自动切换到进行中 Tab（暂缓不算待处理有东西） 已接单推进，已拉起 worker fix-empty-pending-auto-switch 修复。'
     }
   }
 
@@ -6484,7 +6585,7 @@ test('nested cross-Bot handoff subtask never flickers active focus when parent B
     ]
 
     // Repeated poll + AX sync cycles while parent Bot is open MUST lock steadily onto parent Bot,
-    // NEVER flashing child Bot (`🇺🇸美国大豆包`) and NEVER dropping to null between polls!
+    // NEVER flashing child Bot (`🤖执行助手`) and NEVER dropping to null between polls!
     for (let i = 0; i < 4; i += 1) {
       const synced = await worker.request('panel.syncActiveChat', { force: true })
       assert.equal(synced.focusedSessionId, PARENT_BOT, `cycle ${i}: sync must keep parent Bot focused, never child Bot`)
@@ -6525,20 +6626,20 @@ test('v0.10.18 E2E: cross-Bot child working Bot item locks parent in Working on 
   const tChildDone = Date.now() + 30_000
   const PARENT = '4fc68db8-a672-4c86-9ae8-a60c7572f41c'
   const CHILD = '1b2a03f3-9711-41c5-9e38-064d3c47c3f1'
-  const dispatchReply = '已通过独立新会话移交 🇺🇸美国大豆包。'
+  const dispatchReply = '已通过独立新会话移交 🤖执行助手。'
 
   const parentSess: LiveSession = {
     id: PARENT,
     kind: 'chat',
     agent: 'antigravity',
     rawState: 'done',
-    worktreeId: 'folder:chaobao',
-    workspace: '潮宝',
+    worktreeId: 'folder:coordbot',
+    workspace: '协调助手',
     repo: 'Bots',
     paneKey: `structured-agent-session-${PARENT}:p`,
     isBotChat: true,
     isHomeChat: false,
-    botName: '潮宝',
+    botName: '协调助手',
     title: '双仓 Agent 接手效率优化',
     prompt: '全量一次到位',
     lastAssistantMessage: dispatchReply,
@@ -6551,13 +6652,13 @@ test('v0.10.18 E2E: cross-Bot child working Bot item locks parent in Working on 
     agent: 'antigravity',
     rawState: 'done',
     worktreeId: 'folder:soy',
-    workspace: '🇺🇸美国大豆包',
+    workspace: '🤖执行助手',
     repo: 'Bots',
     paneKey: `structured-agent-session-${CHILD}:p`,
     isBotChat: true,
     isHomeChat: false,
-    botName: '🇺🇸美国大豆包',
-    title: '潮宝: 双仓 Agent 接手效率优化',
+    botName: '🤖执行助手',
+    title: '协调助手: 双仓 Agent 接手效率优化',
     prompt: `──── From: ORCA_SESSION_ID:${PARENT.toUpperCase()} (handoff) ──── 双仓优化`,
     lastAssistantMessage: '',
     updatedAt: tDispatch + 120_000,
@@ -6647,7 +6748,7 @@ test('v0.10.18 E2E: cross-Bot child working Bot item locks parent in Working on 
   const host = mockHost({
     settings: { language: 'zh', seedExistingDoneOnFirstRun: false },
     results: {
-      'workspace.readContext': { workspaceId: 'folder:chaobao', branch: '', displayName: '潮宝', terminals: [] },
+      'workspace.readContext': { workspaceId: 'folder:coordbot', branch: '', displayName: '协调助手', terminals: [] },
       'workspace.list': { workspaces: [], truncated: false },
       'workspace.open': { opened: true }
     }
@@ -6694,5 +6795,542 @@ test('v0.10.18 E2E: cross-Bot child working Bot item locks parent in Working on 
     assert.equal(snapAfterRefresh.cards.find((c) => c.id === PARENT)?.bucket, 'done', 'completed parent must NOT resurrect on refresh')
   } finally {
     await worker.deactivate()
+  }
+})
+
+test('v0.10.26 regression: local mutations patch lastCollectedFacts in place across all 6 entrypoints without resurrecting settled cross-Bot subtasks or dropping item-locked parent Bots', async () => {
+  const PARENT_BOT = '313e1d9a-1111-4000-8000-000000000001'
+  const SETTLED_SUBTASK = '5799875c-2222-4000-8000-000000000002'
+  const TARGET_BOT_TOPIC = '404b0973-3333-4000-8000-000000000003'
+  const ANSWER_BOT_CHAT = '8a27c024-4444-4000-8000-000000000004'
+  const COLD_BOT_CHAT = '9b38d135-5555-4000-8000-000000000005'
+
+  const tBase = Date.now() - 60 * 60_000
+  const tDispatch = tBase + 5 * 60_000
+  const tEnded = tDispatch + 2 * 60_000
+  // Worker callback arrives 42 minutes AFTER `ended_at` (> 60s), so `liveSessions` drops `parentSessionId`.
+  const tWorkerDoneLate = tEnded + 42 * 60_000
+  const tNow = Date.now()
+
+  const parentLockedBot: LiveSession = {
+    id: PARENT_BOT,
+    kind: 'chat',
+    agent: 'antigravity',
+    rawState: 'done',
+    worktreeId: 'bot:coordbot',
+    workspace: '协调助手',
+    repo: 'Bots',
+    paneKey: 'chat:313e1d9a',
+    isBotChat: true,
+    isHomeChat: false,
+    botName: '协调助手',
+    title: '跟进闪现问题排查',
+    activityTitle: '跟进闪现问题排查',
+    prompt: '帮我跟进一下 Board Pro 闪现排查进度',
+    lastAssistantMessage: '已委派排查任务，Bot Item #571 正在推进中。',
+    updatedAt: tNow - 30_000,
+    stateStartedAt: tNow - 30_000,
+    activeChildCount: 0
+  }
+
+  // Settled dedicated cross-Bot subtask with NO ackCursor and NO `parentSessionId` in liveSessions.
+  const settledCrossBotSubtask: LiveSession = {
+    id: SETTLED_SUBTASK,
+    kind: 'chat',
+    agent: 'antigravity',
+    rawState: 'done',
+    worktreeId: 'bot:us-soy',
+    workspace: '🤖执行助手',
+    repo: 'Bots',
+    paneKey: 'chat:5799875c',
+    isBotChat: true,
+    isHomeChat: false,
+    botName: '🤖执行助手',
+    title: '核心站升级核验子任务',
+    activityTitle: '核心站升级核验子任务',
+    prompt: '──── From: STRUCTWORKER_abc\n已完成 6 个核心站核验并回传。',
+    lastAssistantMessage: '6 个核心站全部完成核验，结果已回传上游。',
+    updatedAt: tWorkerDoneLate,
+    stateStartedAt: tWorkerDoneLate
+  }
+
+  // Active target chat exercised by retitleSessionById, renameCardTitleById, card.reply, and executeResumeInPlace.
+  const targetWorkingChat: LiveSession = {
+    id: TARGET_BOT_TOPIC,
+    kind: 'chat',
+    agent: 'antigravity',
+    rawState: 'working',
+    worktreeId: 'wt-board-pro',
+    workspace: 'board-pro-workspace',
+    repo: 'board-pro-workspace',
+    paneKey: 'chat:404b0973',
+    isBotChat: true,
+    isHomeChat: false,
+    botName: '研发助手',
+    title: '原始自动命名标题',
+    activityTitle: '原始自动命名标题',
+    prompt: '排查 Board Pro 闪现问题并输出修复方案',
+    lastAssistantMessage: '正在收集现场日志与代码证据。',
+    updatedAt: tNow - 10_000,
+    stateStartedAt: tNow - 10_000
+  }
+
+  // Existing Bot chat targeted by `item.answer` (matched in liveSessions & lastCollectedFacts).
+  const answerTargetBotChat: LiveSession = {
+    id: ANSWER_BOT_CHAT,
+    kind: 'chat',
+    agent: 'antigravity',
+    rawState: 'working',
+    worktreeId: 'bot:growth',
+    workspace: '分析助手',
+    repo: 'Bots',
+    paneKey: 'chat:8a27c024',
+    isBotChat: true,
+    isHomeChat: false,
+    botName: '分析助手',
+    title: '分析助手专项跟进',
+    activityTitle: '分析助手专项跟进',
+    prompt: '──── From: bot:coordbot\n请推进本周增长复盘',
+    lastAssistantMessage: '等待主人确认执行方案。',
+    updatedAt: tNow - 15_000,
+    stateStartedAt: tNow - 15_000
+  }
+
+  const sessionsRef = {
+    list: [parentLockedBot, settledCrossBotSubtask, targetWorkingChat, answerTargetBotChat]
+  }
+  const needsYouRef: { list: NeedsYouItem[] } = { list: [] }
+
+  const makeFacts = (nowMs: number) => {
+    const delegations: RawDockDelegation[] = [
+      {
+        source: PARENT_BOT,
+        target: SETTLED_SUBTASK,
+        lastAt: tDispatch,
+        messageId: 'msg_settled_5799875c',
+        purpose: 'handoff',
+        hasReply: true,
+        repliedAt: tEnded - 2_000,
+        endedAt: tEnded,
+        createdAt: tDispatch
+      }
+    ]
+    const botItems: RawBotItemChatState[] = [
+      {
+        uid: 'item-571',
+        number: 571,
+        chatId: PARENT_BOT,
+        status: 'working',
+        title: '排查 Board Pro 待处理闪现根因',
+        updatedAt: tNow - 20_000
+      }
+    ]
+    return buildCollectedWorldFacts({
+      capturedAt: nowMs,
+      partialSnapshot: false,
+      sessions: sessionsRef.list,
+      dockDelegations: delegations,
+      botItemChatStates: botItems,
+      needsYouItems: needsYouRef.list
+    })
+  }
+
+  const cli = makeMockCli(sessionsRef, needsYouRef)
+  cli.listSessionsWithMeta = async () => {
+    const nowMs = Date.now()
+    return {
+      sessions: sessionsRef.list,
+      partialSnapshot: false,
+      capturedAt: nowMs,
+      facts: makeFacts(nowMs)
+    }
+  }
+  cli.renameSessionTitle = async () => true
+  cli.readSessionTranscript = async () => [
+    { role: 'user', text: '排查 Board Pro 待处理闪现并执行局部原位 patch 修复' },
+    { role: 'assistant', text: '已定位到 lastCollectedFacts 置空导致回退有损适配器。' }
+  ]
+  workerModule.__setTitleGeneratorForTests(async () => '修复 Board Pro 闪现')
+  workerModule.__setCliAdapterForTests(cli)
+
+  const host = mockHost({
+    settings: { language: 'zh', seedExistingDoneOnFirstRun: false },
+    results: {
+      'workspace.readContext': { workspaceId: 'folder:coordbot', branch: '', displayName: '协调助手', terminals: [] },
+      'workspace.list': { workspaces: [], truncated: false },
+      'workspace.open': { opened: true }
+    }
+  })
+
+  const assertInvariantSnapshot = (
+    snap: ReturnType<typeof Object.assign> | undefined,
+    expectedDoneCount: number,
+    phaseLabel: string
+  ) => {
+    assert.ok(snap, `${phaseLabel}: snapshot must be present`)
+    assert.equal(snap.counts.review, 0, `${phaseLabel}: counts.review MUST remain 0 (no phantom flash)`)
+    assert.equal(
+      snap.cards.some((c: { id: string; bucket: string }) => c.id === SETTLED_SUBTASK && c.bucket === 'review'),
+      false,
+      `${phaseLabel}: settled cross-Bot subtask MUST NOT resurrect into review`
+    )
+    assert.equal(
+      snap.cards.find((c: { id: string }) => c.id === SETTLED_SUBTASK)?.bucket,
+      'done',
+      `${phaseLabel}: settled cross-Bot subtask MUST remain in done`
+    )
+    assert.equal(
+      snap.cards.find((c: { id: string }) => c.id === PARENT_BOT)?.bucket,
+      'working',
+      `${phaseLabel}: item-locked rawState=done parent Bot MUST stay locked in working`
+    )
+    assert.equal(
+      snap.counts.done,
+      expectedDoneCount,
+      `${phaseLabel}: done count MUST NOT jitter`
+    )
+  }
+
+  const worker = await mountWorker(workerModule, { host })
+  try {
+    // Baseline slow refresh establishes authoritative `lastCollectedFacts`.
+    const baseSnap = await worker.request('board.get', { refresh: true, track: 'slow' })
+    const baselineDone = baseSnap.counts.done
+    assertInvariantSnapshot(baseSnap, baselineDone, 'baseline')
+    assert.ok(workerModule.__getLastCollectedFactsForTests(), 'baseline must populate lastCollectedFacts')
+    const postedStartIdx = worker.posts.length
+
+    // 1. `retitleSessionById` (via `title.retitle`, nativeSynced = true)
+    const retitleRes = await worker.request('title.retitle', { sessionId: TARGET_BOT_TOPIC, force: true })
+    assert.equal(retitleRes.ok, true)
+    const factsAfterRetitle = workerModule.__getLastCollectedFactsForTests()
+    assert.ok(factsAfterRetitle, 'retitleSessionById MUST NOT null out lastCollectedFacts')
+    const factAfterRetitle = factsAfterRetitle.rawSessions.find((s) => s.rawId === TARGET_BOT_TOPIC)
+    assert.equal(factAfterRetitle?.title, '修复 Board Pro 闪现')
+    assert.equal(factAfterRetitle?.activityTitle, '修复 Board Pro 闪现')
+    assertInvariantSnapshot(retitleRes.snapshot, baselineDone, 'retitleSessionById')
+
+    // 2. `renameCardTitleById` (via `title.rename`, nativeSynced = true)
+    const renameRes = await worker.request('title.rename', {
+      cardId: TARGET_BOT_TOPIC,
+      title: '手动确认：原位 Patch 修复'
+    })
+    assert.equal(renameRes.ok, true)
+    const factsAfterRename = workerModule.__getLastCollectedFactsForTests()
+    assert.ok(factsAfterRename, 'renameCardTitleById MUST NOT null out lastCollectedFacts')
+    const factAfterRename = factsAfterRename.rawSessions.find((s) => s.rawId === TARGET_BOT_TOPIC)
+    assert.equal(factAfterRename?.title, '手动确认：原位 Patch 修复')
+    assert.equal(factAfterRename?.activityTitle, '手动确认：原位 Patch 修复')
+    assertInvariantSnapshot(renameRes.snapshot, baselineDone, 'renameCardTitleById')
+
+    // 3. `card.reply` (after target enters network interruption, reply clears interruption/userCancelled in place)
+    sessionsRef.list = sessionsRef.list.map((s) =>
+      s.id === TARGET_BOT_TOPIC
+        ? {
+            ...s,
+            rawState: 'done',
+            interruption: { kind: 'network', label: 'Network error', detail: 'transient' },
+            userCancelled: true,
+            updatedAt: Date.now()
+          }
+        : s
+    )
+    await worker.request('board.get', { refresh: true, track: 'fast' })
+    const replyRes = await worker.request('card.reply', {
+      id: TARGET_BOT_TOPIC,
+      text: '按最小修复方案直接落地'
+    })
+    assert.equal(replyRes.ok, true)
+    const factsAfterReply = workerModule.__getLastCollectedFactsForTests()
+    assert.ok(factsAfterReply, 'card.reply MUST NOT null out lastCollectedFacts')
+    const factAfterReply = factsAfterReply.rawSessions.find((s) => s.rawId === TARGET_BOT_TOPIC)
+    assert.equal(factAfterReply?.rawState, 'working')
+    assert.equal(factAfterReply?.interruption, null)
+    assert.equal(factAfterReply?.userCancelled, false)
+    assert.equal(factAfterReply?.prompt, '按最小修复方案直接落地')
+    assert.equal(factAfterReply?.hadHumanInteraction, true)
+    assertInvariantSnapshot(replyRes.snapshot, baselineDone, 'card.reply')
+
+    // 4. `executeResumeInPlace` (via `card.resume` after interruption)
+    sessionsRef.list = sessionsRef.list.map((s) =>
+      s.id === TARGET_BOT_TOPIC
+        ? {
+            ...s,
+            rawState: 'done',
+            interruption: { kind: 'cancelled', label: 'Cancelled', detail: 'interrupted' },
+            userCancelled: true,
+            updatedAt: Date.now()
+          }
+        : s
+    )
+    await worker.request('board.get', { refresh: true, track: 'fast' })
+    const resumeRes = await worker.request('card.resume', { id: TARGET_BOT_TOPIC })
+    assert.equal(resumeRes.ok, true)
+    const factsAfterResume = workerModule.__getLastCollectedFactsForTests()
+    assert.ok(factsAfterResume, 'executeResumeInPlace MUST NOT null out lastCollectedFacts')
+    const factAfterResume = factsAfterResume.rawSessions.find((s) => s.rawId === TARGET_BOT_TOPIC)
+    assert.equal(factAfterResume?.rawState, 'working')
+    assert.equal(factAfterResume?.interruption, null)
+    assert.equal(factAfterResume?.userCancelled, false)
+    assert.equal(factAfterResume?.hadHumanInteraction, true)
+    assertInvariantSnapshot(resumeRes.snapshot, baselineDone, 'executeResumeInPlace')
+
+    // Restore TARGET_BOT_TOPIC as clean working in sessionsRef before subsequent refreshes.
+    sessionsRef.list = sessionsRef.list.map((s) =>
+      s.id === TARGET_BOT_TOPIC
+        ? { ...s, rawState: 'working', interruption: undefined, userCancelled: undefined, updatedAt: Date.now() }
+        : s
+    )
+
+    // 5. `item.answer` (matched live Bot session path)
+    needsYouRef.list = [
+      {
+        id: 'item:601',
+        number: 601,
+        uid: 'uid-item-601',
+        botName: '分析助手',
+        title: '确认本周增长复盘优先级',
+        context: '请确认执行顺序',
+        chatId: ANSWER_BOT_CHAT,
+        chatTitle: '分析助手专项跟进',
+        updatedAt: Date.now(),
+        version: 1,
+        questions: [{ prompt: '优先哪一项？', options: [{ label: '先做 A' }, { label: '先做 B' }] }]
+      }
+    ]
+    await worker.request('board.get', { refresh: true, track: 'fast' })
+    const answerMatchedRes = await worker.request('item.answer', {
+      id: 'item:601',
+      answer: '先做 A'
+    })
+    assert.equal(answerMatchedRes.ok, true)
+    const factsAfterAnswerMatched = workerModule.__getLastCollectedFactsForTests()
+    assert.ok(factsAfterAnswerMatched, 'item.answer (matched) MUST NOT null out lastCollectedFacts')
+    const factAfterAnswerMatched = factsAfterAnswerMatched.rawSessions.find((s) => s.rawId === ANSWER_BOT_CHAT)
+    assert.equal(factAfterAnswerMatched?.rawState, 'working')
+    assert.equal(factAfterAnswerMatched?.interruption, null)
+    assert.equal(factAfterAnswerMatched?.userCancelled, false)
+    assert.equal(factAfterAnswerMatched?.hadHumanInteraction, false, 'item.answer must not flip non-human topic flag')
+    assertInvariantSnapshot(answerMatchedRes.snapshot, baselineDone, 'item.answer (matched)')
+
+    // 6. `markOptimisticWorkingSession` (via `item.answer` targeting a cold Bot session absent from liveSessions)
+    needsYouRef.list = [
+      {
+        id: 'item:602',
+        number: 602,
+        uid: 'uid-item-602',
+        botName: '冷启动助手',
+        title: '冷启动新会话拍板',
+        context: '等待首次拍板',
+        chatId: COLD_BOT_CHAT,
+        chatTitle: '冷启动专项会话',
+        updatedAt: Date.now(),
+        version: 1,
+        questions: [{ prompt: '是否立即启动？', options: [{ label: '立即启动' }] }]
+      }
+    ]
+    await worker.request('board.get', { refresh: true, track: 'fast' })
+    const answerColdRes = await worker.request('item.answer', {
+      id: 'item:602',
+      answer: '立即启动'
+    })
+    assert.equal(answerColdRes.ok, true)
+    const factsAfterOptimistic = workerModule.__getLastCollectedFactsForTests()
+    assert.ok(factsAfterOptimistic, 'markOptimisticWorkingSession MUST NOT null out lastCollectedFacts')
+    const appendedColdFact = factsAfterOptimistic.rawSessions.find((s) => s.rawId === COLD_BOT_CHAT)
+    assert.ok(appendedColdFact, 'markOptimisticWorkingSession MUST append a structured CollectedSessionFact')
+    assert.equal(appendedColdFact.rawState, 'working')
+    assert.equal(appendedColdFact.isBotChat, true)
+    assert.equal(appendedColdFact.origin, 'bot_topic')
+    assert.equal(factsAfterOptimistic.crossBotEdges.length, 1, 'existing crossBotEdges MUST be preserved intact')
+    assert.equal(
+      factsAfterOptimistic.rawSessions.find((s) => s.rawId === PARENT_BOT)?.activeWorkingItemCount,
+      1,
+      'other sessions activeWorkingItemCount MUST be preserved intact'
+    )
+    assertInvariantSnapshot(answerColdRes.snapshot, baselineDone, 'markOptimisticWorkingSession')
+
+    // Verify zero `board.changed` pushes ever flashed `SETTLED_SUBTASK` into review or dropped `PARENT_BOT` from working.
+    const boardPushes = worker.posts
+      .slice(postedStartIdx)
+      .filter((p) => p.event === 'board.changed')
+      .map((p) => p.payload as { counts: { review: number; done: number }; cards: Array<{ id: string; bucket: string }> })
+    assert.ok(boardPushes.length >= 6, 'expected board.changed pushes for all 6 mutations')
+    for (const pushed of boardPushes) {
+      assert.equal(
+        pushed.cards.some((c) => c.id === SETTLED_SUBTASK && c.bucket === 'review'),
+        false,
+        'no pushed BoardSnapshot may ever resurrect settled cross-Bot subtask into review'
+      )
+      assert.equal(
+        pushed.cards.find((c) => c.id === PARENT_BOT)?.bucket,
+        'working',
+        'no pushed BoardSnapshot may ever drop item-locked parent Bot from working'
+      )
+      assert.equal(pushed.counts.done, baselineDone, 'done count across all pushed snapshots must have zero jitter')
+    }
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('v0.10.27 single-track cold-boot safety: before first authoritative CollectedWorldFacts arrives, board.get and room.get stay in safe empty state without lossy fallback or ledger corruption', async () => {
+  const tNow = Date.now()
+  const settledSession: LiveSession = {
+    id: 'cold-boot-settled-1',
+    kind: 'chat',
+    agent: 'antigravity',
+    rawState: 'done',
+    worktreeId: 'wt-1',
+    workspace: 'board-pro',
+    repo: 'board-pro',
+    paneKey: 'pane-cold-1',
+    title: '冷启动恢复测试会话',
+    prompt: '核验冷启动安全态',
+    lastAssistantMessage: '已完成核验。',
+    updatedAt: tNow - 5_000,
+    stateStartedAt: tNow - 5_000
+  }
+  let failCollection = true
+  const sessionsRef = { list: [settledSession] }
+  const baseCli = makeMockCli(sessionsRef)
+  workerModule.__setCliAdapterForTests({
+    ...baseCli,
+    async listSessionsWithMeta(opts) {
+      if (failCollection) throw new Error('collector warming up')
+      return baseCli.listSessionsWithMeta(opts)
+    }
+  })
+
+  const host = mockHost({ settings: { language: 'zh', seedExistingDoneOnFirstRun: true } })
+  const worker = await mountWorker(workerModule, { host })
+  try {
+    // 1. First authoritative collection fails -> lastCollectedFacts remains null; board.get & room.get return safe empty state.
+    const coldSnap = await worker.request('board.get', { refresh: true })
+    assert.ok(coldSnap.error?.includes('collector warming up'))
+    assert.equal(workerModule.__getLastCollectedFactsForTests(), null)
+    assert.equal(coldSnap.counts.review, 0)
+    assert.equal(coldSnap.counts.working, 0)
+    assert.equal(coldSnap.counts.done, 0)
+
+    const coldRoom = await worker.request('room.get', {})
+    assert.equal(coldRoom.totals.working, 0)
+    assert.equal(coldRoom.standaloneWorkers.length, 0)
+
+    // 2. Once authoritative collection succeeds, worker populates lastCollectedFacts and derives canonical state cleanly.
+    failCollection = false
+    const liveSnap = await worker.request('board.get', { refresh: true })
+    assert.equal(liveSnap.error, null)
+    assert.ok(workerModule.__getLastCollectedFactsForTests(), 'recovered collection must populate lastCollectedFacts')
+    assert.equal(liveSnap.counts.done, 1)
+    assert.equal(liveSnap.counts.review, 0)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('worklog.aiSummarizeWithAgent persists full >50KB context to disk and dispatches <=3800-char prompt across all Agents and ranges without hitting Orca 4096-char limit', async () => {
+  const now = Date.now()
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const d = new Date(now)
+  const todayStr = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+  const entries: Record<string, unknown> = {}
+  for (let i = 1; i <= 210; i += 1) {
+    const id = `wl-heavy-${String(i).padStart(3, '0')}`
+    entries[id] = {
+      id,
+      sessionId: id,
+      date: todayStr,
+      at: now - i * 10_000,
+      kind: 'session',
+      source: 'completed',
+      project: `proj-${(i % 6) + 1}`,
+      workspace: `ws-${(i % 6) + 1}`,
+      agent: i % 2 === 0 ? 'antigravity' : 'codex',
+      title: `今日重负载交付任务 #${i}：全链路核验与发布收口`,
+      summary: `完整任务摘要 #${i}：涵盖核心模块重构、全量门禁单测、跨 Bot 协同排查与本机热装真机验收全过程记录，确保所有上下文完整落盘（VERIFY_ROW_${i}）。`
+    }
+    if (i <= 75) {
+      const subId = `wl-sub-${String(i).padStart(3, '0')}`
+      entries[subId] = {
+        id: subId,
+        sessionId: subId,
+        date: todayStr,
+        at: now - i * 10_000 + 1000,
+        kind: 'session',
+        source: 'completed',
+        project: `proj-${(i % 6) + 1}`,
+        workspace: `ws-${(i % 6) + 1}`,
+        agent: 'claude',
+        title: `任务：协同子任务 #${i}`,
+        summary: `协同子任务 #${i} 完成验收。`,
+        isSubtask: true,
+        parentSessionId: id
+      }
+    }
+  }
+
+  const tmpDir = mkdtempSync(path.join(tmpdir(), 'board-pro-worker-summary-'))
+  const launchedCalls: Array<{ workspaceId: string; agent: string; prompt: string }> = []
+  const cli = makeMockCli({ list: [] })
+  workerModule.__setCliAdapterForTests(cli)
+  workerModule.__setSummaryContextDirForTests(tmpDir)
+
+  const host = mockHost({
+    settings: { language: 'zh' },
+    storage: {
+      'worklog-store-v1': JSON.parse(JSON.stringify({ version: 1, entries }))
+    },
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-main', branch: 'main', displayName: 'board-pro', terminals: [] },
+      'workspace.list': {
+        workspaces: [{ id: 'ws-main', kind: 'folder', name: 'board-pro', project: 'board-pro', path: '/tmp/ws', branch: 'main', hostId: 'local' }],
+        truncated: false
+      },
+      'agent.launch': (params: { workspaceId: string; agent: string; prompt?: string }) => {
+        const prompt = params.prompt ?? ''
+        // Enforce exact Orca Host schema limit (<= 4096 chars) to prove the bug is permanently fixed.
+        if (prompt.length > 4096) {
+          throw new Error('prompt: Too big: expected string to have <=4096 characters')
+        }
+        launchedCalls.push({ workspaceId: params.workspaceId, agent: params.agent, prompt })
+        return { terminalId: `term-${launchedCalls.length}` }
+      }
+    }
+  })
+
+  const worker = await mountWorker(workerModule, { host })
+  try {
+    const cases: Array<{ agent: string; range: 'today' | '7d' | 'date'; date?: string }> = [
+      { agent: 'antigravity', range: 'today' },
+      { agent: 'codex', range: '7d' },
+      { agent: 'claude', range: 'date', date: todayStr }
+    ]
+
+    for (const tc of cases) {
+      const res = await worker.request('worklog.aiSummarizeWithAgent', {
+        range: tc.range,
+        ...(tc.date ? { date: tc.date } : {}),
+        agent: tc.agent
+      })
+      assert.equal(res.ok, true, `${tc.agent}/${tc.range} must succeed without 4096-char error: ${res.message}`)
+      assert.ok(res.contextFilePath && res.contextFilePath.startsWith(tmpDir), 'must persist context inside summary dir')
+      assert.ok(typeof res.promptLength === 'number' && res.promptLength <= 3800, 'promptLength must be <= 3800')
+
+      const diskContent = readFileSync(res.contextFilePath!, 'utf8')
+      assert.ok(Buffer.byteLength(diskContent, 'utf8') > 50 * 1024, 'persisted context file must exceed 50 KB untruncated')
+      assert.ok(diskContent.includes('VERIFY_ROW_1'), 'row 1 must be present on disk')
+      assert.ok(diskContent.includes('VERIFY_ROW_210'), 'row 210 must be present on disk')
+      assert.ok(diskContent.includes('subtasks=75'), 'all 75 subtasks must be accounted for on disk')
+
+      const lastCall = launchedCalls[launchedCalls.length - 1]
+      assert.equal(lastCall.agent, tc.agent)
+      assert.ok(lastCall.prompt.length <= 3800, 'dispatched prompt must be <= 3800 chars')
+      assert.ok(lastCall.prompt.includes(res.contextFilePath!), 'dispatched prompt must include exact absolute contextFilePath')
+    }
+    assert.equal(launchedCalls.length, 3)
+  } finally {
+    await worker.deactivate()
+    rmSync(tmpDir, { recursive: true, force: true })
   }
 })

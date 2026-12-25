@@ -1290,6 +1290,7 @@ describe('ui/shared helpers', () => {
           depth: 0,
           parentId: null,
           edgeKind: null,
+          attachment: { kind: 'root' as const },
           childIds: [childWorkerCard.id],
           subtreeStats: { running: 1, blocked: 0, interrupted: 0, total: 1 },
           card: {
@@ -1342,6 +1343,11 @@ describe('ui/shared helpers', () => {
           depth: 1,
           parentId: activeItemCard.id,
           edgeKind: 'orchestration_worker' as const,
+          attachment: {
+            kind: 'attached_child' as const,
+            parentId: activeItemCard.id,
+            edgeKind: 'orchestration_worker' as const
+          },
           childIds: [],
           subtreeStats: { running: 0, blocked: 0, interrupted: 0, total: 0 },
           card: {

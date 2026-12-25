@@ -6833,6 +6833,13 @@ body.mode-hub .hub-header {
   word-break: break-word;
 }
 .rs-done-ico { font-weight: 700; flex-shrink: 0; }
+.recovery-note { margin-top: 6px; font-size: 11px; line-height: 1.5; color: var(--text-2); }
+.recovery-note b { font-weight: 600; }
+.recovery-note ul { margin: 2px 0 0; padding-left: 16px; }
+.recovery-note li { overflow-wrap: anywhere; }
+.recovery-note.is-children li { margin-bottom: 4px; }
+.recovery-note.is-children small { display: block; }
+.recovery-child-title { margin-right: 6px; }
 .rs-handoff-line { font-size: 11px; color: var(--green); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rs-native-hint { font-size: 10.5px; color: var(--text-3); line-height: 1.4; }
 

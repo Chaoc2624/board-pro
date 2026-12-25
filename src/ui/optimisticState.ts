@@ -16,6 +16,8 @@ export type OptimisticBoardMutation =
   | { type: 'archive'; cardId: string; at: number }
   | { type: 'unarchive'; cardId: string; at: number }
   | { type: 'clearNonBlocking'; cardIds: readonly string[]; at: number }
+  | { type: 'resume'; cardId: string; memberIds?: readonly string[]; at: number }
+  | { type: 'relay'; cardId: string; memberIds?: readonly string[]; summary?: string; at: number }
 
 export interface OptimisticBoardEntry {
   readonly opId: string
@@ -451,6 +453,82 @@ export function applyOptimisticBoardMutation(
       }
       cards = nextCards
     }
+  } else if (mutation.type === 'resume') {
+    const idSet = new Set([mutation.cardId, ...(mutation.memberIds ?? [])])
+    const emittedWorking = new Set<string>()
+    const nextCards: ReviewCard[] = []
+    for (const c of cards) {
+      if (!idSet.has(c.id)) {
+        nextCards.push(c)
+        continue
+      }
+      changed = true
+      if (emittedWorking.has(c.id)) continue
+      emittedWorking.add(c.id)
+      nextCards.push({
+        ...c,
+        bucket: 'working',
+        rawState: 'working',
+        liveness: 'running_self',
+        health: { kind: 'ok' },
+        attention: 'acked',
+        reviewReadState: undefined,
+        readAt: null,
+        interruption: undefined,
+        recovery: c.recovery
+          ? { ...c.recovery, phase: 'in_flight', recovering: true }
+          : undefined,
+        workingSinceAt: c.workingSinceAt || mutation.at,
+        completedAt: null,
+        snooze: undefined
+      })
+    }
+    cards = nextCards
+  } else if (mutation.type === 'relay') {
+    const idSet = new Set([mutation.cardId, ...(mutation.memberIds ?? [])])
+    const workingIdSet = new Set(cards.filter((c) => c.bucket === 'working').map((c) => c.id))
+    const optimisticHandoff = {
+      toAgent: 'relay',
+      toAgentLabel: mutation.summary || 'Relay',
+      route: 'relay' as const,
+      at: mutation.at
+    }
+    const nextCards: ReviewCard[] = []
+    for (const c of cards) {
+      if (!idSet.has(c.id)) {
+        nextCards.push(c)
+        continue
+      }
+      changed = true
+      if (c.bucket === 'working') {
+        nextCards.push({
+          ...c,
+          health: { kind: 'ok' },
+          interruption: undefined,
+          recovery: undefined,
+          handoff: c.handoff ?? optimisticHandoff
+        })
+        continue
+      }
+      if (workingIdSet.has(c.id)) {
+        // Drop only the parallel review twin; the working card above keeps the calm handed-off state.
+        continue
+      }
+      nextCards.push({
+        ...c,
+        bucket: 'done',
+        health: { kind: 'ok' },
+        attention: 'acked',
+        reviewReadState: undefined,
+        readAt: null,
+        interruption: undefined,
+        recovery: undefined,
+        handoff: c.handoff ?? optimisticHandoff,
+        completedAt: mutation.at,
+        snooze: undefined
+      })
+    }
+    cards = nextCards
   }
 
   if (!changed) return snapshot

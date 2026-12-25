@@ -1249,6 +1249,8 @@ export interface ProjectBoardSnapshotOptions {
 export interface ProjectedBoardData {
   /** Polymorphic cards (`cardType: 'session' | 'decision'`), strictly NEVER containing `turn_history`. */
   cards: ReviewCard[]
+  /** Interrupted chats without a Pending card of their own: subtasks shown in their parent, and same-cause members. */
+  foldedFailureCards: ReviewCard[]
   archivedCards: ReviewCard[]
   /** Independent historical completed-turn array sorted by `completedAt` desc. */
   turnHistoryCards: TurnHistoryCard[]
@@ -1477,6 +1479,10 @@ function toReviewCardFromSession(
   const activeTurn = options.activeTurns?.[s.id]
   const rawHandoff = bare ? options.handoffs?.[bare] : undefined
   const handoff = rawHandoff && isHandoffActiveForSession(s, rawHandoff) ? rawHandoff : undefined
+  // An active handoff supersedes the old interruption on this session so working parents (with running children)
+  // immediately clear stale red badges and retry buttons instead of prompting duplicate clicks.
+  const effectiveHealth = handoff && s.health.kind !== 'ok' ? { kind: 'ok' as const } : s.health
+  const effectiveInterruption = handoff ? undefined : normalizedInterruption
 
   return {
     id: s.id,
@@ -1486,13 +1492,24 @@ function toReviewCardFromSession(
     rawState: toRawAgentState(s.rawState),
     bucket,
     liveness: s.liveness,
-    health: s.health,
+    health: effectiveHealth,
     attention: s.attention,
     ...(bucket === 'review' ? { reviewReadState: card.isReadPending ? ('read' as const) : ('unread' as const) } : {}),
     ...(s.readAt != null ? { readAt: s.readAt } : {}),
     ...(treeNode && treeNode.interruptedChildRefs.length > 0
       ? { interruptedChildRefs: treeNode.interruptedChildRefs }
+      : card.interruptedChildRefs && card.interruptedChildRefs.length > 0
+        ? { interruptedChildRefs: card.interruptedChildRefs }
+        : {}),
+    ...(card.incidentMembers && card.incidentMembers.length > 0
+      ? {
+          incidentMembers: card.incidentMembers.map((m) => ({
+            ...m,
+            title: options.titleLedger?.[normalizeBareSessionId(m.sessionId).toLowerCase()]?.title || m.title
+          }))
+        }
       : {}),
+    ...(s.recovery && canShowInterruption && !handoff ? { recovery: s.recovery } : {}),
     needsDecision: card.needsDecision,
     activeChildCount,
     ...(s.activeBgTaskCount > 0 ? { activeBgTaskCount: s.activeBgTaskCount } : {}),
@@ -1507,7 +1524,7 @@ function toReviewCardFromSession(
       ? { pendingQuestions }
       : {}),
     ...(taskSteps && taskSteps.length > 0 ? { taskSteps } : {}),
-    ...(normalizedInterruption ? { interruption: normalizedInterruption } : {}),
+    ...(effectiveInterruption ? { interruption: effectiveInterruption } : {}),
     ...(resumeSwitchInfo ? { resumeSwitch: resumeSwitchInfo.support } : {}),
     ...(resumeSwitchInfo?.coordinator ? { resumeCoordinator: resumeSwitchInfo.coordinator } : {}),
     ...(handoff ? { handoff } : {}),
@@ -1637,6 +1654,21 @@ export function projectBoardSnapshotData(
     )
 
   const cards = [...reviewCards, ...workingCards, ...snoozedCards, ...doneCards]
+  const foldedIds = new Set(
+    projection.reviewCards.flatMap((c) => (c.cardType === 'session' ? (c.incidentMembers ?? []) : [])).map((m) => m.sessionId)
+  )
+  const foldedFailureCards = visibleModel.sessions
+    .filter((s) => (s.failureOwnerId || foldedIds.has(s.id)) && !isRunningLiveness(s.liveness))
+    .map((s) =>
+      toReviewCardFromSession(
+        { cardType: 'session', id: s.id, session: s, needsDecision: false, hasUnackedHardHealth: true },
+        'review',
+        visibleModel,
+        projection.workingTree,
+        sessionByBare,
+        options
+      )
+    )
 
   // Workspace summary options derived directly from projected cards (zero extra passes over raw sessions).
   const wsMap = new Map<string, WorkspaceOption>()
@@ -1697,6 +1729,7 @@ export function projectBoardSnapshotData(
 
   return {
     cards,
+    foldedFailureCards,
     archivedCards,
     turnHistoryCards: projection.turnHistoryCards,
     workingTree: projection.workingTree,

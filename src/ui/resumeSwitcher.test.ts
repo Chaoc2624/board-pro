@@ -860,7 +860,7 @@ describe('panel wiring + 360px layout invariants', () => {
     )
     const openedModal = renderSwitcherModal(
       st,
-      { title: quotaCard.title, workspace: '增长老师', interruptionLabel: '配额不足' },
+      { title: quotaCard.title, workspace: '分析助手', interruptionLabel: '配额不足' },
       NOW,
       'zh'
     )

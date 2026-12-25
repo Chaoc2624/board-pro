@@ -1,6 +1,6 @@
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { LiveSession, ResumeAgentOption } from './protocol'
-import type { OrcaCliAdapter } from './orcaCli'
+import { buildCollectedWorldFacts, type OrcaCliAdapter } from './orcaCli'
 import type { AgentAccountInfo } from './quotaSwitch'
 import * as workerModule from './worker'
 
@@ -85,8 +85,15 @@ function makeCli(
   const calls: Calls = { launches: [], handoffs: [], modelQueries: [], selects: [], botSets: [], replies: [] }
   const cli: OrcaCliAdapter & { calls: Calls } = {
     calls,
-    async listSessions() {
-      return [...sessions]
+    async listSessionsWithMeta() {
+      const nowMs = Date.now()
+      const list = [...sessions]
+      return {
+        sessions: list,
+        partialSnapshot: false,
+        capturedAt: nowMs,
+        facts: buildCollectedWorldFacts({ capturedAt: nowMs, partialSnapshot: false, sessions: list })
+      }
     },
     async listNeedsYouItems() {
       return []
@@ -1067,10 +1074,10 @@ test('reused Home Chat clears stale handoff badge after a new healthy turn and s
   const initialHome = quotaSession({
     id: 'chat:home-reuse-1',
     title: 'Home',
-    workspace: 'ChaoBao',
+    workspace: 'CoordBot',
     isBotChat: true,
     isHomeChat: true,
-    botName: 'ChaoBao',
+    botName: 'CoordBot',
     prompt: '第一轮帮我排查构建报错',
     lastAssistantMessage: '配额不足前输出了一半结果',
     updatedAt: 100_000

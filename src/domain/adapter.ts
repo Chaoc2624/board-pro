@@ -1,47 +1,27 @@
-// Thin, bucket-free adapter from W2 collector facts (`CollectedWorldFacts` or mock `LiveSession[]`)
-// into W1 canonical domain inputs (`RawWorldSnapshot`). Zero bucketing or hierarchy overrides.
+// Thin, bucket-free single-track adapter from authoritative W2 collector facts (`CollectedWorldFacts`)
+// into W1 canonical domain inputs (`RawWorldSnapshot`). Zero bucketing, zero hierarchy overrides,
+// and zero lossy `LiveSession[]` fallback paths.
 
 import type {
   CollectedCrossBotEdge,
   CollectedOrchestrationEdge,
   CollectedProcessEdge,
   CollectedSessionFact,
-  CollectedWorldFacts,
-  EnrichedLiveSession
+  CollectedWorldFacts
 } from '../orcaCli'
 import type { LiveSession, NeedsYouItem, SessionInterruption } from '../protocol'
+import { isNonOwnerTurnPrompt } from '../titler'
 import {
-  hashDomainText,
-  isSilentDomainReply,
   normalizeBareSessionId,
-  normalizeDomainReplyHash,
   type RawCrossBotEdge,
   type RawNeedsYouItemFact,
   type RawOrchestrationEdge,
   type RawProcessEdge,
+  type RawRecoveryFact,
   type RawSessionFact,
   type RawSessionInterruption,
-  type RawWorldSnapshot,
-  type SessionOrigin
+  type RawWorldSnapshot
 } from './types'
-
-const NON_OWNER_PROMPT_PREFIX_RE =
-  /^\s*(?:────\s*From:|Your task ID is:\s*task_|You are working inside Orca,\s*a multi-agent IDE\.\s*You are a dispatched worker\.|\[Orca Automation\]|\[System Notice\])/i
-
-const TIDY_UP_TITLE_RE = /^tidy[\s-]?up(?:\s*$|\s*[:：])/i
-const TIDY_UP_PROMPT_RE = /^tidy[\s-]?up\s*[:：]/i
-const VAGUE_FOLLOWUP_RE =
-  /^(?:继续|好|好的|可以|行|没问题|收到|明白|了解|同意|确认|执行|做吧|开始|开始吧|改吧|修吧|按你说的来|按你说的办|ok|okay|yes|yep|sure|go|continue|lgtm|done|thx|thanks|谢谢|感谢)[!！。.~～\s]*$/i
-
-function detectTidyUpFallback(s: Pick<LiveSession, 'title' | 'activityTitle' | 'prompt'>): boolean {
-  const t = (s.title || '').trim()
-  if (t && TIDY_UP_TITLE_RE.test(t)) return true
-  const at = (s.activityTitle || '').trim()
-  if (at && TIDY_UP_TITLE_RE.test(at)) return true
-  const p = (s.prompt || '').trim()
-  if (p && TIDY_UP_PROMPT_RE.test(p)) return true
-  return false
-}
 
 export function buildRawInterruption(
   interruption: SessionInterruption | null | undefined,
@@ -99,6 +79,11 @@ export interface CollectedFactsAdapterOptions {
   pendingReplyAtById?: ReadonlyMap<string, number>
   /** Optional override for `capturedAt`. */
   capturedAt?: number
+  /** Recovery state per bare session id (see `src/recovery.ts`). */
+  recoveryById?: ReadonlyMap<string, RawRecoveryFact>
+  /** Relay session id (bare) → the interrupted session it continues (bare). */
+  relayOriginById?: ReadonlyMap<string, { originId: string; at: number }>
+  failureBaselineAt?: number
 }
 
 function mapProcessEdge(e: CollectedProcessEdge): RawProcessEdge {
@@ -134,6 +119,7 @@ function mapCrossBotEdge(e: CollectedCrossBotEdge): RawCrossBotEdge {
     hasReply: Boolean(e.hasReply),
     repliedAt: e.repliedAt ?? null,
     endedAt: e.endedAt ?? null,
+    ...(e.threadLastAt != null ? { threadLastAt: e.threadLastAt } : {}),
     createdAt: e.createdAt ?? e.lastAt ?? 0,
     lastAt: e.lastAt ?? 0
   }
@@ -163,9 +149,38 @@ function buildSessionMeta(
   return meta
 }
 
+/** A relay chat continues its origin's subtask, so it hangs under the same parent the origin had. */
+function inheritRelayEdges(
+  edges: readonly RawCrossBotEdge[],
+  sessions: readonly RawSessionFact[],
+  relayOriginById: CollectedFactsAdapterOptions['relayOriginById']
+): RawCrossBotEdge[] {
+  if (!relayOriginById || relayOriginById.size === 0) return []
+  const out: RawCrossBotEdge[] = []
+  for (const s of sessions) {
+    const relay = relayOriginById.get(s.bareId)
+    if (!relay || edges.some((e) => normalizeBareSessionId(e.targetSessionId) === s.bareId)) continue
+    const origin = edges
+      .filter((e) => normalizeBareSessionId(e.targetSessionId) === relay.originId)
+      .sort((a, b) => b.createdAt - a.createdAt)[0]
+    if (!origin) continue
+    out.push({
+      ...origin,
+      id: `${origin.id}:relay:${s.bareId}`,
+      targetSessionId: s.id,
+      hasReply: false,
+      repliedAt: null,
+      endedAt: null,
+      createdAt: relay.at,
+      lastAt: relay.at
+    })
+  }
+  return out
+}
+
 /**
- * Maps W2 `CollectedWorldFacts` into W1 `RawWorldSnapshot` without performing any bucketing
- * or secondary parent-child adjudication.
+ * Sole authoritative bridge from W2 `CollectedWorldFacts` into W1 `RawWorldSnapshot`.
+ * Performs zero bucketing and zero secondary parent-child adjudication.
  */
 export function collectedFactsToRawWorldSnapshot(
   facts: CollectedWorldFacts,
@@ -178,6 +193,15 @@ export function collectedFactsToRawWorldSnapshot(
     if (bare) liveByKey.set(bare, s)
   }
 
+  const liveSessionIdSet = new Set<string>()
+  for (const fact of facts.rawSessions) {
+    if (fact.isTidyUp) continue
+    const fid = fact.rawId || fact.id
+    if (fid) liveSessionIdSet.add(fid)
+    const bare = normalizeBareSessionId(fact.id || fid)
+    if (bare) liveSessionIdSet.add(bare)
+  }
+
   const rawSessions: RawSessionFact[] = facts.rawSessions.map((fact) => {
     const id = fact.rawId || fact.id
     const bareId = normalizeBareSessionId(fact.id || id) || id
@@ -186,12 +210,22 @@ export function collectedFactsToRawWorldSnapshot(
       options.pendingReplyAtById?.get(id) ?? options.pendingReplyAtById?.get(bareId) ?? null
     const isNonOwnerTurn = Boolean(
       fact.origin === 'automation' ||
-        live?.isAutomationRun ||
-        live?.promptMailType ||
-        fact.isDispatchedWorkerPrompt ||
-        (fact.prompt && NON_OWNER_PROMPT_PREFIX_RE.test(fact.prompt))
+        live?.isAgentLaunchedDelegation ||
+        isNonOwnerTurnPrompt(fact.prompt, {
+          isAutomationRun: Boolean(live?.isAutomationRun),
+          promptMailType: live?.promptMailType,
+          isDispatchedWorkerPrompt: fact.isDispatchedWorkerPrompt
+        })
     )
     const meta = buildSessionMeta(fact, live)
+    const liveParentBare = live?.parentSessionId ? normalizeBareSessionId(live.parentSessionId) : ''
+    const isLiveParentInSnapshot = Boolean(
+      live?.parentSessionId &&
+        (liveSessionIdSet.has(live.parentSessionId) || (liveParentBare && liveSessionIdSet.has(liveParentBare)))
+    )
+    // Only populate `orphanParentLabel` when the parent session is genuinely absent from the live snapshot;
+    // in-window parents MUST be resolved strictly via the canonical execution DAG.
+    const orphanParentLabel = !isLiveParentInSnapshot ? live?.parentSessionTitle : undefined
 
     return {
       id,
@@ -228,17 +262,28 @@ export function collectedFactsToRawWorldSnapshot(
       ...(fact.latestClosedItemAt != null && fact.latestClosedItemAt > 0
         ? { latestClosedItemAt: fact.latestClosedItemAt }
         : {}),
-      interruption: buildRawInterruption(fact.interruption, fact.updatedAt, fact.normalizedReplyHash),
+      // A task that was withdrawn, reassigned or finished elsewhere has nothing left to recover.
+      interruption: fact.superseded
+        ? null
+        : buildRawInterruption(fact.interruption, fact.updatedAt, fact.normalizedReplyHash),
+      ...(!fact.superseded && fact.interruption && options.recoveryById?.has(bareId)
+        ? { recovery: options.recoveryById.get(bareId)! }
+        : {}),
       ...(fact.userCancelled ? { userCancelled: true } : {}),
       pendingReplyAt,
       origin: fact.origin,
       isNonOwnerTurn,
-      ...(live?.parentSessionTitle ? { orphanParentLabel: live.parentSessionTitle } : {}),
+      ...(orphanParentLabel ? { orphanParentLabel } : {}),
       ...(Object.keys(meta).length > 0 ? { meta } : {})
     }
   })
 
   const itemsSource = options.needsYouItems ?? facts.needsYouItems ?? []
+  const crossBotEdges = facts.crossBotEdges.map(mapCrossBotEdge)
+  crossBotEdges.push(...inheritRelayEdges(crossBotEdges, rawSessions, options.relayOriginById))
+  const recoveringIds = rawSessions
+    .filter((s) => s.recovery?.recovering && s.interruption && s.rawState === 'done')
+    .map((s) => s.id)
 
   return {
     capturedAt: options.capturedAt ?? facts.capturedAt,
@@ -246,232 +291,9 @@ export function collectedFactsToRawWorldSnapshot(
     rawSessions,
     processEdges: facts.processEdges.map(mapProcessEdge),
     orchestrationEdges: facts.orchestrationEdges.map(mapOrchestrationEdge),
-    crossBotEdges: facts.crossBotEdges.map(mapCrossBotEdge),
-    needsYouItems: itemsSource.map((item) => needsYouItemToRawFact(item, rawSessions)),
-    waitingExternalSessionIds: [...facts.waitingExternalSessionIds]
-  }
-}
-
-export interface LiveSessionsAdapterOptions {
-  capturedAt: number
-  partialSnapshot: boolean
-  pendingReplyAtById?: ReadonlyMap<string, number>
-  /** Optional custom Tidy-up detector (defaults to built-in exact/prefix/prompt detector). */
-  isTidyUp?: (s: LiveSession) => boolean
-}
-
-/**
- * Fallback thin adapter for mock CLI adapters & unit tests that supply `LiveSession[]` directly
- * without calling `createOrcaCliAdapter().collectWorldFacts()`.
- */
-export function liveSessionsToRawWorldSnapshot(
-  sessions: readonly EnrichedLiveSession[],
-  needsYouItems: readonly NeedsYouItem[],
-  options: LiveSessionsAdapterOptions
-): RawWorldSnapshot {
-  const isTidyUpFn = options.isTidyUp ?? detectTidyUpFallback
-  const processEdges: RawProcessEdge[] = []
-  const orchestrationEdges: RawOrchestrationEdge[] = []
-  const crossBotEdges: RawCrossBotEdge[] = []
-  const waitingExternalSessionIds: string[] = []
-  const edgeDedup = new Set<string>()
-  const sessionByKey = new Map<string, EnrichedLiveSession>()
-
-  for (const s of sessions) {
-    sessionByKey.set(s.id, s)
-    const bare = normalizeBareSessionId(s.id)
-    if (bare) sessionByKey.set(bare, s)
-  }
-
-  const rawSessions: RawSessionFact[] = []
-
-  for (const s of sessions) {
-    const bareId = normalizeBareSessionId(s.id) || s.id
-    const reply = (s.lastAssistantMessage || '').trim()
-    const prompt = (s.prompt || '').trim()
-    const replyHash = isSilentDomainReply(reply) ? '' : hashDomainText(reply)
-    const normalizedReplyHash = normalizeDomainReplyHash(reply)
-    const activeBgTaskCount =
-      typeof s.activeBgTaskCount === 'number' && Number.isFinite(s.activeBgTaskCount)
-        ? Math.max(0, s.activeBgTaskCount)
-        : 0
-    const ownActiveChildCount =
-      typeof s.activeChildCount === 'number' && Number.isFinite(s.activeChildCount)
-        ? Math.max(0, s.activeChildCount)
-        : 0
-
-    const isBotChat = Boolean(s.isBotChat)
-    const isHomeChat = Boolean(s.isHomeChat)
-    const isSupervisedWorker = Boolean(s.isSupervisedWorker)
-    const isDispatchedWorkerPrompt = Boolean(s.isDispatchedWorkerPrompt)
-    const isAutomationRun = Boolean(s.isAutomationRun)
-    const isNonOwnerTurn = Boolean(
-      isAutomationRun ||
-        s.promptMailType ||
-        isDispatchedWorkerPrompt ||
-        s.isAgentLaunchedDelegation ||
-        (prompt && NON_OWNER_PROMPT_PREFIX_RE.test(prompt))
-    )
-    const hadHumanInteraction = Boolean(prompt && !isNonOwnerTurn)
-
-    const origin: SessionOrigin = isAutomationRun
-      ? 'automation'
-      : isBotChat && isHomeChat
-        ? 'bot_home'
-        : isBotChat
-          ? 'bot_topic'
-          : isSupervisedWorker || isDispatchedWorkerPrompt || Boolean(s.hasLiveParent)
-            ? 'worker'
-            : 'human'
-
-    const isVaguePrompt = Boolean(prompt && VAGUE_FOLLOWUP_RE.test(prompt))
-    const turnFingerprint = !isNonOwnerTurn && prompt && !isVaguePrompt ? `p:${hashDomainText(prompt)}` : ''
-    const turnCompleted = s.rawState === 'done' && activeBgTaskCount === 0 && ownActiveChildCount === 0
-    const pendingReplyAt =
-      options.pendingReplyAtById?.get(s.id) ?? options.pendingReplyAtById?.get(bareId) ?? null
-
-    const meta: Record<string, unknown> = {}
-    if (s.ownerBotName) meta.ownerBotName = s.ownerBotName
-    if (s.activityTitle) meta.activityTitle = s.activityTitle
-    if (s.activeToolName) meta.activeToolName = s.activeToolName
-    if (s.openDispatchId) meta.openDispatchId = s.openDispatchId
-    if (s.pendingQuestions?.length) meta.pendingQuestions = s.pendingQuestions
-    if (s.taskSteps?.length) meta.taskSteps = s.taskSteps
-    if (s.activeBgTaskLabels?.length) meta.activeBgTaskLabels = s.activeBgTaskLabels
-    if (s.delegatedReviewerName) meta.delegatedReviewerName = s.delegatedReviewerName
-    if (s.promptMailType) meta.promptMailType = s.promptMailType
-    if (s.promptMailFromSessionId) meta.promptMailFromSessionId = s.promptMailFromSessionId
-    if (s.promptMailFromRunId) meta.promptMailFromRunId = s.promptMailFromRunId
-    if (s.isAgentLaunchedDelegation) meta.isAgentLaunchedDelegation = true
-    if (s.parentSessionId) meta.rawParentSessionId = s.parentSessionId
-    if (s.parentSessionTitle) meta.parentSessionTitle = s.parentSessionTitle
-
-    rawSessions.push({
-      id: s.id,
-      bareId,
-      title: s.title,
-      workspace: s.workspace,
-      repo: s.repo,
-      worktreeId: s.worktreeId,
-      paneKey: s.paneKey,
-      agent: s.agent,
-      ...(s.botName ? { botName: s.botName } : {}),
-      isBotChat,
-      isHomeChat,
-      isTerminal: s.kind === 'terminal',
-      isTidyUp: isTidyUpFn(s),
-      isBackfilledBotChat: Boolean(s.isBackfilledBotChat),
-      isSupervisedWorker,
-      isDispatchedWorkerPrompt,
-      hadHumanInteraction,
-      rawState: s.rawState,
-      ...(s.stateStartedAt != null ? { stateStartedAt: s.stateStartedAt } : {}),
-      updatedAt: s.updatedAt,
-      prompt,
-      reply,
-      replyHash,
-      normalizedReplyHash,
-      turnFingerprint,
-      turnCompleted,
-      activeBgTaskCount,
-      ownActiveChildCount,
-      interruption: buildRawInterruption(s.interruption, s.updatedAt, normalizedReplyHash),
-      ...(s.userCancelled ? { userCancelled: true } : {}),
-      pendingReplyAt,
-      origin,
-      isNonOwnerTurn,
-      ...(s.parentSessionTitle ? { orphanParentLabel: s.parentSessionTitle } : {}),
-      ...(Object.keys(meta).length > 0 ? { meta } : {})
-    })
-
-    if (s.waitingForExternal) {
-      waitingExternalSessionIds.push(s.id)
-    }
-
-    // Reconstruct edges from LiveSession parent/child references for mock adapters.
-    const isActiveNode =
-      s.rawState === 'working' ||
-      s.rawState === 'blocked' ||
-      s.rawState === 'waiting' ||
-      ownActiveChildCount > 0 ||
-      activeBgTaskCount > 0
-
-    if (s.parentSessionId) {
-      const parentBare = normalizeBareSessionId(s.parentSessionId)
-      const parent = sessionByKey.get(s.parentSessionId) ?? (parentBare ? sessionByKey.get(parentBare) : undefined)
-      const parentId = parent?.id ?? s.parentSessionId
-      if (normalizeBareSessionId(parentId) !== bareId) {
-        const key = `${normalizeBareSessionId(parentId)}->${bareId}`
-        if (!edgeDedup.has(key)) {
-          edgeDedup.add(key)
-          if (isSupervisedWorker || isDispatchedWorkerPrompt || s.hasLiveParent || s.openDispatchId) {
-            orchestrationEdges.push({
-              parentId,
-              childId: s.id,
-              ...(s.promptMailFromRunId ? { runId: s.promptMailFromRunId } : {}),
-              ...(s.openDispatchId ? { dispatchId: s.openDispatchId } : {}),
-              active: isActiveNode,
-              createdAt: s.stateStartedAt ?? s.updatedAt
-            })
-          } else if (isBotChat && parent?.isBotChat) {
-            crossBotEdges.push({
-              id: `cb:${key}`,
-              sourceSessionId: parentId,
-              targetSessionId: s.id,
-              purpose: s.promptMailType === 'question' ? 'question' : 'handoff',
-              rootKey: null,
-              depth: null,
-              answersRequest: null,
-              hasReply: false,
-              repliedAt: null,
-              endedAt: isActiveNode ? null : s.updatedAt,
-              createdAt: s.stateStartedAt ?? s.updatedAt,
-              lastAt: s.updatedAt
-            })
-          } else {
-            processEdges.push({
-              parentId,
-              childId: s.id,
-              active: isActiveNode,
-              createdAt: s.stateStartedAt ?? s.updatedAt
-            })
-          }
-        }
-      }
-    }
-
-    for (const cid of s.activeChildSessionIds ?? []) {
-      const childBare = normalizeBareSessionId(cid)
-      if (!childBare || childBare === bareId) continue
-      const child = sessionByKey.get(cid) ?? sessionByKey.get(childBare)
-      const childId = child?.id ?? cid
-      const key = `${bareId}->${childBare}`
-      if (edgeDedup.has(key)) continue
-      edgeDedup.add(key)
-      const childActive = child
-        ? child.rawState === 'working' ||
-          child.rawState === 'blocked' ||
-          child.rawState === 'waiting' ||
-          (child.activeChildCount ?? 0) > 0 ||
-          (child.activeBgTaskCount ?? 0) > 0
-        : true
-      processEdges.push({
-        parentId: s.id,
-        childId,
-        active: childActive,
-        createdAt: child?.stateStartedAt ?? child?.updatedAt ?? s.updatedAt
-      })
-    }
-  }
-
-  return {
-    capturedAt: options.capturedAt,
-    partialSnapshot: Boolean(options.partialSnapshot),
-    rawSessions,
-    processEdges,
-    orchestrationEdges,
     crossBotEdges,
-    needsYouItems: needsYouItems.map((item) => needsYouItemToRawFact(item, rawSessions)),
-    waitingExternalSessionIds
+    needsYouItems: itemsSource.map((item) => needsYouItemToRawFact(item, rawSessions)),
+    waitingExternalSessionIds: [...new Set([...facts.waitingExternalSessionIds, ...recoveringIds])],
+    ...(options.failureBaselineAt ? { failureBaselineAt: options.failureBaselineAt } : {})
   }
 }

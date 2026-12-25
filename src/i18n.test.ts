@@ -24,7 +24,8 @@ import {
 import { en } from './i18n/en'
 import { zh } from './i18n/zh'
 import { buildCommandRoomSnapshot } from './commandRoom'
-import type { OrcaCliAdapter } from './orcaCli'
+import { collectedFactsToRawWorldSnapshot, createEmptyLedger, deriveBoardModel } from './domain/index'
+import { buildCollectedWorldFacts, type OrcaCliAdapter } from './orcaCli'
 import type { LiveSession, NeedsYouQuestion, ReviewCard } from './protocol'
 import { formatTurnLocateFallback } from './turnLocate'
 import {
@@ -622,11 +623,18 @@ describe('i18n bilingual rendering gates (en & zh, zero raw-key leaks)', () => {
     const store = recordSessionToWorklog(emptyWorklogStore(), live, 'completed', now).store
     const entries = Object.values(store.entries)
 
+    const liveFacts = buildCollectedWorldFacts({ capturedAt: now, partialSnapshot: false, sessions: [live] })
+    const liveModel = deriveBoardModel(
+      collectedFactsToRawWorldSnapshot(liveFacts, { liveSessions: [live], capturedAt: now }),
+      createEmptyLedger(true),
+      undefined,
+      now
+    ).model
+
     for (const locale of ['en', 'zh'] as const) {
       const room = buildCommandRoomSnapshot({
         bots: [],
-        sessions: [live],
-        needsYouItems: [],
+        model: liveModel,
         now,
         locale
       })
@@ -682,7 +690,15 @@ describe('i18n end-to-end persistence & live synchronization (Worker + Panel inv
       }
     ]
     const cliStub: OrcaCliAdapter = {
-      listSessions: async () => sessions,
+      listSessionsWithMeta: async () => {
+        const nowMs = Date.now()
+        return {
+          sessions,
+          partialSnapshot: false,
+          capturedAt: nowMs,
+          facts: buildCollectedWorldFacts({ capturedAt: nowMs, partialSnapshot: false, sessions })
+        }
+      },
       listNeedsYouItems: async () => [],
       answerNeedsYouItem: async () => ({ ok: true }),
       focusSession: async () => ({ ok: true }),

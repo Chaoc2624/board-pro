@@ -1,4 +1,6 @@
 // Pure daily worklog storage, history backfill, deduplication, and Markdown report generator for Board Pro.
+import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import path from 'node:path'
 import type {
   LiveSession,
   NeedsYouItem,
@@ -1039,16 +1041,234 @@ export function buildWorklogSummary(
   }
 }
 
-export function buildAiSummaryAgentPrompt(report: WorklogSummaryReport, locale: Locale = getLocale()): string {
-  return [
-    t('worklog.summary.prompt.lead', { range: report.rangeLabel }, locale),
+/** Hard upper bound for `agent.launch` prompt strings (leaves safe headroom under Orca's 4096-char schema limit). */
+export const AI_SUMMARY_PROMPT_MAX_CHARS = 3800
+/** Default maximum number of summary context files retained during rolling cleanup. */
+export const AI_SUMMARY_CONTEXT_MAX_FILES = 20
+/** Default maximum age (7 days) of summary context files retained during rolling cleanup. */
+export const AI_SUMMARY_CONTEXT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
+const AI_SUMMARY_CONTEXT_FILE_RE = /^worklog-summary-.*\.md$/
+
+/**
+ * Builds the complete, untruncated Markdown context document persisted to disk for the summary Agent to read.
+ */
+export function buildAiSummaryContextDocument(
+  report: WorklogSummaryReport,
+  options?: { locale?: Locale; projectFilter?: string }
+): string {
+  const locale = options?.locale ?? getLocale()
+  const projectFilter = (options?.projectFilter || '').trim()
+  const metaLines: string[] = [
+    '<!-- Board Pro AI Summary Context (untruncated) -->',
+    `- Range: ${report.range} (${report.rangeLabel})`,
+    ...(report.date ? [`- Date: ${report.date}`] : []),
+    ...(projectFilter && projectFilter !== '__all__' ? [`- Project Filter: ${projectFilter}`] : []),
+    `- Generated At: ${new Date(report.generatedAt).toISOString()}`,
+    `- Totals: entries=${report.totals.entries}, subtasks=${report.totals.subtasks}, projects=${report.totals.projects}, commits=${report.totals.commits}, decisions=${report.totals.decisions}, todosDone=${report.totals.todosDone}, tokens=${report.totals.totalTokens}`,
+    ''
+  ]
+
+  const projectLines: string[] = []
+  if (report.byProject.length > 0) {
+    projectLines.push(locale === 'zh' ? '## 按项目统计概览' : '## Project Breakdown', '')
+    for (const p of report.byProject) {
+      const label = localizeSentinelText(p.project, locale) || p.project
+      projectLines.push(
+        `- **${label}**: total=${p.total}, done=${p.done}, active=${p.active}, decision=${p.decision}, subtasks=${p.subtasks}, commits=${p.commits}`
+      )
+    }
+    projectLines.push('')
+  }
+
+  return [...metaLines, ...projectLines, report.markdown].join('\n')
+}
+
+/**
+ * Rolling cleanup for stale AI summary context files. Best-effort and never throws or deletes `keepFileName`.
+ */
+export function pruneAiSummaryContextFiles(params: {
+  dir: string
+  keepFileName?: string
+  now?: number
+  maxFiles?: number
+  maxAgeMs?: number
+}): number {
+  const { dir, keepFileName } = params
+  const now = params.now ?? Date.now()
+  const maxFiles = Math.max(1, params.maxFiles ?? AI_SUMMARY_CONTEXT_MAX_FILES)
+  const maxAgeMs = Math.max(0, params.maxAgeMs ?? AI_SUMMARY_CONTEXT_MAX_AGE_MS)
+  let pruned = 0
+  try {
+    const names = readdirSync(dir)
+    const candidates: Array<{ name: string; fullPath: string; mtimeMs: number }> = []
+    for (const name of names) {
+      if (name === keepFileName) continue
+      if (!AI_SUMMARY_CONTEXT_FILE_RE.test(name)) continue
+      const fullPath = path.join(dir, name)
+      try {
+        const st = statSync(fullPath)
+        if (!st.isFile()) continue
+        candidates.push({ name, fullPath, mtimeMs: st.mtimeMs })
+      } catch {
+        // Ignore racing/unreadable entries during cleanup.
+      }
+    }
+    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs || (a.name < b.name ? 1 : -1))
+    const keepOtherSlots = Math.max(0, keepFileName ? maxFiles - 1 : maxFiles)
+    for (let i = 0; i < candidates.length; i += 1) {
+      const c = candidates[i]
+      const isExpired = maxAgeMs > 0 && now - c.mtimeMs > maxAgeMs
+      const isOverLimit = i >= keepOtherSlots
+      if (isExpired || isOverLimit) {
+        try {
+          rmSync(c.fullPath, { force: true })
+          pruned += 1
+        } catch {
+          // Best-effort cleanup must never block summary dispatch.
+        }
+      }
+    }
+  } catch {
+    // Directory missing or unreadable — ignore.
+  }
+  return pruned
+}
+
+/**
+ * Writes the complete untruncated worklog summary context document to disk and runs rolling expiration cleanup.
+ */
+export function writeAiSummaryContextFile(params: {
+  dir: string
+  report: WorklogSummaryReport
+  locale?: Locale
+  projectFilter?: string
+  now?: number
+  maxFiles?: number
+  maxAgeMs?: number
+}): { filePath: string; bytes: number; prunedCount: number } {
+  const now = params.now ?? Date.now()
+  const safeRange =
+    String(params.report.range || 'summary')
+      .replace(/[^a-zA-Z0-9_-]/g, '-')
+      .slice(0, 24) || 'summary'
+  const ts = new Date(now).toISOString().replace(/[:.]/g, '-')
+  const suffix = Math.random().toString(36).slice(2, 6).padEnd(4, '0')
+  const fileName = `worklog-summary-${safeRange}-${ts}-${suffix}.md`
+  const filePath = path.join(params.dir, fileName)
+  const content = buildAiSummaryContextDocument(params.report, {
+    locale: params.locale,
+    projectFilter: params.projectFilter
+  })
+
+  mkdirSync(params.dir, { recursive: true })
+  writeFileSync(filePath, content, 'utf8')
+  const prunedCount = pruneAiSummaryContextFiles({
+    dir: params.dir,
+    keepFileName: fileName,
+    now,
+    maxFiles: params.maxFiles,
+    maxAgeMs: params.maxAgeMs
+  })
+
+  return {
+    filePath,
+    bytes: Buffer.byteLength(content, 'utf8'),
+    prunedCount
+  }
+}
+
+export interface BuildAiSummaryPromptOptions {
+  /** Absolute path to the persisted full worklog context file (preferred; keeps prompt compact and untruncated). */
+  contextFilePath?: string
+  /** Hard maximum character length (clamped to <= `AI_SUMMARY_PROMPT_MAX_CHARS`). */
+  maxChars?: number
+}
+
+export function buildAiSummaryAgentPrompt(
+  report: WorklogSummaryReport,
+  locale: Locale = getLocale(),
+  options?: BuildAiSummaryPromptOptions
+): string {
+  const limit = Math.min(
+    AI_SUMMARY_PROMPT_MAX_CHARS,
+    Math.max(120, Math.floor(options?.maxChars ?? AI_SUMMARY_PROMPT_MAX_CHARS))
+  )
+  const contextFilePath = (options?.contextFilePath || '').trim()
+
+  if (contextFilePath) {
+    const assembleFilePrompt = (rangeText: string, includeMeta: boolean, includeNote: boolean, includeSteps: boolean): string => {
+      const lines: string[] = [
+        t('worklog.summary.prompt.fileLead', { range: rangeText }, locale),
+        t('worklog.summary.prompt.filePath', { filePath: contextFilePath }, locale)
+      ]
+      if (includeMeta) {
+        lines.push(
+          t(
+            'worklog.summary.prompt.fileMeta',
+            {
+              entries: report.totals.entries,
+              subtasks: report.totals.subtasks,
+              projects: report.totals.projects,
+              commits: report.totals.commits
+            },
+            locale
+          )
+        )
+      }
+      if (includeSteps) {
+        lines.push(
+          '',
+          t('worklog.summary.prompt.step1', undefined, locale),
+          t('worklog.summary.prompt.step2', undefined, locale),
+          t('worklog.summary.prompt.step3', undefined, locale)
+        )
+      }
+      if (includeNote) {
+        lines.push('', t('worklog.summary.prompt.fileNote', undefined, locale))
+      }
+      return lines.join('\n')
+    }
+
+    const fullRange = report.rangeLabel || String(report.range)
+    const compactRange = truncateText(fullRange, 120)
+    const attempts = [
+      assembleFilePrompt(fullRange, true, true, true),
+      assembleFilePrompt(compactRange, true, true, true),
+      assembleFilePrompt(compactRange, true, false, true),
+      assembleFilePrompt(compactRange, false, false, true),
+      assembleFilePrompt(compactRange, false, false, false)
+    ]
+    for (const candidate of attempts) {
+      if (candidate.length <= limit) return candidate
+    }
+    // Extreme fallback: tighten lead text while NEVER corrupting `contextFilePath`.
+    const minimalPrefix =
+      locale === 'zh'
+        ? '请读取完整工作日志上下文文件并生成总结报告：\n'
+        : 'Read the full worklog context file and write a retrospective summary:\n'
+    const minimal = `${minimalPrefix}${contextFilePath}`
+    if (minimal.length <= limit) return minimal
+    if (contextFilePath.length <= limit) {
+      const room = limit - contextFilePath.length - 1
+      return room > 0 ? `${minimalPrefix.slice(0, room)}\n${contextFilePath}` : contextFilePath
+    }
+    return contextFilePath.slice(0, limit)
+  }
+
+  // Inline fallback (only when called directly without `contextFilePath`): still strictly guarded <= limit.
+  const header = [
+    t('worklog.summary.prompt.lead', { range: truncateText(report.rangeLabel || String(report.range), 120) }, locale),
     t('worklog.summary.prompt.step1', undefined, locale),
     t('worklog.summary.prompt.step2', undefined, locale),
     t('worklog.summary.prompt.step3', undefined, locale),
     '',
-    t('worklog.summary.prompt.divider', undefined, locale),
-    report.markdown
+    t('worklog.summary.prompt.divider', undefined, locale)
   ].join('\n')
+  const full = `${header}\n${report.markdown}`
+  if (full.length <= limit) return full
+  const room = Math.max(0, limit - header.length - 1)
+  if (room <= 0) return header.slice(0, limit)
+  return `${header}\n${truncateText(report.markdown, room)}`
 }
 
 /** Summary length kept on the oldest worklog entries once the persisted store is over budget. */

@@ -832,6 +832,43 @@ export function deriveBoardModel(
   }
   const ledgerSubtreeBaselineAt = nextLedger.subtreeWatermarkBaselineAt ?? null
 
+  // A subtask's hard failure belongs to its parent task: it never opens a Pending card of its own while that
+  // parent is in the snapshot. Human takeover and missing parents keep the standalone card.
+  const failureOwnerById: Record<SessionId, SessionId> = {}
+  const evalById = new Map(preEvals.map((ev) => [ev.raw.id, ev]))
+  for (const ev of preEvals) {
+    if (!ev.hasUnackedHardHealth || ev.liveness === 'blocked_on_human' || ev.raw.hadHumanInteraction) continue
+    if (!ev.isSubordinate && !ev.isDelegatedBotSubtask) continue
+    const parentId = ev.parentEdge?.parentId
+    if (parentId && parentId !== ev.raw.id && evalById.has(parentId)) failureOwnerById[ev.raw.id] = parentId
+  }
+  // When a subtask failure needs the owner, its topmost parent task comes back to Pending (same watermark semantics
+  // as a subtree completion: read clears the dot, complete closes it, and nothing older than the ack resurfaces).
+  const childFailureAttentionAtById: Record<SessionId, number> = {}
+  for (const childId of Object.keys(failureOwnerById)) {
+    const child = evalById.get(childId)!
+    if (child.raw.recovery?.recovering) continue
+    const chain = new Set<SessionId>([childId])
+    let topId = failureOwnerById[childId]
+    for (;;) {
+      if (chain.has(topId)) break
+      chain.add(topId)
+      const node = evalById.get(topId)
+      const up = node?.parentEdge?.parentId
+      if (!node || !(node.isSubordinate || node.isDelegatedBotSubtask) || !up || !evalById.has(up)) break
+      topId = up
+    }
+    const top = evalById.get(topId)
+    if (!top) continue
+    const failedAt = child.raw.updatedAt || 0
+    const at = child.raw.recovery
+      ? (child.raw.recovery.attentionAt ?? 0)
+      : failedAt > (world.failureBaselineAt ?? 0) && (top.raw.updatedAt || 0) < failedAt
+        ? failedAt
+        : 0
+    if (at > (childFailureAttentionAtById[topId] ?? 0)) childFailureAttentionAtById[topId] = at
+  }
+
   // Pass 2: Evaluate Axis 3 (Attention), stable timestamps, carry memory, and HistoricalTurn capture.
   for (const ev of preEvals) {
     const {
@@ -850,8 +887,6 @@ export function deriveBoardModel(
       rawOwnChild,
       rawWorkingItems,
       hasActiveDescendant,
-      hasUnackedHardHealth,
-      hasUnreadHardHealth,
       ackCursor,
       hasGenuineNewReply,
       readCursor,
@@ -859,6 +894,11 @@ export function deriveBoardModel(
       liveness
     } = ev
     const id = raw.id
+    // Failures handled automatically or shown inside the parent task never ask for attention on their own card.
+    const failureOwnerId = failureOwnerById[id]
+    const isFailureSilenced = Boolean(failureOwnerId || raw.recovery?.recovering)
+    const hasUnackedHardHealth = ev.hasUnackedHardHealth && !isFailureSilenced
+    const hasUnreadHardHealth = hasUnackedHardHealth && ev.hasUnreadHardHealth && !raw.recovery?.incidentRead
 
     // Update Fast/Slow non-degradation carry memory.
     // Record confirmed bg/child/working-item tasks even when `liveness === 'running_self'` so a subsequent
@@ -887,7 +927,7 @@ export function deriveBoardModel(
     // When a mounted cross-Bot subtree completes/reports back — even if parent only replied `NO_REPLY`
     // without advancing visible `normalizedReplyHash` — push parent back into Pending (unread) until
     // the owner explicitly marks read / completes AFTER `subtreeCompletedAt`.
-    const subtreeCompletedAt = subtreeCompletedAtById[id] ?? 0
+    const subtreeCompletedAt = Math.max(subtreeCompletedAtById[id] ?? 0, childFailureAttentionAtById[id] ?? 0)
     const effectiveAckedAt = resolveEffectiveAckedAt(intent, ledgerSubtreeBaselineAt)
     const effectiveReadAt = resolveEffectiveReadAt(intent, ledgerSubtreeBaselineAt)
     const hasUnackedSubtreeCompletion =
@@ -958,6 +998,9 @@ export function deriveBoardModel(
     if (liveness === 'blocked_on_human') {
       // Strong human-decision blocker: always stays pinned in unread until answered/approved.
       attention = 'unread'
+    } else if (failureOwnerId) {
+      // Shown inside the parent task, whatever this card's own read / reopen / snooze state was.
+      attention = 'acked'
     } else if (hasUnackedHardHealth) {
       // Uncompleted hard interruption: stays in Pending, moving unread -> read once explicitly viewed/marked read.
       attention = hasUnreadHardHealth ? 'unread' : 'read'
@@ -983,6 +1026,9 @@ export function deriveBoardModel(
     } else {
       attention = 'unread'
     }
+
+    // An unresolved subtask failure is visible in its parent, so it must not look finished in Done.
+    if (failureOwnerId) hiddenInDone = true
 
     // Stable in-memory display timestamps.
     let workingSinceAt: number | null = null
@@ -1071,6 +1117,8 @@ export function deriveBoardModel(
       hiddenInDone,
       hasUnackedHardHealth,
       hasUnreadHardHealth,
+      ...(raw.recovery && ev.hasUnackedHardHealth ? { recovery: raw.recovery } : {}),
+      ...(failureOwnerId ? { failureOwnerId } : {}),
       hasGenuineNewReply,
       workingSinceAt,
       reviewSinceAt,

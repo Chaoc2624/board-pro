@@ -5,12 +5,15 @@ import {
   createEmptyCarryState,
   emptyLedgerV3,
   emptyTurnHistoryV3,
-  liveSessionsToRawWorldSnapshot,
   migrateV2ToV3,
   type EngineCarryState,
   type UserIntentLedger
 } from './domain/index'
-import type { CollectedWorldFacts } from './orcaCli'
+import {
+  buildCollectedWorldFacts,
+  type BuildCollectedWorldFactsInput,
+  type CollectedWorldFacts
+} from './orcaCli'
 import { buildBatchRelayPlan } from './batchRelay'
 import type { LiveSession, NeedsYouItem, NeedsYouReplyRoute, ResumeHandoffInfo } from './protocol'
 import {
@@ -65,7 +68,7 @@ function makeItem(overrides: Partial<NeedsYouItem> = {}): NeedsYouItem {
     number: 42,
     uid: 'uid-42',
     title: '确认是否切换生产配置',
-    botName: 'ChaoBao',
+    botName: 'CoordBot',
     chatId: 'chat:bot-main',
     chatTitle: '主聊天',
     questions: [{ prompt: '是否现在切换？', options: [{ label: '切换' }, { label: '暂缓' }] }],
@@ -89,12 +92,21 @@ function deriveAndProject(
     turnHistory?: ReturnType<typeof emptyTurnHistoryV3>['turns']
     itemReplyRoutes?: ReadonlyMap<string, NeedsYouReplyRoute>
     handoffs?: Readonly<Record<string, ResumeHandoffInfo>>
+    extraFacts?: Partial<Pick<BuildCollectedWorldFactsInput, 'activeDockWorkers' | 'dockDelegations' | 'pendingBotAsks' | 'botItemChatStates'>>
   }
 ) {
-  const world = liveSessionsToRawWorldSnapshot(sessions, opts.needsYouItems ?? [], {
+  const facts = buildCollectedWorldFacts({
     capturedAt: opts.now,
     partialSnapshot: Boolean(opts.partialSnapshot),
-    pendingReplyAtById: opts.pendingReplyAtById
+    sessions,
+    needsYouItems: opts.needsYouItems ?? [],
+    ...opts.extraFacts
+  })
+  const world = collectedFactsToRawWorldSnapshot(facts, {
+    needsYouItems: opts.needsYouItems ?? [],
+    liveSessions: sessions,
+    pendingReplyAtById: opts.pendingReplyAtById,
+    capturedAt: opts.now
   })
   const derived = deriveBoardState(world, ledger, carry, {
     now: opts.now,
@@ -181,11 +193,11 @@ describe('Path B SSOT state bridge, polymorphic cards & Storage v3 projection', 
           kind: 'chat',
           agent: 'antigravity',
           worktreeId: 'wt-a',
-          workspace: 'ChaoBao',
+          workspace: 'CoordBot',
           repo: 'Bots',
           paneKey: 'pane-a',
           title: '主聊天',
-          botName: 'ChaoBao',
+          botName: 'CoordBot',
           activeBgTaskCount: 2,
           activeBgTaskLabels: ['run tests', 'build'],
           ownActiveChildCount: 0,
@@ -277,7 +289,7 @@ describe('Path B SSOT state bridge, polymorphic cards & Storage v3 projection', 
     assert.equal(rawWorld.crossBotEdges[0].endedAt, 44_500)
     assert.deepEqual(rawWorld.waitingExternalSessionIds, ['bot-a'])
 
-    // End-to-end derivation: ChaoBao has activeBgTaskCount=2 -> running_bg_tasks, while its unread decision stays in review!
+    // End-to-end derivation: CoordBot has activeBgTaskCount=2 -> running_bg_tasks, while its unread decision stays in review!
     const derived = deriveBoardState(rawWorld, emptyLedgerV3(true), createEmptyCarryState(), { now: 50_000 })
     const projected = projectBoardSnapshotData(derived.model, { hiddenWorkspaces: [] })
     assert.equal(projected.cards.find((c) => c.id === 'chat:bot-a')?.bucket, 'working')
@@ -308,7 +320,13 @@ describe('Path B SSOT state bridge, polymorphic cards & Storage v3 projection', 
     const solo = session({ id: 'solo', rawState: 'working', updatedAt: now })
 
     const { projected } = deriveAndProject([parent, child1, child2, solo], emptyLedgerV3(true), createEmptyCarryState(), {
-      now
+      now,
+      extraFacts: {
+        activeDockWorkers: [
+          { sourceSessionId: 'coord', childSessionId: 'w1', dispatchId: 'ctx_w1', state: 'running', changedAt: now - 2000 },
+          { sourceSessionId: 'coord', childSessionId: 'w2', dispatchId: 'ctx_w2', state: 'running', changedAt: now - 1000 }
+        ]
+      }
     })
 
     assert.equal(projected.counts.workingRoots, 2)
@@ -405,7 +423,7 @@ describe('Path B SSOT state bridge, polymorphic cards & Storage v3 projection', 
     const linked = session({
       id: 'chat:bot-main',
       isBotChat: true,
-      botName: 'ChaoBao',
+      botName: 'CoordBot',
       rawState: 'done',
       lastAssistantMessage: '我已经准备好方案，等待你拍板。',
       updatedAt: 5000
@@ -493,9 +511,9 @@ describe('Path B SSOT state bridge, polymorphic cards & Storage v3 projection', 
   test('resolveSessionCardDisplayTitle honors manual lock, AI title, and Home Chat generic fallback', () => {
     const s = {
       title: 'Home',
-      workspace: 'ChaoBao',
+      workspace: 'CoordBot',
       isHomeChat: true,
-      botName: 'ChaoBao',
+      botName: 'CoordBot',
       turnFingerprint: 'p:fp1'
     }
     assert.equal(
@@ -746,7 +764,7 @@ describe('Path B SSOT state bridge, polymorphic cards & Storage v3 projection', 
       id: 'chat:home-bot-1',
       isBotChat: true,
       isHomeChat: true,
-      botName: 'ChaoBao',
+      botName: 'CoordBot',
       prompt: firstTurnPrompt,
       lastAssistantMessage: baseReply,
       updatedAt: 10_000,
@@ -766,8 +784,13 @@ describe('Path B SSOT state bridge, polymorphic cards & Storage v3 projection', 
       'same handed-off turn keeps handoff badge'
     )
     assert.equal(
-      buildBatchRelayPlan(step0.projected.cards).candidates.find((c) => c.cardId === 'chat:home-bot-1')?.exclusionReason,
-      'already_handed_off'
+      step0.projected.cards.find((c) => c.id === 'chat:home-bot-1')?.interruption,
+      undefined,
+      'active handoff suppresses stale interruption so card never prompts duplicate retries'
+    )
+    assert.equal(
+      buildBatchRelayPlan(step0.projected.cards).candidates.find((c) => c.cardId === 'chat:home-bot-1'),
+      undefined
     )
 
     // Session later hits a brand-new interruption in a subsequent turn -> badge cleared and eligible for batch relay again.

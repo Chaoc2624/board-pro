@@ -1,13 +1,18 @@
 // Deterministic replay & invariant test suite for Board Pro (Path B SSOT + replay samples S1-S5).
 import { assert, describe, test } from 'orca/testing'
 import {
+  collectedFactsToRawWorldSnapshot,
   createEmptyCarryState,
   emptyLedgerV3,
-  liveSessionsToRawWorldSnapshot,
   type EngineCarryState,
   type UserIntentLedger
 } from './domain/index'
-import { applyWorktreeHierarchy, type BotChatsMeta } from './orcaCli'
+import {
+  applyWorktreeHierarchy,
+  buildCollectedWorldFacts,
+  type BotChatsMeta,
+  type BuildCollectedWorldFactsInput
+} from './orcaCli'
 import type { LiveSession } from './protocol'
 import {
   clearNonBlockingIntents,
@@ -46,11 +51,18 @@ function stepBoard(
   ledger: UserIntentLedger,
   carry: EngineCarryState,
   now: number,
-  seedExistingOnBootstrap = true
+  seedExistingOnBootstrap = true,
+  extraFacts?: Partial<Pick<BuildCollectedWorldFactsInput, 'activeDockWorkers' | 'pendingBotAsks' | 'dockDelegations' | 'botItemChatStates'>>
 ) {
-  const world = liveSessionsToRawWorldSnapshot(sessions, [], {
+  const facts = buildCollectedWorldFacts({
     capturedAt: now,
-    partialSnapshot: false
+    partialSnapshot: false,
+    sessions,
+    ...extraFacts
+  })
+  const world = collectedFactsToRawWorldSnapshot(facts, {
+    liveSessions: sessions,
+    capturedAt: now
   })
   const derived = deriveBoardState(world, ledger, carry, {
     now,
@@ -111,17 +123,29 @@ describe('triage inbox invariants & replay samples (Path B SSOT)', () => {
 
     // 4. Child worker active -> running_bg_tasks -> children clear with NO new reply -> MUST return to done!
     const rWaitChild = stepBoard(
-      [{ ...sDone, rawState: 'done', activeChildCount: 1, updatedAt: t0 + 80_000 }],
+      [{ ...sDone, rawState: 'done', updatedAt: t0 + 80_000 }],
       ledger,
       carry,
-      t0 + 80_000
+      t0 + 80_000,
+      true,
+      {
+        activeDockWorkers: [
+          {
+            sourceSessionId: sDone.id,
+            childSessionId: 'child-w-1',
+            dispatchId: 'ctx_mono_1',
+            state: 'running',
+            changedAt: t0 + 80_000
+          }
+        ]
+      }
     )
     assert.equal(rWaitChild.projected.cards.find((c) => c.id === 's-mono')?.bucket, 'working')
     assert.deepEqual(rWaitChild.derived.ledger.sessionIntents['s-mono'].ackCursor, initialCursor)
     carry = rWaitChild.derived.carryState
 
     const rChildClear = stepBoard(
-      [{ ...sDone, rawState: 'done', activeChildCount: 0, updatedAt: t0 + 140_000 }],
+      [{ ...sDone, rawState: 'done', updatedAt: t0 + 140_000 }],
       ledger,
       carry,
       t0 + 140_000
@@ -463,12 +487,19 @@ describe('triage inbox invariants & replay samples (Path B SSOT)', () => {
     // Transient external wait enters working while strictly preserving ackCursor & snooze.
     const rWait = stepBoard(
       [
-        { ...sDone, waitingForExternal: true, updatedAt: t0 + 10_000 },
-        { ...sSnoozed, waitingForExternal: true, updatedAt: t0 + 10_000 }
+        { ...sDone, updatedAt: t0 + 10_000 },
+        { ...sSnoozed, updatedAt: t0 + 10_000 }
       ],
       ledger,
       carry,
-      t0 + 10_000
+      t0 + 10_000,
+      true,
+      {
+        pendingBotAsks: [
+          { fromHandle: sDone.id, toHandle: 'peer-bot-1', createdAt: t0 + 10_000, messageId: 'msg-ext-1', purpose: 'question' },
+          { fromHandle: sSnoozed.id, toHandle: 'peer-bot-2', createdAt: t0 + 10_000, messageId: 'msg-ext-2', purpose: 'question' }
+        ]
+      }
     )
     assert.equal(rWait.projected.cards.find((c) => c.id === sDone.id)?.bucket, 'working')
     assert.deepEqual(rWait.derived.ledger.sessionIntents[sDone.id].ackCursor, initialDoneCursor)

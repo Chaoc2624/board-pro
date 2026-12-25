@@ -5,8 +5,11 @@ import type {
   ExecutionEdgeKind,
   ExecutionTree,
   ExecutionTreeNode,
+  WorkingTreeAttachment,
   HistoricalTurn,
+  IncidentMemberRef,
   InterruptedChildRef,
+  RawRecoveryFact,
   LinkedSessionSummary,
   SessionAttention,
   SessionHealth,
@@ -22,8 +25,11 @@ export type {
   ExecutionEdgeKind,
   ExecutionTree,
   ExecutionTreeNode,
+  WorkingTreeAttachment,
   HistoricalTurn,
+  IncidentMemberRef,
   InterruptedChildRef,
+  RawRecoveryFact,
   LinkedSessionSummary,
   SessionAttention,
   SessionHealth,
@@ -96,6 +102,8 @@ export interface ResumeHandoffInfo {
   /** `handoff`: the coordinator Bot was asked to restart the Worker; `relay`: a new chat was launched; `reroute`: Needs you decision was rerouted to another live chat. */
   route?: ResumeSwitchRoute | 'reroute'
   coordinator?: string
+  /** This subtask was taken over by its parent's relay chat instead of getting one of its own. */
+  viaTakeover?: boolean
   /** Target live chat title when `route === 'reroute'`. */
   targetTitle?: string
   at: number
@@ -287,6 +295,10 @@ export interface ReviewCard {
   readAt?: number | null
   /** Read-only collapsed summary of an unread linked session attached to an unread `decision` card (never suppresses the underlying SessionEntity). */
   linkedSessionSummary?: LinkedSessionSummary | null
+  /** Other pending cards stopped by the same cause; actions on this card apply to all of them. */
+  incidentMembers?: IncidentMemberRef[]
+  /** What automatic recovery is doing with this interruption. */
+  recovery?: RawRecoveryFact
   /** Read-only references to hard-interrupted child sessions residing in `review` while this parent runs in `working`. */
   interruptedChildRefs?: InterruptedChildRef[]
   needsDecision: boolean
@@ -423,6 +435,8 @@ export interface BoardSnapshot {
   /** Polymorphic session & decision cards (`cardType: 'session' | 'decision'`). Strictly NEVER contains `turn_history`. */
   cards: ReviewCard[]
   archivedCards?: ReviewCard[]
+  /** Interrupted chats without a Pending card of their own: subtasks shown in their parent, and same-cause members. */
+  foldedFailureCards?: ReviewCard[]
   /** Independent historical completed-turn array sorted by `completedAt` desc, enriched with live source liveness. */
   turnHistoryCards?: TurnHistoryCard[]
   /** Single-source-of-truth execution tree for the `working` tab (pure UI rendering; zero secondary tree building). */
@@ -1217,7 +1231,7 @@ declare module 'orca' {
     }
     'worklog.aiSummarizeWithAgent': {
       input: { range: WorklogSummaryRange; date?: string; project?: string; agent?: string }
-      output: { ok: boolean; message?: string; terminalId?: string }
+      output: { ok: boolean; message?: string; terminalId?: string; contextFilePath?: string; promptLength?: number }
     }
     'todo.get': {
       input: { refresh?: boolean }

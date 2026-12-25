@@ -1,6 +1,11 @@
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 import { assert, describe, test } from 'orca/testing'
 import type { LiveSession, NeedsYouItem } from './protocol'
 import {
+  AI_SUMMARY_PROMPT_MAX_CHARS,
+  buildAiSummaryAgentPrompt,
   buildWorklogSnapshot,
   buildWorklogSummary,
   emptyWorklogStore,
@@ -11,6 +16,7 @@ import {
   recordSessionToWorklog,
   recordTodoDoneToWorklog,
   renderWorklogMarkdown,
+  writeAiSummaryContextFile,
   type WorkspaceMeta
 } from './worklog'
 
@@ -305,5 +311,131 @@ describe('daily worklog engine', () => {
     assertNoUndefined(rep24h)
     assertNoUndefined(rep7d)
     assertNoUndefined(repDate)
+  })
+
+  test('AI summary persists complete >50KB context (>220 tasks + subtasks), enforces <=3800 prompt length guard, and prunes stale files without deleting current/unrelated files', () => {
+    const now = new Date(2026, 11, 23, 7, 15, 0).getTime()
+    const todayStr = formatLocalDate(now)
+    const store = emptyWorklogStore()
+
+    // Seed 220 main tasks + 80 collaborative subtasks so raw Markdown exceeds 50 KB.
+    for (let i = 1; i <= 220; i += 1) {
+      const id = `sess-bulk-${String(i).padStart(3, '0')}`
+      store.entries[id] = {
+        id,
+        sessionId: id,
+        date: todayStr,
+        at: now - i * 15_000,
+        kind: 'session',
+        source: 'completed',
+        project: `project-${(i % 8) + 1}`,
+        workspace: `ws-${(i % 8) + 1}`,
+        agent: i % 3 === 0 ? 'codex' : i % 2 === 0 ? 'claude' : 'antigravity',
+        title: `批量回归任务 #${i}：深度排查并落地上线修复方案`,
+        summary: `任务 #${i} 完整交付摘要：已完成核心模块重构、边界回归单测、真机验证与指标复核，覆盖多项目上下文与跨 Bot 协同全链路，确保零数据截断丢失（标记 BULK_MARKER_${i}）。`
+      }
+      if (i <= 80) {
+        const subId = `sub-${String(i).padStart(3, '0')}`
+        store.entries[subId] = {
+          id: subId,
+          sessionId: subId,
+          date: todayStr,
+          at: now - i * 15_000 + 2_000,
+          kind: 'session',
+          source: 'completed',
+          project: `project-${(i % 8) + 1}`,
+          workspace: `ws-${(i % 8) + 1}`,
+          agent: 'codex',
+          title: `任务：协同子任务 #${i}`,
+          summary: `协同子任务 #${i} 已完成回传。`,
+          isSubtask: true,
+          parentSessionId: id,
+          messageCount: 6,
+          totalTokens: 12000
+        }
+      }
+    }
+
+    const entries = Object.values(store.entries)
+    const reportToday = buildWorklogSummary(entries, { range: 'today', now, locale: 'zh' })
+    assert.equal(reportToday.totals.entries, 220)
+    assert.equal(reportToday.totals.subtasks, 80)
+    assert.ok(Buffer.byteLength(reportToday.markdown, 'utf8') > 50 * 1024, 'raw markdown must exceed 50 KB')
+
+    const tmpDir = mkdtempSync(path.join(tmpdir(), 'board-pro-summary-ctx-'))
+    try {
+      // Seed stale context files + one unrelated file to verify safe rolling cleanup (by count & by maxAgeMs).
+      const unrelatedPath = path.join(tmpDir, 'keep-unrelated.txt')
+      writeFileSync(unrelatedPath, 'do not delete', 'utf8')
+
+      for (let k = 1; k <= 4; k += 1) {
+        const p = path.join(tmpDir, `worklog-summary-today-2026-12-23T0${k}-00-00-000Z-r00${k}.md`)
+        writeFileSync(p, `old-${k}`, 'utf8')
+      }
+
+      // 1. Count-based rolling cleanup (`maxFiles: 3` keeps 2 newest old files + current file = 3 total).
+      const persisted = writeAiSummaryContextFile({
+        dir: tmpDir,
+        report: reportToday,
+        locale: 'zh',
+        now: Date.now(),
+        maxFiles: 3,
+        maxAgeMs: 7 * 24 * 60 * 60 * 1000
+      })
+
+      assert.ok(existsSync(persisted.filePath), 'current context file must exist on disk')
+      assert.ok(persisted.bytes > 50 * 1024, 'persisted context file must retain full >50 KB payload without truncation')
+      assert.equal(persisted.prunedCount, 2, 'must prune 2 excess files to keep at most maxFiles=3')
+      assert.equal(existsSync(unrelatedPath), true, 'unrelated file must never be deleted')
+      const remainingContextFiles = readdirSync(tmpDir).filter((n) => n.startsWith('worklog-summary-'))
+      assert.equal(remainingContextFiles.length, 3, 'total retained summary context files must equal maxFiles')
+
+      // 2. Age-based expiration cleanup (simulate 10 days later -> prunes all previous files while keeping newly written current file).
+      const futureNow = Date.now() + 10 * 24 * 60 * 60 * 1000
+      const persistedAfterExpiry = writeAiSummaryContextFile({
+        dir: tmpDir,
+        report: reportToday,
+        locale: 'zh',
+        now: futureNow,
+        maxFiles: 20,
+        maxAgeMs: 7 * 24 * 60 * 60 * 1000
+      })
+      assert.equal(persistedAfterExpiry.prunedCount, 3, 'all 3 expired files older than maxAgeMs must be pruned')
+      assert.equal(existsSync(persistedAfterExpiry.filePath), true, 'current file must never be deleted by expiration cleanup')
+      assert.equal(existsSync(unrelatedPath), true, 'unrelated file must remain untouched after expiration cleanup')
+      assert.equal(
+        readdirSync(tmpDir).filter((n) => n.startsWith('worklog-summary-')).length,
+        1,
+        'only the newly written current file should remain after expiration sweep'
+      )
+
+      const diskText = readFileSync(persistedAfterExpiry.filePath, 'utf8')
+      assert.ok(diskText.includes('BULK_MARKER_1'), 'first task must be preserved untruncated on disk')
+      assert.ok(diskText.includes('BULK_MARKER_220'), 'last task (#220) must be preserved untruncated on disk')
+      assert.ok(diskText.includes('stateDiagram-v2'), 'statechart must be preserved on disk')
+      assert.ok(diskText.includes('subtasks=80'), 'subtask total must be preserved on disk')
+
+      // Check compact file-based prompts across locales & ranges.
+      for (const locale of ['zh', 'en'] as const) {
+        for (const range of ['today', '24h', '3d', '7d'] as const) {
+          const rep = buildWorklogSummary(entries, { range, now, locale })
+          const prompt = buildAiSummaryAgentPrompt(rep, locale, { contextFilePath: persistedAfterExpiry.filePath })
+          assert.ok(
+            prompt.length <= AI_SUMMARY_PROMPT_MAX_CHARS,
+            `prompt (${locale}/${range}) length ${prompt.length} must be <= ${AI_SUMMARY_PROMPT_MAX_CHARS}`
+          )
+          assert.ok(prompt.length < 4096, 'prompt must stay strictly below Orca 4096-char limit')
+          assert.ok(prompt.includes(persistedAfterExpiry.filePath), 'prompt must carry exact absolute contextFilePath')
+        }
+      }
+
+      // Extreme oversized rangeLabel (6000 chars) MUST still respect <=3800 guard without corrupting file path.
+      const extremeReport = { ...reportToday, rangeLabel: '超长自定义时间段描述_'.repeat(600) }
+      const guardedPrompt = buildAiSummaryAgentPrompt(extremeReport, 'zh', { contextFilePath: persistedAfterExpiry.filePath })
+      assert.ok(guardedPrompt.length <= AI_SUMMARY_PROMPT_MAX_CHARS)
+      assert.ok(guardedPrompt.includes(persistedAfterExpiry.filePath), 'hard length guard must NEVER corrupt contextFilePath')
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
   })
 })

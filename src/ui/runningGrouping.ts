@@ -141,9 +141,10 @@ export interface BuildRunningHierarchyOptions {
  * `health` axis (`health.kind !== 'ok' && health.hard`) as well as legacy `interruption` payloads.
  */
 export function resolveCardInterruption(
-  card: Pick<ReviewCard, 'rawState' | 'interruption' | 'health'>,
+  card: Pick<ReviewCard, 'rawState' | 'interruption' | 'health' | 'handoff'>,
   locale: Locale = getLocale()
 ): SessionInterruption | null {
+  if (card.handoff) return null
   if (card.health && card.health.kind !== 'ok') {
     if (!card.health.hard) return null
     if (card.interruption) return card.interruption
@@ -164,8 +165,9 @@ export function resolveCardInterruption(
  * or non-working `interruption`), regardless of whether it currently sits in `working` or `review`.
  */
 export function isCardHardInterrupted(
-  card: Pick<ReviewCard, 'rawState' | 'interruption' | 'health'>
+  card: Pick<ReviewCard, 'rawState' | 'interruption' | 'health' | 'handoff'>
 ): boolean {
+  if (card.handoff) return false
   if (card.health && card.health.kind !== 'ok') {
     return Boolean(card.health.hard)
   }
@@ -1093,13 +1095,18 @@ export function buildRunningHierarchy(
   }
 
   // Keep non-orphan main roots ahead of orphan subtask roots while strictly preserving engine order within each group.
+  // Consume `node.attachment` as the single authoritative verdict (falling back to `orphanRoots` only for legacy cached trees).
   const mainRootIds: string[] = []
   const orphanRootIds: string[] = []
   const seenRoots = new Set<string>()
   for (const rootId of workingTree.roots ?? []) {
     if (!rootId || seenRoots.has(rootId) || !workingTree.nodesById[rootId]) continue
     seenRoots.add(rootId)
-    if (orphanRootSet.has(rootId)) orphanRootIds.push(rootId)
+    const rootNode = workingTree.nodesById[rootId]
+    const isOrphanRoot = rootNode.attachment
+      ? rootNode.attachment.kind === 'orphan_subtask'
+      : orphanRootSet.has(rootId)
+    if (isOrphanRoot) orphanRootIds.push(rootId)
     else mainRootIds.push(rootId)
   }
 
@@ -2005,14 +2012,9 @@ export function renderSubtaskTreeDrawer(
           ? `<span class="subtask-dur" data-live-since="${sinceMs}" title="${esc(durText ? t('card.elapsedTitle', { dur: durText }, locale) : '')}">${esc(durText)}</span>`
           : ''
 
-      const resumeControlsHtml = isFailed
-        ? renderSubtaskResumeControls(child, {
-            busy,
-            resuming,
-            switcherOpen: isSwitcherOpen,
-            locale
-          })
-        : ''
+      // Parent-only failure entry: failed subtasks inside a parent drawer remain read-only status rows;
+      // recovery actions belong exclusively to the parent task or automatic recovery.
+      const resumeControlsHtml = ''
 
       const hideQuote = opts.isCurrentConversation(child)
       const quoteBtnHtml =
@@ -2076,9 +2078,7 @@ export function renderSubtaskTreeDrawer(
                 ${stepsUlHtml}
               </div>`
         }
-        const detailActionsHtml = isFailed
-          ? `<div class="subtask-detail-actions">${resumeControlsHtml}</div>`
-          : ''
+        const detailActionsHtml = ''
         detailPanelHtml = `<div class="subtask-detail-panel${isFailed ? ' is-failed' : ''}" data-subtask-detail="${esc(child.id)}">${errorBannerHtml}${promptHtml}${stepsListHtml}${detailActionsHtml}</div>`
       }
 
@@ -2146,7 +2146,7 @@ export function renderSubtaskTreeDrawer(
                 </div>
                 ${secondaryLabel && !showDetailPanel ? `<div class="subtask-sub">${esc(secondaryLabel)}</div>` : ''}
               </div>
-              ${isFailed ? `<div class="subtask-actions">${resumeControlsHtml}</div>` : quoteBtnHtml}
+              ${quoteBtnHtml}
             </div>
             ${detailPanelHtml}
           </div>
@@ -2154,33 +2154,8 @@ export function renderSubtaskTreeDrawer(
     })
     .join('')
 
-  const failedNodes = nodes.filter(
-    (node) => (node.health ?? resolveRunningNodeHealth(node.card)) === 'interrupted' || Boolean(node.isFailed ?? isFailedSubtaskCard(node.card))
-  )
-  const failedCount = failedNodes.length
-  let batchRetryBarHtml = ''
-  if (failedCount >= 2) {
-    const inferred = inferDefaultBatchMode(
-      failedNodes.map((node) => ({
-        interruptionKind: isQuotaFailure(node.card.interruption)
-          ? 'quota'
-          : (node.card.interruption?.kind ?? 'failed'),
-        interruptionDetail: node.card.interruption?.detail,
-        defaultSelected: true
-      }))
-    )
-    const isResume = inferred.mode === 'resume'
-    const btnLabel = t(isResume ? 'panel.review.subbar.batchContinue' : 'panel.review.subbar.batchRelay', { count: failedCount }, locale)
-    const btnTitle = t(isResume ? 'card.subtasksBatchContinueTitle' : 'card.subtasksBatchRetryTitle', undefined, locale)
-    batchRetryBarHtml = `<div class="subtask-drawer-batch-bar" data-subtask-batch-bar="${esc(parentId)}">
-          <span class="subtask-drawer-batch-note">⚠ ${esc(t('card.treeHealth.failed', { count: failedCount }, locale))}</span>
-          <button class="btn btn-xs subtask-batch-retry-btn" type="button" data-action="batch-relay-open-tree" data-parent-id="${esc(parentId)}" data-default-mode="${inferred.mode}" title="${esc(btnTitle)}" aria-label="${esc(btnTitle)}">${esc(btnLabel)}</button>
-        </div>`
-  }
-
   return `
       <div class="subtask-drawer${opts.animating ? ' is-animating' : ''}" data-subtask-drawer="${esc(parentId)}" role="list" aria-label="${drawerAria}">
-        ${batchRetryBarHtml}
         ${rowsHtml}
       </div>`
 }

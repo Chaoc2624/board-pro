@@ -6,6 +6,7 @@ import {
   hasTargetStartedNewerTurnAfterClose,
   isCrossBotEdgeClosedForTarget,
   isDecisionCollapsedPureReplySession,
+  isDedicatedCrossBotTopic,
   isRunningLiveness,
   isWorkingDismissalActive,
   normalizeBareSessionId,
@@ -53,7 +54,7 @@ export function makeDecision(
   overrides: Partial<RawNeedsYouItemFact> & { id: string }
 ): RawNeedsYouItemFact {
   return {
-    botName: 'ChaoBao',
+    botName: 'CoordBot',
     title: `Decision ${overrides.id}`,
     version: 1,
     chatId: null,
@@ -487,7 +488,8 @@ export function assertAllTwelveInvariants(ctx: InvariantCheckContext): void {
       edge.endedAt ?? 0,
       edge.hasReply && edge.repliedAt == null && edge.endedAt == null ? edge.lastAt : 0
     )
-    const isClosed = isCrossBotEdgeClosedForTarget(edge, tgtRaw)
+    const tgtHasActiveDesc = Boolean(dag.hasActiveDescendantById[tgtId])
+    const isClosed = isCrossBotEdgeClosedForTarget(edge, tgtRaw, tgtHasActiveDesc)
     if (!isClosed) continue
     const startedNewTurn = hasTargetStartedNewerTurnAfterClose(edge, tgtRaw, closedAt)
     if (startedNewTurn) {
@@ -497,4 +499,107 @@ export function assertAllTwelveInvariants(ctx: InvariantCheckContext): void {
       }
     }
   }
+
+  // --- Invariant 13: Single-Tree Attachment & Dedicated Cross-Bot Subtask Non-Orphaning ---
+  const workingRootSet = new Set(workingTree.roots)
+  const workingOrphanRootSet = new Set(workingTree.orphanRoots)
+  for (const [id, node] of Object.entries(workingTree.nodesById)) {
+    const att = node.attachment
+    assert.ok(att, `${tag}I13: Working tree node ${id} is missing authoritative attachment verdict`)
+    if (att.kind === 'attached_child') {
+      assert.equal(node.parentId, att.parentId, `${tag}I13: attached_child parentId mismatch on ${id}`)
+      assert.equal(node.edgeKind, att.edgeKind, `${tag}I13: attached_child edgeKind mismatch on ${id}`)
+      assert.ok(
+        workingTree.nodesById[att.parentId],
+        `${tag}I13: attached_child ${id} references missing working parent ${att.parentId}`
+      )
+      assert.equal(workingRootSet.has(id), false, `${tag}I13: attached_child ${id} leaked into workingTree.roots`)
+      assert.equal(
+        workingOrphanRootSet.has(id),
+        false,
+        `${tag}I13: attached_child ${id} leaked into workingTree.orphanRoots`
+      )
+    } else if (att.kind === 'orphan_subtask') {
+      assert.equal(node.parentId, null, `${tag}I13: orphan_subtask ${id} must have null working parentId`)
+      assert.equal(workingRootSet.has(id), true, `${tag}I13: orphan_subtask ${id} missing from workingTree.roots`)
+      assert.equal(
+        workingOrphanRootSet.has(id),
+        true,
+        `${tag}I13: orphan_subtask ${id} missing from workingTree.orphanRoots`
+      )
+      if (att.parentId !== null) {
+        assert.equal(
+          Boolean(workingTree.nodesById[att.parentId]),
+          false,
+          `${tag}I13: orphan_subtask ${id} has live working parent ${att.parentId} — MUST attach under parent instead of floating as standalone [Subtask]`
+        )
+      }
+    } else {
+      assert.equal(node.parentId, null, `${tag}I13: root ${id} must have null parentId`)
+      assert.equal(workingRootSet.has(id), true, `${tag}I13: root ${id} missing from workingTree.roots`)
+      assert.equal(workingOrphanRootSet.has(id), false, `${tag}I13: root ${id} leaked into workingTree.orphanRoots`)
+    }
+
+    // Active dedicated non-home cross-Bot subtasks MUST stay attached under their live non-blocked,
+    // non-dismissed, non-decision-collapsed parent — never detaching into top-level roots or orphanRoots.
+    const raw = expectedSessions.get(id)
+    const entity = model.sessionsById[id]
+    const pe = entity?.parentEdge
+    if (raw && isDedicatedCrossBotTopic(raw) && pe && pe.kind === 'cross_bot_delegation') {
+      const parentRaw = expectedSessions.get(pe.parentId)
+      const parentEntity = model.sessionsById[pe.parentId]
+      const parentDismissed =
+        parentRaw != null &&
+        parentEntity != null &&
+        isWorkingDismissalActive(
+          parentRaw,
+          result.ledger.sessionIntents[pe.parentId],
+          parentEntity.hasUnackedHardHealth
+        )
+      const parentBlockedOrCollapsed =
+        parentEntity != null &&
+        (parentEntity.liveness === 'blocked_on_human' ||
+          isDecisionCollapsedPureReplySession(parentEntity, model, unreadDecisionSessionIds))
+      if (parentRaw && parentEntity && !parentDismissed && !parentBlockedOrCollapsed) {
+        assert.equal(
+          pe.active,
+          true,
+          `${tag}I13: active dedicated cross-Bot subtask ${id} MUST keep parentEdge.active=true under ${pe.parentId}`
+        )
+        assert.ok(
+          workingTree.nodesById[pe.parentId],
+          `${tag}I13: parent ${pe.parentId} of active dedicated cross-Bot subtask ${id} MUST stay in workingTree`
+        )
+        assert.equal(
+          att.kind,
+          'attached_child',
+          `${tag}I13: active dedicated cross-Bot subtask ${id} MUST attach under ${pe.parentId} instead of detaching as ${att.kind}`
+        )
+        assert.equal(node.parentId, pe.parentId, `${tag}I13: ${id} must mount directly under ${pe.parentId}`)
+      }
+    }
+  }
+
+  // --- Invariant 14: One failure, one place ---
+  // A subtask failure owned by its parent never opens its own Pending or Done card, and stays reachable on the parent.
+  const reviewById = new Map(projection.reviewCards.map((c) => [c.id, c]))
+  const doneIds = new Set(projection.doneCards.map((c) => c.id))
+  for (const s of model.sessions) {
+    if (!s.failureOwnerId) continue
+    assert.ok(model.sessionsById[s.failureOwnerId], `${tag}I14: owner of ${s.id} must be in the snapshot`)
+    assert.equal(reviewById.has(s.id), false, `${tag}I14: owned failure ${s.id} leaked into Pending`)
+    assert.equal(doneIds.has(s.id), false, `${tag}I14: unresolved failure ${s.id} looks finished in Done`)
+    const ownerNode = workingTree.nodesById[s.failureOwnerId]
+    if (ownerNode && !workingTree.nodesById[s.id]) {
+      assert.ok(
+        ownerNode.interruptedChildRefs.some((r) => r.sessionId === s.id),
+        `${tag}I14: running parent ${s.failureOwnerId} must show failed subtask ${s.id}`
+      )
+    }
+  }
+  // Same cause, one card: no two Pending cards share an incident.
+  const incidentKeys = projection.reviewCards.flatMap((c) =>
+    c.cardType === 'session' && c.hasUnackedHardHealth && c.session.recovery ? [c.session.recovery.incidentKey] : []
+  )
+  assert.equal(new Set(incidentKeys).size, incidentKeys.length, `${tag}I14: one incident must have one Pending card`)
 }

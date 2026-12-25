@@ -1,4 +1,6 @@
 import { assert, describe, test } from 'orca/testing'
+import { collectedFactsToRawWorldSnapshot, createEmptyLedger, deriveBoardModel } from './domain/index'
+import { buildCollectedWorldFacts } from './orcaCli'
 import type { LiveSession, NeedsYouItem } from './protocol'
 import { buildCommandRoomSnapshot } from './commandRoom'
 
@@ -65,13 +67,21 @@ describe('command room (modern reskinned Regia) aggregator', () => {
       }
     ]
 
+    const facts = buildCollectedWorldFacts({
+      capturedAt: now,
+      partialSnapshot: false,
+      sessions,
+      needsYouItems: items
+    })
+    const world = collectedFactsToRawWorldSnapshot(facts, { needsYouItems: items, liveSessions: sessions, capturedAt: now })
+    const model = deriveBoardModel(world, createEmptyLedger(true), undefined, now).model
+
     const snap = buildCommandRoomSnapshot({
       bots: [
         { id: 'bot-1', name: '🤖 工程助手', agent: 'antigravity' },
         { id: 'bot-2', name: '📈 增长助手', agent: 'antigravity' }
       ],
-      sessions,
-      needsYouItems: items,
+      model,
       now
     })
 

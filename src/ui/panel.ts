@@ -23,6 +23,7 @@ import type {
 } from '../protocol'
 import { buildBatchRelayPlan, isBatchRelayEligibleInterruption } from '../batchRelay'
 import { isQuotaFailure } from '../quotaErrors'
+import { recoveryFingerprint, renderRecoveryNotes } from './recoveryNotes'
 import { pickRecommendedAgent } from '../resumeSwitch'
 import { formatTurnClockHm } from '../turnLocate'
 
@@ -449,7 +450,7 @@ const reviewArrivalTracker = createReviewArrivalTracker()
 const workingToUnreadTracker = createWorkingToUnreadAutoSwitchTracker()
 
 function findBoardCardById(cardId: string): ReviewCard | undefined {
-  return donePagination.findCardById(board, cardId)
+  return donePagination.findCardById(board, cardId) ?? board?.foldedFailureCards?.find((c) => c.id === cardId)
 }
 
 function findBoardTurnHistoryById(turnId: string): import('../protocol').TurnHistoryCard | undefined {
@@ -947,6 +948,18 @@ function isCardReadPending(card: Pick<ReviewCard, 'reviewReadState' | 'attention
   return card.reviewReadState === 'read' || card.attention === 'read'
 }
 
+/** Batch actions cover subtasks and same-cause members too, even though they have no Pending card of their own. */
+function withFoldedFailures(cards: readonly ReviewCard[]): ReviewCard[] {
+  return [...cards, ...(board?.foldedFailureCards ?? [])]
+}
+
+const recoveryNotesOf = (card: ReviewCard): string =>
+  renderRecoveryNotes(card, {
+    findCard: findBoardCardById,
+    isBusy: (id) => busyIds.has(id),
+    isResuming: (id) => resumingIds.has(id)
+  })
+
 function getOrderedReviewCards(cards: readonly ReviewCard[]): ReviewCard[] {
   const reviewCards = cards.filter((c) => c.bucket === 'review')
   if (searchQuery.trim()) return reviewCards
@@ -959,7 +972,7 @@ function getFilteredArchivedCards(): ReviewCard[] {
 }
 
 function getRunningHierarchy(): RunningHierarchySummary {
-  const allCards = board?.cards ?? []
+  const allCards = [...(board?.cards ?? []), ...(board?.foldedFailureCards ?? [])]
   const workingTree = board?.workingTree
   const q = searchQuery.trim()
   const isFiltered = workspaceFilter !== '__all__' || q.length > 0
@@ -1789,7 +1802,7 @@ function buildCardListFingerprint(
       ? `${c.linkedSessionSummary.sessionId}:${c.linkedSessionSummary.liveness}:${c.linkedSessionSummary.workingSinceAt || 0}:${c.linkedSessionSummary.updatedAt}:${c.linkedSessionSummary.hasUnackedHardHealth ? 1 : 0}:${c.linkedSessionSummary.promptPreview?.length || 0}`
       : ''
     const healthSig = c.health && c.health.kind !== 'ok' ? `${c.health.kind}:${c.health.hard ? 1 : 0}` : ''
-    const rowSig = `${c.id}\x1f${c.updatedAt}\x1f${c.completedAt || 0}\x1f${c.archivedAt || 0}\x1f${c.title}\x1f${c.replyHash || ''}\x1f${c.promptPreview?.length || 0}\x1f${c.replyPreview?.length || 0}\x1f${c.promptTruncated ? 1 : 0}\x1f${c.replyTruncated ? 1 : 0}\x1f${c.interruption?.kind || ''}\x1f${healthSig}\x1f${linkedSig}\x1f${c.hasPendingDecision ? 1 : 0}\x1f${c.handoff?.toAgent || ''}\x1f${c.snooze?.untilAt || 0}\x1f${stepsLen}:${stepsOpen}\x1f${isExp}${isBusy}${isResuming}${isCurConv}${isNewRev}${quoteState}\x1f${hitSig}\x1e`
+    const rowSig = `${c.id}\x1f${c.updatedAt}\x1f${c.completedAt || 0}\x1f${c.archivedAt || 0}\x1f${c.title}\x1f${c.replyHash || ''}\x1f${c.promptPreview?.length || 0}\x1f${c.replyPreview?.length || 0}\x1f${c.promptTruncated ? 1 : 0}\x1f${c.replyTruncated ? 1 : 0}\x1f${c.interruption?.kind || ''}\x1f${healthSig}\x1f${linkedSig}\x1f${recoveryFingerprint(c)}\x1f${c.hasPendingDecision ? 1 : 0}\x1f${c.handoff?.toAgent || ''}\x1f${c.snooze?.untilAt || 0}\x1f${stepsLen}:${stepsOpen}\x1f${isExp}${isBusy}${isResuming}${isCurConv}${isNewRev}${quoteState}\x1f${hitSig}\x1e`
     h = hashFingerprintStep(h, rowSig)
   }
   return `${listKey}:${cards.length}:${(h >>> 0).toString(36)}`
@@ -3326,6 +3339,7 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
       ${renderTaskStepsBlock(card)}
       ${promptOrSearchHtml}
       ${!hasPendingQuestions ? renderInterruptionDetailBanner(card, expandedDetailIds.has(card.id)) : ''}
+      ${recoveryNotesOf(card)}
       ${pendingQuestionsBlock}
       ${previewBlock}
       ${renderHandoffLine(card)}
@@ -3447,16 +3461,8 @@ function renderWorkingCard(
   const workingSearchSnippetHtml = renderCardSearchSnippetRow(getActiveSearchHit(card.id))
   let bodyAndDrawerHtml = ''
   if (isFailedFlatSubtask) {
-    const showReply = openReplyCardId === card.id
+    // Parent-only failure entry: failed subtasks in flat view stay read-only without per-child retry controls.
     const previewBlock = renderReplyPreviewBlock(card, compact)
-    const actionsHtml = renderReviewCardActionRow(card, {
-      isCurrent,
-      busy,
-      hasPendingQuestions: false,
-      hasInterruption: true,
-      resumeButtonHtml: renderResumeButton(card, busy),
-      quotaSwitchHtml: renderModelSwitchBtn(card, busy, selfInterruption)
-    })
     const promptOrSearchHtml =
       workingSearchSnippetHtml && !expandedDetailIds.has(card.id)
         ? workingSearchSnippetHtml
@@ -3465,13 +3471,7 @@ function renderWorkingCard(
       ${promptOrSearchHtml}
       ${renderInterruptionDetailBanner(card, expandedDetailIds.has(card.id))}
       ${previewBlock}
-      ${renderHandoffLine(card)}
-      ${renderNativeSwitchHint(card)}
-      ${
-        showReply
-          ? renderReplyComposer(card.id, t('card.replyPlaceholder'), 'submit-reply', t('card.replySend'))
-          : actionsHtml
-      }`
+      ${renderHandoffLine(card)}`
   } else {
     const taskPrefix = esc(t('card.taskPrefix'))
     const navBarHtml = navBtnHtml ? `<div class="subtask-toggle-bar">${navBtnHtml}</div>` : ''
@@ -3490,6 +3490,7 @@ function renderWorkingCard(
       promptAndNavHtml = navBarHtml
     }
 
+    const workingHandoffHtml = renderHandoffLine(card)
     const selfInterruptionHtml = isSelfInterruptedWorking
       ? (() => {
           const detailBanner = renderInterruptionDetailBanner(card, expandedDetailIds.has(card.id))
@@ -3497,7 +3498,7 @@ function renderWorkingCard(
           const rescueButtons = `${renderResumeButton(card, busy)}${switchBtnHtml}`
           const gridClass = switchBtnHtml ? 'cols-rescue' : 'cols-1'
           const rescueBar = `<div class="btn-row working-self-rescue-row"><div class="btn-grid ${gridClass}">${rescueButtons}</div></div>`
-          return `${detailBanner}${rescueBar}`
+          return `${detailBanner}${recoveryNotesOf(card)}${rescueBar}`
         })()
       : ''
 
@@ -3520,7 +3521,7 @@ function renderWorkingCard(
           isCurrentConversation: (ch) => isCardCurrentConversation(ch, board, optimisticFocus)
         })
       : ''
-    bodyAndDrawerHtml = `${promptAndNavHtml}${selfInterruptionHtml}${drawerHtml}`
+    bodyAndDrawerHtml = `${promptAndNavHtml}${workingHandoffHtml}${selfInterruptionHtml}${drawerHtml}`
   }
 
   const flatEyebrowHtml = flatItem ? renderFlatSubtaskEyebrow(flatItem) : ''
@@ -3929,7 +3930,7 @@ function renderReviewView(opts?: { forceCardId?: string }): void {
       lastExitContext = captureExitContext()
     }
 
-    const batchPlanAllPending = buildBatchRelayPlan(bucketCards)
+    const batchPlanAllPending = buildBatchRelayPlan(withFoldedFailures(bucketCards))
     const batchEligibleCount = bucketCards.filter(
       (c) =>
         c.bucket === 'review' &&
@@ -4940,12 +4941,27 @@ async function runOptimisticTodoAction(
 async function handleResumeCard(cardId: string): Promise<void> {
   await submitGuard.run(`resume:${cardId}`, async () => {
     if (busyIds.has(cardId) || resumingIds.has(cardId)) return
-    busyIds.add(cardId)
-    resumingIds.add(cardId)
+    const card = findBoardCardById(cardId)
+    if (card?.handoff) {
+      pushToast(t('worker.resume.alreadyHandedOff', { summary: card.handoff.toAgentLabel || 'Relay' }), {
+        tone: 'neutral'
+      })
+      return
+    }
+    const memberIds = (card?.incidentMembers ?? []).map((m) => m.sessionId)
+    const lockIds = [cardId, ...memberIds]
+    for (const id of lockIds) {
+      busyIds.add(id)
+      resumingIds.add(id)
+    }
+    const opId = boardOverlay.add({ type: 'resume', cardId, memberIds, at: Date.now() })
+    reprojectBoard()
     renderReviewView()
     try {
       const res = await orca.plugin.request('card.resume', { id: cardId })
+      boardOverlay.remove(opId)
       if (res.snapshot) setBaseBoard(res.snapshot)
+      else reprojectBoard()
       if (!res.ok) {
         pushToast(res.message || t('toast.resumeFailed'), { tone: 'danger' })
       } else {
@@ -4953,10 +4969,14 @@ async function handleResumeCard(cardId: string): Promise<void> {
         pushToast(res.message || t('toast.resumeSent'), { tone: 'success' })
       }
     } catch (err) {
+      boardOverlay.remove(opId)
+      reprojectBoard()
       pushToast((err as Error).message || t('common.requestFailed'), { tone: 'danger' })
     } finally {
-      busyIds.delete(cardId)
-      resumingIds.delete(cardId)
+      for (const id of lockIds) {
+        busyIds.delete(id)
+        resumingIds.delete(id)
+      }
       renderReviewView()
     }
   })
@@ -5142,6 +5162,13 @@ async function toggleSwitcher(cardId: string): Promise<void> {
     return
   }
   if (busyIds.has(cardId) || resumingIds.has(cardId)) return
+  const existingCard = findBoardCardById(cardId)
+  if (existingCard?.handoff) {
+    pushToast(t('worker.resume.alreadyHandedOff', { summary: existingCard.handoff.toAgentLabel || 'Relay' }), {
+      tone: 'neutral'
+    })
+    return
+  }
   if (batchRelayState.open && !batchRelayState.submitting) {
     latestRequests.invalidate('batch-relay-opts')
     batchRelayState = closeBatchRelayDrawer(batchRelayState)
@@ -5219,35 +5246,66 @@ async function confirmSwitcher(cardId: string): Promise<void> {
     const state = switcher
     if (!state || state.cardId !== cardId || !canConfirmSwitcher(state)) return
     const card = findBoardCardById(cardId)
+    if (card?.handoff) {
+      switcher = null
+      renderResumeSwitcherRoot()
+      pushToast(t('worker.resume.alreadyHandedOff', { summary: card.handoff.toAgentLabel || 'Relay' }), {
+        tone: 'neutral'
+      })
+      return
+    }
     const reviewIndex = getOrderedReviewCards(getFilteredCards()).findIndex((c) => c.id === cardId)
-    switcher = { ...state, phase: 'submitting', error: null }
-    busyIds.add(cardId)
+    const draftReq = switcherDraftToRequest(state)
+    const selectedAgent = state.options?.agents.find((a) => a.id === draftReq.agent)
+    const selectedModel = selectedSwitcherModel(state)
+    const optimisticSummary = [selectedAgent?.name || draftReq.agent, selectedModel?.label || draftReq.model]
+      .filter(Boolean)
+      .join(' · ')
+    const memberIds = (card?.incidentMembers ?? []).map((m) => m.sessionId)
+    const lockIds = [cardId, ...memberIds]
+    // 0ms optimistic state update: immediately close modal, lock source card + incident members, and clear/move the card.
+    switcher = null
+    for (const id of lockIds) busyIds.add(id)
+    const opId = boardOverlay.add({
+      type: 'relay',
+      cardId,
+      memberIds,
+      summary: optimisticSummary,
+      at: Date.now()
+    })
+    reprojectBoard()
     renderResumeSwitcherRoot()
-    renderReviewView({ forceCardId: cardId })
+    renderReviewView()
     try {
-      const res = await orca.plugin.request('card.resumeWith', { id: cardId, ...switcherDraftToRequest(state) })
+      const res = await orca.plugin.request('card.resumeWith', { id: cardId, ...draftReq })
+      boardOverlay.remove(opId)
       if (res.snapshot) setBaseBoard(res.snapshot)
+      else reprojectBoard()
       if (res.ok) {
-        switcher = null
         const message = res.message || t('resume.switchedDefault')
         announceSwitchSuccess(cardId, card, reviewIndex, message, true)
       } else {
-        switcher = { ...(switcher ?? state), phase: 'ready', error: res.message || t('resume.switchFailedRetry') }
+        switcher = { ...state, phase: 'ready', error: res.message || t('resume.switchFailedRetry') }
+        pushToast(res.message || t('resume.switchFailedRetry'), { tone: 'danger' })
       }
     } catch (err) {
-      switcher = { ...(switcher ?? state), phase: 'ready', error: (err as Error).message || t('common.requestFailed') }
+      boardOverlay.remove(opId)
+      reprojectBoard()
+      const msg = (err as Error).message || t('common.requestFailed')
+      switcher = { ...state, phase: 'ready', error: msg }
+      pushToast(msg, { tone: 'danger' })
     } finally {
-      busyIds.delete(cardId)
+      for (const id of lockIds) busyIds.delete(id)
       renderResumeSwitcherRoot()
-      renderReviewView({ forceCardId: cardId })
+      renderReviewView()
     }
   })
 }
 
 async function openBatchRelayModal(scope?: BatchRelayScope | null): Promise<void> {
   const sourceCards = scope
-    ? getOrderedReviewCards(board?.cards ?? [])
-    : getOrderedReviewCards(getFilteredCards())
+    ? withFoldedFailures(getOrderedReviewCards(board?.cards ?? []))
+    : withFoldedFailures(getOrderedReviewCards(getFilteredCards()))
   const plan = buildBatchRelayPlan(
     sourceCards,
     scope ? { scopeParentId: scope.parentId, scopeCardIds: scope.cardIds } : undefined
@@ -5284,8 +5342,8 @@ async function openBatchRelayModal(scope?: BatchRelayScope | null): Promise<void
 function getCurrentBatchRelayPlan() {
   const scope = batchRelayState.scope
   const cards = scope
-    ? getOrderedReviewCards(board?.cards ?? [])
-    : getOrderedReviewCards(getFilteredCards())
+    ? withFoldedFailures(getOrderedReviewCards(board?.cards ?? []))
+    : withFoldedFailures(getOrderedReviewCards(getFilteredCards()))
   return buildBatchRelayPlan(
     cards,
     scope ? { scopeParentId: scope.parentId, scopeCardIds: scope.cardIds } : undefined
@@ -5331,9 +5389,23 @@ async function submitBatchRelay(): Promise<void> {
     batchRelayState = begun.state
     renderBatchRelayDrawerRoot()
     if (!begun.ok) return
+    const selectedIds = begun.input.cardIds ?? []
+    const now = Date.now()
+    const opIds = selectedIds.map((cid) =>
+      boardOverlay.add(
+        begun.input.mode === 'resume'
+          ? { type: 'resume', cardId: cid, at: now }
+          : { type: 'relay', cardId: cid, summary: begun.input.agent || 'Relay', at: now }
+      )
+    )
+    for (const cid of selectedIds) busyIds.add(cid)
+    reprojectBoard()
+    renderReviewView()
     try {
       const res = await orca.plugin.request('board.batchRelay', begun.input)
+      for (const opId of opIds) boardOverlay.remove(opId)
       if (res.snapshot) setBaseBoard(res.snapshot)
+      else reprojectBoard()
       batchRelayState = applyBatchRelayResult(batchRelayState, res)
       if (res.summary) {
         pushToast(res.summary, { tone: res.failedCount > 0 ? 'warning' : 'success', ttlMs: 5000 })
@@ -5341,10 +5413,13 @@ async function submitBatchRelay(): Promise<void> {
         pushToast(res.message, { tone: 'danger' })
       }
     } catch (err) {
+      for (const opId of opIds) boardOverlay.remove(opId)
+      reprojectBoard()
       const msg = (err as Error).message || t('common.requestFailed')
       batchRelayState = failBatchRelaySubmit(batchRelayState, msg)
       pushToast(msg, { tone: 'danger' })
     } finally {
+      for (const cid of selectedIds) busyIds.delete(cid)
       renderReviewView()
       renderBatchRelayDrawerRoot()
     }

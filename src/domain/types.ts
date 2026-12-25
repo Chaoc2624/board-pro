@@ -18,6 +18,30 @@ export interface RawSessionInterruption {
   label?: string
 }
 
+/** Recovery state of an interrupted session, decided by `src/recovery.ts` and carried through as a plain fact. */
+export interface RawRecoveryFact {
+  /** Failures sharing one cause (same exhausted quota window / same outage) share this key. */
+  incidentKey: string
+  phase: 'waiting_native' | 'scheduled' | 'in_flight' | 'waiting_reset' | 'needs_owner'
+  /** True while recovery still handles it on its own: the session counts as running, not as pending. */
+  recovering: boolean
+  attempt: number
+  maxAttempts: number
+  nextAt?: number
+  ownerReason?: string
+  /** When the owner was asked about this incident (once per incident). */
+  attentionAt?: number
+  /** The owner already saw this incident, so later members join it without a new red dot. */
+  incidentRead?: boolean
+}
+
+/** One card stands for every pending session interrupted by the same cause. */
+export interface IncidentMemberRef {
+  sessionId: SessionId
+  title: string
+  botName?: string
+}
+
 export interface RawSessionFact {
   id: SessionId
   bareId: string
@@ -53,6 +77,7 @@ export interface RawSessionFact {
   /** Latest `status = 'done'` Bot item close timestamp (ms) owned by this session from `bot-items.sqlite`. */
   latestClosedItemAt?: number | null
   interruption?: RawSessionInterruption | null
+  recovery?: RawRecoveryFact | null
   /** True when the latest turn ended via explicit user stop/cancellation (Scheme A: goes to Done, not Unread). */
   userCancelled?: boolean
   pendingReplyAt?: number | null
@@ -95,6 +120,8 @@ export interface RawCrossBotEdge {
   hasReply: boolean
   repliedAt: number | null
   endedAt: number | null
+  /** Epoch ms of the latest `messages.created_at` in the same cross-Bot thread (`thread_id = id OR reply_to = id`). */
+  threadLastAt?: number | null
   createdAt: number
   lastAt: number
 }
@@ -126,6 +153,8 @@ export interface RawWorldSnapshot {
   crossBotEdges: RawCrossBotEdge[]
   needsYouItems: RawNeedsYouItemFact[]
   waitingExternalSessionIds: SessionId[]
+  /** Subtask failures at or before this instant are history and never bring their parent back to Pending. */
+  failureBaselineAt?: number
 }
 
 // --- Orthogonal First-Class Entities ---
@@ -247,6 +276,9 @@ export interface SessionEntity {
   // Derived flags & stable timestamps
   hiddenInDone: boolean
   hasUnackedHardHealth: boolean
+  recovery?: RawRecoveryFact
+  /** Set when this session's hard failure is shown inside its parent task instead of as its own Pending card. */
+  failureOwnerId?: SessionId
   /** True when the session has a hard interruption that has neither been acked nor marked read (always populated by `deriveBoardModel`). */
   hasUnreadHardHealth?: boolean
   hasGenuineNewReply: boolean
@@ -465,6 +497,10 @@ export interface SessionCard {
   needsDecision: boolean
   /** True when the session has an unacknowledged hard interruption. */
   hasUnackedHardHealth: boolean
+  /** Other pending sessions stopped by the same cause; this card stands for all of them. */
+  incidentMembers?: IncidentMemberRef[]
+  /** Failed subtasks shown inside this pending parent card. */
+  interruptedChildRefs?: InterruptedChildRef[]
   /** True when the session is in the read-pending section of `review` (`attention === 'read'`; always populated by `projectBoardModel`). */
   isReadPending?: boolean
   /** True when this running session also owns at least one active unread `DecisionEntity` (Scenario 2 concurrency badge). */
@@ -492,11 +528,23 @@ export interface TurnHistoryCard {
 
 export type BoardCard = SessionCard | DecisionCard | TurnHistoryCard
 
+export type WorkingTreeAttachment =
+  | { kind: 'root' }
+  | { kind: 'attached_child'; parentId: SessionId; edgeKind: ExecutionEdgeKind }
+  | {
+      kind: 'orphan_subtask'
+      reason: 'parent_off_window' | 'parent_not_working'
+      parentId: SessionId | null
+      parentLabel?: string
+    }
+
 export interface ExecutionTreeNode {
   sessionId: SessionId
   depth: number
   parentId: SessionId | null
   edgeKind: ExecutionEdgeKind | null
+  /** Authoritative single-source attachment verdict; forbids standalone `[Subtask]` roots when an active parent is present. */
+  attachment: WorkingTreeAttachment
   childIds: SessionId[]
   subtreeStats: SubtreeStats
   card: SessionCard

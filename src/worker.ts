@@ -6,7 +6,7 @@
 // - First-class Snooze, non-blocking batch clear + 60s Undo, and `(sessionId, replyHash)` full-reply cache
 import { execFile } from 'node:child_process'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
 import type { OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
 import type {
@@ -85,6 +85,29 @@ import {
 } from './resumeSwitch'
 import { buildQuotaSwitchTargets, isCrossAgentQuotaTarget } from './quotaSwitch'
 import { isQuotaFailure } from './quotaErrors'
+import {
+  ACTION_SETTLE_MS,
+  DEFAULT_RECOVERY_ALLOWLIST,
+  RECOVERY_STORE_KEY,
+  buildContinuePrompt,
+  buildReportBackAddendum,
+  emptyRecoveryStore,
+  isBareContinueText,
+  markIncidentRead,
+  normalizeRecoveryStore,
+  parseRecoveryAllowlist,
+  pickRecoveryTarget,
+  planRecovery,
+  recordAttemptResult,
+  recordAttemptStart,
+  resolveLineageKey,
+  type RecoveryAction,
+  type RecoveryCandidate,
+  type RecoveryFailureFacts,
+  type RecoveryStore,
+  type RecoveryTarget,
+  type RecoveryTargetState
+} from './recovery'
 import { isBatchRelayEligibleInterruption, isSystemNoticeSession } from './batchRelay'
 import {
   buildNeedsYouRelayPrompt,
@@ -102,6 +125,7 @@ import {
   isNonOwnerTurnPrompt,
   normalizeTitleLedger,
   rememberTitle,
+  requestTitleFromPrompt,
   resolveHomeChatDisplayTitle,
   resolveSessionTitleRoute,
   shouldFollowSessionModel,
@@ -120,6 +144,7 @@ import {
   bareSessionId,
   createOrcaCliAdapter,
   resumeCatalogFingerprint,
+  type CollectedSessionFact,
   type CollectedWorldFacts,
   type EnrichedLiveSession,
   type FocusNativeChatOptions,
@@ -139,15 +164,17 @@ import {
   fitLedgerV3ToBudget,
   fitTurnHistoryV3ToBudget,
   isCrossBotEdgeOpenForPropagation,
+  isSameAckedInterruptionSig,
   isRunningLiveness,
-  liveSessionsToRawWorldSnapshot,
   migrateV2ToV3,
+  needsYouItemToRawFact,
   normalizeBareSessionId,
   projectBoardModel,
   type ActiveTurnTracker,
   type BoardModel,
   type EngineCarryState,
   type HistoricalTurn,
+  type RawRecoveryFact,
   type RawSessionFact,
   type RawWorldSnapshot,
   type SessionIntentRecord,
@@ -226,6 +253,7 @@ import {
   recordSessionToWorklog,
   recordTodoDoneToWorklog,
   renderWorklogMarkdown,
+  writeAiSummaryContextFile,
   type PersistedWorklogStore,
   type WorkspaceMeta
 } from './worklog'
@@ -303,17 +331,23 @@ export function computePollIntervalMs(opts: {
 let injectedAdapter: OrcaCliAdapter | null = null
 let injectedLegacyDir: string | null | undefined = undefined
 let injectedUtteranceFallbackPath: string | null | undefined = undefined
+let injectedSummaryContextDir: string | null | undefined = undefined
 let injectedTitleGenerator: ((ctx: ReturnType<typeof buildTitleContextFromTranscript>, cfg: TitleConfig) => Promise<string | null>) | null = null
 let autoTitleEnabledInTests = false
 let startupBootEnabledInTests = false
 let sidebarRestoreDelayOverrideMs: number | null = null
 let catalogWarmupDelayOverrideMs: number | null = null
 let activeStop: (() => void) | null = null
+let activeLastCollectedFactsGetter: (() => CollectedWorldFacts | null) | null = null
 
 const BOARD_PRO_PANEL_ID = 'board-pro'
 const WORKSPACE_HUB_EDITOR_ID = 'workspace-hub'
 const SIDEBAR_RESTORE_DELAY_MS = 80
 const RESUME_CATALOG_WARMUP_DELAY_MS = 2500
+const RECOVERY_FACTS_TTL_MS = 8_000
+const RECOVERY_TARGETS_TTL_MS = 60_000
+/** How long Orca gets to continue chats after the owner switched accounts (observed: 0–21 s) before Board Pro steps in. */
+const ACCOUNT_SWITCH_GRACE_MS = 45_000
 
 /** True only when the request comes from Board Pro's right-sidebar panel (not the full-screen Hub editor). */
 export function isSidebarPanelRequest(context?: Pick<PanelRequestContext, 'panel'> | null): boolean {
@@ -337,6 +371,11 @@ export function __setLegacyDataDirForTests(dir: string | null | undefined): void
 /** Test hook: override fallback JSONL path used when SQLite utterance reading is unavailable (`null` disables disk write). */
 export function __setUtteranceFallbackPathForTests(filePath: string | null | undefined): void {
   injectedUtteranceFallbackPath = filePath
+}
+
+/** Test hook: override directory where AI summary context files are persisted before `agent.launch`. */
+export function __setSummaryContextDirForTests(dir: string | null | undefined): void {
+  injectedSummaryContextDir = dir
 }
 
 /** Test hook: inject a deterministic title generator so unit tests never call external LLM CLIs. */
@@ -364,6 +403,11 @@ export function __setSidebarRestoreDelayForTests(delayMs: number | null): void {
 /** Test hook: override the post-refresh delay before background resume catalog warmup runs. */
 export function __setCatalogWarmupDelayForTests(delayMs: number | null): void {
   catalogWarmupDelayOverrideMs = delayMs
+}
+
+/** Test hook: read-only accessor for active worker's in-memory `lastCollectedFacts`. */
+export function __getLastCollectedFactsForTests(): CollectedWorldFacts | null {
+  return activeLastCollectedFactsGetter ? activeLastCollectedFactsGetter() : null
 }
 
 interface LegacyMigrationCandidate {
@@ -429,6 +473,7 @@ function snapshotSemanticDigest(snap: BoardSnapshot): string {
   // Exclude `refreshedAt` and `revision` so identical visual state does not cause redundant panel pushes.
   return JSON.stringify({
     cards: snap.cards,
+    foldedFailureCards: snap.foldedFailureCards ?? [],
     archivedCards: snap.archivedCards ?? [],
     turnHistoryCards: snap.turnHistoryCards ?? [],
     workingTree: snap.workingTree ?? null,
@@ -633,7 +678,53 @@ export default function activate(orca: OrcaWorkerApi): void {
   let carryState: EngineCarryState = createEmptyCarryState()
   let latestBoardModel: BoardModel | null = null
   let lastCollectedFacts: CollectedWorldFacts | null = null
-  let lastPartialSnapshot = false
+  activeLastCollectedFactsGetter = () => lastCollectedFacts
+
+  /**
+   * Immutably patches a single `CollectedSessionFact` inside `lastCollectedFacts` by session id / bare id.
+   * Preserves all cross-Bot edges, orchestration edges, process edges, Bot item counts, and other sessions'
+   * authoritative facts on the single canonical `CollectedWorldFacts` track.
+   */
+  function patchCollectedSessionFact(
+    sessionId: string,
+    updater: (fact: CollectedSessionFact) => CollectedSessionFact
+  ): boolean {
+    if (!lastCollectedFacts) return false
+    const targetBare = bareSessionId(sessionId)
+    let matched = false
+    const nextRawSessions = lastCollectedFacts.rawSessions.map((raw) => {
+      if (
+        raw.rawId === sessionId ||
+        raw.id === sessionId ||
+        (targetBare && (bareSessionId(raw.id) === targetBare || bareSessionId(raw.rawId) === targetBare))
+      ) {
+        matched = true
+        return updater({ ...raw })
+      }
+      return raw
+    })
+    if (!matched) return false
+    lastCollectedFacts = {
+      ...lastCollectedFacts,
+      rawSessions: nextRawSessions
+    }
+    return true
+  }
+  // Interrupted-task recovery (policy in `recovery.ts`, evidence in `recoveryFacts.ts`).
+  let cachedRecovery: RecoveryStore = emptyRecoveryStore(Date.now())
+  /** Automatic actions stay off until the persisted store was read: without it, repeats could not be ruled out. */
+  let recoveryStoreReady = false
+  const recoveryFactsById = new Map<string, { at: number; updatedAt: number; facts: RecoveryFailureFacts }>()
+  let recoveryCandidates: RecoveryCandidate[] = []
+  let recoveryViewById = new Map<string, RawRecoveryFact>()
+  let recoveryTargets: { at: number; states: RecoveryTargetState[] } | null = null
+  let recoveryTargetsLoading = false
+  let recoveryTargetFailures = 0
+  let recoveryBusy = false
+  /** Failed turns waiting for Orca's own continue after the owner switched accounts. */
+  const accountSwitchWait = new Map<string, { turnItemId: string; until: number }>()
+  /** Per-sourceSessionId in-flight guard preventing duplicate resume/relay calls for the same source chat. */
+  const inFlightSourceRecovery = new Map<string, { kind: 'resume' | 'relay'; at: number }>()
   let legacyDirMigrationDone = false
   let nonOwnerTurnsCleaned = false
   const pendingReplyAtById = new Map<string, { at: number; baseReplyHash: string; baseUpdatedAt: number }>()
@@ -862,6 +953,18 @@ export default function activate(orca: OrcaWorkerApi): void {
       cachedResume = emptyResumeSwitchStore()
     }
     try {
+      const loaded = normalizeRecoveryStore(await orca.storage.get(RECOVERY_STORE_KEY))
+      if (loaded) {
+        cachedRecovery = loaded
+        recoveryStoreReady = true
+      } else {
+        // First run: everything that failed up to now is history and is never woken automatically.
+        recoveryStoreReady = await persistRecovery(emptyRecoveryStore(Date.now()))
+      }
+    } catch {
+      recoveryStoreReady = false
+    }
+    try {
       const persistedCatalog = (await orca.storage.get(RESUME_CATALOG_STORE_KEY)) as
         | PersistedResumeCatalogCache
         | null
@@ -920,6 +1023,15 @@ export default function activate(orca: OrcaWorkerApi): void {
           orca.log(`warmupResumeCatalog error: ${(err as Error)?.message ?? String(err)}`)
         })
     }, delayMs)
+  }
+
+  async function persistRecovery(next: RecoveryStore): Promise<boolean> {
+    cachedRecovery = next
+    let ok = false
+    await enqueuePersist(async () => {
+      ok = await guardedStorageSet(RECOVERY_STORE_KEY, next)
+    })
+    return ok
   }
 
   async function persistResumeStore(next: ResumeSwitchStore): Promise<boolean> {
@@ -1166,6 +1278,29 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  /** A side chat that got a new request is titled by that request; manual names are never touched. */
+  function adoptRequestTitles(sessions: readonly LiveSession[], now: number): void {
+    let next = cachedTitleLedger
+    for (const s of sessions) {
+      if (!s.isBotChat || s.isHomeChat) continue
+      const title = requestTitleFromPrompt(s.prompt)
+      const bare = bareSessionId(s.id)
+      const rec = bare ? next.records[bare] : undefined
+      if (!title || !bare || rec?.manual || rec?.title === title) continue
+      const native = stripLegacyStampPrefix((s.title || '').trim())
+      next = rememberTitle(next, bare, {
+        title,
+        turnCount: rec?.turnCount ?? 1,
+        updatedAt: now,
+        settled: true,
+        // Local only: Orca's own chat name stays as it is.
+        nativeSynced: false,
+        ...(native ? { nativeTitleAtWrite: native } : {})
+      })
+    }
+    if (next !== cachedTitleLedger) void persistTitleLedger(next)
+  }
+
   function applyHomeChatTitleOverrides(sessions: LiveSession[], ledger: PersistedTitleLedger): LiveSession[] {
     return sessions.map((s) => {
       if (!s.isHomeChat) return s
@@ -1362,7 +1497,13 @@ export default function activate(orca: OrcaWorkerApi): void {
               }
             : s
         )
-        lastCollectedFacts = null
+        patchCollectedSessionFact(session.id, (raw) => ({
+          ...raw,
+          title: nextTitle,
+          ...(!raw.isHomeChat && (raw.activityTitle !== undefined || raw.isBotChat)
+            ? { activityTitle: nextTitle }
+            : {})
+        }))
       }
       if (carryState.activeTurns[session.id]) {
         carryState = {
@@ -1454,7 +1595,13 @@ export default function activate(orca: OrcaWorkerApi): void {
             }
           : s
       )
-      lastCollectedFacts = null
+      patchCollectedSessionFact(session.id, (raw) => ({
+        ...raw,
+        title: cleanTitle,
+        ...(!raw.isHomeChat && (raw.activityTitle !== undefined || raw.isBotChat)
+          ? { activityTitle: cleanTitle }
+          : {})
+      }))
     }
     if (carryState.activeTurns[session.id]) {
       carryState = {
@@ -1547,7 +1694,14 @@ export default function activate(orca: OrcaWorkerApi): void {
   let storedLanguageLoaded = false
   let storedLanguage: Locale | null = null
 
-  async function readSettings(): Promise<BoardSettingsView & { language: Locale; seedExistingDoneOnFirstRun: boolean }> {
+  async function readSettings(): Promise<
+    BoardSettingsView & {
+      language: Locale
+      seedExistingDoneOnFirstRun: boolean
+      autoRecoveryEnabled: boolean
+      recoveryAllowlist: RecoveryTarget[]
+    }
+  > {
     try {
       const all = await orca.settings.get()
       const rawSettingLang = typeof all.language === 'string' && all.language.trim() ? all.language : null
@@ -1583,7 +1737,11 @@ export default function activate(orca: OrcaWorkerApi): void {
         hiddenWorkspaces: parseHiddenWorkspaces(all.hiddenWorkspaces),
         autoTitleEnabled: all.autoTitleEnabled !== false,
         titleProvider,
-        titleModel: typeof all.titleModel === 'string' ? all.titleModel.trim() : ''
+        titleModel: typeof all.titleModel === 'string' ? all.titleModel.trim() : '',
+        autoRecoveryEnabled: all.autoRecoveryEnabled !== false,
+        recoveryAllowlist: parseRecoveryAllowlist(
+          typeof all.recoveryAllowlist === 'string' ? all.recoveryAllowlist : DEFAULT_RECOVERY_ALLOWLIST
+        )
       }
     } catch {
       const fallbackLocale = getLocale()
@@ -1598,7 +1756,10 @@ export default function activate(orca: OrcaWorkerApi): void {
         hiddenWorkspaces: [],
         autoTitleEnabled: true,
         titleProvider: 'auto',
-        titleModel: ''
+        titleModel: '',
+        // Unreadable settings mean the owner's choice is unknown: never act on its behalf.
+        autoRecoveryEnabled: false,
+        recoveryAllowlist: []
       }
     }
   }
@@ -2243,19 +2404,358 @@ export default function activate(orca: OrcaWorkerApi): void {
   function buildCurrentWorldSnapshot(now = Date.now()): RawWorldSnapshot {
     const activePending = resolveActivePendingReplyMap(now)
     const activeNeedsYou = getActiveNeedsYouItems(now)
-    if (lastCollectedFacts) {
-      return collectedFactsToRawWorldSnapshot(lastCollectedFacts, {
-        needsYouItems: activeNeedsYou,
-        liveSessions,
-        pendingReplyAtById: activePending,
-        capturedAt: now
+    if (!lastCollectedFacts) {
+      // Cold boot before the first authoritative `CollectedWorldFacts` arrives:
+      // NEVER synthesize a lossy pseudo-snapshot from raw `liveSessions`; return a safe empty
+      // initial world (preserving any loaded Needs-you items and partialSnapshot guard).
+      return {
+        capturedAt: now,
+        partialSnapshot: true,
+        rawSessions: [],
+        processEdges: [],
+        orchestrationEdges: [],
+        crossBotEdges: [],
+        needsYouItems: activeNeedsYou.map((item) => needsYouItemToRawFact(item, [])),
+        waitingExternalSessionIds: []
+      }
+    }
+    return collectedFactsToRawWorldSnapshot(lastCollectedFacts, {
+      needsYouItems: activeNeedsYou,
+      liveSessions,
+      pendingReplyAtById: activePending,
+      capturedAt: now,
+      recoveryById: recoveryViewById,
+      relayOriginById: relayOriginsSinceActivation(),
+      failureBaselineAt: cachedRecovery.activatedAt
+    })
+  }
+
+  function relayOriginsSinceActivation(): Map<string, { originId: string; at: number }> {
+    const out = new Map<string, { originId: string; at: number }>()
+    for (const [originId, h] of Object.entries(cachedResume.handoffs)) {
+      if (h.route !== 'relay' || !h.newSessionId || h.viaTakeover || h.at < cachedRecovery.activatedAt) continue
+      out.set(bareSessionId(h.newSessionId), { originId, at: h.at })
+    }
+    return out
+  }
+
+  function parentSessionIdOf(facts: CollectedWorldFacts, bareId: string): string | undefined {
+    const direct =
+      facts.orchestrationEdges.find((e) => bareSessionId(e.childSessionId) === bareId)?.parentSessionId ??
+      facts.processEdges.find((e) => bareSessionId(e.childSessionId) === bareId)?.parentSessionId
+    if (direct) return bareSessionId(direct)
+    let best: { id: string; at: number } | undefined
+    for (const e of facts.crossBotEdges) {
+      if (bareSessionId(e.targetSessionId) !== bareId) continue
+      const at = Math.max(e.createdAt ?? 0, e.lastAt ?? 0)
+      if (!best || at > best.at) best = { id: bareSessionId(e.sourceSessionId), at }
+    }
+    if (best) return best.id
+    // A relay chat inherits the parent of the chat it continues.
+    const relay = relayOriginsSinceActivation().get(bareId)
+    return relay ? parentSessionIdOf(facts, relay.originId) : undefined
+  }
+
+  /** Reads why each interrupted chat stopped, and marks tasks that no longer belong to it. */
+  async function applyRecoveryFacts(facts: CollectedWorldFacts, now: number): Promise<CollectedWorldFacts> {
+    if (!cli.readRecoveryFacts) return facts
+    const interrupted = facts.rawSessions.filter(
+      (r) => r.interruption && r.interruption.kind !== 'stalled' && r.rawState === 'done' && r.kind === 'chat' && !r.isTidyUp
+    )
+    const interruptedIds = new Set(interrupted.map((r) => r.id))
+    for (const id of recoveryFactsById.keys()) if (!interruptedIds.has(id)) recoveryFactsById.delete(id)
+    const due = interrupted.filter((r) => {
+      const hit = recoveryFactsById.get(r.id)
+      return !hit || hit.updatedAt !== r.updatedAt || now - hit.at > RECOVERY_FACTS_TTL_MS
+    })
+    if (due.length > 0) {
+      const fresh = await cli
+        .readRecoveryFacts(due.map((r) => ({ sessionId: r.id, parentId: parentSessionIdOf(facts, r.id) })))
+        .catch(() => null)
+      for (const r of due) {
+        const hit = fresh?.get(r.id)
+        if (hit) recoveryFactsById.set(r.id, { at: now, updatedAt: r.updatedAt, facts: hit })
+        else recoveryFactsById.delete(r.id)
+      }
+    }
+    return {
+      ...facts,
+      rawSessions: facts.rawSessions.map((r) =>
+        recoveryFactsById.get(r.id)?.facts.supersession.verdict === 'superseded' ? { ...r, superseded: true } : r
+      )
+    }
+  }
+
+  function buildRecoveryCandidates(facts: CollectedWorldFacts): RecoveryCandidate[] {
+    const originByRelayId = new Map<string, string>()
+    for (const [originId, h] of Object.entries(cachedResume.handoffs)) {
+      if (h.newSessionId && !h.viaTakeover) originByRelayId.set(bareSessionId(h.newSessionId), originId)
+    }
+    const liveByBare = new Map(liveSessions.map((s) => [bareSessionId(s.id), s]))
+    const out: RecoveryCandidate[] = []
+    for (const r of facts.rawSessions) {
+      const known = recoveryFactsById.get(r.id)
+      const kind = isQuotaFailure(r.interruption) ? 'quota' : r.interruption?.kind === 'network' ? 'network' : null
+      if (!known || !kind || r.superseded) continue
+      const sig = buildRawInterruption(r.interruption, r.updatedAt, r.normalizedReplyHash)?.sig
+      const intent = cachedLedger.sessionIntents[r.rawId]
+      const live = liveByBare.get(r.id)
+      const parentId = r.isSupervisedWorker ? parentSessionIdOf(facts, r.id) : undefined
+      out.push({
+        sessionId: r.id,
+        lineageKey: resolveLineageKey(r.id, originByRelayId),
+        agent: r.agent,
+        kind,
+        facts: known.facts,
+        // Closed, continued or switched by hand after this failure: never touched again automatically.
+        dismissed:
+          isSameAckedInterruptionSig(intent?.ackedInterruptionSig, sig) || (intent?.ackedAt ?? 0) >= known.facts.failedAt,
+        ...(parentId && facts.rawSessions.some((p) => p.id === parentId && p.rawState === 'working')
+          ? { heldByCoordinator: true }
+          : {}),
+        relayable: Boolean(live && r.worktreeId.trim() && r.origin !== 'automation' && !isSystemNoticeSession(live))
       })
     }
-    return liveSessionsToRawWorldSnapshot(liveSessions, activeNeedsYou, {
-      capturedAt: now,
-      partialSnapshot: lastPartialSnapshot,
-      pendingReplyAtById: activePending
+    const active = new Map(out.filter((c) => !c.dismissed && c.kind === 'quota').map((c) => [c.sessionId, c]))
+    for (const c of active.values()) {
+      const seen = new Set([c.sessionId])
+      let cur = parentSessionIdOf(facts, c.sessionId)
+      while (cur && !seen.has(cur)) {
+        seen.add(cur)
+        // Only an ancestor that will itself be recovered can take this subtask over.
+        if (active.get(cur)?.facts.supersession.verdict === 'clear') c.coveredBy = cur
+        cur = parentSessionIdOf(facts, cur)
+      }
+    }
+    return out
+  }
+
+  function toTargetStates(agents: readonly ResumeAgentOption[]): RecoveryTargetState[] {
+    return agents.map((a) => ({
+      agent: a.id,
+      known: a.quota.status === 'ok' && !a.modelsError,
+      exhausted: a.quota.exhausted,
+      usedPercent: a.quota.usedPercent,
+      models: a.models.map((m) => m.id),
+      ...(a.exhaustedModels ? { exhaustedModels: a.exhaustedModels } : {})
+    }))
+  }
+
+  function ensureRecoveryTargets(worktreeId: string, now: number): void {
+    if (recoveryTargetsLoading || !cli.listResumeAgents) return
+    if (recoveryTargets && now - recoveryTargets.at < RECOVERY_TARGETS_TTL_MS) return
+    recoveryTargetsLoading = true
+    void cli
+      .listResumeAgents(worktreeId, { refreshQuotaOnly: true })
+      .then((listed) => {
+        if (!listed.ok) throw new Error(listed.message || 'quota lookup failed')
+        recordAgentQuotas(listed.agents)
+        recoveryTargetFailures = 0
+        recoveryTargets = { at: Date.now(), states: toTargetStates(listed.agents) }
+      })
+      .catch(() => {
+        // A slow CLI is not "no quota": only give up looking after three failed reads in a row.
+        recoveryTargetFailures += 1
+        if (recoveryTargetFailures >= 3) recoveryTargets = { at: Date.now(), states: [] }
+      })
+      .finally(() => {
+        recoveryTargetsLoading = false
+      })
+  }
+
+  /** Refreshes the recovery state of every interrupted chat and returns the one action that is due, if any. */
+  function planRecoveryNow(
+    facts: CollectedWorldFacts,
+    settings: { autoRecoveryEnabled: boolean; recoveryAllowlist: RecoveryTarget[] },
+    now: number
+  ): RecoveryAction | null {
+    recoveryCandidates = buildRecoveryCandidates(facts)
+    const enabled = settings.autoRecoveryEnabled && recoveryStoreReady
+    const quotaNow = recoveryCandidates.find(
+      (c) => c.kind === 'quota' && !c.dismissed && c.facts.failedAt > cachedRecovery.activatedAt
+    )
+    if (enabled && quotaNow) {
+      ensureRecoveryTargets(facts.rawSessions.find((r) => r.id === quotaNow.sessionId)?.worktreeId ?? '', now)
+    }
+    const plan = planRecovery({
+      now,
+      store: cachedRecovery,
+      enabled,
+      candidates: recoveryCandidates,
+      allowlist: settings.recoveryAllowlist,
+      targets: recoveryTargets?.states ?? [],
+      targetsReady: recoveryTargets !== null || !cli.listResumeAgents
     })
+    const views = new Map<string, RawRecoveryFact>()
+    for (const [id, v] of plan.views) {
+      const wait = accountSwitchWait.get(id)
+      const phase = wait && now < wait.until + ACTION_SETTLE_MS ? 'waiting_native' : v.phase
+      views.set(id, {
+        ...v,
+        phase,
+        recovering: phase === 'waiting_native' || phase === 'scheduled' || phase === 'in_flight'
+      })
+    }
+    recoveryViewById = views
+    if (plan.changed && recoveryStoreReady) void persistRecovery(plan.store)
+    if (!enabled) return null
+    return plan.action && !accountSwitchWait.has(plan.action.candidate.sessionId) ? plan.action : null
+  }
+
+  const liveByBareId = (bareId: string): LiveSession | undefined =>
+    liveSessions.find((s) => bareSessionId(s.id) === bareId)
+
+  /** Re-reads one failure from Orca right before acting, so nothing is woken on stale evidence. */
+  async function readFreshFailure(sessionId: string): Promise<RecoveryFailureFacts | null> {
+    if (!cli.readRecoveryFacts) return null
+    const bare = bareSessionId(sessionId)
+    const parentId = lastCollectedFacts ? parentSessionIdOf(lastCollectedFacts, bare) : undefined
+    const map = await cli.readRecoveryFacts([{ sessionId: bare, ...(parentId ? { parentId } : {}) }]).catch(() => null)
+    return map?.get(bare) ?? null
+  }
+
+  /** Where a relayed subtask must report: the chat its parent task lives in now. */
+  function reportBackAddendum(original: LiveSession, requestMessageId?: string): string {
+    const entity = latestBoardModel?.sessionsById[original.id]
+    if (!entity || !original.isBotChat || original.isHomeChat || !entity.parentEdge) return ''
+    let parentId = bareSessionId(entity.parentEdge.parentId)
+    const seen = new Set<string>()
+    for (;;) {
+      seen.add(parentId)
+      const next = bareSessionId(cachedResume.handoffs[parentId]?.newSessionId ?? '')
+      if (!next || seen.has(next)) break
+      parentId = next
+    }
+    const parentBotName = (liveByBareId(parentId)?.botName ?? latestBoardModel?.sessionsById[entity.parentEdge.parentId]?.botName ?? '').trim()
+    if (!parentBotName) return ''
+    return buildReportBackAddendum({ parentBotName, parentSessionId: parentId, ...(requestMessageId ? { requestMessageId } : {}) })
+  }
+
+  async function runAutoSwitch(original: LiveSession, target: RecoveryTarget, facts: RecoveryFailureFacts): Promise<boolean> {
+    if (!cli.listResumeAgents || !cli.launchAgentChat) return false
+    const listed = await cli.listResumeAgents(original.worktreeId, { refreshQuotaOnly: true })
+    if (!listed.ok) return false
+    recordAgentQuotas(listed.agents)
+    if (!pickRecoveryTarget({ agent: original.agent }, [target], toTargetStates(listed.agents), new Set())) return false
+    const checked = validateSwitchChoice(target, listed.agents, getLocale())
+    if (!checked.ok) return false
+    const bare = bareSessionId(original.id)
+    const descendants = recoveryCandidates
+      .filter((c) => c.coveredBy === bare && !c.dismissed && c.facts.supersession.verdict === 'clear')
+      .map((c) => liveByBareId(c.sessionId))
+      .filter((s): s is LiveSession => Boolean(s))
+    const res = await performResumeSwitch(original, listed.agents, checked, await resolveResumeRoute(original), {
+      remember: false,
+      descendants,
+      ...(facts.requestMessageId ? { requestMessageId: facts.requestMessageId } : {})
+    })
+    return res.ok
+  }
+
+  async function runRecoveryAction(action: RecoveryAction): Promise<void> {
+    if (recoveryBusy || disposed) return
+    recoveryBusy = true
+    const { candidate } = action
+    const short = candidate.sessionId.slice(0, 8)
+    try {
+      const fresh = await readFreshFailure(candidate.sessionId)
+      const original = liveByBareId(candidate.sessionId)
+      if (
+        !fresh ||
+        !original ||
+        original.rawState !== 'done' ||
+        fresh.turnItemId !== candidate.facts.turnItemId ||
+        fresh.supersession.verdict !== 'clear' ||
+        fresh.nativeContinuedAt !== candidate.facts.nativeContinuedAt
+      ) {
+        orca.log(`auto-recovery skipped ${short}: the task moved on`)
+        return
+      }
+      const incidentKey = recoveryViewById.get(candidate.sessionId)?.incidentKey
+      // Write-ahead: without a durable record this could repeat after a restart, so do nothing.
+      if (!(await persistRecovery(recordAttemptStart(cachedRecovery, action, incidentKey, Date.now())))) {
+        orca.log(`auto-recovery skipped ${short}: could not record the attempt`)
+        return
+      }
+      let ok = false
+      try {
+        if (action.type === 'switch') {
+          ok = await runAutoSwitch(original, action.target, fresh)
+        } else {
+          ok = (await executeResumeInPlace(original, fresh)).ok
+          if (ok) await commitUserMutation(cachedLedger)
+        }
+      } catch (err) {
+        orca.log(`auto-recovery failed ${short}: ${(err as Error)?.message ?? String(err)}`)
+      }
+      await persistRecovery(recordAttemptResult(cachedRecovery, candidate.lineageKey, candidate.facts.turnItemId, ok))
+      orca.log(
+        `auto-recovery ${ok ? 'ok' : 'failed'} ${short}: ${candidate.kind} ${
+          action.type === 'switch' ? `-> ${action.target.agent}/${action.target.model}` : 'continue in place'
+        }`
+      )
+    } finally {
+      recoveryBusy = false
+    }
+  }
+
+  /** Manual and automatic recovery never overlap, so one task cannot be sent to twice. */
+  async function withRecoveryLock<T>(run: () => Promise<T>, busy: (message: string) => T): Promise<T> {
+    if (recoveryBusy) return busy(t('worker.resume.busy'))
+    recoveryBusy = true
+    try {
+      return await run()
+    } finally {
+      recoveryBusy = false
+    }
+  }
+
+  /** Bulk actions on a same-cause card apply to every chat it stands for. */
+  function withIncidentMembers(ids: readonly string[]): string[] {
+    const out = new Set(ids)
+    for (const c of latestSnapshot?.cards ?? []) {
+      if (c.bucket !== 'review' || !out.has(c.id)) continue
+      for (const m of c.incidentMembers ?? []) out.add(m.sessionId)
+    }
+    return [...out]
+  }
+
+  /** After an account switch Orca continues the stopped chats itself; this only covers the ones it left behind. */
+  async function runAccountSwitchFallback(now: number): Promise<void> {
+    if (recoveryBusy || disposed) return
+    const due = [...accountSwitchWait.entries()].find(([, w]) => now >= w.until)
+    if (!due) return
+    recoveryBusy = true
+    const [id, wait] = due
+    accountSwitchWait.delete(id)
+    try {
+      const fresh = await readFreshFailure(id)
+      const original = liveByBareId(id)
+      if (!fresh || !original || original.rawState !== 'done') return
+      if (fresh.turnItemId !== wait.turnItemId || fresh.nativeContinuedAt || fresh.supersession.verdict !== 'clear') return
+      const sent = await executeResumeInPlace(original, fresh)
+      if (sent.ok) await commitUserMutation(completeSessionIntent(cachedLedger, sessionFactForIntent(original), sent.now))
+    } finally {
+      recoveryBusy = false
+    }
+  }
+
+  /** Every other chat stopped by the same cause that still wants to be continued (subtasks included). */
+  function sameCausePeers(sessionId: string): LiveSession[] {
+    const bare = bareSessionId(sessionId)
+    const key = recoveryViewById.get(bare)?.incidentKey
+    if (!key) return []
+    return recoveryCandidates
+      .filter(
+        (c) =>
+          c.sessionId !== bare &&
+          !c.dismissed &&
+          c.facts.supersession.verdict === 'clear' &&
+          recoveryViewById.get(c.sessionId)?.incidentKey === key &&
+          recoveryViewById.get(c.sessionId)?.phase !== 'in_flight'
+      )
+      .map((c) => liveByBareId(c.sessionId))
+      .filter((s): s is LiveSession => Boolean(s && s.rawState === 'done'))
   }
 
   function ensureCurrentBoardModel(now = Date.now()): BoardModel {
@@ -2307,6 +2807,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       })
     return {
       cards: projected.cards,
+      ...(projected.foldedFailureCards.length > 0 ? { foldedFailureCards: projected.foldedFailureCards } : {}),
       archivedCards: projected.archivedCards,
       turnHistoryCards: projected.turnHistoryCards,
       workingTree: projected.workingTree,
@@ -2795,7 +3296,6 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     let fetched: LiveSession[] = []
     let collectedFacts: CollectedWorldFacts | null = null
-    let isPartialSnapshot = effectiveTrack === 'fast'
     let fetchedNeedsYou: NeedsYouItem[] = liveNeedsYouItems
     let fetchFailed = false
     const needsYouPromise = cli
@@ -2806,33 +3306,18 @@ export default function activate(orca: OrcaWorkerApi): void {
         return liveNeedsYouItems
       })
     try {
-      const fetchSessions = async (): Promise<{
-        sessions: LiveSession[]
-        facts: CollectedWorldFacts | null
-        partialSnapshot: boolean
-      }> => {
-        if (cli.listSessionsWithMeta) {
-          const res = await cli.listSessionsWithMeta({ track: effectiveTrack, forceOrchestration })
-          return { sessions: res.sessions, facts: res.facts, partialSnapshot: res.partialSnapshot }
-        }
-        const list = await cli.listSessions({ track: effectiveTrack, forceOrchestration })
-        const facts = cli.getLastCollectedWorldFacts?.() ?? null
-        return {
-          sessions: list,
-          facts,
-          partialSnapshot: facts ? facts.partialSnapshot : effectiveTrack === 'fast'
-        }
-      }
-      const [sessionsRes, itemsRes] = await Promise.all([fetchSessions(), needsYouPromise])
+      const [sessionsRes, itemsRes] = await Promise.all([
+        cli.listSessionsWithMeta({ track: effectiveTrack, forceOrchestration }),
+        needsYouPromise
+      ])
       fetched = sessionsRes.sessions
       collectedFacts = sessionsRes.facts
-      isPartialSnapshot = sessionsRes.partialSnapshot
       fetchedNeedsYou = itemsRes
       lastError = null
     } catch (err) {
       fetchFailed = true
       lastError = (err as Error).message || t('worker.err.listSessions')
-      orca.log(`listSessions(${effectiveTrack}) failed: ${lastError}`)
+      orca.log(`listSessionsWithMeta(${effectiveTrack}) failed: ${lastError}`)
     }
 
     // Fencing check #1: if user mutated state while CLI was running, drop stale poll result!
@@ -2869,21 +3354,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       if (hasNewSession || hasStateTransition) {
         try {
-          const fetchSlow = async (): Promise<{
-            sessions: LiveSession[]
-            facts: CollectedWorldFacts | null
-            partialSnapshot: boolean
-          }> => {
-            if (cli.listSessionsWithMeta) {
-              const res = await cli.listSessionsWithMeta({ track: 'slow', forceOrchestration: hasWorkingToDone })
-              return { sessions: res.sessions, facts: res.facts, partialSnapshot: res.partialSnapshot }
-            }
-            const list = await cli.listSessions({ track: 'slow', forceOrchestration: hasWorkingToDone })
-            const facts = cli.getLastCollectedWorldFacts?.() ?? null
-            return { sessions: list, facts, partialSnapshot: false }
-          }
           const [upgraded, refreshedItems] = await Promise.all([
-            fetchSlow(),
+            cli.listSessionsWithMeta({ track: 'slow', forceOrchestration: hasWorkingToDone }),
             liveNeedsYouItems.length > 0 || fetchedNeedsYou.length > 0
               ? cli.listNeedsYouItems().catch(() => fetchedNeedsYou)
               : Promise.resolve(fetchedNeedsYou)
@@ -2893,7 +3365,6 @@ export default function activate(orca: OrcaWorkerApi): void {
           }
           fetched = upgraded.sessions
           collectedFacts = upgraded.facts
-          isPartialSnapshot = upgraded.partialSnapshot
           fetchedNeedsYou = refreshedItems
           effectiveTrack = 'slow'
           lastSlowTrackAt = Date.now()
@@ -2904,6 +3375,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     } else {
       lastSlowTrackAt = Date.now()
     }
+
+    if (collectedFacts) collectedFacts = await applyRecoveryFacts(collectedFacts, Date.now())
 
     // Fencing check #2 before touching state.
     if (stateRevision !== startRev) {
@@ -2923,6 +3396,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     await ensureTitleLedgerLoaded()
+    adoptRequestTitles(fetched, now)
     fetched = applyHomeChatTitleOverrides(fetched, cachedTitleLedger)
 
     const prevNeedsYouSig = [...knownNeedsYouIds].sort().join('|')
@@ -2931,7 +3405,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     liveSessions = fetched
     lastCollectedFacts = collectedFacts
-    lastPartialSnapshot = isPartialSnapshot
+    const recoveryAction = collectedFacts ? planRecoveryNow(collectedFacts, fullSettings, now) : null
 
     const worldSnapshot = buildCurrentWorldSnapshot(now)
     const derived = deriveBoardState(worldSnapshot, cachedLedger, carryState, {
@@ -3137,6 +3611,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     scheduleResumeCatalogWarmup()
+
+    if (accountSwitchWait.size > 0) {
+      void runAccountSwitchFallback(now).catch((err) => orca.log(`account switch fallback error: ${(err as Error).message}`))
+    } else if (recoveryAction) {
+      void runRecoveryAction(recoveryAction).catch((err) => orca.log(`auto-recovery error: ${(err as Error).message}`))
+    }
 
     return snapshot
   }
@@ -3443,6 +3923,10 @@ export default function activate(orca: OrcaWorkerApi): void {
           const endedAt = typeof d.endedAt === 'number' && Number.isFinite(d.endedAt) && d.endedAt > 0 ? d.endedAt : null
           const repliedAt =
             typeof d.repliedAt === 'number' && Number.isFinite(d.repliedAt) && d.repliedAt > 0 ? d.repliedAt : null
+          const threadLastAt =
+            typeof d.threadLastAt === 'number' && Number.isFinite(d.threadLastAt) && d.threadLastAt > 0
+              ? d.threadLastAt
+              : null
           const createdAt =
             typeof d.createdAt === 'number' && Number.isFinite(d.createdAt) && d.createdAt > 0
               ? d.createdAt
@@ -3460,6 +3944,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             hasReply: Boolean(d.hasReply),
             repliedAt,
             endedAt,
+            ...(threadLastAt != null ? { threadLastAt } : {}),
             createdAt,
             lastAt
           }
@@ -3472,7 +3957,8 @@ export default function activate(orca: OrcaWorkerApi): void {
             if (
               prev.endedAt !== nextEdge.endedAt ||
               prev.hasReply !== nextEdge.hasReply ||
-              prev.repliedAt !== nextEdge.repliedAt
+              prev.repliedAt !== nextEdge.repliedAt ||
+              prev.threadLastAt !== nextEdge.threadLastAt
             ) {
               lastCollectedFacts.crossBotEdges[existingIdx] = nextEdge
               mutated = true
@@ -3558,8 +4044,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
       }
 
-      // 2. Patch `liveSessions` direct active child counts (and transitive handoff counts when `lastCollectedFacts`
-      //    is absent or target is off-window) so fallback `liveSessionsToRawWorldSnapshot` stays authoritative too.
+      // 2. Keep `liveSessions` direct active child counts synchronized alongside `lastCollectedFacts`.
       const delegatedActiveCountBySource = new Map<string, Set<string>>()
       if (directDockWorkersBySource.size > 0 && delegations.length > 0) {
         const FALLBACK_TIME_SKEW_MS = 2_000
@@ -3728,7 +4213,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
       }
     }
-    if (isTestAdapter || (!lastPartialSnapshot && Date.now() - refreshedAt <= 400)) {
+    const isLastPartial = lastCollectedFacts ? lastCollectedFacts.partialSnapshot : true
+    if (isTestAdapter || (!isLastPartial && Date.now() - refreshedAt <= 400)) {
       return snapshot
     }
     const FRESH_VERIFY_TIMEOUT_MS = 1500
@@ -3804,7 +4290,66 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
       ]
     }
-    lastCollectedFacts = null
+    const patchedFact = patchCollectedSessionFact(matched?.id ?? params.sessionId, (raw) => {
+      const trimmedPrompt = (params.prompt || '').trim()
+      return {
+        ...raw,
+        rawState: 'working',
+        updatedAt: params.now,
+        stateStartedAt: params.now,
+        interruption: null,
+        userCancelled: false,
+        turnCompleted: false,
+        ...(params.prompt ? { prompt: params.prompt } : {}),
+        ...(trimmedPrompt && !isNonOwnerTurnPrompt(trimmedPrompt) ? { hadHumanInteraction: true } : {})
+      }
+    })
+    if (!patchedFact && lastCollectedFacts) {
+      const trimmedPrompt = (params.prompt || '').trim()
+      const isBotChat = Boolean(matched?.isBotChat ?? params.isBotChat)
+      const isHomeChat = Boolean(matched?.isHomeChat)
+      const botName = matched?.botName ?? params.botName
+      const rawId = matched?.id ?? params.sessionId
+      const factId = bareSessionId(rawId) || rawId
+      const optimisticFact: CollectedSessionFact = {
+        id: factId,
+        rawId,
+        kind: matched?.kind ?? 'chat',
+        agent: matched?.agent || params.agent || 'antigravity',
+        worktreeId: matched?.worktreeId ?? params.worktreeId,
+        workspace: matched?.workspace ?? params.workspace,
+        repo: matched?.repo ?? params.repo,
+        paneKey: matched?.paneKey ?? '',
+        title: matched?.title || params.title,
+        ...(botName ? { botName } : {}),
+        activeBgTaskCount: matched?.activeBgTaskCount ?? 0,
+        activeBgTaskLabels: matched?.activeBgTaskLabels ? [...matched.activeBgTaskLabels] : [],
+        ownActiveChildCount: matched?.activeChildCount ?? 0,
+        isTidyUp: false,
+        isHomeChat,
+        isBotChat,
+        isBackfilledBotChat: Boolean(matched?.isBackfilledBotChat),
+        isSupervisedWorker: Boolean(matched?.isSupervisedWorker),
+        isDispatchedWorkerPrompt: Boolean(matched?.isDispatchedWorkerPrompt),
+        hadHumanInteraction: Boolean(trimmedPrompt && !isNonOwnerTurnPrompt(trimmedPrompt)),
+        rawState: 'working',
+        stateStartedAt: params.now,
+        updatedAt: params.now,
+        prompt: params.prompt ?? matched?.prompt ?? '',
+        reply: matched?.lastAssistantMessage ?? '',
+        replyHash: '',
+        normalizedReplyHash: normalizeReplyHash(matched?.lastAssistantMessage),
+        turnFingerprint: '',
+        turnCompleted: false,
+        interruption: null,
+        userCancelled: false,
+        origin: isBotChat ? (isHomeChat ? 'bot_home' : 'bot_topic') : 'human'
+      }
+      lastCollectedFacts = {
+        ...lastCollectedFacts,
+        rawSessions: [...lastCollectedFacts.rawSessions, optimisticFact]
+      }
+    }
     consecutiveIdlePolls = 0
   }
 
@@ -4019,7 +4564,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     const refreshedSession = liveSessions.find((s) => s.id === id) ?? session
     const now = Date.now()
     activeArrivalReviewMap.delete(id)
-    const nextLedger = completeSessionIntent(cachedLedger, sessionFactForIntent(refreshedSession), now)
+    let nextLedger = completeSessionIntent(cachedLedger, sessionFactForIntent(refreshedSession), now)
+    // The card stands for every pending chat stopped by the same cause, so closing it closes all of them.
+    for (const member of latestSnapshot?.cards.find((c) => c.id === id && c.bucket === 'review')?.incidentMembers ?? []) {
+      const live = liveSessions.find((s) => s.id === member.sessionId)
+      if (live) nextLedger = completeSessionIntent(nextLedger, sessionFactForIntent(live), now)
+    }
     const snapshot = await verifyZeroWorkingSnapshotIfStale(await commitUserMutation(nextLedger))
     const stillRunning = Boolean(
       latestBoardModel?.sessionsById[id] && isRunningLiveness(latestBoardModel.sessionsById[id].liveness)
@@ -4095,6 +4645,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     activeArrivalReviewMap.delete(id)
     const nextLedger = markSessionReadIntent(cachedLedger, sessionFactForIntent(refreshedSession), now)
+    const readView = recoveryViewById.get(bareSessionId(id))
+    if (readView) {
+      const nextRecovery = markIncidentRead(cachedRecovery, readView.incidentKey, now)
+      if (nextRecovery !== cachedRecovery) void persistRecovery(nextRecovery)
+      for (const [key, view] of recoveryViewById) {
+        if (view.incidentKey === readView.incidentKey) recoveryViewById.set(key, { ...view, incidentRead: true })
+      }
+    }
     const snapshot = await commitUserMutation(nextLedger)
     return { ok: true, snapshot }
   })
@@ -4114,6 +4672,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     const session = liveSessions.find((s) => s.id === id)
     if (!session) return { ok: false, message: t('worker.err.chatMissing') }
+    const unreadView = recoveryViewById.get(bareSessionId(id))
+    if (unreadView && cachedRecovery.incidents[unreadView.incidentKey]?.readAt) {
+      const { readAt: _readAt, ...incident } = cachedRecovery.incidents[unreadView.incidentKey]
+      void persistRecovery({
+        ...cachedRecovery,
+        incidents: { ...cachedRecovery.incidents, [unreadView.incidentKey]: incident }
+      })
+      for (const [key, view] of recoveryViewById) {
+        if (view.incidentKey === unreadView.incidentKey) recoveryViewById.set(key, { ...view, incidentRead: false })
+      }
+    }
     const nextLedger = markSessionUnreadIntent(cachedLedger, session.id, Date.now())
     const snapshot = await commitUserMutation(nextLedger)
     return { ok: true, snapshot }
@@ -4269,7 +4838,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const now = Date.now()
     const ids = Array.isArray(sessionIds) ? sessionIds : []
     const model = ensureCurrentBoardModel(now)
-    const outcome = clearNonBlockingIntents(cachedLedger, model, ids, now)
+    const outcome = clearNonBlockingIntents(cachedLedger, model, withIncidentMembers(ids), now)
     const totalSkippedDecision = outcome.skippedDecisionIds.length
     if (outcome.clearedIds.length === 0) {
       return {
@@ -4316,7 +4885,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       Array.isArray(sessionIds) && sessionIds.length > 0
         ? sessionIds
         : projectBoardModel(model).unreadReviewCards.map((c) => c.id)
-    const outcome = markNonBlockingReadIntents(cachedLedger, model, ids, now)
+    const outcome = markNonBlockingReadIntents(cachedLedger, model, withIncidentMembers(ids), now)
     const totalSkippedDecision = outcome.skippedDecisionIds.length
     if (outcome.clearedIds.length === 0) {
       return {
@@ -4967,6 +5536,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       baseUpdatedAt: original.updatedAt || 0
     })
     const nextLedger = completeSessionIntent(cachedLedger, sessionFactForIntent(original), now)
+    const trimmedReply = text.trim()
     liveSessions = liveSessions.map((s) =>
       s.id === id
         ? {
@@ -4975,7 +5545,8 @@ export default function activate(orca: OrcaWorkerApi): void {
             updatedAt: now,
             stateStartedAt: now,
             interruption: undefined,
-            prompt: text.trim(),
+            userCancelled: undefined,
+            prompt: trimmedReply,
             promptMailType: undefined,
             isAgentLaunchedDelegation: undefined,
             delegatedLaunchTargetSessionId: undefined,
@@ -4983,49 +5554,136 @@ export default function activate(orca: OrcaWorkerApi): void {
           }
         : s
     )
-    lastCollectedFacts = null
+    patchCollectedSessionFact(id, (raw) => ({
+      ...raw,
+      rawState: 'working',
+      updatedAt: now,
+      stateStartedAt: now,
+      interruption: null,
+      userCancelled: false,
+      turnCompleted: false,
+      prompt: trimmedReply,
+      ...(trimmedReply && !isNonOwnerTurnPrompt(trimmedReply) ? { hadHumanInteraction: true } : {})
+    }))
     consecutiveIdlePolls = 0
     const snapshot = await commitUserMutation(nextLedger)
     return { ok: true, message: sent.message, snapshot }
   })
 
+  /** Returns the still-active handoff for `session` (prevents duplicate relay chats for the same interrupted turn). */
+  function findActiveHandoffForSession(session: LiveSession): ResumeHandoffInfo | null {
+    const existing = handoffForSession(cachedResume, session.id)
+    if (!existing) return null
+    const modelEntity = latestBoardModel?.sessionsById[session.id]
+    if (modelEntity) {
+      return isHandoffActiveForSession(modelEntity, existing) ? existing : null
+    }
+    return existing.at >= (session.updatedAt || 0) ? existing : null
+  }
+
+  /** Idempotent reuse response when a source session already has an active/recent relay chat. */
+  async function buildReusedHandoffResult(
+    original: LiveSession,
+    existing: ResumeHandoffInfo
+  ): Promise<ResumeWithResult> {
+    const summary = choiceSummary(existing.toAgentLabel, existing.modelLabel, existing.effort)
+    // Ensure local snapshot suppresses stale interruption on the already-handed-off source session.
+    liveSessions = liveSessions.map((s) => (s.id === original.id ? { ...s, interruption: undefined } : s))
+    patchCollectedSessionFact(original.id, (raw) => ({ ...raw, interruption: null }))
+    const snapshot = await commitUserMutation(cachedLedger)
+    return {
+      ok: true,
+      message: t('worker.resume.alreadyHandedOff', { summary }),
+      summary,
+      route: existing.route === 'handoff' ? 'handoff' : 'relay',
+      ...(existing.newSessionId ? { newSessionId: existing.newSessionId } : {}),
+      snapshot
+    }
+  }
+
   /** Sends 「继续」 to the card's own chat without committing storage yet (reused by single & batch resume). */
   async function executeResumeInPlace(
-    original: LiveSession
-  ): Promise<{ ok: true; now: number } | { ok: false; message: string }> {
+    original: LiveSession,
+    knownFailure?: RecoveryFailureFacts
+  ): Promise<{ ok: true; now: number; skipped?: boolean } | { ok: false; message: string }> {
     const id = original.id
-    const resumePrompt = t('worker.resume.prompt')
-    const sent = cli.resumeSession
-      ? await cli.resumeSession(original)
-      : await cli.sendReply(original, resumePrompt)
-    if (!sent.ok) {
-      return { ok: false, message: sent.message || t('worker.resume.sendFailed') }
+    const bare = bareSessionId(id)
+    if (inFlightSourceRecovery.has(bare)) {
+      return { ok: true, now: Date.now(), skipped: true }
     }
-    const now = Date.now()
-    pendingReplyAtById.set(original.id, {
-      at: now,
-      baseReplyHash: normalizeReplyHash(original.lastAssistantMessage),
-      baseUpdatedAt: original.updatedAt || 0
-    })
-    liveSessions = liveSessions.map((s) =>
-      s.id === id
-        ? {
-            ...s,
-            rawState: 'working',
-            updatedAt: now,
-            stateStartedAt: now,
-            interruption: undefined,
-            prompt: resumePrompt,
-            promptMailType: undefined,
-            isAgentLaunchedDelegation: undefined,
-            delegatedLaunchTargetSessionId: undefined,
-            delegatedReviewerName: undefined
-          }
-        : s
-    )
-    lastCollectedFacts = null
-    consecutiveIdlePolls = 0
-    return { ok: true, now }
+    const existingHandoff = findActiveHandoffForSession(original)
+    if (existingHandoff) {
+      const summary = choiceSummary(existingHandoff.toAgentLabel, existingHandoff.modelLabel, existingHandoff.effort)
+      return { ok: false, message: t('worker.resume.alreadyHandedOff', { summary }) }
+    }
+    const pending = pendingReplyAtById.get(id)
+    if (
+      pending &&
+      Date.now() - pending.at < ACTION_SETTLE_MS &&
+      (original.rawState === 'working' || (original.updatedAt || 0) <= pending.baseUpdatedAt)
+    ) {
+      return { ok: true, now: pending.at, skipped: true }
+    }
+    inFlightSourceRecovery.set(bare, { kind: 'resume', at: Date.now() })
+    try {
+      const failure = knownFailure ?? (await readFreshFailure(id))
+      if (failure?.supersession.verdict === 'superseded') {
+        return { ok: false, message: t('worker.resume.superseded') }
+      }
+      if (failure?.nativeContinuedAt && Date.now() - failure.nativeContinuedAt < ACTION_SETTLE_MS) {
+        return { ok: false, message: t('worker.resume.alreadyContinued') }
+      }
+      const ownPrompt = isBareContinueText(original.prompt) ? '' : (original.prompt ?? '')
+      const resumePrompt = buildContinuePrompt({
+        taskText: failure?.taskText || ownPrompt,
+        ...(original.interruption?.label ? { causeLabel: original.interruption.label } : {}),
+        ...(failure?.requestMessageId ? { requestMessageId: failure.requestMessageId } : {})
+      })
+      const sent = cli.resumeSession
+        ? await cli.resumeSession(original, resumePrompt)
+        : await cli.sendReply(original, resumePrompt)
+      if (!sent.ok) {
+        return { ok: false, message: sent.message || t('worker.resume.sendFailed') }
+      }
+      const now = Date.now()
+      pendingReplyAtById.set(original.id, {
+        at: now,
+        baseReplyHash: normalizeReplyHash(original.lastAssistantMessage),
+        baseUpdatedAt: original.updatedAt || 0
+      })
+      liveSessions = liveSessions.map((s) =>
+        s.id === id
+          ? {
+              ...s,
+              rawState: 'working',
+              updatedAt: now,
+              stateStartedAt: now,
+              interruption: undefined,
+              userCancelled: undefined,
+              prompt: resumePrompt,
+              promptMailType: undefined,
+              isAgentLaunchedDelegation: undefined,
+              delegatedLaunchTargetSessionId: undefined,
+              delegatedReviewerName: undefined
+            }
+          : s
+      )
+      patchCollectedSessionFact(id, (raw) => ({
+        ...raw,
+        rawState: 'working',
+        updatedAt: now,
+        stateStartedAt: now,
+        interruption: null,
+        userCancelled: false,
+        turnCompleted: false,
+        prompt: resumePrompt,
+        ...(resumePrompt && !isNonOwnerTurnPrompt(resumePrompt) ? { hadHumanInteraction: true } : {})
+      }))
+      consecutiveIdlePolls = 0
+      return { ok: true, now }
+    } finally {
+      inFlightSourceRecovery.delete(bare)
+    }
   }
 
   /** Sends 「继续」 to the card's own chat and moves it back to 进行中 (shared by 「继续」 and in-place quota switches). */
@@ -5034,12 +5692,29 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!sent.ok) {
       return { ok: false, message: sent.message }
     }
-    const nextLedger = completeSessionIntent(cachedLedger, sessionFactForIntent(original), sent.now)
+    let nextLedger = completeSessionIntent(cachedLedger, sessionFactForIntent(original), sent.now)
+    let resumedCount = 1
+    for (const peer of sameCausePeers(original.id)) {
+      const peerFailure = await readFreshFailure(peer.id)
+      if (peerFailure?.supersession.verdict !== 'clear') continue
+      const peerSent = await executeResumeInPlace(peer, peerFailure)
+      if (!peerSent.ok) continue
+      resumedCount += 1
+      nextLedger = completeSessionIntent(nextLedger, sessionFactForIntent(peer), peerSent.now)
+    }
     const snapshot = await commitUserMutation(nextLedger)
-    return { ok: true, message: t('worker.resume.sent'), snapshot }
+    return {
+      ok: true,
+      message: resumedCount > 1 ? t('worker.resume.sentMany', { count: resumedCount }) : t('worker.resume.sent'),
+      snapshot
+    }
   }
 
-  orca.panels.handle('card.resume', async ({ id }): Promise<ActionResult> => {
+  orca.panels.handle('card.resume', (input): Promise<ActionResult> =>
+    withRecoveryLock(() => handleResume(input), (message) => ({ ok: false, message }))
+  )
+
+  async function handleResume({ id }: { id: string }): Promise<ActionResult> {
     await ensureStoreLoaded()
     if (refreshedAt === 0 && liveSessions.length === 0) {
       await refreshInternal({ track: 'slow', push: false })
@@ -5047,7 +5722,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const original = liveSessions.find((s) => s.id === id)
     if (!original) return { ok: false, message: t('worker.err.chatMissing') }
     return performResume(original)
-  })
+  }
 
   interface ResumeRouteInfo {
     support: 'relay' | 'worker' | 'native'
@@ -5279,7 +5954,11 @@ export default function activate(orca: OrcaWorkerApi): void {
         effort: checked.effort,
         summary
       })
-      const sent = await cli.sendBotHandoff!(routeInfo.coordinator, mail.subject, mail.body)
+      const parentId = latestBoardModel?.sessionsById[original.id]?.parentEdge?.parentId
+      const parentChat = parentId ? liveSessions.find((s) => s.id === parentId) : undefined
+      const ownerChatId = parentChat?.isBotChat && !parentChat.isHomeChat ? parentChat.id : undefined
+      const sent = await cli.sendBotHandoff!(routeInfo.coordinator, mail.subject, mail.body, ownerChatId)
+      if (!sent.ok && sent.uncertain) return { ok: false, message: t('worker.resume.uncertain') }
       if (!sent.ok) {
         orca.log(`resumeWith handoff to ${routeInfo.coordinator} failed: ${sent.message || 'unknown'}`)
         route = 'relay'
@@ -5390,68 +6069,132 @@ export default function activate(orca: OrcaWorkerApi): void {
     original: LiveSession,
     agents: readonly ResumeAgentOption[],
     checked: Extract<ValidatedChoice, { ok: true }>,
-    routeInfo: ResumeRouteInfo
+    routeInfo: ResumeRouteInfo,
+    opts: { remember?: boolean; descendants?: readonly LiveSession[]; requestMessageId?: string } = {}
   ): Promise<ResumeWithResult> {
-    const launched = await executeResumeSwitchLaunch(original, agents, checked, routeInfo)
-    if (!launched.ok) return launched
-
-    await persistResumeStore(
-      recordHandoff(
-        rememberChoice(cachedResume, { agent: checked.agent, model: checked.model, effort: checked.effort }),
-        original.id,
-        launched.handoffInfo
-      )
-    )
-    const nextLedger = completeSessionIntent(cachedLedger, sessionFactForIntent(original), launched.handoffInfo.at)
-    if (launched.route === 'relay' && launched.newSessionId) {
-      markOptimisticWorkingSession({
-        sessionId: launched.newSessionId,
-        agent: checked.agent,
-        workspace: original.workspace,
-        worktreeId: original.worktreeId,
-        repo: original.repo,
-        title: original.activityTitle || original.title || original.workspace,
-        prompt: original.prompt,
-        now: launched.handoffInfo.at,
-        ...(original.isBotChat ? { isBotChat: true, botName: original.botName } : {})
-      })
-    } else if (launched.route === 'handoff' && routeInfo.coordinator) {
-      const coordLower = routeInfo.coordinator.trim().toLowerCase()
-      const coordChat =
-        liveSessions.find((s) => s.isBotChat && s.isHomeChat && (s.botName || '').trim().toLowerCase() === coordLower) ??
-        liveSessions.find((s) => s.isBotChat && (s.botName || '').trim().toLowerCase() === coordLower)
-      if (coordChat) {
-        markOptimisticWorkingSession({
-          sessionId: coordChat.id,
-          agent: coordChat.agent,
-          workspace: coordChat.workspace,
-          worktreeId: coordChat.worktreeId,
-          repo: coordChat.repo,
-          title: coordChat.title,
-          now: launched.handoffInfo.at,
-          isBotChat: true,
-          botName: coordChat.botName
-        })
-      }
+    const bare = bareSessionId(original.id)
+    const existingHandoff = findActiveHandoffForSession(original)
+    if (existingHandoff) {
+      return buildReusedHandoffResult(original, existingHandoff)
     }
-    const snapshot = await commitUserMutation(nextLedger)
-    return {
-      ok: true,
-      message: launched.message,
-      summary: launched.summary,
-      route: launched.route,
-      ...(launched.newSessionId ? { newSessionId: launched.newSessionId } : {}),
-      snapshot
+    if (inFlightSourceRecovery.has(bare)) {
+      return { ok: false, message: t('worker.resume.alreadyResuming') }
+    }
+    inFlightSourceRecovery.set(bare, { kind: 'relay', at: Date.now() })
+    try {
+      const descendants = opts.descendants ?? []
+      const addendum = [
+        reportBackAddendum(original, opts.requestMessageId),
+        descendants.length > 0
+          ? buildBatchTreeTakeoverAddendum({
+              descendants: descendants.map((d) => ({
+                sessionId: d.id,
+                title: d.activityTitle || d.title || d.workspace || d.id,
+                workspace: d.workspace,
+                ...(d.worktreeId ? { worktreeId: d.worktreeId } : {}),
+                ...(d.openDispatchId ? { dispatchId: d.openDispatchId } : {}),
+                ...(d.interruption?.label ? { interruptionLabel: d.interruption.label } : {})
+              })),
+              targetSummary: choiceSummary(checked.agentName, checked.modelLabel, checked.effort),
+              targetAgent: checked.agent,
+              targetModel: checked.model,
+              targetEffort: checked.effort
+            })
+          : ''
+      ]
+        .filter(Boolean)
+        .join('\n\n')
+      const launched = await executeResumeSwitchLaunch(
+        original,
+        agents,
+        checked,
+        routeInfo,
+        addendum ? { extraPromptAddendum: addendum } : undefined
+      )
+      if (!launched.ok) return launched
+
+      let nextResume = opts.remember === false
+        ? cachedResume
+        : rememberChoice(cachedResume, { agent: checked.agent, model: checked.model, effort: checked.effort })
+      nextResume = recordHandoff(nextResume, original.id, launched.handoffInfo)
+      let nextLedger = completeSessionIntent(cachedLedger, sessionFactForIntent(original), launched.handoffInfo.at)
+      for (const d of descendants) {
+        nextResume = recordHandoff(nextResume, d.id, {
+          ...launched.handoffInfo,
+          viaTakeover: true,
+          ...buildHandoffOriginBaseline(d)
+        })
+        nextLedger = completeSessionIntent(nextLedger, sessionFactForIntent(d), launched.handoffInfo.at)
+      }
+      await persistResumeStore(nextResume)
+      // Patch liveSessions & lastCollectedFacts in place so working parents immediately clear stale interruption
+      // in the returned snapshot (never bouncing back red badges/buttons before the next poll).
+      const handedOffIds = [original.id, ...descendants.map((d) => d.id)]
+      const handedOffSet = new Set(handedOffIds)
+      liveSessions = liveSessions.map((s) => (handedOffSet.has(s.id) ? { ...s, interruption: undefined } : s))
+      for (const hid of handedOffIds) {
+        patchCollectedSessionFact(hid, (raw) => ({ ...raw, interruption: null }))
+      }
+      if (launched.route === 'relay' && launched.newSessionId) {
+        markOptimisticWorkingSession({
+          sessionId: launched.newSessionId,
+          agent: checked.agent,
+          workspace: original.workspace,
+          worktreeId: original.worktreeId,
+          repo: original.repo,
+          title: original.activityTitle || original.title || original.workspace,
+          prompt: original.prompt,
+          now: launched.handoffInfo.at,
+          ...(original.isBotChat ? { isBotChat: true, botName: original.botName } : {})
+        })
+      } else if (launched.route === 'handoff' && routeInfo.coordinator) {
+        const coordLower = routeInfo.coordinator.trim().toLowerCase()
+        const coordChat =
+          liveSessions.find((s) => s.isBotChat && s.isHomeChat && (s.botName || '').trim().toLowerCase() === coordLower) ??
+          liveSessions.find((s) => s.isBotChat && (s.botName || '').trim().toLowerCase() === coordLower)
+        if (coordChat) {
+          markOptimisticWorkingSession({
+            sessionId: coordChat.id,
+            agent: coordChat.agent,
+            workspace: coordChat.workspace,
+            worktreeId: coordChat.worktreeId,
+            repo: coordChat.repo,
+            title: coordChat.title,
+            now: launched.handoffInfo.at,
+            isBotChat: true,
+            botName: coordChat.botName
+          })
+        }
+      }
+      const snapshot = await commitUserMutation(nextLedger)
+      return {
+        ok: true,
+        message: launched.message,
+        summary: launched.summary,
+        route: launched.route,
+        ...(launched.newSessionId ? { newSessionId: launched.newSessionId } : {}),
+        snapshot
+      }
+    } finally {
+      inFlightSourceRecovery.delete(bare)
     }
   }
 
-  orca.panels.handle('card.resumeWith', async ({ id, agent, model, effort }): Promise<ResumeWithResult> => {
+  orca.panels.handle('card.resumeWith', (input): Promise<ResumeWithResult> =>
+    withRecoveryLock(() => handleResumeWith(input), (message) => ({ ok: false, message }))
+  )
+
+  async function handleResumeWith({ id, agent, model, effort }: { id: string; agent: string; model?: string; effort?: string }): Promise<ResumeWithResult> {
     await ensureStoreLoaded()
     if (refreshedAt === 0 && liveSessions.length === 0) {
       await refreshInternal({ track: 'slow', push: false })
     }
     const original = liveSessions.find((s) => s.id === id)
     if (!original) return { ok: false, message: t('worker.err.chatMissing') }
+    const existingHandoff = findActiveHandoffForSession(original)
+    if (existingHandoff) {
+      return buildReusedHandoffResult(original, existingHandoff)
+    }
     if (!cli.listResumeAgents || !cli.launchAgentChat) {
       return { ok: false, message: t('worker.resume.switchUnsupported') }
     }
@@ -5465,8 +6208,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     const checked = validateSwitchChoice({ agent, model, effort }, listed.agents)
     if (!checked.ok) return { ok: false, message: checked.message }
 
+    const failure = await readFreshFailure(original.id)
+    if (failure?.supersession.verdict === 'superseded') return { ok: false, message: t('worker.resume.superseded') }
     return performResumeSwitch(original, listed.agents, checked, routeInfo)
-  })
+  }
 
   /** Targets a quota-failed card can continue on (same-Agent model with quota → other account → other Agent). */
   async function loadQuotaSwitchTargets(
@@ -5524,13 +6269,21 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { ok: true, targets: loaded.targets, defaultKey: loaded.targets[0].key }
   })
 
-  orca.panels.handle('card.quotaSwitch', async ({ id, key, confirmedCrossAgent }): Promise<ResumeWithResult> => {
+  orca.panels.handle('card.quotaSwitch', (input): Promise<ResumeWithResult> =>
+    withRecoveryLock(() => handleQuotaSwitch(input), (message) => ({ ok: false, message }))
+  )
+
+  async function handleQuotaSwitch({ id, key, confirmedCrossAgent }: { id: string; key: string; confirmedCrossAgent?: boolean }): Promise<ResumeWithResult> {
     await ensureStoreLoaded()
     if (refreshedAt === 0 && liveSessions.length === 0) {
       await refreshInternal({ track: 'slow', push: false })
     }
     const original = liveSessions.find((s) => s.id === id)
     if (!original) return { ok: false, message: t('worker.err.chatMissing') }
+    const existingHandoff = findActiveHandoffForSession(original)
+    if (existingHandoff) {
+      return buildReusedHandoffResult(original, existingHandoff)
+    }
     if (!cli.listResumeAgents || !cli.launchAgentChat) {
       return { ok: false, message: t('worker.resume.switchUnsupported') }
     }
@@ -5559,6 +6312,28 @@ export default function activate(orca: OrcaWorkerApi): void {
             account: accountLabel,
             reason: selected.message || t('worker.resume.unknownReason')
           })
+        }
+      }
+      const failure = original.kind === 'chat' ? await readFreshFailure(original.id) : null
+      if (failure) {
+        // Orca continues every chat this account had stopped. Sending「继续」as well is what woke chats twice.
+        const until = Date.now() + ACCOUNT_SWITCH_GRACE_MS
+        const members = [original, ...sameCausePeers(original.id)]
+        for (const m of members) {
+          const bare = bareSessionId(m.id)
+          const turnItemId = bare === bareSessionId(original.id) ? failure.turnItemId : recoveryFactsById.get(bare)?.facts.turnItemId
+          if (!turnItemId) continue
+          accountSwitchWait.set(bare, { turnItemId, until })
+          const view = recoveryViewById.get(bare)
+          if (view) recoveryViewById.set(bare, { ...view, phase: 'waiting_native', recovering: true })
+        }
+        const snapshot = await commitUserMutation(cachedLedger)
+        return {
+          ok: true,
+          message: t('worker.quota.accountSwitchedAll', { account: accountLabel, count: members.length }),
+          summary: accountLabel,
+          route: 'relay',
+          snapshot
         }
       }
       accountNote = t('worker.quota.accountSwitchedNote', { account: accountLabel })
@@ -5608,9 +6383,40 @@ export default function activate(orca: OrcaWorkerApi): void {
       { allowExhausted: target.kind !== 'agent' }
     )
     if (!checked.ok) return { ok: false, message: `${checked.message}${accountNote ? ` ${accountNote}` : ''}` }
-    const res = await performResumeSwitch(original, agents, checked, routeInfo)
+    const failure = await readFreshFailure(original.id)
+    if (failure?.supersession.verdict === 'superseded') return { ok: false, message: t('worker.resume.superseded') }
+    // One switch recovers everything the same cause stopped; a stopped parent takes its own subtasks over.
+    const group = [original, ...sameCausePeers(original.id)]
+    const coverOf = (s: LiveSession): string | undefined =>
+      recoveryCandidates.find((c) => c.sessionId === bareSessionId(s.id))?.coveredBy
+    const inGroup = new Set(group.map((s) => bareSessionId(s.id)))
+    const isCovered = (s: LiveSession): boolean => s.id !== original.id && inGroup.has(coverOf(s) ?? '')
+    const takeoverOf = (s: LiveSession): LiveSession[] =>
+      group.filter((d) => isCovered(d) && coverOf(d) === bareSessionId(s.id))
+    const res = await performResumeSwitch(original, agents, checked, routeInfo, {
+      descendants: takeoverOf(original),
+      ...(failure?.requestMessageId ? { requestMessageId: failure.requestMessageId } : {})
+    })
+    if (res.ok) {
+      let switched = 1 + takeoverOf(original).length
+      for (const peer of group.slice(1)) {
+        if (isCovered(peer)) continue
+        const peerFailure = await readFreshFailure(peer.id)
+        if (!peerFailure || peerFailure.supersession.verdict !== 'clear') continue
+        const peerRes = await performResumeSwitch(peer, agents, checked, await resolveResumeRoute(peer), {
+          remember: false,
+          descendants: takeoverOf(peer),
+          ...(peerFailure.requestMessageId ? { requestMessageId: peerFailure.requestMessageId } : {})
+        })
+        if (peerRes.ok) {
+          switched += 1 + takeoverOf(peer).length
+          if (peerRes.snapshot) res.snapshot = peerRes.snapshot
+        }
+      }
+      if (switched > 1) res.message = `${res.message || ''} ${t('worker.quota.switchedMany', { count: switched })}`.trim()
+    }
     return res.ok || !accountNote ? res : { ...res, message: `${res.message || ''} ${accountNote}`.trim() }
-  })
+  }
 
   orca.panels.handle('board.batchRelayOptions', async ({ cardIds, refresh }): Promise<BatchRelayOptionsResult> => {
     const fail = (message: string): BatchRelayOptionsResult => ({
@@ -5671,7 +6477,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
-  orca.panels.handle('board.batchRelay', async (input: BatchRelayInput): Promise<BatchRelayResult> => {
+  orca.panels.handle('board.batchRelay', (input: BatchRelayInput): Promise<BatchRelayResult> =>
+    withRecoveryLock(
+      () => handleBatchRelay(input),
+      (message) => ({ ok: false, message, succeededCount: 0, skippedCount: 0, failedCount: 0, results: [] })
+    )
+  )
+
+  async function handleBatchRelay(input: BatchRelayInput): Promise<BatchRelayResult> {
     const emptyFail = (message: string): BatchRelayResult => ({
       ok: false,
       message,
@@ -5738,7 +6551,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       handoffs: cachedResume.handoffs,
       locale: fullSettings.language
     })
-    const reviewCardIds = new Set(currentProjected.cards.filter((c) => c.bucket === 'review').map((c) => c.id))
+    const reviewCardIds = new Set(
+      [...currentProjected.cards.filter((c) => c.bucket === 'review'), ...currentProjected.foldedFailureCards].map((c) => c.id)
+    )
     const sessionById = new Map(liveSessions.map((s) => [s.id, s]))
 
     // Pre-fetch worker rows once when any root_takeover needs child task/dispatch identity metadata.
@@ -5811,6 +6626,18 @@ export default function activate(orca: OrcaWorkerApi): void {
           continue
         }
         const cardTitle = session.activityTitle || session.title || session.workspace || cardId
+        const bare = bareSessionId(session.id)
+        if (inFlightSourceRecovery.has(bare)) {
+          const r: BatchRelayItemResult = {
+            cardId,
+            title: cardTitle,
+            status: 'skipped',
+            message: t('worker.resume.alreadyResuming')
+          }
+          results[idx] = r
+          emitProgress(r)
+          continue
+        }
         const existingHandoff = handoffForSession(cachedResume, session.id)
         const modelEntityForGuard = latestBoardModel?.sessionsById[session.id]
         const handoffStillActive = existingHandoff
@@ -5932,13 +6759,19 @@ export default function activate(orca: OrcaWorkerApi): void {
           })
         }
 
-        const launched = await executeResumeSwitchLaunch(
-          session,
-          listedAgents,
-          checkedChoice!,
-          routeInfo,
-          extraPromptAddendum ? { extraPromptAddendum } : undefined
-        )
+        inFlightSourceRecovery.set(bare, { kind: 'relay', at: Date.now() })
+        let launched: ResumeSwitchLaunchOutcome
+        try {
+          launched = await executeResumeSwitchLaunch(
+            session,
+            listedAgents,
+            checkedChoice!,
+            routeInfo,
+            extraPromptAddendum ? { extraPromptAddendum } : undefined
+          )
+        } finally {
+          inFlightSourceRecovery.delete(bare)
+        }
         if (!launched.ok) {
           const r: BatchRelayItemResult = {
             cardId,
@@ -6107,7 +6940,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       results,
       ...(snapshot ? { snapshot } : {})
     }
-  })
+  }
 
   orca.panels.handle('item.answer', async ({ id, answer, answers, delivery }): Promise<AnswerNeedsYouResult> => {
     await ensureStoreLoaded()
@@ -6352,7 +7185,15 @@ export default function activate(orca: OrcaWorkerApi): void {
             ? { ...s, rawState: 'working', updatedAt: now, stateStartedAt: now, interruption: undefined, userCancelled: undefined }
             : s
         )
-        lastCollectedFacts = null
+        patchCollectedSessionFact(matched.id, (raw) => ({
+          ...raw,
+          rawState: 'working',
+          updatedAt: now,
+          stateStartedAt: now,
+          interruption: null,
+          userCancelled: false,
+          turnCompleted: false
+        }))
       } else if (optimisticTargetChatId) {
         // Session not yet in liveSessions (e.g. cold Bot topic chat): seed optimistic working entry for 20s grace
         // so clearing the last Unread item routes cleanly to Working rather than falsely jumping to Done.
@@ -6621,6 +7462,45 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   })
 
+  function resolveSummaryContextDir(): string {
+    if (injectedSummaryContextDir !== undefined) {
+      return injectedSummaryContextDir || path.join(tmpdir(), 'orca-board-pro-summary-context')
+    }
+    if (isTestAdapter) {
+      return path.join(tmpdir(), 'orca-board-pro-summary-context-tests')
+    }
+    const pluginId = (process.env.ORCA_PLUGIN_ID || 'local.board-pro').trim() || 'local.board-pro'
+    return path.join(resolvePluginsDataRoot(), pluginId, 'summary-context')
+  }
+
+  function persistAiSummaryContextForLaunch(
+    report: ReturnType<typeof buildWorklogSummary>,
+    locale: Locale,
+    projectFilter?: string
+  ): { filePath: string; bytes: number; prunedCount: number } {
+    const primaryDir = resolveSummaryContextDir()
+    try {
+      return writeAiSummaryContextFile({
+        dir: primaryDir,
+        report,
+        locale,
+        projectFilter
+      })
+    } catch (primaryErr) {
+      const fallbackDir = path.join(tmpdir(), 'orca-board-pro-summary-context')
+      if (fallbackDir === primaryDir) throw primaryErr
+      orca.log(
+        `summary context write failed in ${primaryDir} (${(primaryErr as Error).message}); falling back to ${fallbackDir}`
+      )
+      return writeAiSummaryContextFile({
+        dir: fallbackDir,
+        report,
+        locale,
+        projectFilter
+      })
+    }
+  }
+
   orca.panels.handle('worklog.aiSummarizeWithAgent', async (input) => {
     await ensureWorklogLoaded()
     await ensureTodosLoaded()
@@ -6644,14 +7524,20 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     const agent = (input?.agent || '').trim() || 'antigravity'
     try {
+      const persisted = persistAiSummaryContextForLaunch(report, settings.language, input?.project)
+      const prompt = buildAiSummaryAgentPrompt(report, settings.language, {
+        contextFilePath: persisted.filePath
+      })
       const launched = await orca.host.call('agent.launch', {
         workspaceId: target.id,
         agent,
-        prompt: buildAiSummaryAgentPrompt(report, settings.language)
+        prompt
       })
       return {
         ok: true,
         terminalId: launched.terminalId,
+        contextFilePath: persisted.filePath,
+        promptLength: prompt.length,
         message: t('worker.aiSummary.dispatched', { agent, workspace: target.name, range: report.rangeLabel })
       }
     } catch (err) {
@@ -6997,6 +7883,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   activeStop = () => {
     disposed = true
+    activeLastCollectedFactsGetter = null
     if (debounceTimer) clearTimeout(debounceTimer)
     if (pollTimer) clearTimeout(pollTimer)
     if (postAnswerRefreshTimer) clearTimeout(postAnswerRefreshTimer)

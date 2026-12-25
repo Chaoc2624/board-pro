@@ -3,9 +3,9 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, assert, describe, mockHost, mountWorker, test } from 'orca/testing'
 import { DEFAULT_LOCALE, setLocale } from '../i18n/index'
-import type { OrcaCliAdapter } from '../orcaCli'
+import { buildCollectedWorldFacts, type OrcaCliAdapter } from '../orcaCli'
 import type { LiveSession } from '../protocol'
-import { createEmptyCarryState, emptyLedgerV3, liveSessionsToRawWorldSnapshot } from '../domain/index'
+import { collectedFactsToRawWorldSnapshot, createEmptyCarryState, emptyLedgerV3 } from '../domain/index'
 import { cleanFullPromptText, deriveBoardState, projectBoardSnapshotData } from '../state'
 import * as workerModule from '../worker'
 import {
@@ -301,10 +301,10 @@ describe('ui/cardExpand — 问最多 3 行 + 行尾内联 ... 展开全部统�
       updatedAt: now
     }
 
-    const world = liveSessionsToRawWorldSnapshot([shortSession, longSession], [], {
-      capturedAt: now,
-      partialSnapshot: false
-    })
+    const world = collectedFactsToRawWorldSnapshot(
+      buildCollectedWorldFacts({ capturedAt: now, partialSnapshot: false, sessions: [shortSession, longSession] }),
+      { liveSessions: [shortSession, longSession], capturedAt: now }
+    )
     const derived = deriveBoardState(world, emptyLedgerV3(true), createEmptyCarryState(), { now })
     const { cards } = projectBoardSnapshotData(derived.model, { hiddenWorkspaces: [] })
     const shortCard = cards.find((c) => c.id === 'chat:short')!
@@ -322,8 +322,9 @@ describe('ui/cardExpand — 问最多 3 行 + 行尾内联 ... 展开全部统�
     const longReply = '已完成全部修改。\n\n- 问最多 3 行\n- 行尾内联 `... 展开全部`'
 
     const mockCli: OrcaCliAdapter = {
-      async listSessions() {
-        return [
+      async listSessionsWithMeta() {
+        const nowMs = Date.now()
+        const sessions: LiveSession[] = [
           {
             id: 'chat:unified-1',
             kind: 'chat',
@@ -336,9 +337,15 @@ describe('ui/cardExpand — 问最多 3 行 + 行尾内联 ... 展开全部统�
             title: '统一展开验收',
             prompt: longPrompt,
             lastAssistantMessage: longReply,
-            updatedAt: Date.now()
+            updatedAt: nowMs
           }
         ]
+        return {
+          sessions,
+          partialSnapshot: false,
+          capturedAt: nowMs,
+          facts: buildCollectedWorldFacts({ capturedAt: nowMs, partialSnapshot: false, sessions })
+        }
       },
       async listNeedsYouItems() {
         return []

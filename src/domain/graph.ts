@@ -46,6 +46,7 @@ interface ResolvedCrossBotEdge {
   raw: RawCrossBotEdge
   sourceId: SessionId
   targetId: SessionId
+  rawEnded: boolean
   isClosed: boolean
   closedAt: number
 }
@@ -55,6 +56,7 @@ const PRIORITY_PROCESS_INACTIVE = 90
 const PRIORITY_ORCHESTRATION_ACTIVE = 80
 const PRIORITY_ORCHESTRATION_INACTIVE = 75
 const PRIORITY_CROSS_BOT_OPEN = 50
+const PRIORITY_CROSS_BOT_REOPENED = 45
 const PRIORITY_CROSS_BOT_CLOSED = 10
 /** Tolerance for SQLite second-truncated timestamps vs millisecond session timestamps when checking Home Chat causality. */
 const CROSS_BOT_HOME_TIME_SKEW_MS = 2_000
@@ -126,11 +128,62 @@ export function isCrossBotEdgeOpenForPropagation(edge: {
   return true
 }
 
+/**
+ * Returns true when `orchestration.db` recorded same-thread traffic (`thread_id = id` or `reply_to = id`)
+ * strictly after an earlier `bot_request_outcomes.ended_at` (e.g. parent followed up in the same thread
+ * after an initial blocker/status reply without creating a brand-new `bot_requests` row).
+ */
+export function hasPostEndCrossBotThreadActivity(
+  edge: Pick<RawCrossBotEdge, 'endedAt' | 'threadLastAt' | 'repliedAt' | 'lastAt'>
+): boolean {
+  if (edge.endedAt == null || edge.endedAt <= 0) return false
+  const latestThreadTs = Math.max(edge.threadLastAt ?? 0, edge.repliedAt ?? 0, edge.lastAt || 0)
+  return latestThreadTs > edge.endedAt
+}
+
+/**
+ * Single source of truth: a dedicated non-home cross-Bot topic (`!isHomeChat && !hadHumanInteraction`)
+ * that is still actively executing its delegated work — either:
+ * 1) actively supervising workers / background tasks / an `In progress` Bot item / active descendants, OR
+ * 2) actively running (`rawState === 'working'` / self running) following same-thread continuation strictly
+ *    after an earlier `bot_request_outcomes.ended_at`.
+ *
+ * Conversely, an isolated `rawState === 'working'` restart after `endedAt` with zero post-end thread
+ * activity and zero supervised workers/items is NOT treated as active continuation (preserving the
+ * closed-edge severing guard against stale parent resurrection).
+ */
+export function isDedicatedCrossBotTargetActive(
+  edge: Pick<RawCrossBotEdge, 'purpose' | 'endedAt' | 'threadLastAt' | 'repliedAt' | 'lastAt'>,
+  target: RawSessionFact | undefined,
+  targetActivity?: GraphNodeActivity,
+  hasActiveDescendantSubtree = false
+): boolean {
+  if (!isCrossBotDelegationPurpose(edge.purpose) || !isDedicatedCrossBotTopic(target)) return false
+  const t = target!
+  const hasSupervisedExecution =
+    hasActiveDescendantSubtree ||
+    t.ownActiveChildCount > 0 ||
+    t.activeBgTaskCount > 0 ||
+    (t.activeWorkingItemCount ?? 0) > 0
+  if (hasSupervisedExecution) return true
+  if (hasPostEndCrossBotThreadActivity(edge)) {
+    return targetActivity ? targetActivity.isSelfRunning : defaultNodeActivity(t).isSelfRunning
+  }
+  return false
+}
+
 export function isCrossBotEdgeClosedForTarget(
   edge: RawCrossBotEdge,
-  target: RawSessionFact | undefined
+  target: RawSessionFact | undefined,
+  targetHasActiveDescendant = false,
+  targetActivity?: GraphNodeActivity
 ): boolean {
-  // 1. Explicit lifecycle end (`bot_request_outcomes.ended_at`) always closes the delegation.
+  // 0. Dedicated non-home cross-Bot topics still actively executing supervised workers/items
+  //    or continuing in the same thread after an earlier `endedAt` remain open (`active: true`).
+  if (isDedicatedCrossBotTargetActive(edge, target, targetActivity, targetHasActiveDescendant)) {
+    return false
+  }
+  // 1. Explicit lifecycle end (`bot_request_outcomes.ended_at`) closes non-active or reused delegations.
   if (edge.endedAt != null) return true
   // 2. Questions close as soon as any answer/reply arrives (`bot_request_outcomes.ended_at` stays NULL for questions).
   if (edge.purpose === 'question') {
@@ -338,13 +391,16 @@ export function computeSubtreeStats(
       const childIsRunning = childAct.isSelfRunning || childActiveSubtree
 
       total += 1 + childSub.total
-      running += (childIsRunning ? 1 : 0) + childSub.running
       blocked += (childAct.isSelfBlocked ? 1 : 0) + childSub.blocked
       interrupted += (childAct.isSelfHardInterrupted ? 1 : 0) + childSub.interrupted
 
-      // Critical invariant: closed soft edges (`active === false`) NEVER revive ancestors.
-      if (childEdge?.active && childIsRunning) {
-        hasActiveDescendant = true
+      // Critical invariant: closed soft edges (`active === false`) NEVER revive ancestors
+      // and NEVER inflate ancestor `subtreeStats.running` for unmounted children.
+      if (childEdge?.active) {
+        running += (childIsRunning ? 1 : 0) + childSub.running
+        if (childIsRunning) {
+          hasActiveDescendant = true
+        }
       }
     }
 
@@ -441,6 +497,37 @@ export function buildExecutionDAG(input: BuildExecutionDAGInput): ExecutionDAG {
     recordStrongChild(parentId, { childId, active, createdAt, forMessageId })
   }
 
+  // Pre-compute strong-subtree descendant liveness (Tier 1 process + Tier 2 orchestration active edges)
+  // separately from self-running so dedicated non-home cross-Bot topics supervising active workers
+  // (e.g. rawState='done' with 6 running orchestration workers) are distinguished from an unrelated
+  // isolated `rawState='working'` restart after `endedAt`.
+  const hasActiveDescendantPreById: Record<SessionId, boolean> = {}
+  const activeSubtreeById: Record<SessionId, boolean> = {}
+  for (const id of nodeIds) {
+    hasActiveDescendantPreById[id] = false
+    activeSubtreeById[id] = Boolean(activityById[id]?.isSelfRunning)
+  }
+  let strongProgressed = true
+  let strongPasses = 0
+  while (strongProgressed && strongPasses <= nodeIds.length) {
+    strongProgressed = false
+    strongPasses += 1
+    for (const [parentId, children] of strongChildrenByParent.entries()) {
+      for (const ch of children) {
+        if (ch.active && activeSubtreeById[ch.childId]) {
+          if (!hasActiveDescendantPreById[parentId]) {
+            hasActiveDescendantPreById[parentId] = true
+            strongProgressed = true
+          }
+          if (!activeSubtreeById[parentId]) {
+            activeSubtreeById[parentId] = true
+            strongProgressed = true
+          }
+        }
+      }
+    }
+  }
+
   // Tier 3: Cross-Bot delegation soft edges (strict N-hop reverse-callback filtering + lifecycle severing).
   // Index ALL cross-Bot edges first (even if an intermediate hop is offline) so N-hop `answersRequest`
   // chains and `rootKey`/`depth` causality remain intact.
@@ -453,11 +540,21 @@ export function buildExecutionDAG(input: BuildExecutionDAGInput): ExecutionDAG {
     const sourceId = resolveId(raw.sourceSessionId) ?? normalizeBareSessionId(raw.sourceSessionId)
     const targetId = resolveId(raw.targetSessionId) ?? normalizeBareSessionId(raw.targetSessionId)
     if (!sourceId || !targetId || sourceId === targetId) continue
-    const isClosed = isCrossBotEdgeClosedForTarget(raw, sessionById.get(targetId))
+    const targetSession = sessionById.get(targetId)
+    const rawEnded = Boolean(
+      raw.endedAt != null || (raw.purpose === 'question' && (raw.hasReply || raw.repliedAt != null))
+    )
+    const isClosed = isCrossBotEdgeClosedForTarget(
+      raw,
+      targetSession,
+      Boolean(hasActiveDescendantPreById[targetId]),
+      activityById[targetId]
+    )
     const resolved: ResolvedCrossBotEdge = {
       raw,
       sourceId,
       targetId,
+      rawEnded,
       isClosed,
       closedAt: isClosed ? closedTimestamp(raw) : 0
     }
@@ -475,6 +572,56 @@ export function buildExecutionDAG(input: BuildExecutionDAGInput): ExecutionDAG {
         const prev = minSourceDepthByRootAndSession.get(key)
         if (prev === undefined || raw.depth < prev) {
           minSourceDepthByRootAndSession.set(key, raw.depth)
+        }
+      }
+    }
+  }
+
+  // Multi-hop dedicated cross-Bot chain fixed point (e.g. A -> B -> C where B & C are dedicated
+  // non-home topics and C is actively running): propagate liveness up through open non-reverse edges
+  // so B's active descendant also keeps A -> B open even if A -> B had an earlier `endedAt`.
+  let crossBotProgressed = true
+  let crossBotPasses = 0
+  while (crossBotProgressed && crossBotPasses <= nodeIds.length) {
+    crossBotProgressed = false
+    crossBotPasses += 1
+    for (const edge of allResolvedCrossBot) {
+      if (edge.isClosed) continue
+      if (!sessionById.has(edge.sourceId) || !sessionById.has(edge.targetId)) continue
+      if (!activeSubtreeById[edge.targetId]) continue
+      if (
+        isReverseCrossBotCallback(
+          edge,
+          reqById,
+          minSourceDepthByRootAndSession,
+          rootEdgesByKey
+        )
+      ) {
+        continue
+      }
+      if (!hasActiveDescendantPreById[edge.sourceId]) {
+        hasActiveDescendantPreById[edge.sourceId] = true
+        crossBotProgressed = true
+      }
+      if (!activeSubtreeById[edge.sourceId]) {
+        activeSubtreeById[edge.sourceId] = true
+        crossBotProgressed = true
+      }
+    }
+    if (crossBotProgressed) {
+      for (const edge of allResolvedCrossBot) {
+        if (!edge.isClosed) continue
+        const targetSession = sessionById.get(edge.targetId)
+        if (!isDedicatedCrossBotTopic(targetSession) || !hasActiveDescendantPreById[edge.targetId]) continue
+        const nextClosed = isCrossBotEdgeClosedForTarget(
+          edge.raw,
+          targetSession,
+          true,
+          activityById[edge.targetId]
+        )
+        if (!nextClosed) {
+          edge.isClosed = false
+          edge.closedAt = 0
         }
       }
     }
@@ -749,7 +896,11 @@ export function buildExecutionDAG(input: BuildExecutionDAGInput): ExecutionDAG {
       rootKey: edge.raw.rootKey,
       depth: edge.raw.depth,
       requestId: edge.raw.id,
-      priority: edge.isClosed ? PRIORITY_CROSS_BOT_CLOSED : PRIORITY_CROSS_BOT_OPEN
+      priority: edge.isClosed
+        ? PRIORITY_CROSS_BOT_CLOSED
+        : edge.rawEnded
+          ? PRIORITY_CROSS_BOT_REOPENED
+          : PRIORITY_CROSS_BOT_OPEN
     })
   }
 
@@ -892,11 +1043,16 @@ export function computeSubtreeCompletionWatermarkById(
     const sourceId = resolveId(raw.sourceSessionId) ?? normalizeBareSessionId(raw.sourceSessionId)
     const targetId = resolveId(raw.targetSessionId) ?? normalizeBareSessionId(raw.targetSessionId)
     if (!sourceId || !targetId || sourceId === targetId) continue
-    const isClosed = isCrossBotEdgeClosedForTarget(raw, sessionById.get(targetId))
+    const targetSession = sessionById.get(targetId)
+    const targetHasActiveDesc = Boolean(targetSession && input.dag.hasActiveDescendantById[targetId])
+    const isClosed = isCrossBotEdgeClosedForTarget(raw, targetSession, targetHasActiveDesc)
     const resolved: ResolvedCrossBotEdge = {
       raw,
       sourceId,
       targetId,
+      rawEnded: Boolean(
+        raw.endedAt != null || (raw.purpose === 'question' && (raw.hasReply || raw.repliedAt != null))
+      ),
       isClosed,
       closedAt: isClosed ? closedTimestamp(raw) : 0
     }

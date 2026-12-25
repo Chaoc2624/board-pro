@@ -34,6 +34,8 @@ import type {
   ResumeModelOption
 } from './protocol'
 import { isQuotaErrorText, isStrongQuotaErrorText } from './quotaErrors'
+import { isBareContinueText, type RecoveryFailureFacts } from './recovery'
+import { readRecoveryFacts, type RecoveryFactsRequest, type SqliteReader } from './recoveryFacts'
 import { parseAgentAccounts, type AgentAccountInfo } from './quotaSwitch'
 import {
   computeHomeChatTurnFingerprint,
@@ -132,12 +134,11 @@ export interface AnswerNeedsYouItemOptions {
 }
 
 export interface OrcaCliAdapter {
-  listSessions(options?: ListSessionsOptions): Promise<LiveSession[]>
-  /** Dual-track session collection returning explicit `partialSnapshot` flag and pure `CollectedWorldFacts`. */
-  listSessionsWithMeta?(options?: ListSessionsOptions): Promise<CollectedSessionsResult>
+  /** Authoritative session collection returning explicit `partialSnapshot` flag and canonical `CollectedWorldFacts`. */
+  listSessionsWithMeta(options?: ListSessionsOptions): Promise<CollectedSessionsResult>
   /** Collects a pure, bucket-free `CollectedWorldFacts` snapshot (Fast Track sets `partialSnapshot: true`). */
   collectWorldFacts?(options?: ListSessionsOptions): Promise<CollectedWorldFacts>
-  /** Returns the most recently built `CollectedWorldFacts` from the last `listSessions` / `collectWorldFacts` call. */
+  /** Returns the most recently built `CollectedWorldFacts` from the last collection pass. */
   getLastCollectedWorldFacts?(): CollectedWorldFacts | null
   listNeedsYouItems(): Promise<NeedsYouItem[]>
   answerNeedsYouItem(
@@ -157,7 +158,16 @@ export interface OrcaCliAdapter {
   ): Promise<{ ok: boolean; via?: 'tab' | 'sidebar'; error?: string }>
   locateTurnInActiveChat?(options: LocateTurnInChatOptions): Promise<LocateTurnInChatResult>
   sendReply(session: LiveSession, text: string): Promise<{ ok: boolean; message?: string }>
-  resumeSession?(session: LiveSession): Promise<{ ok: boolean; via?: 'dispatch' | 'agent_send'; message?: string }>
+  /** Continues the interrupted turn. `text` carries that turn's own task (`buildContinuePrompt`). */
+  resumeSession?(
+    session: LiveSession,
+    text: string
+  ): Promise<{ ok: boolean; via?: 'dispatch' | 'agent_send'; message?: string }>
+  /**
+   * Facts about the latest failed turn of each session, straight from Orca's databases (read-only).
+   * A session missing from the map has no failed latest turn; `null` means the lookup itself failed.
+   */
+  readRecoveryFacts?(requests: readonly RecoveryFactsRequest[]): Promise<Map<string, RecoveryFailureFacts> | null>
   /** Installed agents + their global model catalogs + quota for the「继续 ▾」switcher (global cache + SWR + singleflight). */
   listResumeAgents?(
     worktreeId: string,
@@ -178,7 +188,13 @@ export interface OrcaCliAdapter {
   /** Starts a new chat via `orca agent launch` (the only plugin-callable launcher). */
   launchAgentChat?(args: string[]): Promise<{ ok: boolean; sessionId?: string; message?: string }>
   /** Sends a handoff mail to a Bot as `plugin:board-pro`. */
-  sendBotHandoff?(botName: string, subject: string, body: string): Promise<{ ok: boolean; message?: string }>
+  /** `chatId` lands it in the chat that owns the task instead of the Bot's Home Chat. */
+  sendBotHandoff?(
+    botName: string,
+    subject: string,
+    body: string,
+    chatId?: string
+  ): Promise<{ ok: boolean; message?: string; uncertain?: boolean }>
   listWorkerRows?(): Promise<WorkerListRow[]>
   readLatestReply(sessionId: string): Promise<{ ok: boolean; text: string; prompt?: string; error?: string }>
   listBots?(): Promise<BotCatalogRow[]>
@@ -277,7 +293,7 @@ function runOrcaJson(
   args: string[],
   timeoutMs = 15000,
   cwd?: string
-): Promise<{ ok: boolean; result?: unknown; error?: string }> {
+): Promise<{ ok: boolean; result?: unknown; error?: string; uncertain?: boolean }> {
   const exe = resolveOrcaExecutable()
   return new Promise((resolve) => {
     execFile(
@@ -301,7 +317,13 @@ function runOrcaJson(
           }
         }
         if (err) {
-          resolve({ ok: false, error: stderr.trim() || err.message || t('cli.runtimeUnavailable') })
+          // Killed by the timeout: Orca may already have taken the message, so callers must not send it another way.
+          const uncertain = (err as { killed?: boolean }).killed === true
+          resolve({
+            ok: false,
+            error: stderr.trim() || err.message || t('cli.runtimeUnavailable'),
+            ...(uncertain ? { uncertain: true } : {})
+          })
           return
         }
         resolve({ ok: true, result: null })
@@ -1500,6 +1522,8 @@ export interface DetectSessionInterruptionInput {
   workerLastError?: string | null
   /** Latest error/orca-stop status item text from `agent-session-domain.db` (e.g. `Antigravity stopped while this response was in progress.`). */
   statusErrorText?: string | null
+  /** Orca's own error type for that status (`body.failure.kind`), preferred over matching its wording. */
+  statusFailureKind?: string | null
   /** True when `agent-session-domain.db` recorded an explicit user `orca:stop` cancellation status on the latest turn. */
   manualCancelled?: boolean | null
   lastAssistantMessage?: string | null
@@ -1511,7 +1535,10 @@ export interface DetectSessionInterruptionInput {
 }
 
 const NETWORK_ERROR_RE =
-  /(?:there was a network issue|network error|connection (?:reset|refused|closed|lost|dropped)|econnreset|econnrefused|etimedout|enotfound|socket hang up|fetch failed|request timed out|gateway timeout|timed out(?:\s+(?:waiting|after|while|connecting))?|service unavailable|bad gateway|server restart(?:ed|ing)?|upstream connect error|stream disconnected|broken pipe|网络中断|网络连接失败|连接超时|请求超时)/i
+  /(?:there was a network issue|(?:api error|http|status(?: code)?):?\s*5(?:0[0234]|2\d)\b|network error|connection (?:reset|refused|closed|lost|dropped)|econnreset|econnrefused|etimedout|enotfound|socket hang up|fetch failed|request timed out|gateway timeout|timed out(?:\s+(?:waiting|after|while|connecting))?|service unavailable|bad gateway|server restart(?:ed|ing)?|upstream connect error|stream disconnected|broken pipe|网络中断|网络连接失败|连接超时|请求超时)/i
+
+/** Orca failure types that mean the provider could not be reached. */
+const NETWORK_FAILURE_KINDS = new Set(['antigravityAuthUnreachable', 'providerRetrying'])
 
 const STOPPED_OR_CRASHED_ERROR_RE =
   /(?:stopped while (?:this )?response was in progress|stopped while\b[^\n]{0,40}\b(?:in progress|responding|streaming|generating)|worker lost(?: without reporting)?|process exited(?:\s+unexpectedly)?|provider\s*exited|providerexited|the worker['’]?s chat was closed|response was interrupted|you can continue in this conversation)/i
@@ -1654,6 +1681,19 @@ export function detectSessionInterruption(input: DetectSessionInterruptionInput)
   }
 
   if (hasHardSignal) {
+    const structuredKind =
+      input.statusFailureKind === 'usageLimitReached'
+        ? 'quota'
+        : NETWORK_FAILURE_KINDS.has(input.statusFailureKind || '')
+          ? 'network'
+          : null
+    if (structuredKind && statusErr) {
+      return {
+        kind: structuredKind,
+        label: interruptionLabel(structuredKind),
+        detail: compactInterruptionDetail(statusErr)
+      }
+    }
     const quotaText = [statusErr, workerErr, msg].find((t) => isQuotaErrorText(t))
     if (quotaText) {
       return { kind: 'quota', label: interruptionLabel('quota'), detail: compactInterruptionDetail(quotaText) }
@@ -1749,6 +1789,8 @@ export interface RawDockDelegation {
   hasReply?: boolean
   /** Epoch ms of the latest `messages.created_at` matching `reply_to = message_id`, if any. */
   repliedAt?: number | null
+  /** Epoch ms of the latest `messages.created_at` in the same thread (`thread_id = message_id OR reply_to = message_id`). */
+  threadLastAt?: number | null
   /** Creation timestamp ms from `bot_requests.created_at` / `messages.created_at` when available. */
   createdAt?: number | null
 }
@@ -4031,6 +4073,7 @@ export async function readOrchestrationCrossBotSignals(
       const hasBroEndedAt = broCols.has('ended_at')
       const hasRunsCoord = runsCols.has('coordinator_orca_session_id')
       const hasMsgReplyTo = hasMsg && msgCols.has('reply_to')
+      const hasMsgThreadId = hasMsg && msgCols.has('thread_id')
       const hasMsgCreatedAt = hasMsg && msgCols.has('created_at')
 
       const activeDockWorkers: RawActiveDockWorkerFact[] = []
@@ -4105,14 +4148,23 @@ export async function readOrchestrationCrossBotSignals(
           cols.push('NULL AS msg_type', 'NULL AS msg_created_at')
         }
         if (hasMsgReplyTo) {
+          const replyMatchPred = hasMsgThreadId
+            ? "(r.reply_to = d.message_id OR (r.thread_id = d.message_id AND LOWER(COALESCE(r.from_handle, '')) = 'orca_session_id:' || LOWER(d.target)))"
+            : 'r.reply_to = d.message_id'
+          const threadAnyPred = hasMsgThreadId
+            ? '(r.reply_to = d.message_id OR r.thread_id = d.message_id)'
+            : 'r.reply_to = d.message_id'
           cols.push(
-            "EXISTS(SELECT 1 FROM messages r WHERE d.message_id != '' AND r.reply_to = d.message_id AND r.id != d.message_id) AS has_reply",
+            `EXISTS(SELECT 1 FROM messages r WHERE d.message_id != '' AND ${replyMatchPred} AND r.id != d.message_id) AS has_reply`,
             hasMsgCreatedAt
-              ? "(SELECT MAX(r.created_at) FROM messages r WHERE d.message_id != '' AND r.reply_to = d.message_id AND r.id != d.message_id) AS replied_at"
-              : 'NULL AS replied_at'
+              ? `(SELECT MAX(r.created_at) FROM messages r WHERE d.message_id != '' AND ${replyMatchPred} AND r.id != d.message_id) AS replied_at`
+              : 'NULL AS replied_at',
+            hasMsgCreatedAt
+              ? `(SELECT MAX(r.created_at) FROM messages r WHERE d.message_id != '' AND ${threadAnyPred} AND r.id != d.message_id) AS thread_last_at`
+              : 'NULL AS thread_last_at'
           )
         } else {
-          cols.push('0 AS has_reply', 'NULL AS replied_at')
+          cols.push('0 AS has_reply', 'NULL AS replied_at', 'NULL AS thread_last_at')
         }
         if (hasBr) {
           cols.push(
@@ -4165,6 +4217,11 @@ export async function readOrchestrationCrossBotSignals(
             const repliedAtMs = parseSqliteTimestampMs(
               typeof row.replied_at === 'string' || typeof row.replied_at === 'number' ? row.replied_at : null
             )
+            const threadLastAtMs = parseSqliteTimestampMs(
+              typeof row.thread_last_at === 'string' || typeof row.thread_last_at === 'number'
+                ? row.thread_last_at
+                : null
+            )
             const createdAtMs = parseSqliteTimestampMs(
               typeof row.br_created_at === 'string' || typeof row.br_created_at === 'number'
                 ? row.br_created_at
@@ -4193,6 +4250,7 @@ export async function readOrchestrationCrossBotSignals(
               depth,
               hasReply: Boolean(row.has_reply),
               repliedAt: repliedAtMs > 0 ? repliedAtMs : null,
+              threadLastAt: threadLastAtMs > 0 ? threadLastAtMs : null,
               createdAt: createdAtMs > 0 ? createdAtMs : lastAtNum > 0 ? lastAtNum : null
             })
           }
@@ -4217,11 +4275,20 @@ export async function readOrchestrationCrossBotSignals(
           hasBrTakenBy ? 'br.taken_by AS taken_by' : 'NULL AS taken_by',
           hasRunsCoord ? 'r.coordinator_orca_session_id AS run_coord_sid' : 'NULL AS run_coord_sid',
           hasMsgReplyTo
-            ? "EXISTS(SELECT 1 FROM messages r WHERE br.message_id != '' AND r.reply_to = br.message_id AND r.id != br.message_id) AS has_reply"
+            ? hasMsgThreadId
+              ? "EXISTS(SELECT 1 FROM messages r WHERE br.message_id != '' AND (r.reply_to = br.message_id OR (r.thread_id = br.message_id AND LOWER(COALESCE(r.from_handle, '')) != LOWER(COALESCE(m.from_handle, '')))) AND r.id != br.message_id) AS has_reply"
+              : "EXISTS(SELECT 1 FROM messages r WHERE br.message_id != '' AND r.reply_to = br.message_id AND r.id != br.message_id) AS has_reply"
             : '0 AS has_reply',
           hasMsgReplyTo && hasMsgCreatedAt
-            ? "(SELECT MAX(r.created_at) FROM messages r WHERE br.message_id != '' AND r.reply_to = br.message_id AND r.id != br.message_id) AS replied_at"
-            : 'NULL AS replied_at'
+            ? hasMsgThreadId
+              ? "(SELECT MAX(r.created_at) FROM messages r WHERE br.message_id != '' AND (r.reply_to = br.message_id OR (r.thread_id = br.message_id AND LOWER(COALESCE(r.from_handle, '')) != LOWER(COALESCE(m.from_handle, '')))) AND r.id != br.message_id) AS replied_at"
+              : "(SELECT MAX(r.created_at) FROM messages r WHERE br.message_id != '' AND r.reply_to = br.message_id AND r.id != br.message_id) AS replied_at"
+            : 'NULL AS replied_at',
+          hasMsgReplyTo && hasMsgCreatedAt
+            ? hasMsgThreadId
+              ? "(SELECT MAX(r.created_at) FROM messages r WHERE br.message_id != '' AND (r.reply_to = br.message_id OR r.thread_id = br.message_id) AND r.id != br.message_id) AS thread_last_at"
+              : "(SELECT MAX(r.created_at) FROM messages r WHERE br.message_id != '' AND r.reply_to = br.message_id AND r.id != br.message_id) AS thread_last_at"
+            : 'NULL AS thread_last_at'
         ]
         const joins = ['JOIN messages m ON m.id = br.message_id']
         if (hasRunsCoord) {
@@ -4275,6 +4342,11 @@ export async function readOrchestrationCrossBotSignals(
             const repliedAtMs = parseSqliteTimestampMs(
               typeof row.replied_at === 'string' || typeof row.replied_at === 'number' ? row.replied_at : null
             )
+            const threadLastAtMs = parseSqliteTimestampMs(
+              typeof row.thread_last_at === 'string' || typeof row.thread_last_at === 'number'
+                ? row.thread_last_at
+                : null
+            )
             const answersRequest =
               (typeof row.answers_request_col === 'string' && row.answers_request_col.trim()
                 ? row.answers_request_col.trim()
@@ -4296,6 +4368,7 @@ export async function readOrchestrationCrossBotSignals(
               depth,
               hasReply: Boolean(row.has_reply),
               repliedAt: repliedAtMs > 0 ? repliedAtMs : null,
+              threadLastAt: threadLastAtMs > 0 ? threadLastAtMs : null,
               createdAt: lastAtMs > 0 ? lastAtMs : null
             })
           }
@@ -4454,6 +4527,7 @@ export async function readOrchestrationCrossBotSignals(
     'has_bro_ended = "ended_at" in bro_cols',
     'has_runs_coord = "coordinator_orca_session_id" in runs_cols',
     'has_msg_reply_to = has_msg and ("reply_to" in msg_cols)',
+    'has_msg_thread_id = has_msg and ("thread_id" in msg_cols)',
     'has_msg_cat = has_msg and ("created_at" in msg_cols)',
     'dock = []',
     'seen_dock_mids = set()',
@@ -4506,9 +4580,11 @@ export async function readOrchestrationCrossBotSignals(
     '    else:',
     '        cols.extend(["NULL", "NULL"])',
     '    if has_msg_reply_to:',
-    '        cols.extend(["EXISTS(SELECT 1 FROM messages r WHERE d.message_id != \'\' AND r.reply_to = d.message_id AND r.id != d.message_id)", "(SELECT MAX(r.created_at) FROM messages r WHERE d.message_id != \'\' AND r.reply_to = d.message_id AND r.id != d.message_id)" if has_msg_cat else "NULL"])',
+    '        rep_pred = "(r.reply_to = d.message_id OR (r.thread_id = d.message_id AND LOWER(COALESCE(r.from_handle, \'\')) = \'orca_session_id:\' || LOWER(d.target)))" if has_msg_thread_id else "r.reply_to = d.message_id"',
+    '        thr_pred = "(r.reply_to = d.message_id OR r.thread_id = d.message_id)" if has_msg_thread_id else "r.reply_to = d.message_id"',
+    '        cols.extend([f"EXISTS(SELECT 1 FROM messages r WHERE d.message_id != \'\' AND {rep_pred} AND r.id != d.message_id)", f"(SELECT MAX(r.created_at) FROM messages r WHERE d.message_id != \'\' AND {rep_pred} AND r.id != d.message_id)" if has_msg_cat else "NULL", f"(SELECT MAX(r.created_at) FROM messages r WHERE d.message_id != \'\' AND {thr_pred} AND r.id != d.message_id)" if has_msg_cat else "NULL"])',
     '    else:',
-    '        cols.extend(["0", "NULL"])',
+    '        cols.extend(["0", "NULL", "NULL"])',
     '    if has_br:',
     '        cols.extend(["br.purpose", "br.record", "br.root_key" if has_br_rk else "NULL", "br.depth" if has_br_depth else "NULL", "br.answers_request" if has_br_ans else "NULL", "br.created_at" if has_br_cat else "NULL"])',
     '        joins.append("LEFT JOIN bot_requests br ON br.message_id = d.message_id")',
@@ -4527,7 +4603,7 @@ export async function readOrchestrationCrossBotSignals(
     '        chunk = dock_query_ids[i:i+CHUNK]',
     '        ph = ",".join("?" for _ in chunk)',
     '        sql = f"SELECT {\', \'.join(cols)} FROM worker_dock_delegations d {\' \'.join(joins)} WHERE d.target IN ({ph}) OR d.source IN ({ph}) ORDER BY d.last_at DESC LIMIT 200"',
-    '        for src, tgt, last_at, mid, mtype, mcat, has_rep, rep_at, purp, rec, rk, depth, ans_col, bcat, outcome, ended_at, is_open in con.execute(sql, chunk + chunk):',
+    '        for src, tgt, last_at, mid, mtype, mcat, has_rep, rep_at, thr_at, purp, rec, rk, depth, ans_col, bcat, outcome, ended_at, is_open in con.execute(sql, chunk + chunk):',
     '            if src and tgt:',
     '                pair_k = (src, tgt, mid or "")',
     '                if pair_k in seen_dock_pairs:',
@@ -4538,13 +4614,16 @@ export async function readOrchestrationCrossBotSignals(
     '                last_ms = int(last_at or 0)',
     '                end_ms = parse_ts_ms(ended_at)',
     '                rep_ms = parse_ts_ms(rep_at)',
+    '                thr_ms = parse_ts_ms(thr_at)',
     '                cat_ms = parse_ts_ms(bcat or mcat)',
     '                ans_req = (ans_col.strip() if isinstance(ans_col, str) and ans_col.strip() else None) or parse_ans(rec)',
     '                rk_val = rk.strip() if isinstance(rk, str) and rk.strip() else None',
     '                depth_val = int(depth) if isinstance(depth, (int, float)) else (int(depth.strip()) if isinstance(depth, str) and depth.strip().lstrip("-").isdigit() else None)',
-    '                dock.append({"source": src, "target": tgt, "lastAt": last_ms, "messageId": mid or "", "msgType": mtype, "purpose": purp, "outcome": outcome, "isOpenRequest": bool(is_open), "answersRequest": ans_req, "endedAt": end_ms if end_ms > 0 else None, "rootKey": rk_val, "depth": depth_val, "hasReply": bool(has_rep), "repliedAt": rep_ms if rep_ms > 0 else None, "createdAt": cat_ms if cat_ms > 0 else (last_ms if last_ms > 0 else None)})',
+    '                dock.append({"source": src, "target": tgt, "lastAt": last_ms, "messageId": mid or "", "msgType": mtype, "purpose": purp, "outcome": outcome, "isOpenRequest": bool(is_open), "answersRequest": ans_req, "endedAt": end_ms if end_ms > 0 else None, "rootKey": rk_val, "depth": depth_val, "hasReply": bool(has_rep), "repliedAt": rep_ms if rep_ms > 0 else None, "threadLastAt": thr_ms if thr_ms > 0 else None, "createdAt": cat_ms if cat_ms > 0 else (last_ms if last_ms > 0 else None)})',
     'if has_br and has_msg:',
-    '    cols = ["m.from_handle", "m.to_handle", "br.message_id", "m.type", "br.purpose", "br.created_at" if has_br_cat else "NULL", "m.created_at" if has_msg_cat else "NULL", "br.record", "br.root_key" if has_br_rk else "NULL", "br.depth" if has_br_depth else "NULL", "br.answers_request" if has_br_ans else "NULL", "br.taken_by" if has_br_taken else "NULL", "r.coordinator_orca_session_id" if has_runs_coord else "NULL", "EXISTS(SELECT 1 FROM messages r WHERE br.message_id != \'\' AND r.reply_to = br.message_id AND r.id != br.message_id)" if has_msg_reply_to else "0", "(SELECT MAX(r.created_at) FROM messages r WHERE br.message_id != \'\' AND r.reply_to = br.message_id AND r.id != br.message_id)" if (has_msg_reply_to and has_msg_cat) else "NULL"]',
+    '    br_rep_pred = "(r.reply_to = br.message_id OR (r.thread_id = br.message_id AND LOWER(COALESCE(r.from_handle, \'\')) != LOWER(COALESCE(m.from_handle, \'\'))))" if has_msg_thread_id else "r.reply_to = br.message_id"',
+    '    br_thr_pred = "(r.reply_to = br.message_id OR r.thread_id = br.message_id)" if has_msg_thread_id else "r.reply_to = br.message_id"',
+    '    cols = ["m.from_handle", "m.to_handle", "br.message_id", "m.type", "br.purpose", "br.created_at" if has_br_cat else "NULL", "m.created_at" if has_msg_cat else "NULL", "br.record", "br.root_key" if has_br_rk else "NULL", "br.depth" if has_br_depth else "NULL", "br.answers_request" if has_br_ans else "NULL", "br.taken_by" if has_br_taken else "NULL", "r.coordinator_orca_session_id" if has_runs_coord else "NULL", f"EXISTS(SELECT 1 FROM messages r WHERE br.message_id != \'\' AND {br_rep_pred} AND r.id != br.message_id)" if has_msg_reply_to else "0", f"(SELECT MAX(r.created_at) FROM messages r WHERE br.message_id != \'\' AND {br_rep_pred} AND r.id != br.message_id)" if (has_msg_reply_to and has_msg_cat) else "NULL", f"(SELECT MAX(r.created_at) FROM messages r WHERE br.message_id != \'\' AND {br_thr_pred} AND r.id != br.message_id)" if (has_msg_reply_to and has_msg_cat) else "NULL"]',
     '    joins = ["JOIN messages m ON m.id = br.message_id"]',
     '    if has_runs_coord:',
     '        joins.append("LEFT JOIN runs r ON m.to_handle = \'run:\' || r.id")',
@@ -4571,7 +4650,7 @@ export async function readOrchestrationCrossBotSignals(
     '            preds.append(f"r.coordinator_orca_session_id IN ({ph})")',
     '            params.extend(chunk)',
     '        sql = f"SELECT {\', \'.join(cols)} FROM bot_requests br {\' \'.join(joins)} WHERE br.purpose IN (\'handoff\', \'question\') AND m.from_handle LIKE \'orca_session_id:%\' AND ({\' OR \'.join(preds)}) ORDER BY {order_col} DESC LIMIT 200"',
-    '        for fh, toh, mid, mtype, purp, bcat, mcat, rec, rk, depth, ans_col, taken, rcoord, has_rep, rep_at, outcome, ended_at, is_open in con.execute(sql, params):',
+    '        for fh, toh, mid, mtype, purp, bcat, mcat, rec, rk, depth, ans_col, taken, rcoord, has_rep, rep_at, thr_at, outcome, ended_at, is_open in con.execute(sql, params):',
     '            if mid and mid in seen_dock_mids:',
     '                continue',
     '            if not isinstance(fh, str) or not fh.lower().startswith("orca_session_id:"):',
@@ -4591,10 +4670,11 @@ export async function readOrchestrationCrossBotSignals(
     '            last_ms = parse_ts_ms(bcat or mcat)',
     '            end_ms = parse_ts_ms(ended_at)',
     '            rep_ms = parse_ts_ms(rep_at)',
+    '            thr_ms = parse_ts_ms(thr_at)',
     '            ans_req = (ans_col.strip() if isinstance(ans_col, str) and ans_col.strip() else None) or parse_ans(rec)',
     '            rk_val = rk.strip() if isinstance(rk, str) and rk.strip() else None',
     '            depth_val = int(depth) if isinstance(depth, (int, float)) else (int(depth.strip()) if isinstance(depth, str) and depth.strip().lstrip("-").isdigit() else None)',
-    '            dock.append({"source": src, "target": tgt, "lastAt": last_ms, "messageId": mid or "", "msgType": mtype, "purpose": purp, "outcome": outcome, "isOpenRequest": bool(is_open), "answersRequest": ans_req, "endedAt": end_ms if end_ms > 0 else None, "rootKey": rk_val, "depth": depth_val, "hasReply": bool(has_rep), "repliedAt": rep_ms if rep_ms > 0 else None, "createdAt": last_ms if last_ms > 0 else None})',
+    '            dock.append({"source": src, "target": tgt, "lastAt": last_ms, "messageId": mid or "", "msgType": mtype, "purpose": purp, "outcome": outcome, "isOpenRequest": bool(is_open), "answersRequest": ans_req, "endedAt": end_ms if end_ms > 0 else None, "rootKey": rk_val, "depth": depth_val, "hasReply": bool(has_rep), "repliedAt": rep_ms if rep_ms > 0 else None, "threadLastAt": thr_ms if thr_ms > 0 else None, "createdAt": last_ms if last_ms > 0 else None})',
     'if has_obr:',
     '    cols = ["obr.from_handle", "obr.message_id"]',
     '    joins = []',
@@ -5294,6 +5374,7 @@ export interface TaskStepsLookupEntry {
   turnState?: string | null
   /** Error/orca-stop status item text belonging to the session's latest turn (e.g. `Antigravity stopped while this response was in progress.`). */
   statusErrorText?: string | null
+  statusFailureKind?: string | null
   /** True when the session's latest turn has an explicit `orca:stop` user cancellation status item. */
   manualCancelled?: boolean
   /** True when the session's latest prompt in agent-session-domain.db was triggered by an Orca automation. */
@@ -6147,6 +6228,7 @@ async function readTaskStepsForSessions(
             const latestPromptIsAutomation = autoLatestSet.has(sid)
 
             let statusErrorText: string | null = null
+            let statusFailureKind: string | null = null
             if (Array.isArray(statusErrTuple) && statusErrTuple.length >= 5) {
               const stPos: TaskStepTurnPosition = {
                 sequence: statusErrTuple[0],
@@ -6162,6 +6244,7 @@ async function readTaskStepsForSessions(
                 const rawStText = (statusErrTuple[3] || '').trim()
                 const rawFailKind = (statusErrTuple[4] || '').trim()
                 statusErrorText = rawStText || rawFailKind || null
+                statusFailureKind = rawFailKind || null
               }
             }
 
@@ -6225,6 +6308,7 @@ async function readTaskStepsForSessions(
                 turnOutcome,
                 turnState,
                 ...(statusErrorText ? { statusErrorText } : {}),
+                ...(statusFailureKind ? { statusFailureKind } : {}),
                 ...(manualCancelled ? { manualCancelled: true } : {}),
                 ...(latestPromptIsAutomation ? { latestPromptIsAutomation: true } : {}),
                 ...(activeBgTaskCount > 0 ? { activeBgTaskCount } : {}),
@@ -6422,6 +6506,8 @@ export interface CollectedSessionFact {
   turnFingerprint: string
   turnCompleted: boolean
   interruption: SessionInterruption | null
+  /** The interrupted task was withdrawn, reassigned or finished elsewhere (`recoveryFacts.ts`). */
+  superseded?: boolean
   userCancelled?: boolean
   origin: CollectedSessionOrigin
 }
@@ -6457,6 +6543,7 @@ export interface CollectedCrossBotEdge {
   hasReply: boolean
   repliedAt: number | null
   endedAt: number | null
+  threadLastAt?: number | null
   createdAt: number | null
   lastAt: number
 }
@@ -7032,6 +7119,10 @@ export function buildCollectedWorldFacts(input: BuildCollectedWorldFactsInput): 
       typeof raw.endedAt === 'number' && Number.isFinite(raw.endedAt) && raw.endedAt > 0 ? raw.endedAt : null
     const repliedAt =
       typeof raw.repliedAt === 'number' && Number.isFinite(raw.repliedAt) && raw.repliedAt > 0 ? raw.repliedAt : null
+    const threadLastAt =
+      typeof raw.threadLastAt === 'number' && Number.isFinite(raw.threadLastAt) && raw.threadLastAt > 0
+        ? raw.threadLastAt
+        : null
     const createdAt =
       typeof raw.createdAt === 'number' && Number.isFinite(raw.createdAt) && raw.createdAt > 0
         ? raw.createdAt
@@ -7049,6 +7140,7 @@ export function buildCollectedWorldFacts(input: BuildCollectedWorldFactsInput): 
       hasReply: Boolean(raw.hasReply),
       repliedAt,
       endedAt,
+      ...(threadLastAt != null ? { threadLastAt } : {}),
       createdAt,
       lastAt
     })
@@ -7201,6 +7293,8 @@ export function buildCollectedWorldFacts(input: BuildCollectedWorldFactsInput): 
         !isDispatchedWorkerPrompt &&
         !isAutomationRun &&
         !s.isAgentLaunchedDelegation &&
+        // A bare「继续」resumes the same task; it does not take the subtask away from its parent.
+        !isBareContinueText(prompt) &&
         !isNonOwnerTurnPrompt(prompt)
     )
     const hadHumanInteraction = hadHumanInteractionBySessionId.has(sid)
@@ -7311,8 +7405,37 @@ export function buildCollectedWorldFacts(input: BuildCollectedWorldFactsInput): 
   for (const e of orchestrationEdgeMap.values()) {
     if (e.active) linkFactsActiveChild(e.parentSessionId, e.childSessionId)
   }
+  const knownHomeChatIds = new Set<string>()
+  for (const meta of botMetaByName.values()) {
+    const h = bareSessionId(meta.homeChatId || '')
+    if (h) knownHomeChatIds.add(h)
+  }
+  const isDedicatedActiveCrossBotTarget = (targetSid: string): boolean => {
+    const fact = rawSessionFactById.get(targetSid)
+    if (fact) {
+      if (!fact.isBotChat || fact.isHomeChat || fact.hadHumanInteraction || fact.origin !== 'bot_topic') {
+        return false
+      }
+      return (
+        fact.rawState === 'working' ||
+        fact.ownActiveChildCount > 0 ||
+        fact.activeBgTaskCount > 0 ||
+        (fact.activeWorkingItemCount ?? 0) > 0
+      )
+    }
+    if (knownHomeChatIds.has(targetSid)) return false
+    return (
+      (directActiveDockDispatchesBySource.get(targetSid)?.size ?? 0) > 0 ||
+      (activeWorkingItemCountByChatId.get(targetSid) ?? 0) > 0
+    )
+  }
   for (const e of crossBotEdges) {
-    if (e.endedAt == null) linkFactsActiveChild(e.sourceSessionId, e.targetSessionId)
+    if (
+      e.endedAt == null ||
+      ((e.purpose === 'handoff' || e.purpose === 'question') && isDedicatedActiveCrossBotTarget(e.targetSessionId))
+    ) {
+      linkFactsActiveChild(e.sourceSessionId, e.targetSessionId)
+    }
   }
   const factsActiveDispatchIds = new Set<string>()
   for (const e of orchestrationEdgeMap.values()) {
@@ -7367,7 +7490,10 @@ export function buildCollectedWorldFacts(input: BuildCollectedWorldFactsInput): 
   // Off-window cross-Bot (`handoff`/`question`) child holding an active `working` Bot item keeps in-window parent live.
   if (activeWorkingItemCountByChatId.size > 0 && crossBotEdges.length > 0) {
     for (const edge of crossBotEdges) {
-      if (!isCrossBotEdgeOpenForPropagation(edge)) continue
+      const canPropagateOffWindow =
+        isCrossBotEdgeOpenForPropagation(edge) ||
+        ((edge.purpose === 'handoff' || edge.purpose === 'question') && !knownHomeChatIds.has(edge.targetSessionId))
+      if (!canPropagateOffWindow) continue
       if (sessionById.has(edge.targetSessionId)) continue
       if (!sessionById.has(edge.sourceSessionId)) continue
       if ((activeWorkingItemCountByChatId.get(edge.targetSessionId) ?? 0) > 0) {
@@ -8037,6 +8163,7 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
         workerState: failedWorker?.state,
         workerLastError: failedWorker?.lastError,
         statusErrorText: cachedStep?.statusErrorText,
+        statusFailureKind: cachedStep?.statusFailureKind,
         manualCancelled: cachedStep?.manualCancelled,
         lastAssistantMessage: s.lastAssistantMessage,
         taskSteps: taskSteps ?? s.taskSteps,
@@ -8448,10 +8575,6 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
   }
 
   return {
-    async listSessions(options?: ListSessionsOptions): Promise<LiveSession[]> {
-      return (await collectSessionsWithFacts(options)).sessions
-    },
-
     async listSessionsWithMeta(options?: ListSessionsOptions): Promise<CollectedSessionsResult> {
       return collectSessionsWithFacts(options)
     },
@@ -9512,7 +9635,51 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
       return { ok: true, message: t('cli.replySentWorking') }
     },
 
-    async resumeSession(session: LiveSession): Promise<{ ok: boolean; via?: 'dispatch' | 'agent_send'; message?: string }> {
+    async readRecoveryFacts(
+      requests: readonly RecoveryFactsRequest[]
+    ): Promise<Map<string, RecoveryFailureFacts> | null> {
+      const out = new Map<string, RecoveryFailureFacts>()
+      if (requests.length === 0) return out
+      const DatabaseSync = await getNodeSqliteCtor()
+      const sessionDb = resolveSessionDbPath()
+      if (!DatabaseSync || !sessionDb) return null
+      const opened: Array<InstanceType<NodeSqliteCtor>> = []
+      const open = (file: string | null): SqliteReader | null => {
+        if (!file) return null
+        try {
+          const db = new DatabaseSync(file, { readOnly: true, timeout: 1000 })
+          opened.push(db)
+          return { all: (sql, ...params) => db.prepare(sql).all(...params) }
+        } catch {
+          return null
+        }
+      }
+      try {
+        const sessions = open(sessionDb)
+        if (!sessions) return null
+        const dbs = { sessions, orchestration: open(resolveOrchestrationDbPath()), items: open(resolveBotItemsDbPath()) }
+        for (const req of requests) {
+          const facts = readRecoveryFacts(dbs, req)
+          if (facts) out.set(req.sessionId, facts)
+        }
+        return out
+      } catch {
+        return null
+      } finally {
+        for (const db of opened) {
+          try {
+            db.close()
+          } catch {
+            // ignore close error
+          }
+        }
+      }
+    },
+
+    async resumeSession(
+      session: LiveSession,
+      text: string
+    ): Promise<{ ok: boolean; via?: 'dispatch' | 'agent_send'; message?: string }> {
       const dispatchRef = normalizeDispatchHandle(session.openDispatchId)
       if (dispatchRef) {
         const res = await runOrcaJson(
@@ -9527,7 +9694,7 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
             'handoff',
             '--subject',
             t('worker.resume.prompt'),
-            `--body=${t('cli.resumePromptBody')}`,
+            `--body=${text}`,
             '--json'
           ],
           15000
@@ -9535,8 +9702,9 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
         if (res.ok) {
           return { ok: true, via: 'dispatch', message: t('worker.resume.sent') }
         }
+        if (res.uncertain) return { ok: false, message: t('worker.resume.uncertain') }
       }
-      const sent = await this.sendReply(session, t('worker.resume.prompt'))
+      const sent = await this.sendReply(session, text)
       if (!sent.ok) {
         return { ok: false, message: sent.message || t('worker.resume.sendFailed') }
       }
@@ -9874,7 +10042,12 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
       return { ok: true, ...(outcome?.sessionId ? { sessionId: outcome.sessionId } : {}) }
     },
 
-    async sendBotHandoff(botName: string, subject: string, body: string): Promise<{ ok: boolean; message?: string }> {
+    async sendBotHandoff(
+      botName: string,
+      subject: string,
+      body: string,
+      chatId?: string
+    ): Promise<{ ok: boolean; message?: string; uncertain?: boolean }> {
       const res = await runOrcaJson(
         [
           'orchestration',
@@ -9883,6 +10056,7 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
           'plugin:board-pro',
           '--to',
           `bot:${botName}`,
+          ...(chatId ? ['--chat', bareSessionId(chatId)] : []),
           '--type',
           'handoff',
           '--subject',
@@ -9892,7 +10066,13 @@ export function createOrcaCliAdapter(deps?: CreateOrcaCliAdapterDeps): OrcaCliAd
         ],
         15000
       )
-      return res.ok ? { ok: true } : { ok: false, message: res.error || t('cli.handoffSendFailed', { bot: botName }) }
+      return res.ok
+        ? { ok: true }
+        : {
+            ok: false,
+            message: res.error || t('cli.handoffSendFailed', { bot: botName }),
+            ...(res.uncertain ? { uncertain: true } : {})
+          }
     },
 
     async listWorkerRows(): Promise<WorkerListRow[]> {

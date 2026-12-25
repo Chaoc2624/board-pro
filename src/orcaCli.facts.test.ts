@@ -525,7 +525,7 @@ describe('Board Pro collector facts and cross-Bot topology guardrails', () => {
       'fast track must not invoke worktree ps'
     )
 
-    const fastList = (await cli.listSessions({ track: 'fast' })) as EnrichedLiveSession[]
+    const fastList = (await cli.listSessionsWithMeta({ track: 'fast' })).sessions as EnrichedLiveSession[]
     assert.equal(fastList[0].partialSnapshot, true)
   })
 
@@ -980,37 +980,37 @@ describe('Board Pro collector facts and cross-Bot topology guardrails', () => {
     const sessions: EnrichedLiveSession[] = [
       // Finished parent (including NO_REPLY silent end) whose earlier stacked handoff stayed in open_bot_requests
       makeSession(parentDoneSid, {
-        workspace: 'ChaoBao',
+        workspace: 'CoordBot',
         repo: 'Bots',
         isBotChat: true,
-        botName: 'ChaoBao',
+        botName: 'CoordBot',
         rawState: 'done',
         lastAssistantMessage: 'NO_REPLY',
         updatedAt: now - 33_000
       }),
       makeSession(childIdleSid, {
-        workspace: 'SoyBot',
+        workspace: 'WorkerBot',
         repo: 'Bots',
         isBotChat: true,
-        botName: 'SoyBot',
+        botName: 'WorkerBot',
         rawState: 'done',
         lastAssistantMessage: 'All merged and deployed.',
         updatedAt: now - 194_000
       }),
       // Positive protection: parent -> idle intermediate Bot -> STILL RUNNING grandchild worker
       makeSession(parentActiveSid, {
-        workspace: 'ChaoBao',
+        workspace: 'CoordBot',
         repo: 'Bots',
         isBotChat: true,
-        botName: 'ChaoBao',
+        botName: 'CoordBot',
         rawState: 'done',
         updatedAt: now - 120_000
       }),
       makeSession(childMidIdleSid, {
-        workspace: 'SoyBot',
+        workspace: 'WorkerBot',
         repo: 'Bots',
         isBotChat: true,
-        botName: 'SoyBot',
+        botName: 'WorkerBot',
         rawState: 'done',
         updatedAt: now - 110_000
       }),
@@ -1023,27 +1023,27 @@ describe('Board Pro collector facts and cross-Bot topology guardrails', () => {
       }),
       // Positive protection: brand-new handoff (10s old) before target wakes up
       makeSession(parentGraceSid, {
-        workspace: 'ChaoBao',
+        workspace: 'CoordBot',
         repo: 'Bots',
         isBotChat: true,
-        botName: 'ChaoBao',
+        botName: 'CoordBot',
         rawState: 'done',
         updatedAt: now - 10_000
       }),
       makeSession(childGraceSid, {
-        workspace: 'SoyBot',
+        workspace: 'WorkerBot',
         repo: 'Bots',
         isBotChat: true,
-        botName: 'SoyBot',
+        botName: 'WorkerBot',
         rawState: 'done',
         updatedAt: now - 90_000 // older than the ask -> has not woken up yet
       }),
       // Positive protection: remote / off-window target not in sessionById
       makeSession(parentRemoteSid, {
-        workspace: 'ChaoBao',
+        workspace: 'CoordBot',
         repo: 'Bots',
         isBotChat: true,
-        botName: 'ChaoBao',
+        botName: 'CoordBot',
         rawState: 'done',
         updatedAt: now - 120_000
       })
@@ -1218,7 +1218,7 @@ describe('Board Pro collector facts and cross-Bot topology guardrails', () => {
     try {
       const orchPath = path.join(tmpDir, 'orchestration.db')
       const chaoSid = '8d5c28ee-ac11-48aa-b225-c0b725dee661'
-      const soyHomeSid = '0009d7e6-972d-4454-aa8f-c0df55c9d41a'
+      const workerHomeSid = '0009d7e6-972d-4454-aa8f-c0df55c9d41a'
       const oldSdkWorkerSid = 'f0c15ed6-df9e-4ee8-9b0e-b6db58665e02'
       const newCausalWorkerSid = 'b4b991c8-88dd-4182-b868-4251df220cb2'
       const tHandoff = Date.parse('2026-12-20T14:11:33Z')
@@ -1253,7 +1253,7 @@ describe('Board Pro collector facts and cross-Bot topology guardrails', () => {
           'db.execute("INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?)", ("ctx_new_454", "2026-12-20 14:12:38", "2026-12-20 14:12:38", "msg_7e372973f3d7"))',
           'db.commit(); db.close()'
         ].join('\n'),
-        [orchPath, chaoSid, soyHomeSid, oldSdkWorkerSid, newCausalWorkerSid, String(tHandoff), String(tNewWorker + 10_000)]
+        [orchPath, chaoSid, workerHomeSid, oldSdkWorkerSid, newCausalWorkerSid, String(tHandoff), String(tNewWorker + 10_000)]
       )
 
       process.env.ORCA_USER_DATA_PATH = tmpDir
@@ -1274,8 +1274,8 @@ describe('Board Pro collector facts and cross-Bot topology guardrails', () => {
         capturedAt: tNewWorker + 10_000,
         partialSnapshot: false,
         sessions: [
-          makeSession(chaoSid, { rawState: 'working', workspace: '潮宝', isBotChat: true, isHomeChat: true }),
-          makeSession(soyHomeSid, { rawState: 'working', workspace: '大豆包', isBotChat: true, isHomeChat: true }),
+          makeSession(chaoSid, { rawState: 'working', workspace: '协调助手', isBotChat: true, isHomeChat: true }),
+          makeSession(workerHomeSid, { rawState: 'working', workspace: '执行助手', isBotChat: true, isHomeChat: true }),
           makeSession(oldSdkWorkerSid, { rawState: 'working', workspace: 'sdk0117-auv', updatedAt: tNewWorker + 9_000 }),
           makeSession(newCausalWorkerSid, { rawState: 'working', workspace: 'fix-relay-badge-stale', updatedAt: tNewWorker + 9_000 })
         ],
@@ -1289,11 +1289,11 @@ describe('Board Pro collector facts and cross-Bot topology guardrails', () => {
       assert.equal(newEdge?.createdAt, tNewWorker)
       assert.equal(newEdge?.forMessageId, 'msg_7e372973f3d7')
 
-      // Off-window SoyBot Home Chat: ONLY the forMessageId-matched new worker propagates to ChaoBao (count = 1, NOT 2)!
+      // Off-window WorkerBot Home Chat: ONLY the forMessageId-matched new worker propagates to CoordBot (count = 1, NOT 2)!
       const offWindowFacts = buildCollectedWorldFacts({
         capturedAt: tNewWorker + 10_000,
         partialSnapshot: true,
-        sessions: [makeSession(chaoSid, { rawState: 'done', workspace: '潮宝', isBotChat: true, isHomeChat: true })],
+        sessions: [makeSession(chaoSid, { rawState: 'done', workspace: '协调助手', isBotChat: true, isHomeChat: true })],
         dockDelegations: signals.dockDelegations,
         activeDockWorkers: signals.activeDockWorkers
       })
@@ -1303,11 +1303,11 @@ describe('Board Pro collector facts and cross-Bot topology guardrails', () => {
         'pre-existing off-window worker predating handoff must NOT inflate caller ownActiveChildCount'
       )
 
-      // When ONLY the pre-existing old worker exists off-window, ChaoBao ownActiveChildCount MUST be 0!
+      // When ONLY the pre-existing old worker exists off-window, CoordBot ownActiveChildCount MUST be 0!
       const offWindowOldOnly = buildCollectedWorldFacts({
         capturedAt: tNewWorker + 10_000,
         partialSnapshot: true,
-        sessions: [makeSession(chaoSid, { rawState: 'done', workspace: '潮宝', isBotChat: true, isHomeChat: true })],
+        sessions: [makeSession(chaoSid, { rawState: 'done', workspace: '协调助手', isBotChat: true, isHomeChat: true })],
         dockDelegations: signals.dockDelegations,
         activeDockWorkers: [oldDock]
       })
@@ -1356,9 +1356,9 @@ describe('Board Pro collector facts and cross-Bot topology guardrails', () => {
         capturedAt: tNow,
         partialSnapshot: false,
         sessions: [
-          makeSession(parentSid, { rawState: 'done', workspace: '潮宝', isBotChat: true }),
-          makeSession(childWorkingSid, { rawState: 'done', workspace: '🇺🇸美国大豆包', isBotChat: true }),
-          makeSession(childDoneSid, { rawState: 'done', workspace: '🇺🇸美国大豆包', isBotChat: true, updatedAt: tClosedMs + 5_000 })
+          makeSession(parentSid, { rawState: 'done', workspace: '协调助手', isBotChat: true }),
+          makeSession(childWorkingSid, { rawState: 'done', workspace: '🤖执行助手', isBotChat: true }),
+          makeSession(childDoneSid, { rawState: 'done', workspace: '🤖执行助手', isBotChat: true, updatedAt: tClosedMs + 5_000 })
         ],
         botItemChatStates: res.rows,
         botItemClosedAtByChatId: res.latestClosedAtByChatId,
@@ -1399,7 +1399,7 @@ describe('Board Pro collector facts and cross-Bot topology guardrails', () => {
     }
   })
 
-  test('ChaoBao #442 incident regression: orphan automation wait & human-superseded linkless wait are dropped while active automation / dispatch / PR / working items stay protected', async () => {
+  test('CoordBot #442 incident regression: orphan automation wait & human-superseded linkless wait are dropped while active automation / dispatch / PR / working items stay protected', async () => {
     const tmpDir = mkdtempSync(path.join(tmpdir(), 'board-pro-waiting-guard-'))
     const prevUserData = process.env.ORCA_USER_DATA_PATH
     try {
@@ -1434,13 +1434,13 @@ describe('Board Pro collector facts and cross-Bot topology guardrails', () => {
           '  CREATE TABLE items (uid TEXT PRIMARY KEY, number INTEGER, owner_bot_id TEXT, chat_id TEXT, status TEXT, title TEXT, updated_at INTEGER, last_activity_at INTEGER, closed_at INTEGER);',
           '  CREATE TABLE active_item_links (kind TEXT, ref TEXT, item_uid TEXT);',
           '""")',
-          'con.execute("INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", ("uid-442", 442, "bot-chaobao", s_orphan, "waiting", "跟进 QQG 客服回复（工单 #7663123）", t_item, t_item, None))',
+          'con.execute("INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", ("uid-442", 442, "bot-coordbot", s_orphan, "waiting", "跟进 QQG 客服回复（工单 #7663123）", t_item, t_item, None))',
           'con.execute("INSERT INTO active_item_links VALUES (?, ?, ?)", ("automation", "45b4fed7-5e42-49dd-b35d-270deb122d8c", "uid-442"))',
           'con.execute("INSERT INTO active_item_links VALUES (?, ?, ?)", ("automation", "788ff6ac-d9e5-44c1-83bb-a85ddca63c84", "uid-442"))',
           'con.execute("INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", ("uid-live-auto", 443, "bot-growth", s_active, "waiting", "T+7 复验", t_item, t_item, None))',
           'con.execute("INSERT INTO active_item_links VALUES (?, ?, ?)", ("automation", "auto-live-enabled", "uid-live-auto"))',
-          'con.execute("INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", ("uid-super", 444, "bot-chaobao", s_super, "waiting", "无 link 但已被新人类对话覆盖", t_item, t_item, None))',
-          'con.execute("INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", ("uid-fresh", 445, "bot-chaobao", s_fresh, "waiting", "刚挂起的无 link 等待", t_item, t_item, None))',
+          'con.execute("INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", ("uid-super", 444, "bot-coordbot", s_super, "waiting", "无 link 但已被新人类对话覆盖", t_item, t_item, None))',
+          'con.execute("INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", ("uid-fresh", 445, "bot-coordbot", s_fresh, "waiting", "刚挂起的无 link 等待", t_item, t_item, None))',
           'con.execute("INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", ("uid-disp", 446, "bot-soy", s_disp, "waiting", "等待 Worker 完工", t_item, t_item, None))',
           'con.execute("INSERT INTO active_item_links VALUES (?, ?, ?)", ("dispatch", "ctx_live_dispatch_1", "uid-disp"))',
           'con.execute("INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", ("uid-pr", 447, "bot-soy", s_pr, "waiting", "等待 PR 合并", t_item, t_item, None))',
@@ -1486,7 +1486,7 @@ describe('Board Pro collector facts and cross-Bot topology guardrails', () => {
         makeSession(sidOrphanAuto, {
           rawState: 'done',
           isBotChat: true,
-          botName: '潮宝',
+          botName: '协调助手',
           prompt: '还是没通吗',
           lastAssistantMessage: '是的，依然彻底不通。另外提醒：之前那条每小时自动巡检任务目前已经不在自动化列表里了。接下来你想怎么处理？',
           updatedAt: tHumanReply
@@ -1494,7 +1494,7 @@ describe('Board Pro collector facts and cross-Bot topology guardrails', () => {
         makeSession(sidActiveAuto, {
           rawState: 'done',
           isBotChat: true,
-          botName: '增长老师',
+          botName: '分析助手',
           prompt: '再看一眼',
           lastAssistantMessage: '自动化还在正常排程中。',
           updatedAt: tHumanReply
@@ -1502,7 +1502,7 @@ describe('Board Pro collector facts and cross-Bot topology guardrails', () => {
         makeSession(sidSupersededLinkless, {
           rawState: 'done',
           isBotChat: true,
-          botName: '潮宝',
+          botName: '协调助手',
           prompt: '最新怎么样了',
           lastAssistantMessage: '已核实无后续进程，请问是否结束？',
           updatedAt: tHumanReply
@@ -1510,7 +1510,7 @@ describe('Board Pro collector facts and cross-Bot topology guardrails', () => {
         makeSession(sidFreshLinkless, {
           rawState: 'done',
           isBotChat: true,
-          botName: '潮宝',
+          botName: '协调助手',
           prompt: '帮我跟进这个外部工单',
           lastAssistantMessage: '已提交，正在等待外部回复。',
           updatedAt: tItem + 5_000
@@ -1518,7 +1518,7 @@ describe('Board Pro collector facts and cross-Bot topology guardrails', () => {
         makeSession(sidDispatchWait, {
           rawState: 'done',
           isBotChat: true,
-          botName: '🇺🇸美国大豆包',
+          botName: '🤖执行助手',
           prompt: '执行任务',
           lastAssistantMessage: '已派发 Worker。',
           updatedAt: tHumanReply
@@ -1526,7 +1526,7 @@ describe('Board Pro collector facts and cross-Bot topology guardrails', () => {
         makeSession(sidPrWait, {
           rawState: 'done',
           isBotChat: true,
-          botName: '🇺🇸美国大豆包',
+          botName: '🤖执行助手',
           prompt: '发 PR',
           lastAssistantMessage: '已提 PR 等待 CI。',
           updatedAt: tHumanReply
@@ -1534,7 +1534,7 @@ describe('Board Pro collector facts and cross-Bot topology guardrails', () => {
         makeSession(sidWorkingItem, {
           rawState: 'done',
           isBotChat: true,
-          botName: '🇺🇸美国大豆包',
+          botName: '🤖执行助手',
           prompt: '推进迭代',
           lastAssistantMessage: '阶段一完成，继续阶段二。',
           updatedAt: tHumanReply
